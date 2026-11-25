@@ -39,16 +39,7 @@ import { cn } from '@/lib/utils'
 import { sendCommandToShell, useSessionsStore } from '@/stores/sessionsStore'
 import type { SftpEntry } from '@/types/arcssh'
 import { FileEditModal } from '@/components/sftp/FileEditModal'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from '@/components/ui/alert-dialog'
+import { ConfirmDialog, PromptDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import {
   ContextMenu,
@@ -57,13 +48,6 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@/components/ui/context-menu'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -989,96 +973,61 @@ export function SftpPane({
         onChange={(e) => void uploadBrowserFiles(e.target.files, uploadDirRef.current)}
       />
 
-      <Dialog open={promptOpen} onOpenChange={setPromptOpen}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>
-              {promptMode === 'mkdir'
-                ? '新建文件夹'
-                : promptMode === 'mkfile'
-                  ? '新建文件'
-                  : promptMode === 'rename'
-                    ? '重命名'
-                    : '修改权限'}
-            </DialogTitle>
-          </DialogHeader>
-          <Input
-            value={promptValue}
-            onChange={(e) => setPromptValue(e.target.value)}
-            autoFocus
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void submitPrompt()
-            }}
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPromptOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={() => void submitPrompt()}>确定</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PromptDialog
+        open={promptOpen}
+        onOpenChange={setPromptOpen}
+        title={
+          promptMode === 'mkdir'
+            ? '新建文件夹'
+            : promptMode === 'mkfile'
+              ? '新建文件'
+              : promptMode === 'rename'
+                ? '重命名'
+                : '修改权限'
+        }
+        value={promptValue}
+        onValueChange={setPromptValue}
+        mono={promptMode === 'chmod'}
+        onSubmit={submitPrompt}
+      />
 
-      <AlertDialog
+      <ConfirmDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>删除远程文件</AlertDialogTitle>
-            <AlertDialogDescription>
-              确定永久删除「{deleteTarget?.path}」
-              {deleteTarget?.isDir ? '及其全部子项' : ''}吗？
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void executeDelete()}>
-              删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        tone="danger"
+        title="删除远程文件"
+        description={`确定永久删除「${deleteTarget?.path}」${deleteTarget?.isDir ? '及其全部子项' : ''}吗？`}
+        confirmText="删除"
+        onConfirm={executeDelete}
+      />
 
-      <AlertDialog
+      <ConfirmDialog
         open={overwriteConfirm !== null}
         onOpenChange={(open) => {
           if (!open) setOverwriteConfirm(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>目标文件已存在</AlertDialogTitle>
-            <AlertDialogDescription>
-              目标路径「{overwriteConfirm?.dstPath}」已存在，是否覆盖写入？
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                const target = overwriteConfirm
-                setOverwriteConfirm(null)
-                if (!target) return
-                void backendApi
-                  .sftpRelayTransferOverwrite(
-                    target.srcSessionId,
-                    target.srcPath,
-                    sessionId,
-                    target.dstPath,
-                    true
-                  )
-                  .then(() => toast.success(`已覆盖直传：${target.name}`))
-                  .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
-              }}
-            >
-              确认覆盖
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        tone="warning"
+        title="目标文件已存在"
+        description={`目标路径「${overwriteConfirm?.dstPath}」已存在，是否覆盖写入？`}
+        confirmText="确认覆盖"
+        onConfirm={() => {
+          const target = overwriteConfirm
+          setOverwriteConfirm(null)
+          if (!target) return
+          void backendApi
+            .sftpRelayTransferOverwrite(
+              target.srcSessionId,
+              target.srcPath,
+              sessionId,
+              target.dstPath,
+              true
+            )
+            .then(() => toast.success(`已覆盖直传：${target.name}`))
+            .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+        }}
+      />
 
       <FileEditModal
         open={editorOpen}

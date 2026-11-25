@@ -29,18 +29,11 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import type { MountedService } from '@/types/arcssh'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from '@/components/ui/alert-dialog'
+import { ConfirmDialog } from '@/components/ui/app-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { EmptyState } from '@/components/ui/empty-state'
+import { StatusBadge } from '@/components/ui/status-badge'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -315,30 +308,31 @@ export function ServiceMonitorView() {
       {/* Table */}
       <div className="flex-1 overflow-auto">
         {filtered.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
-            <Server className="size-10 opacity-30" />
-            <p className="text-sm">
-              {loading
-                ? '正在加载已挂载服务...'
-                : '尚未挂载任何服务，点击“一键识别服务”自动扫描并收藏到此处'}
-            </p>
-            <div className="flex items-center gap-2">
-              <Button size="sm" onClick={() => setDiscoveryOpen(true)}>
-                <Radar className="size-4" />
-                一键识别服务
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setEditInitial(null)
-                  setEditOpen(true)
-                }}
-              >
-                <Plus className="size-4" />
-                手动挂载
-              </Button>
-            </div>
+          <div className="flex h-full items-center justify-center">
+            <EmptyState
+              icon={Server}
+              title={loading ? '正在加载已挂载服务' : '尚未挂载任何服务'}
+              description="通过一键扫描拉取主机监听端口与进程，收藏后无需挂起交互终端即可持续巡检"
+              action={
+                <>
+                  <Button size="sm" onClick={() => setDiscoveryOpen(true)}>
+                    <Radar className="size-3.5" />
+                    <span>一键识别服务</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditInitial(null)
+                      setEditOpen(true)
+                    }}
+                  >
+                    <Plus className="size-3.5" />
+                    <span>手动挂载</span>
+                  </Button>
+                </>
+              }
+            />
           </div>
         ) : (
           <table className="w-full border-collapse text-left text-xs">
@@ -444,12 +438,9 @@ export function ServiceMonitorView() {
                       {displayPorts.length > 0 ? (
                         <div className="flex flex-wrap gap-1">
                           {displayPorts.map((p) => (
-                            <span
-                              key={p}
-                              className="rounded bg-secondary px-1.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300"
-                            >
+                            <StatusBadge key={p} tone="success" mono>
                               :{p}
-                            </span>
+                            </StatusBadge>
                           ))}
                         </div>
                       ) : (
@@ -615,36 +606,23 @@ export function ServiceMonitorView() {
         onSaved={(saved) => void probeOnce([saved.id])}
       />
 
-      <AlertDialog
+      <ConfirmDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>取消挂载服务</AlertDialogTitle>
-            <AlertDialogDescription>
-              确定将「{deleteTarget?.name}」从监控台账中移除吗？这不会影响远端服务器上的运行进程。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                if (!deleteTarget) return
-                void deleteService(deleteTarget.id)
-                  .then(() => toast.success('已移除服务监控'))
-                  .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
-                  .finally(() => setDeleteTarget(null))
-              }}
-            >
-              移除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        tone="danger"
+        title="取消挂载服务"
+        description={`确定将「${deleteTarget?.name}」从监控台账中移除吗？这不会影响远端服务器上的运行进程。`}
+        confirmText="移除"
+        onConfirm={() => {
+          if (!deleteTarget) return
+          void deleteService(deleteTarget.id)
+            .then(() => toast.success('已移除服务监控'))
+            .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+            .finally(() => setDeleteTarget(null))
+        }}
+      />
     </div>
   )
 }

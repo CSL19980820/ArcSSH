@@ -29,8 +29,8 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -102,60 +102,31 @@ export function TitleBar() {
           <span className="hidden sm:inline">ArcSSH</span>
         </div>
 
-        <nav className="arc-window-no-drag inline-flex items-center rounded-md border bg-card/60 p-0.5 gap-0.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => sessionsStore.switchToHosts()}
-            className={cn(
-              'inline-flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors',
-              sessionsStore.activeView === 'hosts'
-                ? 'bg-primary text-primary-foreground font-medium shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Server className="size-3" />
-            <span>主机</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => sessionsStore.switchToServices()}
-            className={cn(
-              'inline-flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors',
-              sessionsStore.activeView === 'services'
-                ? 'bg-primary text-primary-foreground font-medium shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Radar className="size-3" />
-            <span>服务</span>
-            {servicesCount > 0 && (
-              <Badge
-                variant="secondary"
-                className={cn(
-                  'h-4 px-1 text-[10px] tabular-nums',
-                  sessionsStore.activeView === 'services' &&
-                    'bg-primary-foreground/20 text-primary-foreground'
-                )}
-              >
-                {servicesCount}
-              </Badge>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => sessionsStore.switchToDual()}
-            className={cn(
-              'inline-flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors',
-              sessionsStore.activeView === 'dual'
-                ? 'bg-primary text-primary-foreground font-medium shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Columns2 className="size-3" />
-            <span>双屏</span>
-          </button>
+        <nav className="arc-window-no-drag shrink-0">
+          <SegmentedTabs<'hosts' | 'services' | 'dual'>
+            size="xs"
+            tone="primary"
+            value={
+              sessionsStore.activeView === 'services' || sessionsStore.activeView === 'dual'
+                ? sessionsStore.activeView
+                : 'hosts'
+            }
+            onChange={(view) => {
+              if (view === 'hosts') sessionsStore.switchToHosts()
+              else if (view === 'services') sessionsStore.switchToServices()
+              else sessionsStore.switchToDual()
+            }}
+            items={[
+              { value: 'hosts', label: '主机', icon: Server },
+              {
+                value: 'services',
+                label: '服务',
+                icon: Radar,
+                count: servicesCount
+              },
+              { value: 'dual', label: '双屏', icon: Columns2 }
+            ]}
+          />
         </nav>
 
         {/* Open SSH Session Tabs */}

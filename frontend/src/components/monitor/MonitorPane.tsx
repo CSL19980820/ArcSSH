@@ -255,7 +255,7 @@ export function MonitorPane({
           </div>
         )}
         {/* 1. System Card */}
-        <div className="rounded-lg border bg-card/80 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border/80 bg-card/80 p-2.5 shadow-[var(--shadow-card)] space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <Server className="size-3.5 text-primary" />
@@ -301,12 +301,12 @@ export function MonitorPane({
         </div>
 
         {/* 2. CPU Card */}
-        <div className="rounded-lg border bg-card/80 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border/80 bg-card/80 p-2.5 shadow-[var(--shadow-card)] space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <Cpu className="size-3.5 text-primary" />
               <span>CPU</span>
-              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+              <span className="text-[var(--status-success-fg)] tabular-nums">
                 {snap ? `${snap.cpuTotalPercent.toFixed(1)}%` : '--'}
               </span>
             </span>
@@ -347,7 +347,7 @@ export function MonitorPane({
         </div>
 
         {/* 3. Memory Card */}
-        <div className="rounded-lg border bg-card/80 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border/80 bg-card/80 p-2.5 shadow-[var(--shadow-card)] space-y-2">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <MemoryStick className="size-3.5 text-primary" />
@@ -429,7 +429,7 @@ export function MonitorPane({
         </div>
 
         {/* 4. Network Card */}
-        <div className="rounded-lg border bg-card/80 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border/80 bg-card/80 p-2.5 shadow-[var(--shadow-card)] space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <Globe className="size-3.5 text-primary" />
@@ -472,7 +472,7 @@ export function MonitorPane({
         </div>
 
         {/* 5. Disk Card */}
-        <div className="rounded-lg border bg-card/80 p-2.5 space-y-2">
+        <div className="rounded-lg border border-border/80 bg-card/80 p-2.5 shadow-[var(--shadow-card)] space-y-2">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <HardDrive className="size-3.5 text-primary" />

@@ -9,16 +9,7 @@ import { useSessionsStore } from '@/stores/sessionsStore'
 import type { SessionInfo, SftpEntry } from '@/types/arcssh'
 import { SftpPane } from '@/components/sftp/SftpPane'
 import { TerminalSlot } from '@/components/terminal/TerminalPortalHost'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from '@/components/ui/alert-dialog'
+import { ConfirmDialog } from '@/components/ui/app-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -322,45 +313,33 @@ export function DualSessionWorkspace() {
         </Group>
       </div>
 
-      <AlertDialog
+      <ConfirmDialog
         open={overwritePending !== null}
         onOpenChange={(open) => {
           if (!open) setOverwritePending(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>对端目标文件已存在</AlertDialogTitle>
-            <AlertDialogDescription>
-              目标路径「{overwritePending?.dstPath}」已存在，是否覆盖传输？
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                const pending = overwritePending
-                setOverwritePending(null)
-                if (!pending) return
-                void backendApi
-                  .sftpRelayTransferOverwrite(
-                    pending.srcId,
-                    pending.srcPath,
-                    pending.dstId,
-                    pending.dstPath,
-                    true
-                  )
-                  .then(() =>
-                    toast.success(`已发起覆盖直传：${pending.fileName} (${pending.label})`)
-                  )
-                  .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
-              }}
-            >
-              确认覆盖
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        tone="warning"
+        title="对端目标文件已存在"
+        description={`目标路径「${overwritePending?.dstPath}」已存在，是否覆盖传输？`}
+        confirmText="确认覆盖"
+        onConfirm={() => {
+          const pending = overwritePending
+          setOverwritePending(null)
+          if (!pending) return
+          void backendApi
+            .sftpRelayTransferOverwrite(
+              pending.srcId,
+              pending.srcPath,
+              pending.dstId,
+              pending.dstPath,
+              true
+            )
+            .then(() =>
+              toast.success(`已发起覆盖直传：${pending.fileName} (${pending.label})`)
+            )
+            .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+        }}
+      />
     </div>
   )
 }

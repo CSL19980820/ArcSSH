@@ -34,25 +34,9 @@ import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
 import type { Group, HostSummary } from '@/types/arcssh'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from '@/components/ui/alert-dialog'
+import { ConfirmDialog, PromptDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -905,12 +889,12 @@ export function HostManagerView() {
                           ) : !probe.reachable ? (
                             <span
                               title={probe.error || '不可达'}
-                              className="text-destructive"
+                              className="text-[var(--status-danger-fg)]"
                             >
                               离线
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                            <span className="inline-flex items-center gap-1 text-[var(--status-success-fg)]">
                               <Clock className="size-3" />
                               <span>{probe.latencyMs} ms</span>
                             </span>
@@ -997,10 +981,12 @@ export function HostManagerView() {
                                   {metrics.cpuPercent.toFixed(1)}%
                                 </span>
                                 <span className="text-muted-foreground ml-1">网速</span>
-                                <span className="text-emerald-600 dark:text-emerald-400">
+                                <span
+                                  className="text-[var(--status-success-fg)]"
+                                >
                                   ↑ {fmtRateShort(metrics.netTxBytesPerSec)}
                                 </span>
-                                <span className="text-sky-600 dark:text-sky-400">
+                                <span className="text-[var(--status-info-fg)]">
                                   ↓ {fmtRateShort(metrics.netRxBytesPerSec)}
                                 </span>
                               </div>
@@ -1115,62 +1101,43 @@ export function HostManagerView() {
       </section>
 
       {/* Group Create / Rename Dialog */}
-      <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{editingGroup ? '重命名分组' : '新建分组'}</DialogTitle>
-          </DialogHeader>
-          <Input
-            value={groupNameInput}
-            onChange={(e) => setGroupNameInput(e.target.value)}
-            placeholder="输入分组名称，如：研发二部"
-            autoFocus
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void submitGroup()
-            }}
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setGroupDialogOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={() => void submitGroup()}>确定</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PromptDialog
+        open={groupDialogOpen}
+        onOpenChange={setGroupDialogOpen}
+        title={editingGroup ? '重命名分组' : '新建分组'}
+        label="分组名称"
+        value={groupNameInput}
+        onValueChange={setGroupNameInput}
+        placeholder="输入分组名称，如：研发二部"
+        onSubmit={submitGroup}
+      />
 
       {/* Delete Confirmation AlertDialog */}
-      <AlertDialog
+      <ConfirmDialog
         open={confirmTarget !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmTarget(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmTarget?.kind === 'group'
-                ? '删除分组'
-                : confirmTarget?.kind === 'batch'
-                  ? '批量删除主机'
-                  : '删除主机连接'}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirmTarget?.kind === 'host' &&
-                `确定永久删除「${confirmTarget.host.name} (${confirmTarget.host.host}:${confirmTarget.host.port})」吗？`}
-              {confirmTarget?.kind === 'group' &&
-                `确定删除分组「${confirmTarget.group.name}」吗？组内主机将保留并移至「全部」。`}
-              {confirmTarget?.kind === 'batch' &&
-                `确定删除选中的 ${confirmTarget.ids.length} 台主机吗？`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void executeConfirm()}>
-              删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        tone="danger"
+        title={
+          confirmTarget?.kind === 'group'
+            ? '删除分组'
+            : confirmTarget?.kind === 'batch'
+              ? '批量删除主机'
+              : '删除主机连接'
+        }
+        description={
+          confirmTarget?.kind === 'host'
+            ? `确定永久删除「${confirmTarget.host.name} (${confirmTarget.host.host}:${confirmTarget.host.port})」吗？`
+            : confirmTarget?.kind === 'group'
+              ? `确定删除分组「${confirmTarget.group.name}」吗？组内主机将保留并移至「全部」。`
+              : confirmTarget?.kind === 'batch'
+                ? `确定删除选中的 ${confirmTarget.ids.length} 台主机吗？`
+                : undefined
+        }
+        confirmText="删除"
+        onConfirm={executeConfirm}
+      />
     </div>
   )
 }

@@ -3,17 +3,11 @@ import { toast } from 'sonner'
 import { BookMarked, Pencil, Play, Plus, Send, Trash2 } from 'lucide-react'
 import { useSnippetsStore } from '@/stores/snippetsStore'
 import type { Snippet } from '@/types/arcssh'
+import { AppModal } from '@/components/ui/app-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '@/components/ui/dialog'
+import { FormField } from '@/components/ui/surface'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
   Select,
@@ -247,66 +241,64 @@ export function SnippetsPopover({ onSendCommand }: SnippetsPopoverProps) {
         </PopoverContent>
       </Popover>
 
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{draftId ? '编辑命令片段' : '新增命令片段'}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 py-1">
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2 space-y-1.5">
-                <Label>名称</Label>
-                <Input
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  placeholder="例如：查看 Java 服务端口与 JVM 内存"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>目标环境</Label>
-                <Select
-                  value={draftShell}
-                  onValueChange={(v) => setDraftShell(v as 'linux' | 'powershell')}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="linux">Linux Shell</SelectItem>
-                    <SelectItem value="powershell">PowerShell</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <Label>标签（逗号分隔）</Label>
-              <Input
-                value={draftTags}
-                onChange={(e) => setDraftTags(e.target.value)}
-                placeholder="Java, 端口, 排查"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label>命令内容</Label>
-              <Textarea
-                rows={4}
-                className="font-mono text-xs"
-                value={draftBody}
-                onChange={(e) => setDraftBody(e.target.value)}
-                placeholder="ss -tlpn | head -n 40"
-              />
-            </div>
-          </div>
-          <DialogFooter>
+      <AppModal
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        title={draftId ? '编辑命令片段' : '新增命令片段'}
+        size="md"
+        footerRight={
+          <>
             <Button variant="outline" onClick={() => setEditOpen(false)}>
               取消
             </Button>
             <Button disabled={saving} onClick={() => void handleSave()}>
-              {saving ? '保存中' : '保存片段'}
+              {saving ? '保存中...' : '保存片段'}
             </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <div className="grid grid-cols-3 gap-3">
+            <FormField label="名称" required className="col-span-2">
+              <Input
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                placeholder="例如：查看 Java 服务端口与 JVM 内存"
+              />
+            </FormField>
+            <FormField label="目标环境">
+              <Select
+                value={draftShell}
+                onValueChange={(v) => setDraftShell(v as 'linux' | 'powershell')}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="linux">Linux Shell</SelectItem>
+                  <SelectItem value="powershell">PowerShell</SelectItem>
+                </SelectContent>
+              </Select>
+            </FormField>
+          </div>
+          <FormField label="标签" hint="多个标签用英文逗号分隔">
+            <Input
+              value={draftTags}
+              onChange={(e) => setDraftTags(e.target.value)}
+              placeholder="Java, 端口, 排查"
+            />
+          </FormField>
+          <FormField label="命令内容" required>
+            <Textarea
+              rows={4}
+              className="font-mono"
+              value={draftBody}
+              onChange={(e) => setDraftBody(e.target.value)}
+              placeholder="ss -tlpn | head -n 40"
+            />
+          </FormField>
+        </div>
+      </AppModal>
     </>
   )
 }

@@ -23,10 +23,11 @@ import type {
   McpCustomRule,
   McpPolicy
 } from '@/types/arcssh'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { EmptyState } from '@/components/ui/empty-state'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/segmented-tabs'
 import {
   Select,
   SelectContent,
@@ -34,8 +35,18 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { FormField, SectionCard } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
-import { cn } from '@/lib/utils'
+
+type McpSubTab = 'connect' | 'access' | 'safety' | 'audit'
+
+const MCP_SUB_TABS: SegmentedTabItem<McpSubTab>[] = [
+  { value: 'connect', label: '客户端接入' },
+  { value: 'access', label: '分级权限' },
+  { value: 'safety', label: '审核规则' },
+  { value: 'audit', label: '审计日志' }
+]
 
 const TOOL_CATALOG = [
   { name: 'arcssh_list_hosts', label: '列出受允许的 SSH 主机', risk: '只读' },
@@ -56,12 +67,23 @@ const ACCESS_OPTIONS: Array<{ value: McpAccessLevel; label: string }> = [
   { value: 'full', label: '完全权限含高危审核 (full)' }
 ]
 
+function auditDecisionTone(decision: string): 'success' | 'warning' | 'danger' {
+  if (decision === 'allowed' || decision === 'approved') return 'success'
+  if (decision === 'denied' || decision === 'policy_denied' || decision === 'timeout') {
+    return 'warning'
+  }
+  return 'danger'
+}
+
+/**
+ * MCP 客户端接入模板、分级权限继承树、审核规则与审计日志面板
+ */
 export function McpSettingsPanel() {
   const { groups, hosts } = useHostsStore()
   const { policy, status, audit, loading, saving, loadAll, savePolicy, rotateToken, refreshAudit } =
     useMcpStore()
 
-  const [subTab, setSubTab] = useState<'connect' | 'access' | 'safety' | 'audit'>('connect')
+  const [subTab, setSubTab] = useState<McpSubTab>('connect')
   const [draft, setDraft] = useState<McpPolicy | null>(null)
   const [showToken, setShowToken] = useState(false)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
@@ -149,65 +171,40 @@ export function McpSettingsPanel() {
 
   if (!draft) {
     return (
-      <div className="flex h-64 items-center justify-center text-xs text-muted-foreground">
+      <div className="flex h-full min-h-64 items-center justify-center text-xs text-muted-foreground">
         {loading ? '正在加载 MCP 配置...' : '未能加载 MCP 配置'}
       </div>
     )
   }
 
   return (
-    <div className="flex flex-col gap-3 text-xs">
-      {/* Sub Tabs */}
-      <div className="flex items-center justify-between border-b pb-2">
-        <div className="flex items-center gap-1">
-          {(
-            [
-              ['connect', '客户端接入'],
-              ['access', '分级权限'],
-              ['safety', '审核规则'],
-              ['audit', '审计日志']
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                setSubTab(key)
-                if (key === 'audit') void refreshAudit(100)
-              }}
-              className={cn(
-                'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
-                subTab === key
-                  ? 'bg-primary/15 text-primary border border-primary/40'
-                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
+    <div className="flex flex-col gap-3.5 text-xs">
+      {/* Unified Segmented Sub-Tab Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedTabs
+          size="sm"
+          items={MCP_SUB_TABS}
+          value={subTab}
+          onChange={(tab) => {
+            setSubTab(tab)
+            if (tab === 'audit') void refreshAudit(100)
+          }}
+        />
         <div className="flex items-center gap-2">
-          <Badge
-            variant="outline"
-            className={
-              status?.bridgeRunning
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-destructive/50 text-destructive'
-            }
-          >
+          <StatusBadge dot tone={status?.bridgeRunning ? 'success' : 'danger'}>
             {status?.bridgeRunning ? '桌面审核桥已就绪' : '桌面桥未就绪'}
-          </Badge>
+          </StatusBadge>
           {saving && <span className="text-[11px] text-muted-foreground">正在保存...</span>}
         </div>
       </div>
 
       {/* Tab 1: Connection & Client Templates */}
       {subTab === 'connect' && (
-        <div className="space-y-3">
-          <div className="rounded-md border bg-card/50 p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-foreground">本地原生 Stdio MCP 二进制</span>
+        <div className="space-y-3.5">
+          <SectionCard
+            title="本地原生 Stdio MCP 二进制"
+            description="兼容 Claude Code、Codex、Cursor 及 Pi，调用均受运行中 ArcSSH 桌面审核与凭据隔离保护"
+            action={
               <Button
                 size="xs"
                 variant="outline"
@@ -221,19 +218,18 @@ export function McpSettingsPanel() {
                 <Copy className="size-3" />
                 <span>复制绝对路径</span>
               </Button>
-            </div>
-            <div className="selectable rounded border bg-terminal px-2.5 py-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 break-all">
+            }
+            padding="compact"
+          >
+            <div className="selectable rounded-md border border-border/70 bg-terminal px-2.5 py-1.5 font-mono text-[11px] text-[var(--status-success-fg)] break-all">
               {status?.mcpBinaryPath || 'E:\\work_software\\ArcSSH\\arcssh-mcp.exe'}
             </div>
-            <p className="text-[11px] text-muted-foreground">
-              无需 Node.js，兼容 Claude Code、Codex、Cursor 及 Pi。所有调用均由运行中的 ArcSSH 桌面端执行权限判定、审核弹窗与凭据隔离；桌面关闭后自动拒绝调用。
-            </p>
-          </div>
+          </SectionCard>
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div className="rounded-md border bg-card/50 p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">Claude Code / Cursor 配置</span>
+            <SectionCard
+              title="Claude Code / Cursor 配置"
+              action={
                 <Button
                   size="xs"
                   variant="ghost"
@@ -245,15 +241,17 @@ export function McpSettingsPanel() {
                   <Copy className="size-3" />
                   <span>复制</span>
                 </Button>
-              </div>
-              <pre className="selectable max-h-40 overflow-auto rounded border bg-terminal p-2 font-mono text-[10.5px] text-foreground/80">
+              }
+              padding="compact"
+            >
+              <pre className="selectable max-h-36 overflow-auto rounded-md border border-border/70 bg-terminal p-2.5 font-mono text-[10.5px] text-foreground/85">
                 {claudeConfigSnippet}
               </pre>
-            </div>
+            </SectionCard>
 
-            <div className="rounded-md border bg-card/50 p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">Codex config.toml 配置</span>
+            <SectionCard
+              title="Codex config.toml 配置"
+              action={
                 <Button
                   size="xs"
                   variant="ghost"
@@ -265,154 +263,146 @@ export function McpSettingsPanel() {
                   <Copy className="size-3" />
                   <span>复制</span>
                 </Button>
-              </div>
-              <pre className="selectable max-h-40 overflow-auto rounded border bg-terminal p-2 font-mono text-[10.5px] text-foreground/80">
+              }
+              padding="compact"
+            >
+              <pre className="selectable max-h-36 overflow-auto rounded-md border border-border/70 bg-terminal p-2.5 font-mono text-[10.5px] text-foreground/85">
                 {codexTomlSnippet}
               </pre>
-            </div>
+            </SectionCard>
           </div>
 
-          {/* Streamable HTTP MCP */}
-          <div className="rounded-md border bg-card/50 p-3 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="font-medium">本地 Streamable HTTP MCP 服务</div>
-                <div className="text-[11px] text-muted-foreground">
-                  仅监听本机回环地址，强制校验证书 Token 与 Host/Origin
-                </div>
-              </div>
+          <SectionCard
+            title="本地 Streamable HTTP MCP 服务"
+            description="仅监听本机回环地址，强制校验证书 Token 与 Host/Origin"
+            action={
               <Switch
                 checked={draft.httpEnabled}
                 onCheckedChange={(checked) => void persistDraft({ ...draft, httpEnabled: checked })}
               />
-            </div>
+            }
+            padding="compact"
+          >
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-3 gap-2">
+                <FormField label="监听地址">
+                  <Input
+                    value={draft.httpHost || '127.0.0.1'}
+                    onChange={(e) => setDraft({ ...draft, httpHost: e.target.value })}
+                    className="h-7 font-mono"
+                  />
+                </FormField>
+                <FormField label="端口">
+                  <Input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={draft.httpPort || 18930}
+                    onChange={(e) =>
+                      setDraft({ ...draft, httpPort: Number(e.target.value) || 18930 })
+                    }
+                    className="h-7 font-mono tabular-nums"
+                  />
+                </FormField>
+                <div className="flex items-end">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 w-full"
+                    onClick={() => void persistDraft(draft)}
+                  >
+                    应用端口设置
+                  </Button>
+                </div>
+              </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <div className="space-y-1">
-                <Label className="text-[11px]">监听地址</Label>
-                <Input
-                  value={draft.httpHost || '127.0.0.1'}
-                  onChange={(e) => setDraft({ ...draft, httpHost: e.target.value })}
-                  className="h-7 font-mono text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-[11px]">端口</Label>
-                <Input
-                  type="number"
-                  min={1024}
-                  max={65535}
-                  value={draft.httpPort || 18930}
-                  onChange={(e) => setDraft({ ...draft, httpPort: Number(e.target.value) || 18930 })}
-                  className="h-7 font-mono text-xs"
-                />
-              </div>
-              <div className="flex items-end">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  className="h-7 w-full"
-                  onClick={() => void persistDraft(draft)}
-                >
-                  应用端口设置
-                </Button>
-              </div>
+              {status?.httpEndpoint && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/70 bg-terminal px-2.5 py-1.5 font-mono text-[11px]">
+                  <StatusBadge dot tone={status.httpRunning ? 'success' : 'warning'}>
+                    {status.httpRunning ? '监听中' : '未启动'}
+                  </StatusBadge>
+                  <span className="selectable flex-1 truncate">{status.httpEndpoint}</span>
+                  {status.httpToken && (
+                    <>
+                      <span className="text-muted-foreground">
+                        Bearer: {showToken ? status.httpToken : '••••••••••••••••'}
+                      </span>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() => setShowToken((v) => !v)}
+                        title="显示或隐藏 Token"
+                      >
+                        {showToken ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(status.httpToken)
+                          toast.success('已复制 Bearer Token')
+                        }}
+                        title="复制 Token"
+                      >
+                        <Copy className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() =>
+                          void rotateToken()
+                            .then(() => toast.success('已轮换 HTTP MCP Token'))
+                            .catch((err) =>
+                              toast.error(err instanceof Error ? err.message : String(err))
+                            )
+                        }
+                        title="轮换 Token"
+                      >
+                        <RotateCcw className="size-3.5" />
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
+              {status?.httpError && (
+                <div className="text-[11px] text-[var(--status-danger-fg)]">{status.httpError}</div>
+              )}
             </div>
-
-            {status?.httpEndpoint && (
-              <div className="flex flex-wrap items-center gap-2 rounded border bg-terminal px-2.5 py-1.5 font-mono text-[11px]">
-                <Badge
-                  variant="outline"
-                  className={
-                    status.httpRunning
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                  }
-                >
-                  {status.httpRunning ? '监听中' : '未启动'}
-                </Badge>
-                <span className="selectable flex-1 truncate">{status.httpEndpoint}</span>
-                {status.httpToken && (
-                  <>
-                    <span className="text-muted-foreground">
-                      Bearer: {showToken ? status.httpToken : '••••••••••••••••'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowToken((v) => !v)}
-                      title="显示或隐藏 Token"
-                      className="text-muted-foreground hover:text-foreground"
-                    >
-                      {showToken ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(status.httpToken)
-                        toast.success('已复制 Bearer Token')
-                      }}
-                      title="复制 Token"
-                      className="text-muted-foreground hover:text-foreground"
-                    >
-                      <Copy className="size-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void rotateToken()
-                          .then(() => toast.success('已轮换 HTTP MCP Token'))
-                          .catch((err) =>
-                            toast.error(err instanceof Error ? err.message : String(err))
-                          )
-                      }
-                      title="轮换 Token"
-                      className="text-muted-foreground hover:text-foreground"
-                    >
-                      <RotateCcw className="size-3.5" />
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-            {status?.httpError && (
-              <div className="text-[11px] text-destructive">{status.httpError}</div>
-            )}
-          </div>
+          </SectionCard>
         </div>
       )}
 
       {/* Tab 2: Access Control Tree & Tool Toggles */}
       {subTab === 'access' && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-3 rounded-md border bg-card/50 p-3">
-            <div>
-              <div className="font-medium">全局默认权限</div>
-              <div className="text-[11px] text-muted-foreground">
-                继承优先级：单台主机覆盖 &gt; 分组覆盖 &gt; 全局默认
-              </div>
-            </div>
-            <Select
-              value={draft.defaultAccess}
-              onValueChange={(v) =>
-                void persistDraft({ ...draft, defaultAccess: v as McpAccessLevel })
-              }
-            >
-              <SelectTrigger className="h-8 w-56 text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {ACCESS_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+        <div className="space-y-3.5">
+          <SectionCard
+            title="全局默认权限"
+            description="继承优先级：单台主机覆盖 > 分组覆盖 > 全局默认"
+            action={
+              <Select
+                value={draft.defaultAccess}
+                onValueChange={(v) =>
+                  void persistDraft({ ...draft, defaultAccess: v as McpAccessLevel })
+                }
+              >
+                <SelectTrigger className="w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ACCESS_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            }
+          >
+            <div />
+          </SectionCard>
 
-          <div className="rounded-md border bg-card/50 p-3 space-y-2">
-            <div className="font-medium">分组与主机权限继承树</div>
-            <div className="max-h-52 overflow-auto divide-y divide-border/50 rounded border bg-background/60">
+          <SectionCard title="分组与主机权限继承树" padding="compact">
+            <div className="max-h-48 overflow-auto divide-y divide-border/60 rounded-md border border-border/70 bg-background/55">
               {groups.map((grp) => {
                 const grpHosts = hosts.filter((h) => h.groupId === grp.id)
                 const grpRule = draft.groupRules[grp.id]
@@ -425,16 +415,16 @@ export function McpSettingsPanel() {
                         onClick={() =>
                           setExpandedGroups((p) => ({ ...p, [grp.id]: !expanded }))
                         }
-                        className="flex items-center gap-1.5 font-medium"
+                        className="flex items-center gap-1.5 font-medium text-foreground"
                       >
                         {expanded ? (
-                          <ChevronDown className="size-3.5" />
+                          <ChevronDown className="size-3.5 text-muted-foreground" />
                         ) : (
-                          <ChevronRight className="size-3.5" />
+                          <ChevronRight className="size-3.5 text-muted-foreground" />
                         )}
-                        <Folder className="size-3.5 text-amber-400" />
+                        <Folder className="size-3.5 text-[var(--status-warning-fg)]" />
                         <span>{grp.name}</span>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
                           ({grpHosts.length})
                         </span>
                       </button>
@@ -447,7 +437,7 @@ export function McpSettingsPanel() {
                           void persistDraft({ ...draft, groupRules: nextRules })
                         }}
                       >
-                        <SelectTrigger className="h-6 w-44 text-[11px]">
+                        <SelectTrigger size="sm" className="w-44 text-[11px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -478,7 +468,7 @@ export function McpSettingsPanel() {
                                 void persistDraft({ ...draft, hostRules: nextRules })
                               }}
                             >
-                              <SelectTrigger className="h-6 w-44 text-[11px]">
+                              <SelectTrigger size="sm" className="w-44 text-[11px]">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -500,51 +490,54 @@ export function McpSettingsPanel() {
                 )
               })}
 
-              {hosts.filter((h) => !h.groupId || !groups.some((g) => g.id === h.groupId)).map((h) => (
-                <div key={h.id} className="flex items-center justify-between gap-2 p-2">
-                  <span className="flex items-center gap-1.5 truncate text-[11px]">
-                    <Server className="size-3 text-muted-foreground" />
-                    <span>{h.name}</span>
-                    <span className="font-mono text-muted-foreground">{h.host}</span>
-                  </span>
-                  <Select
-                    value={draft.hostRules[h.id] ?? '__inherit'}
-                    onValueChange={(v) => {
-                      const nextRules = { ...draft.hostRules }
-                      if (v === '__inherit') delete nextRules[h.id]
-                      else nextRules[h.id] = v as McpAccessLevel
-                      void persistDraft({ ...draft, hostRules: nextRules })
-                    }}
-                  >
-                    <SelectTrigger className="h-6 w-44 text-[11px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__inherit">继承全局 ({draft.defaultAccess})</SelectItem>
-                      {ACCESS_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              ))}
+              {hosts
+                .filter((h) => !h.groupId || !groups.some((g) => g.id === h.groupId))
+                .map((h) => (
+                  <div key={h.id} className="flex items-center justify-between gap-2 p-2">
+                    <span className="flex items-center gap-1.5 truncate text-[11px]">
+                      <Server className="size-3 text-muted-foreground" />
+                      <span>{h.name}</span>
+                      <span className="font-mono text-muted-foreground">{h.host}</span>
+                    </span>
+                    <Select
+                      value={draft.hostRules[h.id] ?? '__inherit'}
+                      onValueChange={(v) => {
+                        const nextRules = { ...draft.hostRules }
+                        if (v === '__inherit') delete nextRules[h.id]
+                        else nextRules[h.id] = v as McpAccessLevel
+                        void persistDraft({ ...draft, hostRules: nextRules })
+                      }}
+                    >
+                      <SelectTrigger size="sm" className="w-44 text-[11px]">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__inherit">继承全局 ({draft.defaultAccess})</SelectItem>
+                        {ACCESS_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ))}
             </div>
-          </div>
+          </SectionCard>
 
-          <div className="rounded-md border bg-card/50 p-3 space-y-2">
-            <div className="font-medium">开放工具能力开关</div>
+          <SectionCard title="开放工具能力开关" padding="compact">
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
               {TOOL_CATALOG.map((tool) => {
                 const enabled = draft.enabledTools[tool.name] ?? true
                 return (
                   <label
                     key={tool.name}
-                    className="flex items-center justify-between gap-2 rounded border bg-background/60 px-2.5 py-1.5 cursor-pointer"
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border/70 bg-background/55 px-2.5 py-1.5 transition-colors hover:border-border"
                   >
                     <div className="min-w-0">
-                      <div className="font-mono text-[11px] truncate">{tool.name}</div>
+                      <div className="font-mono text-[11px] truncate text-foreground">
+                        {tool.name}
+                      </div>
                       <div className="text-[10.5px] text-muted-foreground truncate">
                         {tool.label} ({tool.risk})
                       </div>
@@ -563,205 +556,200 @@ export function McpSettingsPanel() {
                 )
               })}
             </div>
-          </div>
+          </SectionCard>
         </div>
       )}
 
       {/* Tab 3: Safety & Custom Approval Rules */}
       {subTab === 'safety' && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3 rounded-md border bg-card/50 p-3">
-            <div className="space-y-1.5">
-              <Label>高危与特权命令审核方式</Label>
-              <Select
-                value={draft.confirmPolicy}
-                onValueChange={(v) =>
-                  void persistDraft({ ...draft, confirmPolicy: v as McpConfirmPolicy })
-                }
-              >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="high_risk">高危命令弹窗确认（推荐）</SelectItem>
-                  <SelectItem value="confirm_full_tools">全部 Full 级命令确认</SelectItem>
-                  <SelectItem value="off">关闭交互确认（仅按访问级别）</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>审核等待超时（秒）</Label>
-              <div className="flex gap-2">
-                <Input
-                  type="number"
-                  min={15}
-                  max={600}
-                  value={draft.approvalTimeoutSec || 120}
-                  onChange={(e) =>
-                    setDraft({ ...draft, approvalTimeoutSec: Number(e.target.value) || 120 })
+        <div className="space-y-3.5">
+          <SectionCard title="执行确认策略" padding="compact">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <FormField label="高危与特权命令审核方式">
+                <Select
+                  value={draft.confirmPolicy}
+                  onValueChange={(v) =>
+                    void persistDraft({ ...draft, confirmPolicy: v as McpConfirmPolicy })
                   }
-                  className="h-8 text-xs"
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="high_risk">高危命令弹窗确认（推荐）</SelectItem>
+                    <SelectItem value="confirm_full_tools">全部 Full 级命令确认</SelectItem>
+                    <SelectItem value="off">关闭交互确认（仅按访问级别）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FormField>
+
+              <FormField label="审核等待超时（秒）">
+                <div className="flex gap-2">
+                  <Input
+                    type="number"
+                    min={15}
+                    max={600}
+                    value={draft.approvalTimeoutSec || 120}
+                    onChange={(e) =>
+                      setDraft({ ...draft, approvalTimeoutSec: Number(e.target.value) || 120 })
+                    }
+                    className="font-mono tabular-nums"
+                  />
+                  <Button size="default" variant="secondary" onClick={() => void persistDraft(draft)}>
+                    保存
+                  </Button>
+                </div>
+              </FormField>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="自定义特殊命令审核规则"
+            description="仅能提升风险或要求人工审核 / 直接禁止，不能放宽既有的访问控制策略"
+            action={<ShieldCheck className="size-4 text-primary" />}
+            padding="compact"
+          >
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-12 gap-2 items-center">
+                <Input
+                  value={ruleName}
+                  onChange={(e) => setRuleName(e.target.value)}
+                  placeholder="规则名，如：生产重启拦截"
+                  className="col-span-3 h-7"
                 />
-                <Button size="sm" variant="secondary" onClick={() => void persistDraft(draft)}>
-                  保存
+                <Input
+                  value={rulePattern}
+                  onChange={(e) => setRulePattern(e.target.value)}
+                  placeholder="关键词或正则，如：systemctl restart|shutdown"
+                  className="col-span-4 h-7 font-mono"
+                />
+                <Select
+                  value={ruleAction}
+                  onValueChange={(v) => setRuleAction(v as 'require_approval' | 'deny')}
+                >
+                  <SelectTrigger size="sm" className="col-span-2 w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="require_approval">人工审核</SelectItem>
+                    <SelectItem value="deny">直接禁止</SelectItem>
+                  </SelectContent>
+                </Select>
+                <label className="col-span-1 flex cursor-pointer items-center justify-center gap-1.5 text-[11px]">
+                  <Checkbox
+                    checked={ruleRegex}
+                    onCheckedChange={(checked) => setRuleRegex(Boolean(checked))}
+                  />
+                  <span>正则</span>
+                </label>
+                <Button size="sm" className="col-span-2 h-7" onClick={() => void addCustomRule()}>
+                  <Plus className="size-3.5" />
+                  <span>添加</span>
                 </Button>
               </div>
-            </div>
-          </div>
 
-          <div className="rounded-md border bg-card/50 p-3 space-y-2.5">
-            <div className="flex items-center gap-1.5 font-medium">
-              <ShieldCheck className="size-4 text-primary" />
-              <span>自定义特殊命令审核规则</span>
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              自定义规则仅能提升风险或要求人工审核 / 直接禁止，不能放宽既有的访问控制策略。
-            </p>
-
-            <div className="grid grid-cols-12 gap-2">
-              <Input
-                value={ruleName}
-                onChange={(e) => setRuleName(e.target.value)}
-                placeholder="规则名，如：生产重启拦截"
-                className="col-span-3 h-7 text-xs"
-              />
-              <Input
-                value={rulePattern}
-                onChange={(e) => setRulePattern(e.target.value)}
-                placeholder="关键词或正则，如：systemctl restart|shutdown"
-                className="col-span-4 h-7 font-mono text-xs"
-              />
-              <Select
-                value={ruleAction}
-                onValueChange={(v) => setRuleAction(v as 'require_approval' | 'deny')}
-              >
-                <SelectTrigger className="col-span-2 h-7 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="require_approval">人工审核</SelectItem>
-                  <SelectItem value="deny">直接禁止</SelectItem>
-                </SelectContent>
-              </Select>
-              <label className="col-span-1 flex items-center justify-center gap-1 text-[11px] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ruleRegex}
-                  onChange={(e) => setRuleRegex(e.target.checked)}
-                />
-                <span>正则</span>
-              </label>
-              <Button size="xs" className="col-span-2 h-7" onClick={() => void addCustomRule()}>
-                <Plus className="size-3.5" />
-                <span>添加</span>
-              </Button>
-            </div>
-
-            <div className="max-h-44 overflow-auto divide-y divide-border/50 rounded border bg-background/60">
-              {(draft.customRules ?? []).length === 0 ? (
-                <div className="py-6 text-center text-[11px] text-muted-foreground">
-                  暂无自定义规则（内置已拦截 rm -rf、mkfs、dd、kill、systemctl stop/restart 等高危指令）
-                </div>
-              ) : (
-                draft.customRules.map((rule) => (
-                  <div key={rule.id} className="flex items-center justify-between gap-2 px-2.5 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <Switch
-                        size="sm"
-                        checked={rule.enabled}
-                        onCheckedChange={(checked) =>
+              <div className="max-h-48 overflow-auto divide-y divide-border/60 rounded-md border border-border/70 bg-background/55">
+                {(draft.customRules ?? []).length === 0 ? (
+                  <EmptyState
+                    compact
+                    title="暂无自定义规则"
+                    description="内置默认拦截 rm -rf、mkfs、dd、kill、systemctl stop/restart 等高危指令"
+                  />
+                ) : (
+                  draft.customRules.map((rule) => (
+                    <div key={rule.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Switch
+                          size="sm"
+                          checked={rule.enabled}
+                          onCheckedChange={(checked) =>
+                            void persistDraft({
+                              ...draft,
+                              customRules: draft.customRules.map((r) =>
+                                r.id === rule.id ? { ...r, enabled: checked } : r
+                              )
+                            })
+                          }
+                        />
+                        <span className="font-medium truncate">{rule.name}</span>
+                        <code className="max-w-52 truncate rounded border border-border/60 bg-muted/75 px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--status-warning-fg)]">
+                          {rule.pattern}
+                        </code>
+                        <StatusBadge tone="neutral">
+                          {rule.isRegex ? '正则' : '关键词'}
+                        </StatusBadge>
+                        <StatusBadge tone={rule.action === 'deny' ? 'danger' : 'warning'}>
+                          {rule.action === 'deny' ? '禁止' : '需审核'}
+                        </StatusBadge>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        className="text-destructive/80 hover:text-destructive"
+                        onClick={() =>
                           void persistDraft({
                             ...draft,
-                            customRules: draft.customRules.map((r) =>
-                              r.id === rule.id ? { ...r, enabled: checked } : r
-                            )
+                            customRules: draft.customRules.filter((r) => r.id !== rule.id)
                           })
                         }
-                      />
-                      <span className="font-medium truncate">{rule.name}</span>
-                      <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10.5px] text-amber-700 dark:text-amber-300 truncate max-w-52">
-                        {rule.pattern}
-                      </code>
-                      <Badge variant="outline" className="h-4 px-1 text-[10px]">
-                        {rule.isRegex ? '正则' : '关键词'}
-                      </Badge>
-                      <Badge
-                        variant="outline"
-                        className={
-                          rule.action === 'deny'
-                            ? 'h-4 border-destructive/50 px-1 text-[10px] text-destructive'
-                            : 'h-4 border-amber-500/40 px-1 text-[10px] text-amber-700 dark:text-amber-300'
-                        }
                       >
-                        {rule.action === 'deny' ? '禁止' : '需审核'}
-                      </Badge>
+                        <Trash2 className="size-3.5" />
+                      </Button>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      className="text-destructive/80 hover:text-destructive"
-                      onClick={() =>
-                        void persistDraft({
-                          ...draft,
-                          customRules: draft.customRules.filter((r) => r.id !== rule.id)
-                        })
-                      }
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </div>
-                ))
-              )}
+                  ))
+                )}
+              </div>
             </div>
-          </div>
+          </SectionCard>
         </div>
       )}
 
       {/* Tab 4: Audit Log */}
       {subTab === 'audit' && (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-muted-foreground">
-              最近 {audit.length} 条 MCP / Pi 工具执行与审核记录
-            </span>
+        <SectionCard
+          title="执行与审核审计日志"
+          description={`最近 ${audit.length} 条 MCP / Pi 工具调用记录`}
+          action={
             <Button size="xs" variant="outline" onClick={() => void refreshAudit(100)}>
               <RefreshCw className="size-3" />
               <span>刷新</span>
             </Button>
-          </div>
-          <div className="max-h-80 overflow-auto rounded-md border">
+          }
+        >
+          <div className="max-h-96 overflow-auto">
             {audit.length === 0 ? (
-              <div className="flex h-44 items-center justify-center gap-2 text-xs text-muted-foreground">
-                <Terminal className="size-4 opacity-40" />
-                <span>暂无审计记录</span>
-              </div>
+              <EmptyState
+                compact
+                icon={Terminal}
+                title="暂无审计记录"
+                description="当外部 MCP 客户端或内置 Pi Agent 调用主机工具时，此处将保留可追溯日志"
+              />
             ) : (
               <table className="w-full border-collapse text-left text-[11px]">
-                <thead className="sticky top-0 border-b bg-card text-muted-foreground">
-                  <tr className="h-7">
-                    <th className="px-2">时间</th>
-                    <th className="px-2">来源</th>
-                    <th className="px-2">主机</th>
-                    <th className="px-2">工具 / 命令</th>
-                    <th className="px-2">判定结果</th>
-                    <th className="px-2 text-right">耗时</th>
+                <thead className="sticky top-0 border-b border-border/80 bg-card text-muted-foreground">
+                  <tr className="h-7.5">
+                    <th className="px-3">时间</th>
+                    <th className="px-2.5">来源</th>
+                    <th className="px-2.5">主机</th>
+                    <th className="px-2.5">工具与命令</th>
+                    <th className="px-2.5">判定结果</th>
+                    <th className="px-3 text-right">耗时</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/50">
                   {audit.map((entry) => (
                     <tr key={entry.id} className="hover:bg-accent/35">
-                      <td className="px-2 py-1.5 whitespace-nowrap font-mono text-[10.5px] text-muted-foreground">
+                      <td className="px-3 py-2 whitespace-nowrap font-mono text-[10.5px] text-muted-foreground tabular-nums">
                         {new Date(entry.timestamp).toLocaleTimeString()}
                       </td>
-                      <td className="px-2 py-1.5 whitespace-nowrap">
-                        <Badge variant="outline" className="h-4 px-1 text-[10px]">
-                          {entry.callerSource}
-                        </Badge>
+                      <td className="px-2.5 py-2 whitespace-nowrap">
+                        <StatusBadge tone="neutral">{entry.callerSource}</StatusBadge>
                       </td>
-                      <td className="px-2 py-1.5 max-w-28 truncate">{entry.hostName || entry.hostId || '--'}</td>
-                      <td className="px-2 py-1.5 max-w-64">
-                        <div className="font-mono text-sky-600 dark:text-sky-300">{entry.tool}</div>
+                      <td className="px-2.5 py-2 max-w-28 truncate">
+                        {entry.hostName || entry.hostId || '--'}
+                      </td>
+                      <td className="px-2.5 py-2 max-w-64">
+                        <div className="font-mono text-[var(--status-info-fg)]">{entry.tool}</div>
                         {entry.command && (
                           <div
                             className="truncate font-mono text-[10.5px] text-muted-foreground"
@@ -771,28 +759,20 @@ export function McpSettingsPanel() {
                           </div>
                         )}
                       </td>
-                      <td className="px-2 py-1.5 whitespace-nowrap">
-                        <Badge
-                          variant="outline"
-                          className={
-                            entry.decision === 'allowed' || entry.decision === 'approved'
-                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                              : entry.decision === 'denied' ||
-                                  entry.decision === 'policy_denied' ||
-                                  entry.decision === 'timeout'
-                                ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                                : 'border-destructive/50 text-destructive'
-                          }
-                        >
+                      <td className="px-2.5 py-2 whitespace-nowrap">
+                        <StatusBadge tone={auditDecisionTone(entry.decision)}>
                           {entry.decision}
-                        </Badge>
+                        </StatusBadge>
                         {entry.error && (
-                          <div className="max-w-36 truncate text-[10px] text-destructive" title={entry.error}>
+                          <div
+                            className="mt-0.5 max-w-36 truncate text-[10px] text-[var(--status-danger-fg)]"
+                            title={entry.error}
+                          >
                             {entry.error}
                           </div>
                         )}
                       </td>
-                      <td className="px-2 py-1.5 text-right font-mono tabular-nums text-muted-foreground">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-muted-foreground">
                         {entry.durationMs} ms
                       </td>
                     </tr>
@@ -801,7 +781,7 @@ export function McpSettingsPanel() {
               </table>
             )}
           </div>
-        </div>
+        </SectionCard>
       )}
     </div>
   )

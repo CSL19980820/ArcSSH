@@ -78,15 +78,35 @@ export function processStatusMeta(probe?: ServiceProbeResult): {
   }
   switch (probe.processStatus) {
     case 'running':
-      return { label: '运行中', dotCls: 'bg-emerald-500', textCls: 'text-emerald-700 dark:text-emerald-300' }
+      return {
+        label: '运行中',
+        dotCls: 'bg-[var(--status-success-fg)]',
+        textCls: 'text-[var(--status-success-fg)]'
+      }
     case 'stopped':
-      return { label: '已停止', dotCls: 'bg-destructive', textCls: 'text-destructive' }
+      return {
+        label: '已停止',
+        dotCls: 'bg-[var(--status-danger-fg)]',
+        textCls: 'text-[var(--status-danger-fg)]'
+      }
     case 'ambiguous':
-      return { label: '多进程匹配', dotCls: 'bg-amber-500', textCls: 'text-amber-700 dark:text-amber-300' }
+      return {
+        label: '多进程匹配',
+        dotCls: 'bg-[var(--status-warning-fg)]',
+        textCls: 'text-[var(--status-warning-fg)]'
+      }
     case 'unreachable':
-      return { label: '主机离线', dotCls: 'bg-destructive', textCls: 'text-destructive' }
+      return {
+        label: '主机离线',
+        dotCls: 'bg-[var(--status-danger-fg)]',
+        textCls: 'text-[var(--status-danger-fg)]'
+      }
     default:
-      return { label: '状态未知', dotCls: 'bg-amber-500', textCls: 'text-amber-700 dark:text-amber-300' }
+      return {
+        label: '状态未知',
+        dotCls: 'bg-[var(--status-warning-fg)]',
+        textCls: 'text-[var(--status-warning-fg)]'
+      }
   }
 }
 
@@ -98,15 +118,18 @@ export function healthStatusMeta(probe?: ServiceProbeResult): {
   if (probe.healthStatus === 'healthy') {
     return {
       label: '健康 200',
-      cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+      cls: 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]'
     }
   }
   if (probe.healthStatus === 'unhealthy') {
-    return { label: '健康异常', cls: 'border-destructive/50 bg-destructive/15 text-destructive' }
+    return {
+      label: '健康异常',
+      cls: 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]'
+    }
   }
   return {
     label: '健康未知',
-    cls: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+    cls: 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
   }
 }
 

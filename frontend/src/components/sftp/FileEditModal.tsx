@@ -41,13 +41,8 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { useUiStore } from '@/stores/uiStore'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '@/components/ui/dialog'
+import { AppModal } from '@/components/ui/app-dialog'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 interface FileEditModalProps {
   open: boolean
@@ -360,133 +355,129 @@ export function FileEditModal({
   }, [themeDef, prefs.fontFamily, prefs.fontSize])
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-5xl p-0 gap-0 overflow-hidden">
-        <DialogHeader className="border-b px-4 py-2.5 bg-card">
-          <div className="flex items-center justify-between gap-3 pr-6">
-            <div className="min-w-0">
-              <DialogTitle className="flex items-center gap-2 text-sm font-medium">
-                <span className="truncate">{fileName}</span>
-                {dirty && (
-                  <Badge variant="outline" className="h-4 px-1.5 text-[10px] border-amber-500/50 text-amber-600 dark:text-amber-300">
-                    未保存
-                  </Badge>
-                )}
-              </DialogTitle>
-              <div className="selectable truncate font-mono text-[11px] text-muted-foreground mt-0.5">
-                {remotePath}
-              </div>
+    <AppModal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={
+        <span className="flex items-center gap-2">
+          <span className="truncate">{fileName}</span>
+          {dirty && <StatusBadge tone="warning">未保存</StatusBadge>}
+        </span>
+      }
+      description={<span className="selectable font-mono">{remotePath}</span>}
+      size="2xl"
+      height="editor"
+      bodyPadding="none"
+      bodyScrollable={false}
+      headerExtra={
+        <div className="flex items-center gap-1.5">
+          <Badge variant="secondary" className="h-5 px-1.5 text-[10.5px]">
+            {lang.label}
+          </Badge>
+          <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10.5px]">
+            {encoding.toUpperCase()}
+          </Badge>
+          {fileSize > 0 && (
+            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10.5px] tabular-nums">
+              {fmtSize(fileSize)}
+            </Badge>
+          )}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant={wordWrap ? 'secondary' : 'ghost'}
+            title="自动换行"
+            onClick={() => setWordWrap((v) => !v)}
+          >
+            <WrapText className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            title="查找与替换 (Ctrl+F)"
+            disabled={!viewRef.current}
+            onClick={() => {
+              if (viewRef.current) openSearchPanel(viewRef.current)
+            }}
+          >
+            <Search className="size-3.5" />
+          </Button>
+        </div>
+      }
+      footerLeft={
+        <div className="flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
+          <span>
+            行 {cursorPos.line}, 列 {cursorPos.col}
+          </span>
+          <span>|</span>
+          <span>Ctrl+S 保存 · Ctrl+F 查找 · 上限 {prefs.maxEditFileSizeMB || 5} MB</span>
+        </div>
+      }
+      footerRight={
+        <>
+          <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+          <Button
+            size="sm"
+            disabled={loading || saving || binaryGuard || Boolean(loadError) || !dirty}
+            onClick={() => void handleSave()}
+          >
+            <Save className="size-3.5" />
+            <span>{saving ? '保存中...' : '保存修改'}</span>
+          </Button>
+        </>
+      }
+    >
+      <div className="relative h-full min-h-0 flex-1 bg-terminal">
+        {loading ? (
+          <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+            正在读取远程文件...
+          </div>
+        ) : loadError ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <FileWarning className="size-9 text-destructive/80" />
+            <div className="space-y-1 max-w-md">
+              <div className="text-sm font-medium text-foreground">无法直接在线打开此文件</div>
+              <div className="text-xs text-muted-foreground break-words">{loadError}</div>
             </div>
-
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Badge variant="secondary" className="h-5 px-1.5 text-[10.5px]">
-                {lang.label}
-              </Badge>
-              <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10.5px]">
-                {encoding.toUpperCase()}
-              </Badge>
-              {fileSize > 0 && (
-                <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10.5px] tabular-nums">
-                  {fmtSize(fileSize)}
-                </Badge>
-              )}
+            <div className="flex items-center gap-2">
               <Button
-                type="button"
-                size="icon-xs"
-                variant={wordWrap ? 'secondary' : 'ghost'}
-                title="自动换行"
-                onClick={() => setWordWrap((v) => !v)}
-              >
-                <WrapText className="size-3.5" />
-              </Button>
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                title="查找与替换 (Ctrl+F)"
-                disabled={!viewRef.current}
+                size="sm"
+                variant="outline"
                 onClick={() => {
-                  if (viewRef.current) openSearchPanel(viewRef.current)
+                  onOpenChange(false)
+                  useUiStore.getState().openSettingsModal('terminal')
                 }}
               >
-                <Search className="size-3.5" />
+                <Settings className="size-3.5" />
+                <span>调整可编辑文件大小上限 (当前 {prefs.maxEditFileSizeMB || 5} MB)</span>
               </Button>
             </div>
           </div>
-        </DialogHeader>
-
-        <div className="relative h-[58vh] min-h-[380px] bg-terminal">
-          {loading ? (
-            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-              正在读取远程文件...
-            </div>
-          ) : loadError ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-              <FileWarning className="size-9 text-destructive/80" />
-              <div className="space-y-1 max-w-md">
-                <div className="text-sm font-medium text-foreground">无法直接在线打开此文件</div>
-                <div className="text-xs text-muted-foreground break-words">{loadError}</div>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    onOpenChange(false)
-                    useUiStore.getState().openSettingsModal('terminal')
-                  }}
-                >
-                  <Settings className="size-3.5" />
-                  <span>调整可编辑文件大小上限 (当前 {prefs.maxEditFileSizeMB || 5} MB)</span>
-                </Button>
+        ) : binaryGuard ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertTriangle className="size-9 text-[var(--status-warning-fg)]" />
+            <div className="space-y-1 max-w-md">
+              <div className="text-sm font-medium text-foreground">检测到二进制字节特征</div>
+              <div className="text-xs text-muted-foreground">
+                文件大小 {fmtSize(fileSize)}。强行保存可能导致二进制结构损坏，建议仅在排查配置/脚本误识别时继续。
               </div>
             </div>
-          ) : binaryGuard ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-              <AlertTriangle className="size-9 text-amber-500" />
-              <div className="space-y-1 max-w-md">
-                <div className="text-sm font-medium text-foreground">检测到二进制字节特征</div>
-                <div className="text-xs text-muted-foreground">
-                  文件大小 {fmtSize(fileSize)}。强行保存可能导致二进制结构损坏，建议仅在排查配置/脚本误识别时继续。
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button size="sm" variant="outline" onClick={() => onOpenChange(false)}>
-                  取消
-                </Button>
-                <Button size="sm" onClick={() => void loadRemoteFile(true)}>
-                  仍然以文本打开
-                </Button>
-              </div>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => onOpenChange(false)}>
+                取消
+              </Button>
+              <Button size="sm" onClick={() => void loadRemoteFile(true)}>
+                仍然以文本打开
+              </Button>
             </div>
-          ) : (
-            <div ref={hostRef} className="selectable h-full w-full overflow-hidden" />
-          )}
-        </div>
-
-        <DialogFooter className="border-t bg-card px-4 py-2 flex items-center justify-between sm:justify-between">
-          <div className="flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
-            <span>
-              行 {cursorPos.line}, 列 {cursorPos.col}
-            </span>
-            <span>·</span>
-            <span>Ctrl+S 保存 · Ctrl+F 查找 · 上限 {prefs.maxEditFileSizeMB || 5} MB</span>
           </div>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
-              关闭
-            </Button>
-            <Button
-              size="sm"
-              disabled={loading || saving || binaryGuard || Boolean(loadError) || !dirty}
-              onClick={() => void handleSave()}
-            >
-              <Save className="size-3.5" />
-              <span>{saving ? '保存中...' : '保存修改'}</span>
-            </Button>
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        ) : (
+          <div ref={hostRef} className="selectable h-full w-full overflow-hidden" />
+        )}
+      </div>
+    </AppModal>
   )
 }

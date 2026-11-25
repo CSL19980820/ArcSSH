@@ -18,8 +18,8 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { usePiStore } from '@/stores/piStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { StatusBadge } from '@/components/ui/status-badge'
 import {
   Select,
   SelectContent,
@@ -121,16 +121,9 @@ export function PiAgentDrawer() {
           <Bot className="size-4 text-primary" />
           <span className="text-xs font-semibold">Pi 智能运维助手</span>
           {status && (
-            <Badge
-              variant="outline"
-              className={
-                status.available
-                  ? 'h-4 border-emerald-500/40 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300'
-                  : 'h-4 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300'
-              }
-            >
+            <StatusBadge dot tone={status.available ? 'success' : 'warning'}>
               {status.available ? status.version || status.source : '未就绪'}
-            </Badge>
+            </StatusBadge>
           )}
         </div>
         <div className="flex items-center gap-1">
@@ -286,11 +279,9 @@ export function PiAgentDrawer() {
                           {!tc.done ? (
                             <Loader2 className="size-3 animate-spin text-muted-foreground" />
                           ) : tc.isError ? (
-                            <Badge variant="outline" className="h-4 border-destructive/50 px-1 text-[10px] text-destructive">
-                              失败
-                            </Badge>
+                            <StatusBadge tone="danger">失败</StatusBadge>
                           ) : (
-                            <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                            <CheckCircle2 className="size-3.5 text-[var(--status-success-fg)]" />
                           )}
                         </button>
                         {isOpen && (
