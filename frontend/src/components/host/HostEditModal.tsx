@@ -632,20 +632,6 @@ export function HostEditModal() {
                         </SelectContent>
                       </Select>
                     </div>
-                    <div className="flex items-center justify-between gap-4 py-3">
-                      <div className="w-48 shrink-0">
-                        <div className="text-[13px] font-medium">启用 SSH 压缩</div>
-                        <div className="text-[11.5px] text-muted-foreground mt-0.5">
-                          低带宽链路传输大量文本时可开启。
-                        </div>
-                      </div>
-                      <Switch
-                        checked={form.prefs.compression}
-                        onCheckedChange={(v) =>
-                          setForm((f) => ({ ...f, prefs: { ...f.prefs, compression: v } }))
-                        }
-                      />
-                    </div>
                   </div>
                 )}
 

@@ -12,7 +12,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 )
@@ -121,10 +122,7 @@ func (a *App) SftpReadText(sessionId, path string) (string, error) {
 	var content string
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		var err error
-		content, err = fileops.ReadText(c, path)
-		if err == nil && !utf8.ValidString(content) {
-			return errors.New("file is not valid UTF-8 text")
-		}
+		content, err = fileops.ReadText(c, path, a.store.AppPrefs().MaxEditFileSizeMB)
 		return err
 	})
 	return content, err
@@ -134,14 +132,30 @@ func (a *App) SftpWriteText(sessionId, path, content string) error {
 	if err := validRemote(path); err != nil {
 		return err
 	}
-	if len(content) > fileops.TextLimit {
-		return errors.New("text file exceeds 2 MB")
+	return a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.WriteText(c, path, content, a.store.AppPrefs().MaxEditFileSizeMB)
+	})
+}
+
+func (a *App) SftpReadEditableFile(sessionId, remotePath string, force bool) (model.EditableFile, error) {
+	var result model.EditableFile
+	if err := validRemote(remotePath); err != nil {
+		return result, err
 	}
-	if !utf8.ValidString(content) {
-		return errors.New("content is not valid UTF-8 text")
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		var err error
+		result, err = fileops.ReadEditable(c, remotePath, force, a.store.AppPrefs().MaxEditFileSizeMB)
+		return err
+	})
+	return result, err
+}
+
+func (a *App) SftpWriteEditableFile(sessionId, remotePath, content, encoding string) error {
+	if err := validRemote(remotePath); err != nil {
+		return err
 	}
 	return a.withFiles(sessionId, func(c *sftp.Client) error {
-		return fileops.WriteText(c, path, content)
+		return fileops.WriteEditable(c, remotePath, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
 	})
 }
 
@@ -209,4 +223,74 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 	return target, nil
 }
 
+func (a *App) GetTransfer(id string) (model.TransferProgress, error) { return a.files.GetTransfer(id) }
+func (a *App) SftpRelayTransfer(srcID, srcPath, dstID, dstPath string) (string, error) {
+	return a.SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath, false)
+}
+
+func (a *App) SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, overwrite bool) (string, error) {
+	if err := validRemote(srcPath); err != nil {
+		return "", err
+	}
+	if err := validRemote(dstPath); err != nil {
+		return "", err
+	}
+	base := path.Base(dstPath)
+	if base == "." || base == ".." || base == "/" {
+		return "", errors.New("destination must name a file or directory")
+	}
+	src, err := a.sessions.Session(srcID)
+	if err != nil {
+		return "", err
+	}
+	dst, err := a.sessions.Session(dstID)
+	if err != nil {
+		return "", err
+	}
+	parent, done, err := a.backgroundWork()
+	if err != nil {
+		return "", err
+	}
+	srcCtx, releaseSrc, err := src.Work()
+	if err != nil {
+		done()
+		return "", err
+	}
+	dstCtx, releaseDst, err := dst.Work()
+	if err != nil {
+		releaseSrc()
+		done()
+		return "", err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	unSrc := context.AfterFunc(srcCtx, cancel)
+	unDst := context.AfterFunc(dstCtx, cancel)
+	release := func() {
+		unSrc()
+		unDst()
+		cancel()
+		releaseDst()
+		releaseSrc()
+		done()
+	}
+	sc, closeSrc, err := src.TransferFiles(ctx)
+	if err != nil {
+		release()
+		return "", err
+	}
+	dc, closeDst, err := dst.TransferFiles(ctx)
+	if err != nil {
+		closeSrc()
+		release()
+		return "", err
+	}
+	closeChannels := sync.OnceFunc(func() { closeDst(); closeSrc() })
+	progress := model.TransferProgress{SessionID: dstID, SrcSessionID: srcID, DstSessionID: dstID, SrcPath: srcPath, RemotePath: dstPath, FileName: base, Direction: "relay"}
+	from, to := src.Info(), dst.Info()
+	sameEndpoint := from.HostID == to.HostID || (strings.EqualFold(from.Host, to.Host) && from.Port == to.Port)
+	return a.files.StartRelay(ctx, cancel, sc, dc, sameEndpoint, overwrite, progress, func() { closeChannels(); release() }, func(remove func(*sftp.Client) error) error {
+		closeChannels()
+		return dst.CleanupTransfer(30*time.Second, remove)
+	})
+}
 func (a *App) SftpCancelTransfer(transferId string) error { return a.files.Cancel(transferId) }

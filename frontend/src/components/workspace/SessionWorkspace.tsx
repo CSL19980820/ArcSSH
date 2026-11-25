@@ -8,10 +8,13 @@ import {
 import { useSessionsStore } from '@/stores/sessionsStore'
 import type { SessionInfo } from '@/types/arcssh'
 import { SftpPane } from '@/components/sftp/SftpPane'
-import { TerminalPane } from '@/components/terminal/TerminalPane'
+import { TerminalSlot } from '@/components/terminal/TerminalPortalHost'
 import { MonitorPane } from '@/components/monitor/MonitorPane'
 
 export function SessionWorkspace({ session }: { session: SessionInfo }) {
+  const isTerminalActive = useSessionsStore(
+    (s) => s.activeView === 'session' && s.activeSessionId === session.sessionId
+  )
   const pane = useSessionsStore((s) => s.panesBySession[session.sessionId]) ?? {
     showFiles: true,
     showMonitor: true,
@@ -82,7 +85,7 @@ export function SessionWorkspace({ session }: { session: SessionInfo }) {
         />
 
         <Panel id="terminal" minSize="30%">
-          <TerminalPane session={session} layoutTick={pane.layoutTick} />
+          <TerminalSlot sessionId={session.sessionId} active={isTerminalActive} />
         </Panel>
 
         <Separator

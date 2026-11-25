@@ -3,6 +3,7 @@ package demo
 import (
 	"arcssh/internal/model"
 	"arcssh/internal/monitor"
+	"arcssh/internal/service"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -23,15 +25,19 @@ const User = "qizhi"
 const Password = "arcssh-demo"
 
 type Server struct {
-	listener  net.Listener
-	files     *filesystem
-	sshConfig *ssh.ServerConfig
-	Port      int
-	mu        sync.Mutex
-	closing   bool
-	clients   map[net.Conn]struct{}
-	wg        sync.WaitGroup
-	samples   atomic.Uint64
+	health         *http.Server
+	healthListener net.Listener
+	healthDone     chan error
+	listener       net.Listener
+	files          *filesystem
+	sshConfig      *ssh.ServerConfig
+	Port           int
+	mu             sync.Mutex
+	closing        bool
+	clients        map[net.Conn]struct{}
+	wg             sync.WaitGroup
+	samples        atomic.Uint64
+	serviceSamples atomic.Uint64
 }
 
 func Start(root string) (*Server, error) {
@@ -62,6 +68,9 @@ func Start(root string) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{listener: listener, files: files, sshConfig: config, Port: listener.Addr().(*net.TCPAddr).Port, clients: make(map[net.Conn]struct{})}
+	if err := s.startHealth(); err != nil {
+		return nil, errors.Join(err, listener.Close(), files.root.Close())
+	}
 	s.wg.Go(s.accept)
 	return s, nil
 }
@@ -74,8 +83,9 @@ func (s *Server) Close() error {
 		conn.Close()
 	}
 	s.mu.Unlock()
+	healthErr := s.health.Close()
 	s.wg.Wait()
-	return errors.Join(listenErr, s.files.root.Close())
+	return errors.Join(listenErr, healthErr, <-s.healthDone, s.files.root.Close())
 }
 
 func (s *Server) Host(name, group string) model.HostConfig {
@@ -155,11 +165,11 @@ type directTCPIP struct {
 
 func (s *Server) forward(incoming ssh.NewChannel) {
 	var request directTCPIP
-	if err := ssh.Unmarshal(incoming.ExtraData(), &request); err != nil || request.Host != "127.0.0.1" || request.Port != uint32(s.Port) {
+	if err := ssh.Unmarshal(incoming.ExtraData(), &request); err != nil || request.Host != "127.0.0.1" || (request.Port != uint32(s.Port) && request.Port != uint32(s.HealthPort())) {
 		incoming.Reject(ssh.Prohibited, "demo forwarding is restricted to this SSH server")
 		return
 	}
-	to, err := net.DialTimeout("tcp", s.listener.Addr().String(), time.Second)
+	to, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(request.Port), 10)), time.Second)
 	if err != nil {
 		incoming.Reject(ssh.ConnectionFailed, "demo forward failed")
 		return
@@ -244,6 +254,10 @@ func exit(channel ssh.Channel, code uint32) {
 
 func (s *Server) exec(channel ssh.Channel, command string) {
 	switch {
+	case command == service.Command:
+		if _, err := io.WriteString(channel, s.serviceSample()); err == nil {
+			exit(channel, 0)
+		}
 	case command == monitor.Command:
 		if _, err := io.WriteString(channel, s.telemetry()); err == nil {
 			exit(channel, 0)

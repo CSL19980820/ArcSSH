@@ -64,10 +64,14 @@ func TestVaultSecretsAndGroupDeletion(t *testing.T) {
 	if strings.Count(string(raw), "dpapi:v1:") != 8 || original.Auth.Password != copy.Auth.Password || original.Proxy.Password != copy.Proxy.Password {
 		t.Fatal("duplicate did not preserve encrypted credentials")
 	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	view, err := s.GetHostForEdit(duplicate.ID)
 	if err != nil || view.Auth.Password != cfg.Auth.Password || view.Auth.PrivateKeyPem != cfg.Auth.PrivateKeyPem ||
 		view.Auth.Passphrase != cfg.Auth.Passphrase || view.Proxy.Password != cfg.Proxy.Password {
@@ -97,6 +101,7 @@ func TestCopyConnectionQuotesPowerShellArgument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	h, err := s.SaveHost(model.HostConfig{Host: "host", Port: 22, Auth: model.AuthConfig{Username: "name with space ' ; $("}})
 	if err != nil {
 		t.Fatal(err)
@@ -107,5 +112,44 @@ func TestCopyConnectionQuotesPowerShellArgument(t *testing.T) {
 	}
 	if !strings.HasSuffix(text, "ssh 'name with space '' ; $(@host' -p 22") {
 		t.Fatalf("unexpected command: %q", text)
+	}
+}
+
+func TestAppearanceDefaultsAndLegacyPrefs(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.AppPrefs()
+	if p.Scrollback != 3000 || p.MaxEditFileSizeMB != 5 || p.Theme != "obsidian" || p.TerminalLineHeight != 1.25 || p.UIFontSize != 13 || p.UIDensity != "compact" || p.TerminalCursorStyle != "block" {
+		t.Fatal(p)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "prefs.json"), []byte(`{"scrollback":7400,"uiFontSize":-2,"terminalLineHeight":4,"maxEditFileSizeMB":999}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p = s.AppPrefs()
+	if p.Scrollback != 7400 || p.UIFontSize != 11 || p.TerminalLineHeight != 1.8 || p.MaxEditFileSizeMB != 100 {
+		t.Fatal(p)
+	}
+	p.UIFontSize = 22
+	p.TerminalLineHeight = 0.5
+	p.MaxEditFileSizeMB = -2
+	p.UIDensity = "invalid"
+	p.TerminalCursorStyle = "invalid"
+	if err := s.SaveAppPrefs(p); err != nil {
+		t.Fatal(err)
+	}
+	p = s.AppPrefs()
+	if p.UIFontSize != 18 || p.TerminalLineHeight != 1 || p.MaxEditFileSizeMB != 1 || p.TerminalCursorStyle != "block" || p.UIDensity != "compact" {
+		t.Fatal(p)
 	}
 }

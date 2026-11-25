@@ -15,6 +15,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/logger"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -89,6 +90,9 @@ func run() error {
 	}
 	err = wails.Run(&options.App{
 		Title: "ArcSSH", Width: 1280, Height: 800, MinWidth: 800, MinHeight: 550,
+		Frameless: true, CSSDragProperty: "--wails-draggable", CSSDragValue: "drag",
+		Windows:            &windows.Options{Theme: windows.Dark, DisableFramelessWindowDecorations: false, ResizeDebounceMS: 16},
+		DragAndDrop:        &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: false, CSSDropProperty: "--wails-drop-target", CSSDropValue: "drop"},
 		BackgroundColour:   options.NewRGB(20, 20, 20),
 		AssetServer:        &assetserver.Options{Assets: assets},
 		Logger:             privateLogger{},

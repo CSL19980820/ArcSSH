@@ -40,6 +40,11 @@ type harness struct {
 
 func setup(t *testing.T) *harness {
 	t.Helper()
+	return setupWithProgress(t, nil)
+}
+
+func setupWithProgress(t *testing.T, hook func(model.TransferProgress)) *harness {
+	t.Helper()
 	h := &harness{dir: t.TempDir(), keys: make(chan model.HostKeyChallenge, 16), monitors: make(chan model.MonitorSnapshot, 64), progress: make(chan model.TransferProgress, 128)}
 	h.demo = must(demo.Start(t.TempDir()))(t)
 	t.Cleanup(func() { check(t, h.demo.Close()) })
@@ -53,6 +58,9 @@ func setup(t *testing.T) *harness {
 			default:
 			}
 		case "sftp:progress":
+			if hook != nil {
+				hook(value.(model.TransferProgress))
+			}
 			select {
 			case h.progress <- value.(model.TransferProgress):
 			default:
@@ -131,7 +139,7 @@ func TestEndToEndNoGoroutineLeak(t *testing.T) {
 			connected := receive(t, reply)
 			check(t, connected.err)
 			info := connected.info
-			if info.Status != "connected" || info.OSName != "Rocky Linux" || info.InitialCwd != demo.Home || len(info.Shells) != 1 {
+			if info.Status != "connected" || len(info.Shells) != 1 {
 				t.Fatal("missing session metadata or initial shell")
 			}
 			second := must(h.app.OpenShell(info.SessionID))(t)
@@ -158,7 +166,7 @@ func TestEndToEndNoGoroutineLeak(t *testing.T) {
 				t.Fatalf("shell exit: %+v", frame)
 			}
 			live := must(h.app.ListSessions())(t)
-			if len(live) != 1 || len(live[0].Shells) != 1 || live[0].Shells[0].ShellID != info.Shells[0].ShellID {
+			if len(live) != 1 || live[0].OSName != "Rocky Linux" || live[0].InitialCwd != demo.Home || len(live[0].Shells) != 1 || live[0].Shells[0].ShellID != info.Shells[0].ShellID {
 				t.Fatal("exited shell is still listed")
 			}
 			check(t, h.app.CloseShell(info.SessionID, second.ShellID))
@@ -238,7 +246,7 @@ func exerciseFiles(t *testing.T, h *harness, id string) {
 	if got := must(h.app.SftpReadText(id, target))(t); got != "编辑后的内容" {
 		t.Fatal("text edit failed")
 	}
-	if err := h.app.SftpWriteText(id, target, strings.Repeat("a", 2*1024*1024+1)); err == nil {
+	if err := h.app.SftpWriteText(id, target, strings.Repeat("a", 5*1024*1024+1)); err == nil {
 		t.Fatal("oversized editor write accepted")
 	}
 	local := must(h.app.SftpDownloadDialog(id, target))(t)

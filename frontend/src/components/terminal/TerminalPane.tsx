@@ -1,8 +1,9 @@
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Eraser, Plus, Search, X } from 'lucide-react'
-import { useSessionsStore } from '@/stores/sessionsStore'
+import { sendCommandToShell, useSessionsStore } from '@/stores/sessionsStore'
 import type { SessionInfo } from '@/types/arcssh'
+import { SnippetsPopover } from '@/components/terminal/SnippetsPopover'
 import {
   TerminalShellInstance,
   type TerminalShellHandle
@@ -13,10 +14,14 @@ import { cn } from '@/lib/utils'
 
 export function TerminalPane({
   session,
-  layoutTick
+  layoutTick,
+  onUserInput,
+  onBroadcastCommand
 }: {
   session: SessionInfo
   layoutTick: number
+  onUserInput?: (shellId: string, data: string) => void
+  onBroadcastCommand?: (payload: string) => void
 }) {
   const activeShellId = useSessionsStore(
     (s) => s.activeShellBySession[session.sessionId] ?? session.shells[0]?.shellId ?? ''
@@ -24,8 +29,10 @@ export function TerminalPane({
   const setActiveShell = useSessionsStore((s) => s.setActiveShell)
   const openExtraShell = useSessionsStore((s) => s.openExtraShell)
   const closeShell = useSessionsStore((s) => s.closeShell)
+  const connectHost = useSessionsStore((s) => s.connectHost)
 
   const [openingShell, setOpeningShell] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const shellRefs = useRef<Record<string, TerminalShellHandle | null>>({})
 
   const handleOpenShell = async () => {
@@ -56,9 +63,43 @@ export function TerminalPane({
     }
   }
 
+  const handleReconnectHost = async () => {
+    if (reconnecting) return
+    setReconnecting(true)
+    try {
+      await connectHost(session.hostId)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setReconnecting(false)
+    }
+  }
+
+  const maybeBroadcast = (shellId: string, payload: string) => {
+    const state = useSessionsStore.getState()
+    if (
+      state.activeView === 'dual' &&
+      state.syncInput &&
+      (session.sessionId === state.leftSessionId || session.sessionId === state.rightSessionId)
+    ) {
+      state.broadcastDualInput(shellId, payload)
+    }
+  }
+
+  const handleSendSnippet = (command: string, execute: boolean) => {
+    const payload = execute && !command.endsWith('\n') ? `${command}\n` : command
+    if (!activeShellId || !sendCommandToShell(activeShellId, payload)) {
+      toast.warning('当前没有活动的终端标签页')
+      return
+    }
+    maybeBroadcast(activeShellId, payload)
+    onBroadcastCommand?.(payload)
+    shellRefs.current[activeShellId]?.focusTerminal()
+  }
+
   return (
-    <div className="flex h-full w-full flex-col bg-[#0b0c0e] overflow-hidden">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b bg-background/80 px-2">
+    <div className="flex h-full w-full flex-col bg-terminal overflow-hidden">
+      <div className="flex h-8 shrink-0 items-center justify-between border-b bg-background/90 px-2">
         <div className="flex items-center gap-1 overflow-x-auto">
           {session.shells.map((sh, idx) => {
             const active = sh.shellId === activeShellId
@@ -106,7 +147,9 @@ export function TerminalPane({
           </Tooltip>
         </div>
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
+          <SnippetsPopover onSendCommand={handleSendSnippet} />
+
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -148,6 +191,11 @@ export function TerminalPane({
                 active={active}
                 layoutTick={layoutTick}
                 onReopen={() => void handleReopenShell(sh.shellId)}
+                onReconnectHost={() => void handleReconnectHost()}
+                onUserInput={(data) => {
+                  maybeBroadcast(sh.shellId, data)
+                  onUserInput?.(sh.shellId, data)
+                }}
               />
             </div>
           )

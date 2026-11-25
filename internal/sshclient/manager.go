@@ -85,20 +85,29 @@ func (m *Manager) connect(id string, h model.HostConfig) (model.SessionInfo, err
 		SessionID: id, HostID: h.ID, HostName: h.Name, Host: h.Host, Port: h.Port, Username: h.Auth.Username,
 		Status: "connected", WSBaseURL: m.baseURL, WSToken: m.token,
 	}
-	// Close the transport if the server stops responding during initial exec or PTY setup.
+	// PTY setup has a hard deadline. Identity is optional and can finish after the shell opens.
 	setup, cancelSetup := context.WithTimeout(ctx, time.Duration(h.Prefs.TimeoutMs)*time.Millisecond)
 	defer cancelSetup()
 	stop := context.AfterFunc(setup, conn.Close)
-	s.info.OSName, s.info.OSVersion, s.info.InitialCwd, err = monitor.Identity(setup, conn.Client)
-	if err != nil && setup.Err() == nil {
-		// Exec permission is independent of permission to open an interactive shell.
-		s.info.Error = err.Error()
-	}
-	if setup.Err() == nil {
-		_, err = s.OpenShell()
-	} else {
-		err = setup.Err()
-	}
+	s.wg.Go(func() {
+		lookup, cancel := context.WithTimeout(ctx, time.Duration(h.Prefs.TimeoutMs)*time.Millisecond)
+		defer cancel()
+		name, version, cwd, err := monitor.Identity(lookup, conn.Client)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.info.OSName, s.info.OSVersion, s.info.InitialCwd = name, version, cwd
+		if err != nil {
+			s.info.Error = err.Error()
+		}
+		for _, sh := range s.shells {
+			sh.mu.Lock()
+			if sh.cwd == "" {
+				sh.cwd = cwd
+			}
+			sh.mu.Unlock()
+		}
+	})
+	_, err = s.OpenShell()
 	if !stop() && err == nil {
 		err = setup.Err()
 	}

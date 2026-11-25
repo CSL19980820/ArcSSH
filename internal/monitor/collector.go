@@ -15,13 +15,13 @@ import (
 
 const IdentityCommand = "printf '@@os\\n'; if [ -r /etc/os-release ]; then cat /etc/os-release; fi; printf '@@uname\\n'; uname -sm; printf '@@cwd\\n'; pwd"
 
-const Command = "set -e; " + IdentityCommand +
+const Command = IdentityCommand +
 	"; printf '@@tz\\n'; date '+%z %Z'" +
 	"; printf '@@uptime\\n'; cat /proc/uptime" +
 	"; printf '@@cpu\\n'; cat /proc/stat" +
 	"; printf '@@mem\\n'; cat /proc/meminfo" +
 	"; printf '@@net\\n'; cat /proc/net/dev" +
-	"; printf '@@disk\\n'; df -P -B1"
+	"; printf '@@disk\\n'; LC_ALL=C df -P -B1 2>/dev/null || LC_ALL=C df -P -k || :"
 
 func run(ctx context.Context, client *ssh.Client, command string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -61,10 +61,11 @@ type counters struct {
 }
 
 type sample struct {
-	at  time.Time
-	cpu map[string]counters
-	rx  uint64
-	tx  uint64
+	at      time.Time
+	cpu     map[string]counters
+	network bool
+	rx      uint64
+	tx      uint64
 }
 
 type Collector struct {
@@ -129,47 +130,39 @@ func parse(input string, now time.Time, previous sample) (model.MonitorSnapshot,
 	result := model.MonitorSnapshot{Timestamp: now.UnixMilli(), Timezone: parts["tz"], CPUCores: []float64{}, Disks: []model.DiskMount{}}
 	result.OSName, result.OSVersion = osIdentity(parts)
 	uptime := strings.Fields(parts["uptime"])
-	if len(uptime) == 0 {
-		return result, next, fmt.Errorf("missing /proc/uptime")
+	valid := false
+	if len(uptime) > 0 {
+		if n, err := strconv.ParseFloat(uptime[0], 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
+			result.UptimeSeconds = n
+			valid = true
+		}
 	}
-	var err error
-	result.UptimeSeconds, err = strconv.ParseFloat(uptime[0], 64)
-	if err != nil {
-		return result, next, fmt.Errorf("parse /proc/uptime: %w", err)
-	}
-	if math.IsNaN(result.UptimeSeconds) || math.IsInf(result.UptimeSeconds, 0) {
-		return result, next, fmt.Errorf("non-finite /proc/uptime value %q", uptime[0])
-	}
-	if err := parseCPU(parts["cpu"], &result, &next, previous); err != nil {
-		return result, next, err
-	}
-	if err := parseMemory(parts["mem"], &result); err != nil {
-		return result, next, err
-	}
-	if err := parseNetwork(parts["net"], &result, &next, previous); err != nil {
-		return result, next, err
-	}
-	if err := parseDisks(parts["disk"], &result); err != nil {
-		return result, next, err
+	parseCPU(parts["cpu"], &result, &next, previous)
+	parseMemory(parts["mem"], &result)
+	parseNetwork(parts["net"], &result, &next, previous)
+	parseDisks(parts["disk"], &result)
+	if !valid && len(next.cpu) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && !next.network {
+		return result, next, fmt.Errorf("no usable monitor counters")
 	}
 	return result, next, nil
 }
 
-func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previous sample) error {
+func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
+rows:
 	for _, line := range strings.Split(input, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 || !strings.HasPrefix(fields[0], "cpu") {
 			continue
 		}
 		if len(fields) < 5 {
-			return fmt.Errorf("incomplete /proc/stat CPU row")
+			continue
 		}
 		var current counters
 		// Guest and guest_nice are already included in user and nice.
 		for i, field := range fields[1:min(len(fields), 9)] {
 			value, err := strconv.ParseUint(field, 10, 64)
 			if err != nil {
-				return fmt.Errorf("parse /proc/stat: %w", err)
+				continue rows
 			}
 			current.total += value
 			if i == 3 || i == 4 {
@@ -190,13 +183,10 @@ func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previou
 			result.CPUCores = append(result.CPUCores, percent)
 		}
 	}
-	if _, ok := next.cpu["cpu"]; !ok {
-		return fmt.Errorf("missing aggregate CPU in /proc/stat")
-	}
-	return nil
+
 }
 
-func parseMemory(input string, result *model.MonitorSnapshot) error {
+func parseMemory(input string, result *model.MonitorSnapshot) {
 	values := make(map[string]uint64)
 	for _, line := range strings.Split(input, "\n") {
 		fields := strings.Fields(line)
@@ -207,14 +197,14 @@ func parseMemory(input string, result *model.MonitorSnapshot) error {
 		case "MemTotal:", "MemAvailable:", "MemFree:", "Buffers:", "Cached:", "SReclaimable:", "Shmem:", "SwapTotal:", "SwapFree:":
 			n, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
-				return fmt.Errorf("parse /proc/meminfo: %w", err)
+				continue
 			}
 			values[fields[0]] = n * 1024
 		}
 	}
 	total, ok := values["MemTotal:"]
 	if !ok {
-		return fmt.Errorf("missing MemTotal in /proc/meminfo")
+		return
 	}
 	cache := values["Cached:"] + values["SReclaimable:"]
 	cache -= min(cache, values["Shmem:"])
@@ -228,12 +218,11 @@ func parseMemory(input string, result *model.MonitorSnapshot) error {
 	result.MemUsedBytes = total - min(total, available)
 	result.SwapTotalBytes = values["SwapTotal:"]
 	result.SwapUsedBytes = result.SwapTotalBytes - min(result.SwapTotalBytes, values["SwapFree:"])
-	return nil
 }
 
-func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, previous sample) error {
+func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
 	if !strings.Contains(input, "|") {
-		return fmt.Errorf("missing /proc/net/dev")
+		return
 	}
 	for _, line := range strings.Split(input, "\n") {
 		iface, data, ok := strings.Cut(line, ":")
@@ -242,21 +231,22 @@ func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, pre
 		}
 		fields := strings.Fields(data)
 		if len(fields) < 16 {
-			return fmt.Errorf("incomplete /proc/net/dev row")
+			continue
 		}
 		rx, err := strconv.ParseUint(fields[0], 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse network receive counter: %w", err)
+			continue
 		}
 		tx, err := strconv.ParseUint(fields[8], 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse network transmit counter: %w", err)
+			continue
 		}
+		next.network = true
 		next.rx += rx
 		next.tx += tx
 	}
 	result.NetRxTotalBytes, result.NetTxTotalBytes = next.rx, next.tx
-	if seconds := next.at.Sub(previous.at).Seconds(); !previous.at.IsZero() && seconds > 0 {
+	if seconds := next.at.Sub(previous.at).Seconds(); previous.network && next.network && seconds > 0 {
 		if next.rx >= previous.rx {
 			result.NetRxBytesPerSec = float64(next.rx-previous.rx) / seconds
 		}
@@ -264,28 +254,35 @@ func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, pre
 			result.NetTxBytesPerSec = float64(next.tx-previous.tx) / seconds
 		}
 	}
-	return nil
 }
 
-func parseDisks(input string, result *model.MonitorSnapshot) error {
+func parseDisks(input string, result *model.MonitorSnapshot) {
 	if input == "" {
-		return fmt.Errorf("missing df output")
+		return
 	}
 	rows := strings.Split(input, "\n")
+	unit := uint64(1)
+	for _, field := range strings.Fields(strings.ToLower(rows[0])) {
+		if field == "1024-blocks" || field == "1k-blocks" {
+			unit = 1024
+		}
+	}
 	seen := make(map[string]bool)
 	for _, line := range rows[1:] {
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
-			return fmt.Errorf("incomplete df row")
+			continue
 		}
 		total, err := strconv.ParseUint(fields[1], 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse disk capacity: %w", err)
+			continue
 		}
 		used, err := strconv.ParseUint(fields[2], 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse disk usage: %w", err)
+			continue
 		}
+		total *= unit
+		used *= unit
 		if total == 0 {
 			continue
 		}
@@ -296,7 +293,6 @@ func parseDisks(input string, result *model.MonitorSnapshot) error {
 			result.DiskUsedBytes += used
 		}
 	}
-	return nil
 }
 
 func percentage(used, total uint64) float64 {

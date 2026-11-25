@@ -1,6 +1,7 @@
 package sshclient
 
 import (
+	fileops "arcssh/internal/sftp"
 	"context"
 	"errors"
 	"fmt"
@@ -49,7 +50,7 @@ func (s *Session) openFiles(ctx context.Context) (*fileChannel, error) {
 	if !accepted {
 		return fail(errors.New("server denied the SFTP subsystem"))
 	}
-	f.client, err = sftp.NewClientPipe(channel, channel)
+	f.client, err = sftp.NewClientPipe(channel, channel, fileops.ClientOptions()...)
 	if err != nil {
 		return fail(err)
 	}
@@ -98,48 +99,50 @@ func (s *Session) TransferFiles(ctx context.Context) (*sftp.Client, func(), erro
 	if err != nil {
 		return nil, nil, err
 	}
+	watch := s.conn.InterruptStalled(ctx)
 	f, err := s.openFiles(ctx)
 	if err != nil {
+		watch()
 		done()
 		return nil, nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { f.remote.Close() })
 	closeFile := func() {
 		stop()
-		go func() {
-			defer done()
-			f.remote.Close()
-			f.join()
-		}()
+		defer done()
+		defer watch()
+		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		end := s.conn.InterruptStalled(closeCtx)
+		defer end()
+		f.remote.Close()
+		f.join()
 	}
 	return f.client, closeFile, nil
 }
 
 // RemoveUploadTemp bounds cleanup even if the server stalls on a new SFTP channel.
 func (s *Session) RemoveUploadTemp(path string) error {
+	return s.CleanupTransfer(500*time.Millisecond, func(c *sftp.Client) error {
+		err := c.Remove(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+}
+func (s *Session) CleanupTransfer(timeout time.Duration, remove func(*sftp.Client) error) error {
 	parent, done, err := s.Work()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parent, 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		defer done()
-		client, finish, err := s.TransferFiles(ctx)
-		if err == nil {
-			defer finish()
-			err = client.Remove(path)
-			if errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
-		}
-		result <- err
-	}()
-	select {
-	case err := <-result:
+	defer done()
+	client, finish, err := s.TransferFiles(ctx)
+	if err != nil {
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	defer finish()
+	return remove(client)
 }

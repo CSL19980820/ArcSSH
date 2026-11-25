@@ -1,6 +1,6 @@
-# ArcSSH Backend-Frontend Contract (`v1`)
+# ArcSSH Backend-Frontend Contract (`v2`)
 
-This document is the single source of truth shared between the Go backend (`arcssh`, Wails v2) and the Vue 3 + TypeScript frontend (`frontend/`).
+This document is the single source of truth shared between the Go backend (`arcssh`, Wails v2) and the React 19 + shadcn/ui + TypeScript frontend (`frontend/`).
 
 ---
 
@@ -23,7 +23,7 @@ This document is the single source of truth shared between the Go backend (`arcs
    - Every SSH session owns a `context.Context` (`cancel`), a `sync.Once` close guard, and a `sync.WaitGroup` tracking PTY pumps, keepalive ticker, and monitor loop.
    - Strict teardown order on `CloseSession`: stop monitor -> close active shells & WS streams -> close SFTP client -> close target `*ssh.Client` -> close ProxyJump `*ssh.Client` chain in reverse order -> wait for goroutines.
    - `OnShutdown` closes all sessions, stops host probing, and shuts down the WS server cleanly.
-   - Enforce a 2 MB max limit on `SftpReadText` / `SftpWriteText`.
+   - Apply `maxEditFileSizeMB` to desktop and MCP text file I/O. The default is 5 MiB and the supported range is 1–100 MiB.
    - Use `runtime.NumGoroutine()` or `go.uber.org/goleak` in tests to prove zero leaked goroutines after connect -> PTY -> SFTP -> monitor -> disconnect.
 
 ---
@@ -144,7 +144,15 @@ This document is the single source of truth shared between the Go backend (`arcs
   "sidebarCollapsed": false,
   "fontFamily": "Consolas, 'Cascadia Mono', monospace",
   "fontSize": 14,
-  "scrollback": 5000,
+  "scrollback": 3000,
+  "theme": "obsidian",
+  "accentColor": "",
+  "uiFontFamily": "",
+  "uiFontSize": 13,
+  "uiDensity": "compact",
+  "terminalLineHeight": 1.25,
+  "terminalCursorStyle": "block",
+  "maxEditFileSizeMB": 5,
   "visibleColumns": ["favorite", "os", "latency", "name", "address", "metrics", "note", "actions"]
 }
 ```
@@ -265,6 +273,7 @@ This document is the single source of truth shared between the Go backend (`arcs
   "remotePath": "/home/qizhi/workdir/app.jar",
   "localPath": "C:\\Users\\...\\app.jar",
   "bytesDone": 102400,
+  "bytesPerSec": 819200,
   "bytesTotal": 1024000,
   "status": "running | done | error | cancelled",
   "error": ""
@@ -330,7 +339,7 @@ This document is the single source of truth shared between the Go backend (`arcs
 - `StartHostProbing(hostIds []string, includeMetrics bool) error`
 - `StopHostProbing() error`
 - `ProbeHostsOnce(hostIds []string, includeMetrics bool) ([]HostProbeResult, error)`
-- `ConnectHost(hostId string) (SessionInfo, error)`
+- `ConnectHost(hostId string) (SessionInfo, error)` returns when the initial PTY is ready. If OS identity discovery is still running, `ListSessions()` supplies the updated OS and initial directory when available.
 - `OpenShell(sessionId string) (ShellInfo, error)`
 - `CloseShell(sessionId string, shellId string) error`
 - `CloseSession(sessionId string) error`
@@ -344,6 +353,8 @@ This document is the single source of truth shared between the Go backend (`arcs
 - `SftpChmod(sessionId string, path string, modeOctal string) error`
 - `SftpReadText(sessionId string, path string) (string, error)`
 - `SftpWriteText(sessionId string, path string, content string) error`
+- `SftpReadEditableFile(sessionId string, remotePath string, force bool) (EditableFile, error)` returns `{path, content, encoding, size, isBinary, maxSizeMB}`. A NUL in the first 8 KiB returns metadata until the caller requests a forced read. Text encodings are `utf-8` and `gbk` (GB18030).
+- `SftpWriteEditableFile(sessionId string, remotePath string, content string, encoding string) error` stages edits next to the target. If the directory denies staging, it tries writing the existing regular file in place.
 - `SftpUploadDialog(sessionId string, remoteDir string) ([]string, error)`
 - `SftpUploadPaths(sessionId string, remoteDir string, localPaths []string) ([]string, error)`
 - `SftpUploadBytes(sessionId string, remotePath string, base64Data string) (string, error)`
@@ -382,3 +393,265 @@ For headless/browser visual verification outside Wails:
 - `GET /events` streams Wails events as standard SSE (`event: <name>\ndata: <json>\n\n`).
 - Serves `frontend/dist` at `/` (SPA fallback) and proxies or directly exposes `/ws/pty` on `wsBaseUrl` (or same origin if proxied).
 - Optional `--demo-sshd` flag starts an in-process SSH + SFTP mock-Linux server on `127.0.0.1:0`, seeds sample groups/hosts into a temp store (NOT touching `data/` when `--demo-sshd` uses `--data-dir`), and lets the user/automated browser test real SSH login, PTY command execution, SFTP browsing/editing/uploading, and live telemetry charts end-to-end.
+
+
+---
+
+## 6. v2 Architecture & Contract Additions
+
+### 6.1 Single-Owner Desktop & Sidecar Rules
+
+- **Storage & Locking (`data/`)**:
+  - `ArcSSH.exe` holds a process-lifecycle OS lock (`LockFileEx` on `<dataDir>/.lock`) and is the **sole writer** of `<dataDir>/{vault.json,prefs.json,services.json,snippets.json,mcp-policy.json,mcp-audit.jsonl,pi-config.json,known_hosts}` and sole owner of SSH connections and DPAPI secrets.
+  - Atomic config writes write to a temp file in `<dataDir>`, `Sync()`, `Close()`, then replace (`ReplaceFileW` / `MoveFileExW` on Windows, or `os.Rename` on first creation).
+- **External MCP (`arcssh-mcp.exe`) & Streamable HTTP MCP**:
+  - `ArcSSH.exe` starts an authenticated loopback bridge server (`127.0.0.1:0`, per-run 32-byte random Bearer token, current-user Windows DACL) and publishes `<dataDir>/mcp-bridge.json` (removed cleanly on shutdown).
+  - `cmd/arcssh-mcp` (`arcssh-mcp.exe`) is a zero-Node stdio MCP JSON-RPC 2.0 adapter (`protocolVersion: "2025-03-26"`, stdout strictly protocol-only, diagnostics to stderr). It reads `ARCSSH_MCP_BRIDGE_URL` + `ARCSSH_MCP_BRIDGE_TOKEN` (when spawned by Pi) or `<ARCSSH_DATA_DIR>/mcp-bridge.json` (when spawned by Claude Code / Codex / Cursor / standalone CLI), and fails closed if the desktop app is not running.
+  - Respects `ARCSSH_MCP_ALLOW_WRITES=0|false` (or any unrecognised value -> fail closed to `read` max cap).
+  - Optional in-process Streamable HTTP MCP server (`127.0.0.1:<port>/mcp`) uses the same `internal/mcpcore` engine with `Bearer` token from `<dataDir>/mcp-http-token` (with rotation support) and strict loopback `Host` & `Origin` validation.
+  - `cmd/devserver` bridge MUST NOT expose approval response, Pi launch, MCP policy mutation, or credential APIs to untrusted origins; it preserves loopback + Origin checks matching desktop bridge trust boundaries.
+
+### 6.2 Extended & New Shared Data Models (JSON `camelCase`)
+
+#### `TransferProgress` (v2 Extension)
+```json
+{
+  "transferId": "string",
+  "sessionId": "string",
+  "direction": "upload | download | relay",
+  "fileName": "app.jar",
+  "remotePath": "/home/qizhi/workdir/app.jar",
+  "localPath": "",
+  "srcSessionId": "string (optional, relay only)",
+  "dstSessionId": "string (optional, relay only)",
+  "srcPath": "string (optional, relay only)",
+  "bytesDone": 102400,
+  "bytesPerSec": 819200,
+  "bytesTotal": 1024000,
+  "status": "running | done | error | cancelled",
+  "error": ""
+}
+```
+Desktop relay uses `dstPath` as the exact final path. The default rejects existing destinations. Explicit overwrite replaces a regular file using a staged rename. A selected top-level symlink resolves to its target and directory traversal skips nested symlinks. MCP relay retains its existing no-overwrite and no-symlink rules. Source relative tree is snapshotted via `RealPath` / `Lstat` **before** creating destination directories so same-host / cross-session overlap never recurses infinitely.
+
+#### `ServiceListener`
+```json
+{ "addr": "0.0.0.0", "port": 10022 }
+```
+
+#### `DiscoveredService`
+```json
+{
+  "pid": 12345,
+  "name": "qiz-ai-gateway-2.0",
+  "appType": "java | redis | dameng | mysql | postgres | nacos | nginx | node | python | meilisearch | kkfileview | docker | go | other",
+  "listeners": [ { "addr": "0.0.0.0", "port": 10022 } ],
+  "workDir": "/home/qizhi/workdir/platform/02-qiz-ai-gateway/2.0",
+  "execPath": "/usr/lib/jvm/java-21/bin/java",
+  "cmdline": "java -Xms1g -Xmx2g -DappName=qiz-ai-gateway-2.0 -Dserver.port=10022 -jar qiz-ai-gateway-starter.jar",
+  "javaAppName": "qiz-ai-gateway-2.0",
+  "javaJar": "qiz-ai-gateway-starter.jar",
+  "javaPort": 10022,
+  "javaXmx": "2g",
+  "memBytes": 536870912,
+  "memPercent": 3.2,
+  "cpuPercent": 1.4,
+  "uptimeSeconds": 86400,
+  "user": "qizhi"
+}
+```
+Note: `pid`, `workDir`, `execPath`, `javaPort`, `memBytes`, `memPercent`, `cpuPercent`, `uptimeSeconds` may be `null` when OS permissions hide `/proc/<pid>`. Passwords/tokens in `cmdline` (`--password`, `-D...password=`, `--token`, `AUTH`) are redacted.
+
+#### `ServiceDiscovery`
+```json
+{
+  "hostId": "string",
+  "hostName": "平台服务2",
+  "observedAt": 1730000000000,
+  "warnings": [],
+  "services": [ ...DiscoveredService ]
+}
+```
+
+#### `MountedService`
+```json
+{
+  "id": "string",
+  "hostId": "string",
+  "name": "qiz-ai-gateway-2.0",
+  "appType": "java",
+  "matchMode": "listen_port | exe_exact | cmdline_contains",
+  "matchPattern": "10022",
+  "backendPorts": [10022],
+  "frontendPort": 8080,
+  "frontendUrl": "http://192.168.2.215:8080",
+  "workDir": "/home/qizhi/workdir/platform",
+  "logPath": "/home/qizhi/workdir/logs/gateway.log",
+  "healthUrl": "http://127.0.0.1:10022/actuator/health",
+  "note": "",
+  "favorite": true,
+  "createdAt": 1730000000000,
+  "updatedAt": 1730000000000
+}
+```
+
+#### `ServiceProbeResult`
+```json
+{
+  "serviceId": "string",
+  "hostId": "string",
+  "processStatus": "running | stopped | ambiguous | unknown | unreachable",
+  "healthStatus": "healthy | unhealthy | none | unknown",
+  "pid": 12345,
+  "matchedPids": [12345],
+  "activePorts": [10022],
+  "memBytes": 536870912,
+  "memPercent": 3.2,
+  "cpuPercent": 1.4,
+  "uptimeSeconds": 86400,
+  "observedAt": 1730000000000,
+  "error": ""
+}
+```
+Note: `healthUrl` (strictly `http`/`https`, 5s timeout, no cross-target redirects) is dialed **through the remote host's SSH client (`ssh.Client.Dial`)** so `127.0.0.1` resolves from the remote Linux host without shell injection or desktop SSRF.
+
+#### `Snippet`
+```json
+{
+  "id": "string",
+  "name": "string",
+  "body": "string",
+  "shell": "linux | powershell",
+  "tags": ["Java", "JVM"],
+  "createdAt": 1730000000000,
+  "updatedAt": 1730000000000
+}
+```
+
+#### MCP Policy, Approval & Audit Models
+- `McpAccessLevel`: `"none" | "read" | "write" | "full"`
+- `McpConfirmPolicy`: `"off" | "high_risk" | "confirm_full_tools"` (default `"high_risk"`)
+- `McpCustomRule`: `{ "id": "string", "name": "string", "pattern": "string", "isRegex": false, "action": "require_approval | deny", "enabled": true }`
+```json
+// McpPolicy
+{
+  "version": 2,
+  "defaultAccess": "read",
+  "confirmPolicy": "high_risk",
+  "approvalTimeoutSec": 120,
+  "groupRules": { "<groupId>": "write" },
+  "hostRules": { "<hostId>": "full" },
+  "enabledTools": { "arcssh_exec": true },
+  "customRules": [ ...McpCustomRule ],
+  "httpEnabled": false,
+  "httpHost": "127.0.0.1",
+  "httpPort": 18930
+}
+
+// McpApprovalRequest
+{
+  "requestId": "string",
+  "tool": "arcssh_exec",
+  "callerSource": "external-mcp | http-mcp | pi-agent",
+  "hostId": "string",
+  "hostName": "平台服务2",
+  "command": "FULL UNTRUNCATED COMMAND",
+  "argumentsJson": "FULL UNTRUNCATED JSON",
+  "risk": "read | write | high_risk",
+  "reasons": ["包含高危删除命令 rm -rf"],
+  "allowTimed": true,
+  "createdAt": 1730000000000,
+  "expiresAt": 1730000120000
+}
+
+// McpAuditEntry
+{
+  "id": "string",
+  "requestId": "string",
+  "timestamp": 1730000000000,
+  "callerSource": "external-mcp | http-mcp | pi-agent",
+  "hostId": "string",
+  "hostName": "平台服务2",
+  "tool": "arcssh_exec",
+  "summary": "string",
+  "command": "string",
+  "risk": "read | write | high_risk",
+  "decision": "allowed | approved | denied | timeout | policy_denied | error",
+  "durationMs": 42,
+  "error": ""
+}
+
+// McpStatus
+{
+  "bridgeRunning": true,
+  "mcpBinaryPath": "E:\\work_software\\ArcSSH\\arcssh-mcp.exe",
+  "dataDir": "E:\\work_software\\ArcSSH\\data",
+  "httpEnabled": false,
+  "httpRunning": false,
+  "httpEndpoint": "http://127.0.0.1:18930/mcp",
+  "httpToken": "hex...",
+  "httpError": ""
+}
+```
+Exposed MCP Tools (`internal/mcpcore`):
+- `arcssh_list_hosts` (`read`)
+- `arcssh_host_status` (`read`)
+- `arcssh_list_services` (`read`)
+- `arcssh_discover_services` (`read`)
+- `arcssh_sftp_list` (`read`)
+- `arcssh_sftp_read` (`read`, configured edit size limit)
+- `arcssh_sftp_write` (`write`; `/etc/`, `/usr/`, `/boot/`, `/root/.ssh/`, `authorized_keys` -> `high_risk`)
+- `arcssh_sftp_relay` (`read` on source host AND `write` on destination host)
+- `arcssh_exec` (`read` only for strict allowlisted pure single commands with zero compound/redirection/shell-eval operators; otherwise `write` or `high_risk`)
+Exposed MCP Resources: `arcssh://hosts`, `arcssh://services`.
+
+#### Pi Agent Models
+- `PiEnvItemView`: `{ "key": "OPENAI_API_KEY", "hasValue": true }`
+- `PiEnvMutation`: `{ "key": "OPENAI_API_KEY", "action": "keep | set | clear", "value": "..." }`
+- `PiConfigView`: `{ "cliPath": "", "model": "default", "thinkingLevel": "medium", "allowWrites": false, "env": [ ...PiEnvItemView ] }`
+- `PiConfigSaveRequest`: `{ "cliPath": "", "model": "default", "thinkingLevel": "medium", "allowWrites": false, "env": [ ...PiEnvMutation ] }`
+- `PiStatus`: `{ "available": true, "source": "custom | bundled | path | missing", "resolvedPath": "string", "nodePath": "string", "version": "string", "error": "" }`
+- `PiModelInfo`: `{ "id": "provider/model-id", "displayName": "string", "provider": "string", "thinkingLevels": ["off", "low", "medium", "high"] }`
+- `PiRunRequest`: `{ "prompt": "string", "hostIds": ["string"], "activeHostId": "string", "contextSummary": "string", "model": "string", "thinkingLevel": "string" }`
+- `PiRunEvent`: `{ "runId": "string", "type": "turn_start | turn_end | thinking_delta | text_delta | tool_call_start | tool_call_end | agent_end | error", "text": "", "toolCallId": "", "toolName": "", "argsJson": "", "resultText": "", "isError": false, "inputTokens": 0, "outputTokens": 0, "error": "" }`
+- `PiRunView`: `{ "runId": "string", "status": "running | completed | aborted | error", "text": "", "error": "", "startedAt": 0, "endedAt": 0 }`
+
+### 6.3 New Exported `*App` Methods & Events (v2)
+
+- **Relay**:
+  - `SftpRelayTransfer(srcSessionId string, srcPath string, dstSessionId string, dstPath string) (string, error)`
+  - `SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, overwrite bool) (string, error)`
+  - `GetTransfer(transferId string) (model.TransferProgress, error)`
+- **Service Discovery & Monitoring**:
+  - `DiscoverHostServices(hostId string) (model.ServiceDiscovery, error)`
+  - `ListMountedServices(hostId string) ([]model.MountedService, error)`
+  - `SaveMountedService(value model.MountedService) (model.MountedService, error)`
+  - `DeleteMountedService(serviceId string) error`
+  - `StartServiceProbing(serviceIds []string, intervalMs int) error`
+  - `StopServiceProbing() error`
+  - `ProbeServicesOnce(serviceIds []string) ([]model.ServiceProbeResult, error)`
+- **Ops Snippets**:
+  - `ListSnippets() ([]model.Snippet, error)`
+  - `SaveSnippet(value model.Snippet) (model.Snippet, error)`
+  - `DeleteSnippet(snippetId string) error`
+- **MCP**:
+  - `GetMcpPolicy() (model.McpPolicy, error)`
+  - `SaveMcpPolicy(policy model.McpPolicy) (model.McpPolicy, error)`
+  - `GetMcpStatus() (model.McpStatus, error)`
+  - `RotateMcpHttpToken() (model.McpStatus, error)`
+  - `ListPendingMcpApprovals() ([]model.McpApprovalRequest, error)`
+  - `RespondMcpApproval(requestId string, decision string) error`
+  - `ListMcpAudit(limit int) ([]model.McpAuditEntry, error)`
+- **Pi Agent**:
+  - `GetPiConfig() (model.PiConfigView, error)`
+  - `SavePiConfig(req model.PiConfigSaveRequest) (model.PiConfigView, error)`
+  - `CheckPiStatus() (model.PiStatus, error)`
+  - `ListPiModels() ([]model.PiModelInfo, error)`
+  - `StartPiRun(req model.PiRunRequest) (string, error)`
+  - `AbortPiRun(runId string) error`
+  - `GetPiRun(runId string) (model.PiRunView, error)`
+- **Events**:
+  - `service:probe` -> `ServiceProbeResult`
+  - `mcp:approval` -> `McpApprovalRequest`
+  - `mcp:approval:resolved` -> `{ requestId, decision }`
+  - `pi:event` -> `PiRunEvent`

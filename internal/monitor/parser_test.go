@@ -68,9 +68,14 @@ func TestParseLinuxSampleDeltas(t *testing.T) {
 }
 
 func TestParseMissingAndMalformedCounters(t *testing.T) {
-	for _, input := range []string{"", strings.Replace(procSample, "cpu 20", "cpu invalid", 1), strings.Replace(procSample, "MemTotal:", "MemOther:", 1), strings.Replace(procSample, "100.5", "NaN", 1), strings.Replace(procSample, "100.5", "+Inf", 1)} {
-		if _, _, err := parse(input, time.Now(), sample{}); err == nil {
-			t.Fatal("invalid telemetry accepted")
+	if _, _, err := parse("", time.Now(), sample{}); err == nil {
+		t.Fatal("accepted empty sample")
+	}
+	for _, header := range []string{"1024-blocks", "1K-blocks"} {
+		input := strings.NewReplacer("1-blocks", header, "cpu 20", "cpu invalid", "100.5", "NaN", "SwapFree: 25", "SwapFree: bad", "/dev/sdb", "bad row\n/dev/sdb").Replace(procSample)
+		result, _, err := parse(input, time.Now(), sample{})
+		if err != nil || result.DiskTotalBytes != 1500*1024 || result.MemTotalBytes != 1000*1024 || result.UptimeSeconds != 0 || len(result.CPUCores) != 2 {
+			t.Fatalf("%+v: %v", result, err)
 		}
 	}
 }

@@ -1,21 +1,33 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp, RotateCcw, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, FileUp, PlugZap, RotateCcw, X } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
+import {
+  ARCSSH_REMOTE_DRAG_MIME,
+  quoteShellPath,
+  type RemoteDragPayload
+} from '@/lib/remoteDrag'
+import { resolveEffectiveTerminalTheme } from '@/lib/themes'
 import { useHostsStore } from '@/stores/hostsStore'
-import { registerTerminalWriter, unregisterTerminalWriter } from '@/stores/sessionsStore'
+import {
+  registerTerminalWriter,
+  unregisterTerminalWriter,
+  useSessionsStore
+} from '@/stores/sessionsStore'
 import type { ShellInfo } from '@/types/arcssh'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { cn } from '@/lib/utils'
 
 export interface TerminalShellHandle {
   clearTerminal: () => void
   toggleSearch: () => void
   focusTerminal: () => void
+  sendText: (text: string) => void
 }
 
 interface TerminalShellProps {
@@ -23,14 +35,23 @@ interface TerminalShellProps {
   active: boolean
   layoutTick: number
   onReopen: () => void
+  onReconnectHost?: () => void
+  onUserInput?: (data: string) => void
 }
 
 const utf8Encoder = new TextEncoder()
 
 export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShellProps>(
-  function TerminalShellInstance({ shell, active, layoutTick, onReopen }, ref) {
+  function TerminalShellInstance(
+    { shell, active, layoutTick, onReopen, onReconnectHost, onUserInput },
+    ref
+  ) {
+    const themeId = useHostsStore((s) => s.prefs.theme)
+    const accentColor = useHostsStore((s) => s.prefs.accentColor)
     const fontSize = useHostsStore((s) => s.prefs.fontSize)
     const fontFamily = useHostsStore((s) => s.prefs.fontFamily)
+    const lineHeight = useHostsStore((s) => s.prefs.terminalLineHeight)
+    const cursorStyle = useHostsStore((s) => s.prefs.terminalCursorStyle)
     const scrollback = useHostsStore((s) => s.prefs.scrollback)
 
     const containerRef = useRef<HTMLDivElement | null>(null)
@@ -38,13 +59,18 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
     const fitRef = useRef<FitAddon | null>(null)
     const searchRef = useRef<SearchAddon | null>(null)
     const wsRef = useRef<WebSocket | null>(null)
+    const webglRef = useRef<WebglAddon | null>(null)
+    const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 })
     const activeRef = useRef(active)
     activeRef.current = active
+    const onUserInputRef = useRef(onUserInput)
+    onUserInputRef.current = onUserInput
 
     const [searchOpen, setSearchOpen] = useState(false)
     const [searchQuery, setSearchQuery] = useState('')
     const [exited, setExited] = useState(false)
     const [exitReason, setExitReason] = useState('')
+    const [dropHint, setDropHint] = useState(false)
 
     const sendInput = (text: string) => {
       const sock = wsRef.current
@@ -59,6 +85,8 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
     const sendResize = (cols: number, rows: number) => {
       const sock = wsRef.current
       if (!sock || sock.readyState !== WebSocket.OPEN || cols <= 0 || rows <= 0) return
+      if (lastSizeRef.current.cols === cols && lastSizeRef.current.rows === rows) return
+      lastSizeRef.current = { cols, rows }
       sock.send(JSON.stringify({ type: 'resize', cols, rows }))
     }
 
@@ -75,7 +103,8 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
     useImperativeHandle(ref, () => ({
       clearTerminal: () => termRef.current?.clear(),
       toggleSearch: () => setSearchOpen((v) => !v),
-      focusTerminal: () => termRef.current?.focus()
+      focusTerminal: () => termRef.current?.focus(),
+      sendText: (text: string) => sendInput(text)
     }))
 
     useEffect(() => {
@@ -84,38 +113,20 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
 
       let disposed = false
       let rafId = 0
-      let webglAddon: WebglAddon | null = null
+      const { terminal: initialTheme } = resolveEffectiveTerminalTheme({
+        theme: themeId,
+        accentColor
+      })
 
       const term = new Terminal({
         cursorBlink: true,
-        cursorStyle: 'block',
-        scrollback: scrollback || 5000,
+        cursorStyle: cursorStyle || 'block',
+        lineHeight: lineHeight || 1.25,
+        scrollback: scrollback || 3000,
         fontSize: fontSize || 14,
-        fontFamily: fontFamily || "'Cascadia Mono', Consolas, monospace",
+        fontFamily: fontFamily || "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace",
         allowProposedApi: true,
-        theme: {
-          background: '#0b0c0e',
-          foreground: '#e6edf3',
-          cursor: '#3fb950',
-          cursorAccent: '#0b0c0e',
-          selectionBackground: 'rgba(63, 185, 80, 0.28)',
-          black: '#1f2328',
-          red: '#f85149',
-          green: '#3fb950',
-          yellow: '#d29922',
-          blue: '#58a6ff',
-          magenta: '#bc8cff',
-          cyan: '#39c5cf',
-          white: '#d0d7de',
-          brightBlack: '#6e7681',
-          brightRed: '#ff7b72',
-          brightGreen: '#56d364',
-          brightYellow: '#e3b341',
-          brightBlue: '#79c0ff',
-          brightMagenta: '#d2a8ff',
-          brightCyan: '#56d4dd',
-          brightWhite: '#ffffff'
-        }
+        theme: initialTheme
       })
 
       const fitAddon = new FitAddon()
@@ -124,18 +135,6 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
       term.loadAddon(searchAddon)
       term.loadAddon(new WebLinksAddon())
       term.open(el)
-
-      try {
-        const addon = new WebglAddon()
-        addon.onContextLoss(() => {
-          addon.dispose()
-          if (webglAddon === addon) webglAddon = null
-        })
-        term.loadAddon(addon)
-        webglAddon = addon
-      } catch {
-        webglAddon = null
-      }
 
       termRef.current = term
       fitRef.current = fitAddon
@@ -155,14 +154,20 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
         }
         if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'v') {
           void navigator.clipboard.readText().then((t) => {
-            if (t) sendInput(t)
+            if (t) {
+              sendInput(t)
+              onUserInputRef.current?.(t)
+            }
           })
           return false
         }
         return true
       })
 
-      term.onData((data) => sendInput(data))
+      term.onData((data) => {
+        sendInput(data)
+        onUserInputRef.current?.(data)
+      })
       term.onResize(({ cols, rows }) => sendResize(cols, rows))
       registerTerminalWriter(shell.shellId, sendInput)
 
@@ -182,7 +187,10 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
       wsRef.current = sock
 
       sock.onopen = () => {
+        lastSizeRef.current = { cols: 0, rows: 0 }
         triggerRafFit()
+        const queued = useSessionsStore.getState().consumePendingShellCommand(shell.shellId)
+        if (queued) sendInput(queued)
       }
 
       sock.onmessage = (ev) => {
@@ -226,8 +234,8 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
         sock.onclose = null
         sock.close()
         wsRef.current = null
-        webglAddon?.dispose()
-        webglAddon = null
+        webglRef.current?.dispose()
+        webglRef.current = null
         term.dispose()
         termRef.current = null
         fitRef.current = null
@@ -235,38 +243,118 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
       }
     }, [shell.shellId, shell.wsUrl])
 
+    // Attach WebGL renderer only while this terminal tab is visible to keep GPU/RAM footprint lean.
     useEffect(() => {
-      if (active) {
-        const id = requestAnimationFrame(() => {
-          scheduleFit()
-          termRef.current?.focus()
-        })
-        return () => cancelAnimationFrame(id)
+      const term = termRef.current
+      if (!term) return
+
+      if (!active) {
+        webglRef.current?.dispose()
+        webglRef.current = null
+        return
       }
+
+      if (!webglRef.current) {
+        try {
+          const addon = new WebglAddon()
+          addon.onContextLoss(() => {
+            addon.dispose()
+            if (webglRef.current === addon) webglRef.current = null
+          })
+          term.loadAddon(addon)
+          webglRef.current = addon
+        } catch {
+          webglRef.current = null
+        }
+      }
+
+      const id = requestAnimationFrame(() => {
+        scheduleFit()
+        termRef.current?.focus()
+      })
+      return () => cancelAnimationFrame(id)
     }, [active, layoutTick])
 
     useEffect(() => {
       const term = termRef.current
       if (!term) return
+      const { terminal: effectiveTheme } = resolveEffectiveTerminalTheme({
+        theme: themeId,
+        accentColor
+      })
+      term.options.theme = effectiveTheme
       term.options.fontSize = fontSize || 14
-      term.options.fontFamily = fontFamily || "'Cascadia Mono', Consolas, monospace"
-      term.options.scrollback = scrollback || 5000
+      term.options.fontFamily =
+        fontFamily || "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace"
+      term.options.lineHeight = lineHeight || 1.25
+      term.options.cursorStyle = cursorStyle || 'block'
+      term.options.scrollback = scrollback || 3000
       scheduleFit()
-    }, [fontSize, fontFamily, scrollback])
+    }, [themeId, accentColor, fontSize, fontFamily, lineHeight, cursorStyle, scrollback])
+
+    const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer?.types.includes(ARCSSH_REMOTE_DRAG_MIME)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      if (!dropHint) setDropHint(true)
+    }
+
+    const handleDragLeave = () => {
+      if (dropHint) setDropHint(false)
+    }
+
+    const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer?.types.includes(ARCSSH_REMOTE_DRAG_MIME)) return
+      e.preventDefault()
+      setDropHint(false)
+      let remotePath = ''
+      const rawJson = e.dataTransfer.getData(ARCSSH_REMOTE_DRAG_MIME)
+      if (rawJson) {
+        try {
+          remotePath = (JSON.parse(rawJson) as RemoteDragPayload).path || ''
+        } catch {
+          remotePath = ''
+        }
+      }
+      if (!remotePath) {
+        remotePath = e.dataTransfer.getData('text/plain') || ''
+      }
+      if (!remotePath) return
+      const snippet = `${quoteShellPath(remotePath)} `
+      sendInput(snippet)
+      onUserInputRef.current?.(snippet)
+      termRef.current?.focus()
+    }
 
     return (
       <div
-        className="relative h-full w-full bg-[#0b0c0e]"
+        className={cn(
+          'relative h-full w-full bg-terminal transition-shadow',
+          dropHint && 'ring-2 ring-inset ring-primary/80'
+        )}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
         onContextMenu={(e) => {
           e.preventDefault()
           void navigator.clipboard
             .readText()
             .then((text) => {
-              if (text) sendInput(text)
+              if (text) {
+                sendInput(text)
+                onUserInputRef.current?.(text)
+              }
             })
             .catch(() => {})
         }}
       >
+        {dropHint && (
+          <div className="pointer-events-none absolute right-3 top-2 z-20 inline-flex items-center gap-1.5 rounded-md border border-primary/50 bg-popover/95 px-2.5 py-1 text-xs font-medium text-primary shadow">
+            <FileUp className="size-3.5" />
+            <span>释放以插入远端路径</span>
+          </div>
+        )}
+
         {searchOpen && (
           <div className="absolute right-3.5 top-2 z-10 flex items-center gap-1 rounded-md border bg-popover p-1 shadow-md">
             <Input
@@ -301,12 +389,18 @@ export const TerminalShellInstance = forwardRef<TerminalShellHandle, TerminalShe
         )}
 
         {exited && (
-          <div className="absolute left-1/2 top-2 z-10 flex -translate-x-1/2 items-center gap-3 rounded-md border bg-popover/95 px-3 py-1.5 text-xs text-amber-400 shadow-md">
+          <div className="absolute left-1/2 top-2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-md border bg-popover/95 px-3 py-1.5 text-xs text-amber-600 dark:text-amber-300 shadow-md">
             <span>{exitReason}</span>
-            <Button size="xs" onClick={onReopen}>
+            <Button size="xs" variant="secondary" onClick={onReopen}>
               <RotateCcw className="size-3" />
               <span>重新打开终端</span>
             </Button>
+            {onReconnectHost && (
+              <Button size="xs" onClick={onReconnectHost}>
+                <PlugZap className="size-3" />
+                <span>重连主机</span>
+              </Button>
+            )}
           </div>
         )}
 

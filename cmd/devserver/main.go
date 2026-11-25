@@ -93,6 +93,7 @@ func run(addr, dataDir string, demoMode bool) (result error) {
 	}()
 	fmt.Printf("ArcSSH devserver: http://%s\n", listen.Addr())
 	fmt.Printf("ArcSSH demo SSH port: %d\n", fixture.Port)
+	fmt.Printf("Demo SSH health URL: http://127.0.0.1:%d/actuator/health\n", fixture.HealthPort())
 	select {
 	case err := <-done:
 		return err

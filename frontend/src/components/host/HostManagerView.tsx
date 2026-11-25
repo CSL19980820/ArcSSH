@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Columns2,
   Copy,
   Eye,
   EyeOff,
@@ -18,6 +19,7 @@ import {
   Pencil,
   PlayCircle,
   Plus,
+  Radar,
   RefreshCw,
   Search,
   Server,
@@ -28,6 +30,7 @@ import {
 } from 'lucide-react'
 import { backendApi } from '@/api/backend'
 import { selectFilteredHosts, useHostsStore } from '@/stores/hostsStore'
+import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
 import type { Group, HostSummary } from '@/types/arcssh'
@@ -111,16 +114,18 @@ function fmtRateShort(bps: number): string {
 
 function osBadge(osHint: string): { label: string; cls: string } {
   const hint = (osHint || '').toLowerCase()
-  if (hint.includes('ubuntu')) return { label: 'UB', cls: 'bg-orange-950/90 text-orange-300 border-orange-700/40' }
-  if (hint.includes('rocky')) return { label: 'RK', cls: 'bg-emerald-950/90 text-emerald-300 border-emerald-700/40' }
-  if (hint.includes('centos')) return { label: 'CT', cls: 'bg-purple-950/90 text-purple-300 border-purple-700/40' }
-  if (hint.includes('debian')) return { label: 'DB', cls: 'bg-rose-950/90 text-rose-300 border-rose-700/40' }
-  if (hint.includes('alpine')) return { label: 'AL', cls: 'bg-sky-950/90 text-sky-300 border-sky-700/40' }
-  return { label: 'LX', cls: 'bg-zinc-800 text-zinc-300 border-zinc-700' }
+  if (hint.includes('ubuntu')) return { label: 'UB', cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/30' }
+  if (hint.includes('rocky')) return { label: 'RK', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30' }
+  if (hint.includes('centos')) return { label: 'CT', cls: 'bg-purple-500/12 text-purple-700 dark:text-purple-300 border-purple-500/30' }
+  if (hint.includes('debian')) return { label: 'DB', cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/30' }
+  if (hint.includes('alpine')) return { label: 'AL', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/30' }
+  return { label: 'LX', cls: 'bg-secondary text-secondary-foreground border-border' }
 }
 
 export function HostManagerView() {
   const hostsStore = useHostsStore()
+  const services = useServicesStore((s) => s.services)
+  const setServiceFilterHostId = useServicesStore((s) => s.setFilterHostId)
   const sessionsStore = useSessionsStore()
   const uiStore = useUiStore()
 
@@ -151,6 +156,14 @@ export function HostManagerView() {
     () => selectFilteredHosts(hostsStore),
     [hosts, selectedNav, searchQuery, searchScope]
   )
+
+  const serviceCountByHost = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const item of services) {
+      counts[item.hostId] = (counts[item.hostId] ?? 0) + 1
+    }
+    return counts
+  }, [services])
 
   const favoriteHosts = useMemo(() => hosts.filter((h) => h.favorite), [hosts])
   const recentHosts = useMemo(
@@ -266,6 +279,19 @@ export function HostManagerView() {
         fullCfg.prefs?.openFilesByDefault ?? true,
         fullCfg.prefs?.openMonitorByDefault ?? true
       )
+      void refreshList()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setConnectingId(null)
+    }
+  }
+
+  const handleOpenInSplit = async (row: HostSummary) => {
+    if (connectingId) return
+    setConnectingId(row.id)
+    try {
+      await sessionsStore.openInRightSplit(row.id)
       void refreshList()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -884,7 +910,7 @@ export function HostManagerView() {
                               离线
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-emerald-400">
+                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                               <Clock className="size-3" />
                               <span>{probe.latencyMs} ms</span>
                             </span>
@@ -893,8 +919,25 @@ export function HostManagerView() {
                       )}
 
                       {isColVisible('name') && (
-                        <td className="px-2.5 font-medium text-foreground max-w-52 truncate">
-                          {row.name}
+                        <td className="px-2.5 font-medium text-foreground max-w-52">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">{row.name}</span>
+                            {(serviceCountByHost[row.id] ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setServiceFilterHostId(row.id)
+                                  sessionsStore.switchToServices()
+                                }}
+                                title="查看该主机已挂载服务"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/12 px-1 py-0.5 text-[10px] font-normal tabular-nums text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                              >
+                                <Radar className="size-2.5" />
+                                <span>{serviceCountByHost[row.id]}</span>
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
 
@@ -954,10 +997,10 @@ export function HostManagerView() {
                                   {metrics.cpuPercent.toFixed(1)}%
                                 </span>
                                 <span className="text-muted-foreground ml-1">网速</span>
-                                <span className="text-emerald-400">
+                                <span className="text-emerald-600 dark:text-emerald-400">
                                   ↑ {fmtRateShort(metrics.netTxBytesPerSec)}
                                 </span>
-                                <span className="text-sky-400">
+                                <span className="text-sky-600 dark:text-sky-400">
                                   ↓ {fmtRateShort(metrics.netRxBytesPerSec)}
                                 </span>
                               </div>
@@ -969,7 +1012,7 @@ export function HostManagerView() {
                                   <span
                                     className={cn(
                                       'block h-full rounded-full',
-                                      metrics.memPercent > 85 ? 'bg-amber-400' : 'bg-sky-400'
+                                      metrics.memPercent > 85 ? 'bg-amber-500' : 'bg-sky-500'
                                     )}
                                     style={{
                                       width: `${Math.min(100, Math.max(0, metrics.memPercent))}%`
@@ -982,7 +1025,7 @@ export function HostManagerView() {
                                 <span className="text-muted-foreground ml-1">
                                   磁盘({fmtBytesShort(metrics.diskTotalBytes)})
                                 </span>
-                                <span className="text-amber-400">
+                                <span className="text-amber-600 dark:text-amber-400">
                                   • {metrics.diskPercent.toFixed(1)}%
                                 </span>
                               </div>
@@ -1029,6 +1072,10 @@ export function HostManagerView() {
                               <DropdownMenuItem onClick={() => void handleConnect(row)}>
                                 <PlayCircle />
                                 <span>打开并发会话</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => void handleOpenInSplit(row)}>
+                                <Columns2 />
+                                <span>在右侧分屏打开</span>
                               </DropdownMenuItem>
                               <DropdownMenuItem onClick={() => void handleDuplicate(row)}>
                                 <Copy />

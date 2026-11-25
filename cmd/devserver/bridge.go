@@ -2,6 +2,7 @@ package main
 
 import (
 	"arcssh/internal/app"
+	"arcssh/internal/model"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,7 +109,12 @@ func api(a *app.App) http.HandlerFunc {
 			writeErr(400, errors.New("unknown API method"))
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64*1024*1024)
+		limit := 64 << 20
+		switch r.PathValue("method") {
+		case "SftpWriteText", "SftpWriteEditableFile":
+			limit = model.EditRequestBytes(model.MaxEditFileSizeMB)
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, int64(limit))
 		decoder := json.NewDecoder(r.Body)
 		var input struct {
 			Args []json.RawMessage `json:"args"`

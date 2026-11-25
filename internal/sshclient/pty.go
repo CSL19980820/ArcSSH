@@ -2,6 +2,7 @@ package sshclient
 
 import (
 	"arcssh/internal/model"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -71,7 +72,7 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 	}
 	reader, writer := io.Pipe()
 	shellCtx, cancel := context.WithCancel(context.Background())
-	shell := &Shell{remote: remote, Input: stdin, Output: reader, writer: writer, ctx: shellCtx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}), cwd: s.info.InitialCwd}
+	shell := &Shell{remote: remote, Input: stdin, Output: reader, writer: writer, ctx: shellCtx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{})}
 	out := &ptyOutput{shell: shell}
 	remote.Stdout, remote.Stderr = out, out
 	var textOutputs []*transform.Writer
@@ -82,6 +83,8 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 		remote.Stdout, remote.Stderr = stdOut, stdErr
 		textOutputs = []*transform.Writer{stdOut, stdErr}
 	}
+	// Servers may decline environment requests while allowing PTY allocation.
+	_ = remote.Setenv("COLORTERM", "truecolor")
 	if err := remote.RequestPty(s.prefs.TermType, 24, 80, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
 		shell.Close()
 		return model.ShellInfo{}, fmt.Errorf("request PTY: %w", err)
@@ -97,6 +100,11 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 		return model.ShellInfo{}, err
 	}
 	shell.Info = s.shellInfo(s.info.SessionID, uuid.NewString(), time.Now().UnixMilli())
+	shell.mu.Lock()
+	if shell.cwd == "" {
+		shell.cwd = s.info.InitialCwd
+	}
+	shell.mu.Unlock()
 	s.shells[shell.Info.ShellID] = shell
 	s.wg.Add(2)
 	s.mu.Unlock()
@@ -256,40 +264,42 @@ func (s *Session) ShellCwd(id string) (string, error) {
 type ptyOutput struct {
 	shell   *Shell
 	mu      sync.Mutex
-	pending string
+	pending []byte
 }
 
 func (p *ptyOutput) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.observe(string(data))
+	p.observe(data)
 	return p.shell.writer.Write(data)
 }
 
-func (p *ptyOutput) observe(chunk string) {
+func (p *ptyOutput) observe(data []byte) {
 	const marker = "\x1b]7;"
-	data := p.pending + chunk
-	p.pending = ""
+	if len(p.pending) > 0 {
+		data = append(p.pending, data...)
+		p.pending = nil
+	}
 	for {
-		start := strings.Index(data, marker)
+		start := bytes.Index(data, []byte(marker))
 		if start < 0 {
 			for n := min(len(data), len(marker)-1); n > 0; n-- {
-				if strings.HasSuffix(data, marker[:n]) {
-					p.pending = marker[:n]
+				if bytes.HasSuffix(data, []byte(marker[:n])) {
+					p.pending = []byte(marker[:n])
 					break
 				}
 			}
 			return
 		}
 		value := data[start+len(marker):]
-		end := strings.IndexAny(value, "\a\x1b")
+		end := bytes.IndexAny(value, "\a\x1b")
 		if end < 0 {
 			if len(value) <= 4096 {
-				p.pending = marker + value
+				p.pending = bytes.Clone(data[start:])
 			}
 			return
 		}
-		u, err := url.Parse(value[:end])
+		u, err := url.Parse(string(value[:end]))
 		if err == nil && u.Scheme == "file" && strings.HasPrefix(u.Path, "/") {
 			p.shell.mu.Lock()
 			p.shell.cwd = u.Path

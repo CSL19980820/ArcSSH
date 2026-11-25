@@ -1,0 +1,260 @@
+package app
+
+import (
+	"arcssh/internal/mcpbridge"
+	"arcssh/internal/mcpcore"
+	"arcssh/internal/model"
+	"arcssh/internal/monitor"
+	"arcssh/internal/piagent"
+	files "arcssh/internal/sftp"
+	"arcssh/internal/sshclient"
+	"context"
+	"errors"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/pkg/sftp"
+)
+
+func validCleanAbsPath(target string) error {
+	if err := validRemote(target); err != nil {
+		return err
+	}
+	if !path.IsAbs(target) || path.Clean(target) != target {
+		return errors.New("path must be a clean absolute path")
+	}
+	return nil
+}
+
+func (a *App) startMCP(dir string) error {
+	engine, err := mcpcore.NewEngine(dir, a.emit)
+	if err != nil {
+		return err
+	}
+	engine.Hash = a.store.HostConfigHash
+	engine.Hosts = func() []model.HostSummary { return a.store.ListHosts().Hosts }
+	engine.Run = a.diagnostic
+	a.engine = engine
+	b, err := mcpbridge.New(a.ctx, dir, engine, func() int { return a.store.AppPrefs().MaxEditFileSizeMB })
+	if err != nil {
+		return err
+	}
+	a.bridge = b
+	a.pi = piagent.New(a.ctx, dir, b, a.emit)
+	return nil
+}
+
+func (a *App) relayMCP(ctx context.Context, v mcpcore.Args) (any, error) {
+	if err := validCleanAbsPath(v.SrcPath); err != nil {
+		return nil, err
+	}
+	if err := validCleanAbsPath(v.DstPath); err != nil {
+		return nil, err
+	}
+	base := path.Base(v.DstPath)
+	if base == "." || base == ".." || base == "/" {
+		return nil, errors.New("destination must name a file or directory")
+	}
+	srcHost, err := a.store.GetHostForEdit(v.SrcHostID)
+	if err != nil {
+		return nil, err
+	}
+	dstHost, err := a.store.GetHostForEdit(v.DstHostID)
+	if err != nil {
+		return nil, err
+	}
+	sameEndpoint := srcHost.ID == dstHost.ID || (strings.EqualFold(srcHost.Host, dstHost.Host) && srcHost.Port == dstHost.Port)
+	if sameEndpoint && v.SrcPath == v.DstPath {
+		return nil, errors.New("source and destination paths must differ on the same endpoint")
+	}
+	sec := v.TimeoutSec
+	if sec == 0 {
+		sec = 60
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(min(300, max(1, sec)))*time.Second)
+	defer cancel()
+
+	var transferred int64
+	err = a.sessions.WithBoundHost(ctx, srcHost, false, v.Binding, func(ctx context.Context, scConn *sshclient.Connection) error {
+		return a.sessions.WithBoundHost(ctx, dstHost, false, v.DstBinding, func(ctx context.Context, dcConn *sshclient.Connection) error {
+			stopSrc := scConn.InterruptStalled(ctx)
+			defer stopSrc()
+			stopDst := dcConn.InterruptStalled(ctx)
+			defer stopDst()
+			sc, err := sftp.NewClient(scConn.Client, files.ClientOptions()...)
+			if err != nil {
+				return err
+			}
+			defer sc.Close()
+			dc, err := sftp.NewClient(dcConn.Client, files.ClientOptions()...)
+			if err != nil {
+				return err
+			}
+			defer dc.Close()
+			abort := context.AfterFunc(ctx, func() {
+				dc.Close()
+				sc.Close()
+			})
+			defer abort()
+			var relayErr error
+			transferred, relayErr = a.files.Relay(ctx, sc, dc, sameEndpoint, v.SrcPath, v.DstPath, func(remove func(*sftp.Client) error) error {
+				dc.Close()
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cleanCancel()
+				return a.sessions.WithBoundHost(cleanCtx, dstHost, false, v.DstBinding, func(cleanCtx context.Context, c *sshclient.Connection) error {
+					cleanStop := c.InterruptStalled(cleanCtx)
+					defer cleanStop()
+					fc, err := sftp.NewClient(c.Client, files.ClientOptions()...)
+					if err != nil {
+						return err
+					}
+					defer fc.Close()
+					return remove(fc)
+				})
+			})
+			return relayErr
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"srcHostId": v.SrcHostID,
+		"srcPath":   v.SrcPath,
+		"dstHostId": v.DstHostID,
+		"dstPath":   v.DstPath,
+		"bytes":     transferred,
+		"status":    "done",
+	}, nil
+}
+
+func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any, error) {
+	if tool == "arcssh_list_services" {
+		return a.store.ListMountedServices(v.HostID)
+	}
+	if tool == "arcssh_sftp_relay" {
+		return a.relayMCP(ctx, v)
+	}
+	h, err := a.store.GetHostForEdit(v.HostID)
+	if err != nil {
+		return nil, err
+	}
+	sec := v.TimeoutSec
+	if sec == 0 {
+		sec = 30
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(min(120, max(1, sec)))*time.Second)
+	defer cancel()
+	var value any
+	err = a.sessions.WithBoundHost(ctx, h, false, v.Binding, func(ctx context.Context, c *sshclient.Connection) error {
+		var e error
+		switch tool {
+		case "arcssh_host_status":
+			stop := c.InterruptStalled(ctx)
+			defer stop()
+			var collector monitor.Collector
+			value, e = collector.Collect(ctx, c.Client, "", h.Host)
+		case "arcssh_exec":
+			value, e = c.Exec(ctx, v.Command)
+		case "arcssh_discover_services":
+			value, e = a.inspect(ctx, c, h)
+		case "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_write":
+			if err := validCleanAbsPath(v.Path); err != nil {
+				return err
+			}
+			stop := c.InterruptStalled(ctx)
+			defer stop()
+			client, err := sftp.NewClient(c.Client, files.ClientOptions()...)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+			abort := context.AfterFunc(ctx, func() { client.Close() })
+			defer abort()
+			switch tool {
+			case "arcssh_sftp_list":
+				value, e = files.List(client, v.Path, v.ShowHidden)
+			case "arcssh_sftp_read":
+				info, err := client.Stat(v.Path)
+				if err != nil {
+					return err
+				}
+				if !info.Mode().IsRegular() {
+					return errors.New("expected regular file")
+				}
+				var text string
+				text, e = files.ReadText(client, v.Path, a.store.AppPrefs().MaxEditFileSizeMB)
+				value = text
+			case "arcssh_sftp_write":
+				if e = files.WriteText(client, v.Path, v.Content, a.store.AppPrefs().MaxEditFileSizeMB); e == nil {
+					value = map[string]any{"path": v.Path, "bytes": len(v.Content)}
+				}
+			}
+		default:
+			return errors.New("unknown tool")
+		}
+		return e
+	})
+	return value, err
+}
+func (a *App) GetMcpPolicy() (model.McpPolicy, error) { return a.engine.Policy.Get(), nil }
+func (a *App) SaveMcpPolicy(p model.McpPolicy) (model.McpPolicy, error) {
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return p, err
+	}
+	defer done()
+	a.mcpSettings.Lock()
+	defer a.mcpSettings.Unlock()
+	v, err := a.engine.Policy.Save(p)
+	if err == nil {
+		a.bridge.Configure(v)
+	}
+	return v, err
+}
+func (a *App) GetMcpStatus() (model.McpStatus, error) { return a.bridge.Status(piagent.Binary()), nil }
+func (a *App) RotateMcpHttpToken() (model.McpStatus, error) {
+	if err := a.bridge.Rotate(); err != nil {
+		return model.McpStatus{}, err
+	}
+	return a.GetMcpStatus()
+}
+func (a *App) ListPendingMcpApprovals() ([]model.McpApprovalRequest, error) {
+	return a.engine.Approvals.ListPending(), nil
+}
+func (a *App) RespondMcpApproval(id, decision string) error {
+	return a.engine.Approvals.Respond(id, decision)
+}
+func (a *App) ListMcpAudit(limit int) ([]model.McpAuditEntry, error) {
+	return a.engine.Audit.List(limit)
+}
+func (a *App) GetPiConfig() (model.PiConfigView, error) { return a.pi.Config.Get() }
+func (a *App) SavePiConfig(req model.PiConfigSaveRequest) (model.PiConfigView, error) {
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.PiConfigView{}, err
+	}
+	defer done()
+	return a.pi.Config.Save(req)
+}
+func (a *App) CheckPiStatus() (model.PiStatus, error) {
+	v, err := a.pi.Config.Get()
+	if err != nil {
+		return model.PiStatus{}, err
+	}
+	return piagent.Resolve(v.CLIPath)
+}
+func (a *App) ListPiModels() ([]model.PiModelInfo, error) {
+	ctx, done, err := a.backgroundWork()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return a.pi.Models(ctx)
+}
+func (a *App) StartPiRun(req model.PiRunRequest) (string, error) {
+	return a.pi.Start(req, a.store.ListHosts().Hosts)
+}
+func (a *App) AbortPiRun(id string) error                  { return a.pi.Abort(id) }
+func (a *App) GetPiRun(id string) (model.PiRunView, error) { return a.pi.Get(id) }

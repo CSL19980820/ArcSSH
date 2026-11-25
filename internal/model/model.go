@@ -86,13 +86,21 @@ type HostSummary struct {
 }
 
 type AppPrefs struct {
-	PrivacyMask      bool     `json:"privacyMask"`
-	ShowHostMetrics  bool     `json:"showHostMetrics"`
-	SidebarCollapsed bool     `json:"sidebarCollapsed"`
-	FontFamily       string   `json:"fontFamily"`
-	FontSize         int      `json:"fontSize"`
-	Scrollback       int      `json:"scrollback"`
-	VisibleColumns   []string `json:"visibleColumns"`
+	Theme               string   `json:"theme"`
+	AccentColor         string   `json:"accentColor"`
+	UIFontFamily        string   `json:"uiFontFamily"`
+	UIFontSize          int      `json:"uiFontSize"`
+	UIDensity           string   `json:"uiDensity"`
+	TerminalLineHeight  float64  `json:"terminalLineHeight"`
+	TerminalCursorStyle string   `json:"terminalCursorStyle"`
+	MaxEditFileSizeMB   int      `json:"maxEditFileSizeMB"`
+	PrivacyMask         bool     `json:"privacyMask"`
+	ShowHostMetrics     bool     `json:"showHostMetrics"`
+	SidebarCollapsed    bool     `json:"sidebarCollapsed"`
+	FontFamily          string   `json:"fontFamily"`
+	FontSize            int      `json:"fontSize"`
+	Scrollback          int      `json:"scrollback"`
+	VisibleColumns      []string `json:"visibleColumns"`
 }
 
 type HostListPayload struct {
@@ -183,17 +191,112 @@ type SftpEntry struct {
 	ModTime    int64  `json:"modTime"`
 }
 
+type ServiceListener struct {
+	Addr string `json:"addr"`
+	Port int    `json:"port"`
+}
+
+type DiscoveredService struct {
+	PID           *int              `json:"pid"`
+	Name          string            `json:"name"`
+	AppType       string            `json:"appType"`
+	Listeners     []ServiceListener `json:"listeners"`
+	WorkDir       *string           `json:"workDir"`
+	ExecPath      *string           `json:"execPath"`
+	Cmdline       string            `json:"cmdline"`
+	JavaAppName   string            `json:"javaAppName"`
+	JavaJar       string            `json:"javaJar"`
+	JavaPort      *int              `json:"javaPort"`
+	JavaXmx       string            `json:"javaXmx"`
+	MemBytes      *int64            `json:"memBytes"`
+	MemPercent    *float64          `json:"memPercent"`
+	CPUPercent    *float64          `json:"cpuPercent"`
+	UptimeSeconds *float64          `json:"uptimeSeconds"`
+	User          string            `json:"user"`
+}
+
+type ServiceDiscovery struct {
+	HostID     string              `json:"hostId"`
+	HostName   string              `json:"hostName"`
+	ObservedAt int64               `json:"observedAt"`
+	Warnings   []string            `json:"warnings"`
+	Services   []DiscoveredService `json:"services"`
+}
+
+type MountedService struct {
+	ID           string `json:"id"`
+	HostID       string `json:"hostId"`
+	Name         string `json:"name"`
+	AppType      string `json:"appType"`
+	MatchMode    string `json:"matchMode"`
+	MatchPattern string `json:"matchPattern"`
+	BackendPorts []int  `json:"backendPorts"`
+	FrontendPort int    `json:"frontendPort"`
+	FrontendURL  string `json:"frontendUrl"`
+	WorkDir      string `json:"workDir"`
+	LogPath      string `json:"logPath"`
+	HealthURL    string `json:"healthUrl"`
+	Note         string `json:"note"`
+	Favorite     bool   `json:"favorite"`
+	CreatedAt    int64  `json:"createdAt"`
+	UpdatedAt    int64  `json:"updatedAt"`
+}
+
+type ServiceProbeResult struct {
+	ServiceID     string   `json:"serviceId"`
+	HostID        string   `json:"hostId"`
+	ProcessStatus string   `json:"processStatus"`
+	HealthStatus  string   `json:"healthStatus"`
+	PID           *int     `json:"pid"`
+	MatchedPids   []int    `json:"matchedPids"`
+	ActivePorts   []int    `json:"activePorts"`
+	MemBytes      *int64   `json:"memBytes"`
+	MemPercent    *float64 `json:"memPercent"`
+	CPUPercent    *float64 `json:"cpuPercent"`
+	UptimeSeconds *float64 `json:"uptimeSeconds"`
+	ObservedAt    int64    `json:"observedAt"`
+	Error         string   `json:"error"`
+}
+
+type Snippet struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Body      string   `json:"body"`
+	Shell     string   `json:"shell"`
+	Tags      []string `json:"tags"`
+	CreatedAt int64    `json:"createdAt"`
+	UpdatedAt int64    `json:"updatedAt"`
+}
+
+const MaxEditFileSizeMB = 100
+
+// EditRequestBytes allows for JSON escaping plus the surrounding RPC envelope.
+func EditRequestBytes(maxMB int) int { return (6 * maxMB << 20) + (64 << 10) }
+
+type EditableFile struct {
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Encoding  string `json:"encoding"`
+	Size      int64  `json:"size"`
+	IsBinary  bool   `json:"isBinary"`
+	MaxSizeMB int    `json:"maxSizeMB"`
+}
+
 type TransferProgress struct {
-	TransferID string `json:"transferId"`
-	SessionID  string `json:"sessionId"`
-	Direction  string `json:"direction"`
-	FileName   string `json:"fileName"`
-	RemotePath string `json:"remotePath"`
-	LocalPath  string `json:"localPath"`
-	BytesDone  int64  `json:"bytesDone"`
-	BytesTotal int64  `json:"bytesTotal"`
-	Status     string `json:"status"`
-	Error      string `json:"error"`
+	BytesPerSec  int64  `json:"bytesPerSec"`
+	SrcSessionID string `json:"srcSessionId,omitempty"`
+	DstSessionID string `json:"dstSessionId,omitempty"`
+	SrcPath      string `json:"srcPath,omitempty"`
+	TransferID   string `json:"transferId"`
+	SessionID    string `json:"sessionId"`
+	Direction    string `json:"direction"`
+	FileName     string `json:"fileName"`
+	RemotePath   string `json:"remotePath"`
+	LocalPath    string `json:"localPath"`
+	BytesDone    int64  `json:"bytesDone"`
+	BytesTotal   int64  `json:"bytesTotal"`
+	Status       string `json:"status"`
+	Error        string `json:"error"`
 }
 
 type DiskMount struct {
@@ -227,4 +330,147 @@ type MonitorSnapshot struct {
 	DiskTotalBytes   uint64      `json:"diskTotalBytes"`
 	DiskUsedBytes    uint64      `json:"diskUsedBytes"`
 	Disks            []DiskMount `json:"disks"`
+}
+
+type McpAccessLevel string
+type McpConfirmPolicy string
+
+type McpCustomRule struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
+	IsRegex bool   `json:"isRegex"`
+	Action  string `json:"action"`
+	Enabled bool   `json:"enabled"`
+}
+
+type McpPolicy struct {
+	Version            int                       `json:"version"`
+	DefaultAccess      McpAccessLevel            `json:"defaultAccess"`
+	ConfirmPolicy      McpConfirmPolicy          `json:"confirmPolicy"`
+	ApprovalTimeoutSec int                       `json:"approvalTimeoutSec"`
+	GroupRules         map[string]McpAccessLevel `json:"groupRules"`
+	HostRules          map[string]McpAccessLevel `json:"hostRules"`
+	EnabledTools       map[string]bool           `json:"enabledTools"`
+	CustomRules        []McpCustomRule           `json:"customRules"`
+	HTTPEnabled        bool                      `json:"httpEnabled"`
+	HTTPHost           string                    `json:"httpHost"`
+	HTTPPort           int                       `json:"httpPort"`
+}
+
+type McpApprovalRequest struct {
+	RequestID     string   `json:"requestId"`
+	Tool          string   `json:"tool"`
+	CallerSource  string   `json:"callerSource"`
+	HostID        string   `json:"hostId"`
+	HostName      string   `json:"hostName"`
+	Command       string   `json:"command"`
+	ArgumentsJSON string   `json:"argumentsJson"`
+	Risk          string   `json:"risk"`
+	Reasons       []string `json:"reasons"`
+	AllowTimed    bool     `json:"allowTimed"`
+	CreatedAt     int64    `json:"createdAt"`
+	ExpiresAt     int64    `json:"expiresAt"`
+}
+
+type McpAuditEntry struct {
+	ID           string `json:"id"`
+	RequestID    string `json:"requestId"`
+	Timestamp    int64  `json:"timestamp"`
+	CallerSource string `json:"callerSource"`
+	HostID       string `json:"hostId"`
+	HostName     string `json:"hostName"`
+	Tool         string `json:"tool"`
+	Summary      string `json:"summary"`
+	Command      string `json:"command"`
+	Risk         string `json:"risk"`
+	Decision     string `json:"decision"`
+	DurationMs   int64  `json:"durationMs"`
+	Error        string `json:"error"`
+}
+
+type McpStatus struct {
+	BridgeRunning bool   `json:"bridgeRunning"`
+	McpBinaryPath string `json:"mcpBinaryPath"`
+	DataDir       string `json:"dataDir"`
+	HTTPEnabled   bool   `json:"httpEnabled"`
+	HTTPRunning   bool   `json:"httpRunning"`
+	HTTPEndpoint  string `json:"httpEndpoint"`
+	HTTPToken     string `json:"httpToken"`
+	HTTPError     string `json:"httpError"`
+}
+
+type PiEnvItemView struct {
+	Key      string `json:"key"`
+	HasValue bool   `json:"hasValue"`
+}
+
+type PiEnvMutation struct {
+	Key    string `json:"key"`
+	Action string `json:"action"`
+	Value  string `json:"value"`
+}
+
+type PiConfigView struct {
+	CLIPath       string          `json:"cliPath"`
+	Model         string          `json:"model"`
+	ThinkingLevel string          `json:"thinkingLevel"`
+	AllowWrites   bool            `json:"allowWrites"`
+	Env           []PiEnvItemView `json:"env"`
+}
+
+type PiConfigSaveRequest struct {
+	CLIPath       string          `json:"cliPath"`
+	Model         string          `json:"model"`
+	ThinkingLevel string          `json:"thinkingLevel"`
+	AllowWrites   bool            `json:"allowWrites"`
+	Env           []PiEnvMutation `json:"env"`
+}
+
+type PiStatus struct {
+	Available    bool   `json:"available"`
+	Source       string `json:"source"`
+	ResolvedPath string `json:"resolvedPath"`
+	NodePath     string `json:"nodePath"`
+	Version      string `json:"version"`
+	Error        string `json:"error"`
+}
+
+type PiModelInfo struct {
+	ID             string   `json:"id"`
+	DisplayName    string   `json:"displayName"`
+	Provider       string   `json:"provider"`
+	ThinkingLevels []string `json:"thinkingLevels"`
+}
+
+type PiRunRequest struct {
+	Prompt         string   `json:"prompt"`
+	HostIDs        []string `json:"hostIds"`
+	ActiveHostID   string   `json:"activeHostId"`
+	ContextSummary string   `json:"contextSummary"`
+	Model          string   `json:"model"`
+	ThinkingLevel  string   `json:"thinkingLevel"`
+}
+
+type PiRunEvent struct {
+	RunID        string `json:"runId"`
+	Type         string `json:"type"`
+	Text         string `json:"text"`
+	ToolCallID   string `json:"toolCallId"`
+	ToolName     string `json:"toolName"`
+	ArgsJSON     string `json:"argsJson"`
+	ResultText   string `json:"resultText"`
+	IsError      bool   `json:"isError"`
+	InputTokens  int    `json:"inputTokens"`
+	OutputTokens int    `json:"outputTokens"`
+	Error        string `json:"error"`
+}
+
+type PiRunView struct {
+	RunID     string `json:"runId"`
+	Status    string `json:"status"`
+	Text      string `json:"text"`
+	Error     string `json:"error"`
+	StartedAt int64  `json:"startedAt"`
+	EndedAt   int64  `json:"endedAt"`
 }

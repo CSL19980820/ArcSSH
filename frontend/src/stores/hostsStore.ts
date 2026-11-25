@@ -13,12 +13,20 @@ export type NavKey = 'all' | 'favorites' | 'recent' | 'frequent' | string
 export type SearchScope = 'current' | 'all'
 
 const DEFAULT_PREFS: AppPrefs = {
+  theme: 'obsidian',
+  accentColor: '',
+  uiFontFamily: "'Inter', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+  uiFontSize: 13,
+  uiDensity: 'compact',
+  terminalLineHeight: 1.25,
+  terminalCursorStyle: 'block',
+  maxEditFileSizeMB: 5,
   privacyMask: true,
   showHostMetrics: false,
   sidebarCollapsed: false,
   fontFamily: "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace",
   fontSize: 14,
-  scrollback: 5000,
+  scrollback: 3000,
   visibleColumns: ['favorite', 'os', 'latency', 'name', 'address', 'metrics', 'note', 'actions']
 }
 

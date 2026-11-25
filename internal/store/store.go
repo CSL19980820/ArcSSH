@@ -25,24 +25,40 @@ type vault struct {
 }
 
 type Store struct {
+	lock  *os.File
 	mu    sync.RWMutex
 	dir   string
 	vault vault
 	prefs model.AppPrefs
 }
 
-func Open(dir string) (*Store, error) {
+func Open(dir string) (_ *Store, err error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, vault: vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}}, prefs: model.AppPrefs{
-		PrivacyMask: true, FontFamily: "Consolas, 'Cascadia Mono', monospace", FontSize: 14, Scrollback: 5000,
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{lock: lock, dir: dir, vault: vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}}, prefs: model.AppPrefs{
+		PrivacyMask: true, FontFamily: "Consolas, 'Cascadia Mono', monospace", FontSize: 14, Scrollback: 3000,
 		VisibleColumns: []string{"favorite", "os", "latency", "name", "address", "metrics", "note", "actions"},
 	}}
+	defer func() {
+		if err != nil {
+			if closeErr := s.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
 	if err := readJSON(filepath.Join(dir, "vault.json"), &s.vault); err != nil {
 		return nil, err
 	}
 	if err := readJSON(filepath.Join(dir, "prefs.json"), &s.prefs); err != nil {
+		return nil, err
+	}
+	s.prefs = normalizePrefs(s.prefs)
+	if err := s.initLists(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -62,12 +78,18 @@ func readJSON(name string, dest any) error {
 	return nil
 }
 
-func WriteAtomic(name string, data []byte) error {
+func WriteAtomic(name string, data []byte) (err error) {
 	f, err := os.CreateTemp(filepath.Dir(name), ".arcssh-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() {
+		if err != nil {
+			if removeErr := os.Remove(f.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
 	_, writeErr := f.Write(data)
 	if writeErr == nil {
 		writeErr = f.Sync()
@@ -75,7 +97,7 @@ func WriteAtomic(name string, data []byte) error {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), name)
+	return publish(f.Name(), name)
 }
 
 func writeJSON(name string, value any) error {
@@ -89,6 +111,9 @@ func writeJSON(name string, value any) error {
 func (s *Store) change(fn func(*vault) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lock == nil {
+		return os.ErrClosed
+	}
 	next := vault{Groups: slices.Clone(s.vault.Groups), Hosts: slices.Clone(s.vault.Hosts)}
 	if err := fn(&next); err != nil {
 		return err
@@ -122,9 +147,50 @@ func (s *Store) ListHosts() model.HostListPayload {
 	return model.HostListPayload{Groups: groups, Hosts: hosts, Prefs: prefs}
 }
 
+func normalizePrefs(p model.AppPrefs) model.AppPrefs {
+	if p.Theme == "" {
+		p.Theme = "obsidian"
+	}
+	if p.UIFontSize == 0 {
+		p.UIFontSize = 13
+	}
+	p.UIFontSize = max(11, min(18, p.UIFontSize))
+	switch p.UIDensity {
+	case "default", "comfortable":
+	default:
+		p.UIDensity = "compact"
+	}
+	if p.TerminalLineHeight == 0 {
+		p.TerminalLineHeight = 1.25
+	}
+	p.TerminalLineHeight = max(1.0, min(1.8, p.TerminalLineHeight))
+	switch p.TerminalCursorStyle {
+	case "underline", "bar":
+	default:
+		p.TerminalCursorStyle = "block"
+	}
+	if p.MaxEditFileSizeMB == 0 {
+		p.MaxEditFileSizeMB = 5
+	}
+	p.MaxEditFileSizeMB = max(1, min(model.MaxEditFileSizeMB, p.MaxEditFileSizeMB))
+	return p
+}
+
+func (s *Store) AppPrefs() model.AppPrefs {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.prefs
+	p.VisibleColumns = slices.Clone(p.VisibleColumns)
+	return p
+}
+
 func (s *Store) SaveAppPrefs(prefs model.AppPrefs) error {
+	prefs = normalizePrefs(prefs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lock == nil {
+		return os.ErrClosed
+	}
 	if err := writeJSON(filepath.Join(s.dir, "prefs.json"), prefs); err != nil {
 		return err
 	}

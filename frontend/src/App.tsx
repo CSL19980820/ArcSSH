@@ -1,42 +1,43 @@
-import { useEffect, useState } from 'react'
-import { Activity, FolderTree, Home, Plus, Server, Settings, Terminal, X } from 'lucide-react'
+import { useEffect } from 'react'
+import { toast } from 'sonner'
+import { Activity, Columns2, FolderTree, Home, Server } from 'lucide-react'
+import {
+  backendApi,
+  subscribeWailsFileDrop,
+  windowSetBackgroundColour,
+  windowSetThemeMode
+} from '@/api/backend'
+import { applyAppearancePrefs } from '@/lib/themes'
+import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
+import { useMcpStore } from '@/stores/mcpStore'
+import { usePiStore } from '@/stores/piStore'
+import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import { HostManagerView } from '@/components/host/HostManagerView'
+import { CommandPalette } from '@/components/chrome/CommandPalette'
+import { TitleBar } from '@/components/chrome/TitleBar'
 import { HostEditModal } from '@/components/host/HostEditModal'
 import { HostKeyModal } from '@/components/host/HostKeyModal'
+import { HostManagerView } from '@/components/host/HostManagerView'
+import { McpApprovalDialog } from '@/components/mcp/McpApprovalDialog'
+import { PiAgentDrawer } from '@/components/pi/PiAgentDrawer'
+import { ServiceMonitorView } from '@/components/services/ServiceMonitorView'
+import { SettingsDialog } from '@/components/settings/SettingsDialog'
+import { PersistentTerminalHost } from '@/components/terminal/TerminalPortalHost'
+import { DualSessionWorkspace } from '@/components/workspace/DualSessionWorkspace'
 import { SessionWorkspace } from '@/components/workspace/SessionWorkspace'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Toaster } from '@/components/ui/sonner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { cn } from '@/lib/utils'
-
-function statusDotClass(status: string): string {
-  if (status === 'connected') return 'bg-emerald-400'
-  if (status === 'connecting') return 'bg-amber-400'
-  return 'bg-destructive'
-}
 
 export default function App() {
   const hostsStore = useHostsStore()
+  const servicesStore = useServicesStore()
   const sessionsStore = useSessionsStore()
+  const mcpStore = useMcpStore()
+  const piStore = usePiStore()
   const uiStore = useUiStore()
-
-  const [fontSizeDraft, setFontSizeDraft] = useState(14)
-  const [fontFamilyDraft, setFontFamilyDraft] = useState(
-    "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace"
-  )
-  const [scrollbackDraft, setScrollbackDraft] = useState(5000)
 
   const activePane = sessionsStore.activeSessionId
     ? sessionsStore.panesBySession[sessionsStore.activeSessionId]
@@ -44,267 +45,222 @@ export default function App() {
 
   useEffect(() => {
     hostsStore.initEvents()
+    servicesStore.initEvents()
     sessionsStore.initEvents()
+    mcpStore.initEvents()
+    piStore.initEvents()
+    void servicesStore.refreshServices().catch(() => {})
     return () => {
       hostsStore.disposeEvents()
+      servicesStore.disposeEvents()
       sessionsStore.disposeEvents()
+      mcpStore.disposeEvents()
+      piStore.disposeEvents()
     }
   }, [])
 
-  const openSettings = () => {
-    setFontSizeDraft(hostsStore.prefs.fontSize || 14)
-    setFontFamilyDraft(
-      hostsStore.prefs.fontFamily || "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace"
-    )
-    setScrollbackDraft(hostsStore.prefs.scrollback || 5000)
-    uiStore.setSettingsModalOpen(true)
-  }
+  // Apply CSS variables, font stack, density and native Wails window palette whenever prefs change.
+  useEffect(() => {
+    const def = applyAppearancePrefs(hostsStore.prefs)
+    windowSetThemeMode(def.mode)
+    windowSetBackgroundColour(...def.bgRgb)
+  }, [
+    hostsStore.prefs.theme,
+    hostsStore.prefs.accentColor,
+    hostsStore.prefs.uiFontFamily,
+    hostsStore.prefs.uiFontSize,
+    hostsStore.prefs.uiDensity,
+    hostsStore.prefs.fontFamily
+  ])
 
-  const saveSettings = async () => {
-    await hostsStore.updatePrefs({
-      fontSize: fontSizeDraft,
-      fontFamily: fontFamilyDraft,
-      scrollback: scrollbackDraft
+  // Global Ctrl+K / Cmd+K command palette shortcut.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        uiStore.setCommandPaletteOpen(!useUiStore.getState().commandPaletteOpen)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  // Native Wails OS file/folder drop handler routed by DOM hit-testing to targeted SFTP directory.
+  useEffect(() => {
+    const offDrop = subscribeWailsFileDrop((x, y, paths) => {
+      if (!paths || paths.length === 0) return
+      const hit = document
+        .elementFromPoint(x, y)
+        ?.closest<HTMLElement>('[data-sftp-drop-session]')
+      if (!hit) return
+      const sessionId = hit.dataset.sftpDropSession
+      const targetDir = hit.dataset.sftpDropDir || '/'
+      if (!sessionId) return
+      void backendApi
+        .sftpUploadPaths(sessionId, targetDir, paths)
+        .then((uploaded) => {
+          toast.success(`已上传 ${uploaded?.length || paths.length} 项到 ${targetDir}`)
+          window.dispatchEvent(
+            new CustomEvent('arcssh:sftp-refresh', { detail: { sessionId, targetDir } })
+          )
+        })
+        .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
     })
-    uiStore.setSettingsModalOpen(false)
-  }
+
+    // Prevent WebView2 from navigating away if an external file is dropped outside SFTP panes.
+    const preventNav = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes('Files')) {
+        e.preventDefault()
+      }
+    }
+    window.addEventListener('dragover', preventNav)
+    window.addEventListener('drop', preventNav)
+    return () => {
+      offDrop()
+      window.removeEventListener('dragover', preventNav)
+      window.removeEventListener('drop', preventNav)
+    }
+  }, [])
 
   return (
     <TooltipProvider delayDuration={150}>
       <div className="flex h-full w-full flex-col bg-background text-foreground">
-        {/* Top Tab Bar */}
-        <header className="flex h-9.5 shrink-0 items-center justify-between border-b bg-[#111214] px-2.5">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => sessionsStore.switchToHosts()}
-              className={cn(
-                'inline-flex h-6.5 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors',
-                sessionsStore.activeView === 'hosts'
-                  ? 'border-primary/45 bg-primary/15 text-primary font-medium'
-                  : 'border-border bg-card/70 text-muted-foreground hover:bg-accent hover:text-foreground'
-              )}
-            >
-              <Terminal className="size-3.5" />
-              <span>主机管理</span>
-            </button>
+        <TitleBar />
 
-            <div className="flex max-w-[calc(100vw-220px)] items-center gap-1 overflow-x-auto">
-              {sessionsStore.sessions.map((s) => {
-                const isActive =
-                  sessionsStore.activeView === 'session' &&
-                  sessionsStore.activeSessionId === s.sessionId
-                return (
+        {/* Main Workspace + Optional Right Pi Drawer */}
+        <main className="min-h-0 flex flex-1 overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-hidden">
+            <div className={sessionsStore.activeView === 'hosts' ? 'h-full w-full' : 'hidden'}>
+              <HostManagerView />
+            </div>
+
+            {sessionsStore.activeView === 'services' && <ServiceMonitorView />}
+
+            {sessionsStore.activeView === 'dual' && <DualSessionWorkspace />}
+
+            <div
+              className={
+                sessionsStore.activeView === 'session' ? 'flex h-full w-full' : 'hidden'
+              }
+            >
+              {/* Slim Left Workspace Rail */}
+              <aside className="flex h-full w-10 shrink-0 flex-col items-center gap-1.5 border-r bg-rail py-2">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-7 text-muted-foreground"
+                      onClick={() => sessionsStore.switchToHosts()}
+                    >
+                      <Home className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">返回主机列表</TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={!sessionsStore.activeSessionId}
+                      className={cn(
+                        'size-7',
+                        activePane?.showFiles
+                          ? 'bg-primary/15 text-primary hover:bg-primary/20 hover:text-primary'
+                          : 'text-muted-foreground'
+                      )}
+                      onClick={() =>
+                        sessionsStore.activeSessionId &&
+                        sessionsStore.togglePane(sessionsStore.activeSessionId, 'showFiles')
+                      }
+                    >
+                      <FolderTree className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">切换文件工作区</TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={!sessionsStore.activeSessionId}
+                      className={cn(
+                        'size-7',
+                        activePane?.showMonitor
+                          ? 'bg-primary/15 text-primary hover:bg-primary/20 hover:text-primary'
+                          : 'text-muted-foreground'
+                      )}
+                      onClick={() =>
+                        sessionsStore.activeSessionId &&
+                        sessionsStore.togglePane(sessionsStore.activeSessionId, 'showMonitor')
+                      }
+                    >
+                      <Activity className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">切换实时监控</TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-7 text-muted-foreground"
+                      onClick={() => sessionsStore.switchToDual()}
+                    >
+                      <Columns2 className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">进入双端分屏传输</TooltipContent>
+                </Tooltip>
+
+                <div className="flex-1" />
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-7 text-muted-foreground"
+                      onClick={() => uiStore.openSettingsModal('appearance')}
+                    >
+                      <Server className="size-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="right">外观与工作区设置</TooltipContent>
+                </Tooltip>
+              </aside>
+
+              <div className="min-w-0 flex-1 h-full">
+                {sessionsStore.sessions.map((s) => (
                   <div
                     key={s.sessionId}
-                    onClick={() => sessionsStore.switchToSession(s.sessionId)}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault()
-                        void sessionsStore.closeSession(s.sessionId)
-                      }
-                    }}
-                    className={cn(
-                      'inline-flex h-6.5 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs whitespace-nowrap transition-colors',
-                      isActive
-                        ? 'border-primary/60 bg-card text-foreground font-medium'
-                        : 'border-border/70 bg-card/40 text-muted-foreground hover:bg-accent/60 hover:text-foreground'
-                    )}
+                    className={
+                      s.sessionId === sessionsStore.activeSessionId ? 'h-full w-full' : 'hidden'
+                    }
                   >
-                    <span className={cn('size-1.5 rounded-full', statusDotClass(s.status))} />
-                    <span className="max-w-36 truncate">{s.hostName}</span>
-                    <button
-                      type="button"
-                      title="断开并关闭会话"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void sessionsStore.closeSession(s.sessionId)
-                      }}
-                      className="text-muted-foreground hover:text-foreground"
-                    >
-                      <X className="size-3" />
-                    </button>
+                    <SessionWorkspace session={s} />
                   </div>
-                )
-              })}
-            </div>
-
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  onClick={() => uiStore.openNewHostModal('')}
-                >
-                  <Plus className="size-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>新建 SSH 连接</TooltipContent>
-            </Tooltip>
-          </div>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-xs" onClick={openSettings}>
-                <Settings className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>终端外观设置</TooltipContent>
-          </Tooltip>
-        </header>
-
-        {/* Main Workspace */}
-        <main className="min-h-0 flex-1 overflow-hidden">
-          <div className={sessionsStore.activeView === 'hosts' ? 'h-full w-full' : 'hidden'}>
-            <HostManagerView />
-          </div>
-
-          <div
-            className={
-              sessionsStore.activeView === 'session' ? 'flex h-full w-full' : 'hidden'
-            }
-          >
-            {/* Slim Left Workspace Rail */}
-            <aside className="flex h-full w-10 shrink-0 flex-col items-center gap-1.5 border-r bg-[#121315] py-2">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-7 text-muted-foreground"
-                    onClick={() => sessionsStore.switchToHosts()}
-                  >
-                    <Home className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">返回主机列表</TooltipContent>
-              </Tooltip>
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!sessionsStore.activeSessionId}
-                    className={cn(
-                      'size-7',
-                      activePane?.showFiles
-                        ? 'bg-primary/15 text-primary hover:bg-primary/20 hover:text-primary'
-                        : 'text-muted-foreground'
-                    )}
-                    onClick={() =>
-                      sessionsStore.activeSessionId &&
-                      sessionsStore.togglePane(sessionsStore.activeSessionId, 'showFiles')
-                    }
-                  >
-                    <FolderTree className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">切换文件工作区</TooltipContent>
-              </Tooltip>
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!sessionsStore.activeSessionId}
-                    className={cn(
-                      'size-7',
-                      activePane?.showMonitor
-                        ? 'bg-primary/15 text-primary hover:bg-primary/20 hover:text-primary'
-                        : 'text-muted-foreground'
-                    )}
-                    onClick={() =>
-                      sessionsStore.activeSessionId &&
-                      sessionsStore.togglePane(sessionsStore.activeSessionId, 'showMonitor')
-                    }
-                  >
-                    <Activity className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">切换实时监控</TooltipContent>
-              </Tooltip>
-
-              <div className="flex-1" />
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-7 text-muted-foreground"
-                    onClick={openSettings}
-                  >
-                    <Server className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="right">终端设置</TooltipContent>
-              </Tooltip>
-            </aside>
-
-            <div className="min-w-0 flex-1 h-full">
-              {sessionsStore.sessions.map((s) => (
-                <div
-                  key={s.sessionId}
-                  className={
-                    s.sessionId === sessionsStore.activeSessionId ? 'h-full w-full' : 'hidden'
-                  }
-                >
-                  <SessionWorkspace session={s} />
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
+
+          <PiAgentDrawer />
         </main>
 
+        <PersistentTerminalHost />
+
+        <CommandPalette />
         <HostEditModal />
         <HostKeyModal />
-
-        {/* Terminal Settings Dialog */}
-        <Dialog open={uiStore.settingsModalOpen} onOpenChange={uiStore.setSettingsModalOpen}>
-          <DialogContent className="sm:max-w-md">
-            <DialogHeader>
-              <DialogTitle>终端外观设置</DialogTitle>
-            </DialogHeader>
-            <div className="space-y-3 py-1">
-              <div className="space-y-1.5">
-                <Label>字体大小</Label>
-                <Input
-                  type="number"
-                  min={11}
-                  max={24}
-                  value={fontSizeDraft}
-                  onChange={(e) => setFontSizeDraft(Number(e.target.value) || 14)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>回滚行数</Label>
-                <Input
-                  type="number"
-                  min={500}
-                  max={50000}
-                  step={500}
-                  value={scrollbackDraft}
-                  onChange={(e) => setScrollbackDraft(Number(e.target.value) || 5000)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>终端字体</Label>
-                <Input
-                  value={fontFamilyDraft}
-                  onChange={(e) => setFontFamilyDraft(e.target.value)}
-                />
-              </div>
-            </div>
-            <DialogFooter>
-              <Button variant="outline" onClick={() => uiStore.setSettingsModalOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void saveSettings()}>应用</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <McpApprovalDialog />
+        <SettingsDialog />
 
         <Toaster position="bottom-right" richColors />
       </div>

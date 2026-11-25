@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:is(.dark *));
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -20,6 +22,9 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-titlebar: var(--surface-titlebar);
+  --color-rail: var(--surface-rail);
+  --color-terminal: var(--terminal-bg);
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
   --radius-lg: calc(var(--radius) + 2px);
@@ -30,31 +35,40 @@
 
 :root,
 .dark {
-  --background: oklch(0.145 0.004 260);
-  --foreground: oklch(0.94 0.006 240);
-  --card: oklch(0.18 0.005 260);
-  --card-foreground: oklch(0.94 0.006 240);
-  --popover: oklch(0.205 0.006 260);
-  --popover-foreground: oklch(0.94 0.006 240);
-  --primary: oklch(0.62 0.16 149);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.235 0.006 260);
-  --secondary-foreground: oklch(0.9 0.006 240);
-  --muted: oklch(0.215 0.005 260);
-  --muted-foreground: oklch(0.64 0.012 250);
-  --accent: oklch(0.24 0.008 255);
-  --accent-foreground: oklch(0.95 0.005 240);
-  --destructive: oklch(0.61 0.21 25);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.275 0.007 260);
-  --input: oklch(0.25 0.007 260);
-  --ring: oklch(0.62 0.16 149);
+  --background: #111317;
+  --foreground: #ebeef4;
+  --card: #171a20;
+  --card-foreground: #ebeef4;
+  --popover: #1c2028;
+  --popover-foreground: #ebeef4;
+  --primary: #22c55e;
+  --primary-foreground: #052e16;
+  --secondary: #22262f;
+  --secondary-foreground: #d8dee9;
+  --muted: #1d212a;
+  --muted-foreground: #8b95a5;
+  --accent: #242934;
+  --accent-foreground: #f3f6fc;
+  --destructive: #ef4444;
+  --destructive-foreground: #fafafa;
+  --border: #292e3a;
+  --input: #242934;
+  --ring: #22c55e;
+  --surface-titlebar: #0d0f13;
+  --surface-rail: #0f1115;
+  --terminal-bg: #0c0e12;
+  --scrollbar-thumb: #343b4a;
   --radius: 0.45rem;
+  --ui-font-size: 13px;
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+
+  html {
+    font-size: var(--ui-font-size, 13px);
   }
 
   html,
@@ -80,6 +94,34 @@
   user-select: text;
 }
 
+/* Wails v2 frameless window drag regions */
+.arc-window-drag {
+  --wails-draggable: drag;
+}
+
+.arc-window-no-drag {
+  --wails-draggable: no-drag;
+}
+
+/* Wails v2 native OS file drop target highlight */
+.wails-drop-target-active {
+  outline: 2px dashed var(--primary);
+  outline-offset: -2px;
+}
+
+/* Density helpers */
+[data-density='compact'] {
+  --row-height: 2.25rem;
+}
+
+[data-density='default'] {
+  --row-height: 2.55rem;
+}
+
+[data-density='comfortable'] {
+  --row-height: 2.9rem;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -90,12 +132,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: oklch(0.32 0.007 260);
+  background: var(--scrollbar-thumb);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: oklch(0.42 0.008 260);
+  background: var(--muted-foreground);
 }
 
 /* xterm.js container sizing */
@@ -103,8 +145,7 @@
   width: 100%;
   height: 100%;
   padding: 6px 8px;
-  background: #0b0c0e;
-  overflow: hidden;
+  background: var(--terminal-bg);
 }
 
 .arc-xterm-host .xterm {

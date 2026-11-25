@@ -1,8 +1,12 @@
 package app
 
 import (
+	"arcssh/internal/mcpbridge"
+	"arcssh/internal/mcpcore"
 	"arcssh/internal/model"
 	"arcssh/internal/monitor"
+	"arcssh/internal/piagent"
+	"arcssh/internal/service"
 	fileops "arcssh/internal/sftp"
 	"arcssh/internal/sshclient"
 	"arcssh/internal/store"
@@ -35,24 +39,35 @@ type Dialogs struct {
 }
 
 type App struct {
-	store        *store.Store
-	keys         *sshclient.KnownHosts
-	sessions     *sshclient.Manager
-	ws           *ws.Server
-	files        *fileops.Service
-	dialogs      Dialogs
-	ctx          context.Context
-	cancel       context.CancelFunc
-	probeMu      sync.Mutex
-	probeCancel  context.CancelFunc
-	probeDone    chan struct{}
-	probeWork    sync.WaitGroup
-	shutdownOnce sync.Once
-	shutdownDone chan struct{}
-	emit         func(string, any)
+	engine        *mcpcore.Engine
+	bridge        *mcpbridge.Server
+	pi            *piagent.Runtime
+	mcpSettings   sync.Mutex
+	store         *store.Store
+	keys          *sshclient.KnownHosts
+	sessions      *sshclient.Manager
+	ws            *ws.Server
+	files         *fileops.Service
+	dialogs       Dialogs
+	ctx           context.Context
+	cancel        context.CancelFunc
+	collector     service.Collector
+	serviceCancel context.CancelFunc
+	serviceDone   chan struct{}
+	probeMu       sync.Mutex
+	probeCancel   context.CancelFunc
+	probeDone     chan struct{}
+	probeWork     sync.WaitGroup
+	shutdownErr   error
+	shutdownOnce  sync.Once
+	shutdownDone  chan struct{}
+	emit          func(string, any)
 }
 
 func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
+	if dataDir == "" {
+		dataDir = os.Getenv("ARCSSH_DATA_DIR")
+	}
 	if dataDir == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -66,7 +81,7 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 	}
 	terminal, err := ws.New()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, vault.Close())
 	}
 	emit := emitter.Emit
 	keys := sshclient.NewKnownHosts(dataDir, emit)
@@ -75,7 +90,13 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 	terminal.Sessions = sessions
 	terminal.Start()
 	ctx, cancel := context.WithCancel(context.Background())
-	return &App{store: vault, keys: keys, sessions: sessions, ws: terminal, files: fileops.New(emit), dialogs: dialogs, ctx: ctx, cancel: cancel, shutdownDone: make(chan struct{}), emit: emit}, nil
+	a := &App{store: vault, keys: keys, sessions: sessions, ws: terminal, files: fileops.New(emit), dialogs: dialogs, ctx: ctx, cancel: cancel, shutdownDone: make(chan struct{}), emit: emit}
+	if err := a.startMCP(dataDir); err != nil {
+		cancel()
+		sessions.Shutdown()
+		return nil, errors.Join(err, terminal.Shutdown(context.Background()), vault.Close())
+	}
+	return a, nil
 }
 
 func Shutdown(ctx context.Context, a *App) error {
@@ -85,15 +106,18 @@ func Shutdown(ctx context.Context, a *App) error {
 		a.probeMu.Unlock()
 		go func() {
 			defer close(a.shutdownDone)
+			a.pi.Wait()
+			bridgeErr := a.bridge.Close()
 			a.sessions.Shutdown()
 			a.StopHostProbing()
 			a.probeWork.Wait()
+			a.shutdownErr = errors.Join(bridgeErr, a.store.Close())
 		}()
 	})
 	err := a.ws.Shutdown(ctx)
 	select {
 	case <-a.shutdownDone:
-		return err
+		return errors.Join(err, a.shutdownErr)
 	case <-ctx.Done():
 		return errors.Join(err, ctx.Err())
 	}

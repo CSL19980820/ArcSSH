@@ -72,6 +72,11 @@ func TestDevserverAPIEventsAndPTY(t *testing.T) {
 	if len(list.Groups) != 2 || len(list.Hosts) != 4 || list.Groups[0].Name != "研发二部" || list.Groups[1].Name != "售前" {
 		t.Fatalf("unexpected demo seeds: %+v", list)
 	}
+	snippets := bridgeCall[[]model.Snippet](t, server, ctx, "ListSnippets")
+	if len(snippets) == 0 {
+		t.Fatal("missing snippet presets on bridge")
+	}
+	mounted := bridgeCall[model.MountedService](t, server, ctx, "SaveMountedService", model.MountedService{HostID: list.Hosts[0].ID, Name: "gateway", AppType: "java", MatchMode: "listen_port", MatchPattern: "10022"})
 	result := bridgeCall[model.TestConnectResult](t, server, ctx, "TestConnection", d.Host("demo", ""))
 	if result.HostKeyPending == nil {
 		t.Fatal("missing pending host key")
@@ -91,6 +96,11 @@ func TestDevserverAPIEventsAndPTY(t *testing.T) {
 	if len(session.Shells) != 1 {
 		t.Fatal("initial shell is missing")
 	}
+	sample := bridgeCall[[]model.ServiceProbeResult](t, server, ctx, "ProbeServicesOnce", []string{mounted.ID})
+	if len(sample) != 1 || sample[0].ProcessStatus != "running" {
+		t.Fatal("bridge probe", sample)
+	}
+	bridgeCall[any](t, server, ctx, "DeleteMountedService", mounted.ID)
 	shell, err := url.Parse(session.Shells[0].WSUrl)
 	if err != nil {
 		t.Fatal(err)

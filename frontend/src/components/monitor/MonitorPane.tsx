@@ -30,10 +30,10 @@ import { cn } from '@/lib/utils'
 const LED_TOTAL = 24
 
 function ledColor(idx: number, litCount: number): string {
-  if (idx >= litCount) return '#272a2f'
-  if (idx >= 20) return '#f85149'
-  if (idx >= 15) return '#d29922'
-  return '#3fb950'
+  if (idx >= litCount) return 'var(--secondary)'
+  if (idx >= 20) return '#ef4444'
+  if (idx >= 15) return '#d97706'
+  return 'var(--primary)'
 }
 
 function buildSparkPoints(series: number[], width: number, height: number, maxVal?: number): string {
@@ -306,7 +306,7 @@ export function MonitorPane({
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
               <Cpu className="size-3.5 text-primary" />
               <span>CPU</span>
-              <span className="text-emerald-400 tabular-nums">
+              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums">
                 {snap ? `${snap.cpuTotalPercent.toFixed(1)}%` : '--'}
               </span>
             </span>
@@ -360,7 +360,7 @@ export function MonitorPane({
 
           <div className="flex items-center gap-3">
             <svg className="size-14 shrink-0" viewBox="0 0 64 64">
-              <circle cx="32" cy="32" r="24" fill="none" stroke="#26292e" strokeWidth="7" />
+              <circle cx="32" cy="32" r="24" fill="none" stroke="var(--secondary)" strokeWidth="7" />
               <circle
                 cx="32"
                 cy="32"

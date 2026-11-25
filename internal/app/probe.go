@@ -5,6 +5,7 @@ import (
 	"arcssh/internal/monitor"
 	"arcssh/internal/sshclient"
 	"context"
+	"golang.org/x/crypto/ssh"
 	"net"
 	"slices"
 	"strconv"
@@ -151,33 +152,33 @@ func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) 
 		result.Error = err.Error()
 		return result
 	}
-	if h.JumpEnabled || (h.ProxyType != "" && h.ProxyType != "none") {
-		latency, err := a.sessions.Dialer.ProbeTCP(probeCtx, cfg)
-		if err != nil {
-			result.Error = err.Error()
-			return result
+	err = a.sessions.WithHost(probeCtx, cfg, false, func(ctx context.Context, conn *sshclient.Connection) error {
+		stop := conn.InterruptStalled(ctx)
+		defer stop()
+		start := time.Now()
+		if _, _, err := conn.Client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			return err
 		}
-		result.LatencyMs = latency.Milliseconds()
-	} else {
-		tcp, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", sshclient.Address(cfg))
-		if err != nil {
-			result.Error = err.Error()
-			return result
-		}
-		tcp.Close()
 		result.LatencyMs = time.Since(start).Milliseconds()
-	}
-	result.Reachable = true
-	conn, err := a.sessions.Dialer.Connect(probeCtx, cfg, false, false)
+		result.Reachable = true
+		result = collectHostMetrics(ctx, conn.Client, result, h.Host)
+		return nil
+	})
 	if err != nil {
 		result.Error = err.Error()
-		return result
+		// An authentication failure can still mean the SSH endpoint is reachable.
+		if probeCtx.Err() == nil {
+			if latency, tcpErr := a.sessions.Dialer.ProbeTCP(probeCtx, cfg); tcpErr == nil {
+				result.Reachable = true
+				result.LatencyMs = latency.Milliseconds()
+			}
+		}
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(probeCtx, conn.Close)
-	defer stop()
+	return result
+}
+func collectHostMetrics(probeCtx context.Context, client *ssh.Client, result model.HostProbeResult, host string) model.HostProbeResult {
 	var collector monitor.Collector
-	snapshot, err := collector.Collect(probeCtx, conn.Client, "", h.Host)
+	snapshot, err := collector.Collect(probeCtx, client, "", host)
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -191,7 +192,7 @@ func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) 
 		return result
 	case <-timer.C:
 	}
-	snapshot, err = collector.Collect(probeCtx, conn.Client, "", h.Host)
+	snapshot, err = collector.Collect(probeCtx, client, "", host)
 	if err != nil {
 		result.Error = err.Error()
 		return result

@@ -27,6 +27,7 @@ type Dialer struct {
 }
 
 type Connection struct {
+	binding  string
 	Client   *ssh.Client
 	jumps    []*ssh.Client
 	rootConn net.Conn
@@ -73,6 +74,9 @@ func (d *Dialer) chain(h model.HostConfig) ([]model.HostConfig, error) {
 }
 
 func (d *Dialer) Connect(ctx context.Context, h model.HostConfig, prompt, wait bool) (*Connection, error) {
+	return d.connectBound(ctx, h, prompt, wait, "")
+}
+func (d *Dialer) connectBound(ctx context.Context, h model.HostConfig, prompt, wait bool, expected string) (*Connection, error) {
 	mode := trustExisting
 	if prompt {
 		mode = trustReturn
@@ -84,7 +88,14 @@ func (d *Dialer) Connect(ctx context.Context, h model.HostConfig, prompt, wait b
 	if err != nil {
 		return nil, err
 	}
-	result := &Connection{}
+	binding, err := store.ChainHash(chain)
+	if err != nil {
+		return nil, err
+	}
+	if expected != "" && binding != expected {
+		return nil, errors.New("approval drift: SSH route changed")
+	}
+	result := &Connection{binding: binding}
 	for i := len(chain) - 1; i >= 0; i-- {
 		cfg := chain[i]
 		var hop *ssh.Client
@@ -131,9 +142,6 @@ func (h *handshakeHostKey) callback(host string, remote net.Addr, key ssh.Public
 }
 
 func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, mode trustMode, result *Connection) (*ssh.Client, time.Duration, error) {
-	if h.Prefs.Compression {
-		return nil, 0, errors.New("SSH compression is unavailable in this build")
-	}
 	methods, keyErr := authMethods(h.Auth)
 	if len(methods) == 0 && keyErr != nil {
 		return nil, 0, keyErr
@@ -145,8 +153,14 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 	defer cancel()
 	root := result.rootConn
 	dial := contextDial(func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		conn, err := (&net.Dialer{KeepAlive: 15 * time.Second}).DialContext(ctx, network, address)
 		if err == nil {
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				if err := tcp.SetNoDelay(true); err != nil {
+					conn.Close()
+					return nil, err
+				}
+			}
 			result.rootConn = conn
 		}
 		return conn, err
@@ -185,7 +199,8 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 		}
 	}
 	conn, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{
-		User: h.Auth.Username, Auth: methods, HostKeyCallback: pin.callback,
+		Config: ssh.Config{Ciphers: []string{"aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr"}},
+		User:   h.Auth.Username, Auth: methods, HostKeyCallback: pin.callback,
 	})
 	pin.mu.Lock()
 	stopped := stop()

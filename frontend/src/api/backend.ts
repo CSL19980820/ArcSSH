@@ -1,16 +1,45 @@
 import type {
   AppPrefs,
+  EditableFile,
   Group,
   HostConfig,
   HostListPayload,
   HostProbeResult,
   HostSummary,
+  McpApprovalRequest,
+  McpAuditEntry,
+  McpPolicy,
+  McpStatus,
   MonitorSnapshot,
+  MountedService,
+  PiConfigSaveRequest,
+  PiConfigView,
+  PiModelInfo,
+  PiRunRequest,
+  PiRunView,
+  PiStatus,
+  ServiceDiscovery,
+  ServiceProbeResult,
   SessionInfo,
   SftpEntry,
   ShellInfo,
-  TestConnectResult
+  Snippet,
+  TestConnectResult,
+  TransferProgress
 } from '@/types/arcssh'
+
+interface WailsRuntime {
+  EventsOn?: (eventName: string, callback: (...data: unknown[]) => void) => () => void
+  WindowMinimise?: () => void
+  WindowToggleMaximise?: () => void
+  WindowIsMaximised?: () => Promise<boolean>
+  WindowSetBackgroundColour?: (R: number, G: number, B: number, A: number) => void
+  WindowSetDarkTheme?: () => void
+  WindowSetLightTheme?: () => void
+  Quit?: () => void
+  OnFileDrop?: (callback: (x: number, y: number, paths: string[]) => void, useDropTarget: boolean) => void
+  OnFileDropOff?: () => void
+}
 
 interface WailsWindow {
   go?: {
@@ -18,17 +47,65 @@ interface WailsWindow {
       App?: Record<string, (...args: unknown[]) => Promise<unknown>>
     }
   }
-  runtime?: {
-    EventsOn?: (eventName: string, callback: (...data: unknown[]) => void) => () => void
-  }
+  runtime?: WailsRuntime
 }
 
 function getWailsApp(): Record<string, (...args: unknown[]) => Promise<unknown>> | undefined {
   return (window as unknown as WailsWindow).go?.main?.App
 }
 
+function getWailsRuntime(): WailsRuntime | undefined {
+  return (window as unknown as WailsWindow).runtime
+}
+
 export function isWailsRuntime(): boolean {
   return typeof getWailsApp() !== 'undefined'
+}
+
+export function windowMinimise(): void {
+  getWailsRuntime()?.WindowMinimise?.()
+}
+
+export function windowToggleMaximise(): void {
+  getWailsRuntime()?.WindowToggleMaximise?.()
+}
+
+export async function windowIsMaximised(): Promise<boolean> {
+  const fn = getWailsRuntime()?.WindowIsMaximised
+  if (!fn) return false
+  try {
+    return Boolean(await fn())
+  } catch {
+    return false
+  }
+}
+
+export function windowSetBackgroundColour(r: number, g: number, b: number, a = 255): void {
+  getWailsRuntime()?.WindowSetBackgroundColour?.(r, g, b, a)
+}
+
+export function windowSetThemeMode(mode: 'dark' | 'light'): void {
+  const rt = getWailsRuntime()
+  if (!rt) return
+  if (mode === 'light') rt.WindowSetLightTheme?.()
+  else rt.WindowSetDarkTheme?.()
+}
+
+export function quitApp(): void {
+  getWailsRuntime()?.Quit?.()
+}
+
+export function subscribeWailsFileDrop(
+  callback: (x: number, y: number, paths: string[]) => void
+): () => void {
+  const rt = getWailsRuntime()
+  if (!rt || typeof rt.OnFileDrop !== 'function') {
+    return () => {}
+  }
+  rt.OnFileDrop(callback, true)
+  return () => {
+    rt.OnFileDropOff?.()
+  }
 }
 
 async function callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
@@ -80,7 +157,7 @@ function ensureSseAttached(eventName: string) {
 }
 
 export function onEvent<T>(eventName: string, handler: (payload: T) => void): () => void {
-  const wailsRuntime = (window as unknown as WailsWindow).runtime
+  const wailsRuntime = getWailsRuntime()
   if (wailsRuntime && typeof wailsRuntime.EventsOn === 'function') {
     return wailsRuntime.EventsOn(eventName, (data: unknown) => {
       handler(data as T)
@@ -151,6 +228,14 @@ export const backendApi = {
     callBackend<string>('SftpReadText', sessionId, path),
   sftpWriteText: (sessionId: string, path: string, content: string) =>
     callBackend<void>('SftpWriteText', sessionId, path, content),
+  sftpReadEditableFile: (sessionId: string, remotePath: string, force: boolean) =>
+    callBackend<EditableFile>('SftpReadEditableFile', sessionId, remotePath, force),
+  sftpWriteEditableFile: (
+    sessionId: string,
+    remotePath: string,
+    content: string,
+    encoding: string
+  ) => callBackend<void>('SftpWriteEditableFile', sessionId, remotePath, content, encoding),
   sftpUploadDialog: (sessionId: string, remoteDir: string) =>
     callBackend<string[]>('SftpUploadDialog', sessionId, remoteDir),
   sftpUploadPaths: (sessionId: string, remoteDir: string, localPaths: string[]) =>
@@ -161,10 +246,64 @@ export const backendApi = {
     callBackend<string>('SftpDownloadDialog', sessionId, remotePath),
   sftpCancelTransfer: (transferId: string) =>
     callBackend<void>('SftpCancelTransfer', transferId),
+  sftpRelayTransfer: (srcSessionId: string, srcPath: string, dstSessionId: string, dstPath: string) =>
+    callBackend<string>('SftpRelayTransfer', srcSessionId, srcPath, dstSessionId, dstPath),
+  sftpRelayTransferOverwrite: (
+    srcSessionId: string,
+    srcPath: string,
+    dstSessionId: string,
+    dstPath: string,
+    overwrite: boolean
+  ) =>
+    callBackend<string>(
+      'SftpRelayTransferOverwrite',
+      srcSessionId,
+      srcPath,
+      dstSessionId,
+      dstPath,
+      overwrite
+    ),
+  getTransfer: (transferId: string) =>
+    callBackend<TransferProgress>('GetTransfer', transferId),
 
   startMonitor: (sessionId: string, intervalMs: number) =>
     callBackend<void>('StartMonitor', sessionId, intervalMs),
   stopMonitor: (sessionId: string) => callBackend<void>('StopMonitor', sessionId),
   getMonitorSnapshot: (sessionId: string) =>
-    callBackend<MonitorSnapshot>('GetMonitorSnapshot', sessionId)
+    callBackend<MonitorSnapshot>('GetMonitorSnapshot', sessionId),
+
+  discoverHostServices: (hostId: string) =>
+    callBackend<ServiceDiscovery>('DiscoverHostServices', hostId),
+  listMountedServices: (hostId = '') =>
+    callBackend<MountedService[]>('ListMountedServices', hostId),
+  saveMountedService: (value: MountedService) =>
+    callBackend<MountedService>('SaveMountedService', value),
+  deleteMountedService: (serviceId: string) =>
+    callBackend<void>('DeleteMountedService', serviceId),
+  startServiceProbing: (serviceIds: string[], intervalMs: number) =>
+    callBackend<void>('StartServiceProbing', serviceIds, intervalMs),
+  stopServiceProbing: () => callBackend<void>('StopServiceProbing'),
+  probeServicesOnce: (serviceIds: string[]) =>
+    callBackend<ServiceProbeResult[]>('ProbeServicesOnce', serviceIds),
+
+  listSnippets: () => callBackend<Snippet[]>('ListSnippets'),
+  saveSnippet: (value: Snippet) => callBackend<Snippet>('SaveSnippet', value),
+  deleteSnippet: (snippetId: string) => callBackend<void>('DeleteSnippet', snippetId),
+
+  getMcpPolicy: () => callBackend<McpPolicy>('GetMcpPolicy'),
+  saveMcpPolicy: (policy: McpPolicy) => callBackend<McpPolicy>('SaveMcpPolicy', policy),
+  getMcpStatus: () => callBackend<McpStatus>('GetMcpStatus'),
+  rotateMcpHttpToken: () => callBackend<McpStatus>('RotateMcpHttpToken'),
+  listPendingMcpApprovals: () => callBackend<McpApprovalRequest[]>('ListPendingMcpApprovals'),
+  respondMcpApproval: (requestId: string, decision: string) =>
+    callBackend<void>('RespondMcpApproval', requestId, decision),
+  listMcpAudit: (limit = 100) => callBackend<McpAuditEntry[]>('ListMcpAudit', limit),
+
+  getPiConfig: () => callBackend<PiConfigView>('GetPiConfig'),
+  savePiConfig: (req: PiConfigSaveRequest) => callBackend<PiConfigView>('SavePiConfig', req),
+  checkPiStatus: () => callBackend<PiStatus>('CheckPiStatus'),
+  listPiModels: () => callBackend<PiModelInfo[]>('ListPiModels'),
+  startPiRun: (req: PiRunRequest) => callBackend<string>('StartPiRun', req),
+  abortPiRun: (runId: string) => callBackend<void>('AbortPiRun', runId),
+  getPiRun: (runId: string) => callBackend<PiRunView>('GetPiRun', runId)
 }

@@ -70,6 +70,15 @@ func (f *filesystem) resolve(remote string) string {
 	return remote
 }
 
+func (f *filesystem) RealPath(remote string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !path.IsAbs(remote) {
+		remote = path.Join(Home, remote)
+	}
+	return f.resolve(path.Clean(remote)), nil
+}
+
 func (f *filesystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -164,9 +173,11 @@ func (f *filesystem) rename(r *sftp.Request, replace bool) error {
 		return err
 	}
 	delete(f.modes, newName)
-	if mode, ok := f.modes[oldName]; ok {
-		f.modes[newName] = mode
-		delete(f.modes, oldName)
+	for name, mode := range f.modes {
+		if name == oldName || strings.HasPrefix(name, oldName+string(filepath.Separator)) {
+			f.modes[newName+strings.TrimPrefix(name, oldName)] = mode
+			delete(f.modes, name)
+		}
 	}
 	return nil
 }
