@@ -1,0 +1,143 @@
+package main
+
+import (
+	"arcssh/internal/app"
+	"arcssh/internal/demo"
+	"arcssh/internal/model"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:18765", "loopback HTTP listening address")
+	data := flag.String("data-dir", "", "parent directory for temporary demo data")
+	demoMode := flag.Bool("demo-sshd", false, "start and seed a loopback demo SSH server")
+	flag.Parse()
+	if err := run(*addr, *data, *demoMode); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(addr, dataDir string, demoMode bool) (result error) {
+	if !demoMode {
+		return errors.New("--demo-sshd is required")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || !isLoopbackHost(host) {
+		return errors.New("--addr must be a loopback host and port")
+	}
+	if host == "localhost" {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	listen, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listen.Close()
+	// Treat --data-dir as a parent so the bridge only ever opens its fresh demo vault.
+	if dataDir != "" {
+		if err := os.MkdirAll(dataDir, 0700); err != nil {
+			return err
+		}
+	}
+	temp, err := os.MkdirTemp(dataDir, "arcssh-demo-*")
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, os.RemoveAll(temp)) }()
+	root := filepath.Join(temp, "root")
+	if err := os.Mkdir(root, 0700); err != nil {
+		return err
+	}
+	fixture, err := demo.Start(root)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, fixture.Close()) }()
+	dataDir = filepath.Join(temp, "data")
+	events := newEventStream()
+	defer events.close()
+	backend, err := app.New(dataDir, events, app.Dialogs{})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		result = errors.Join(result, app.Shutdown(ctx, backend))
+	}()
+	if err := seed(backend, fixture); err != nil {
+		return err
+	}
+	handler := newBridge(backend, events, os.DirFS("frontend/dist"), strconv.Itoa(listen.Addr().(*net.TCPAddr).Port))
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		err := server.Serve(listen)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		done <- err
+	}()
+	fmt.Printf("ArcSSH devserver: http://%s\n", listen.Addr())
+	fmt.Printf("ArcSSH demo SSH port: %d\n", fixture.Port)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		events.close()
+		closeErr := server.Close()
+		return errors.Join(closeErr, <-done)
+	}
+}
+
+func seed(a *app.App, s *demo.Server) error {
+	saved, err := a.ListHosts()
+	if err != nil {
+		return err
+	}
+	group := func(name string, order int) (string, error) {
+		for _, g := range saved.Groups {
+			if g.Name == name {
+				return g.ID, nil
+			}
+		}
+		g, err := a.SaveGroup(model.Group{Name: name, SortOrder: order})
+		return g.ID, err
+	}
+	dev, err := group("研发二部", 0)
+	if err != nil {
+		return err
+	}
+	sales, err := group("售前", 1)
+	if err != nil {
+		return err
+	}
+	platform := s.Host("平台服务2", dev)
+	platform.Note, platform.Favorite = "研发环境 · Rocky Linux 9", true
+	nacos := s.Host("Nacos 节点", dev)
+	nacos.Note = "注册中心"
+	presales := s.Host("售前演示环境", sales)
+	presales.Note = "用于现场演示"
+	offline := s.Host("停机验证", sales)
+	offline.Port = 1
+	offline.Note = "用于验证离线状态"
+	for _, host := range []model.HostConfig{platform, nacos, presales, offline} {
+		if _, err := a.SaveHost(host); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,212 @@
+package app
+
+import (
+	"arcssh/internal/model"
+	fileops "arcssh/internal/sftp"
+	"arcssh/internal/sshclient"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/pkg/sftp"
+)
+
+func (a *App) withFiles(id string, action func(*sftp.Client) error) error {
+	return a.withSession(id, func(_ context.Context, session *sshclient.Session) error {
+		files, err := session.SFTP()
+		if err != nil {
+			return err
+		}
+		return action(files)
+	})
+}
+
+func (a *App) withSession(id string, action func(context.Context, *sshclient.Session) error) error {
+	session, err := a.sessions.Session(id)
+	if err != nil {
+		return err
+	}
+	ctx, done, err := session.Work()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return action(ctx, session)
+}
+
+func validRemote(target string) error {
+	if target == "" || strings.ContainsRune(target, 0) {
+		return errors.New("remote path is required")
+	}
+	return nil
+}
+
+func (a *App) SftpList(sessionId, path string, showHidden bool) ([]model.SftpEntry, error) {
+	if err := validRemote(path); err != nil {
+		return nil, err
+	}
+	var result []model.SftpEntry
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		var err error
+		result, err = fileops.List(c, path, showHidden)
+		return err
+	})
+	return result, err
+}
+
+func (a *App) SftpMkdir(sessionId, path string) error {
+	if err := validRemote(path); err != nil {
+		return err
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Mkdir(path) })
+}
+
+func (a *App) SftpCreateFile(sessionId, path string) error {
+	if err := validRemote(path); err != nil {
+		return err
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.CreateFile(c, path)
+	})
+}
+
+func (a *App) SftpRename(sessionId, oldPath, newPath string) error {
+	if err := validRemote(oldPath); err != nil {
+		return err
+	}
+	if err := validRemote(newPath); err != nil {
+		return err
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Rename(oldPath, newPath) })
+}
+
+func (a *App) SftpDelete(sessionId, target string) error {
+	if err := validRemote(target); err != nil {
+		return err
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error { return fileops.Delete(c, target) })
+}
+
+func (a *App) SftpChmod(sessionId, path, modeOctal string) error {
+	if err := validRemote(path); err != nil {
+		return err
+	}
+	mode, err := strconv.ParseUint(modeOctal, 8, 12)
+	if err != nil {
+		return errors.New("permission mode must be octal (0000–7777)")
+	}
+	perm := os.FileMode(mode & 0777)
+	if mode&04000 != 0 {
+		perm |= os.ModeSetuid
+	}
+	if mode&02000 != 0 {
+		perm |= os.ModeSetgid
+	}
+	if mode&01000 != 0 {
+		perm |= os.ModeSticky
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Chmod(path, perm) })
+}
+
+func (a *App) SftpReadText(sessionId, path string) (string, error) {
+	if err := validRemote(path); err != nil {
+		return "", err
+	}
+	var content string
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		var err error
+		content, err = fileops.ReadText(c, path)
+		if err == nil && !utf8.ValidString(content) {
+			return errors.New("file is not valid UTF-8 text")
+		}
+		return err
+	})
+	return content, err
+}
+
+func (a *App) SftpWriteText(sessionId, path, content string) error {
+	if err := validRemote(path); err != nil {
+		return err
+	}
+	if len(content) > fileops.TextLimit {
+		return errors.New("text file exceeds 2 MB")
+	}
+	if !utf8.ValidString(content) {
+		return errors.New("content is not valid UTF-8 text")
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.WriteText(c, path, content)
+	})
+}
+
+func (a *App) SftpUploadDialog(sessionId, remoteDir string) ([]string, error) {
+	if a.dialogs.SelectUploads == nil {
+		return nil, errors.New("native file dialog is unavailable")
+	}
+	paths, err := a.dialogs.SelectUploads()
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return []string{}, nil
+	}
+	return a.SftpUploadPaths(sessionId, remoteDir, paths)
+}
+
+func (a *App) SftpUploadPaths(sessionId, remoteDir string, localPaths []string) ([]string, error) {
+	if err := validRemote(remoteDir); err != nil {
+		return nil, err
+	}
+	var result []string
+	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		var err error
+		result, err = a.files.UploadPaths(ctx, session.TransferFiles, session.RemoveUploadTemp, sessionId, remoteDir, localPaths)
+		return err
+	})
+	return result, err
+}
+
+func (a *App) SftpUploadBytes(sessionId, remotePath, base64Data string) (string, error) {
+	if err := validRemote(remotePath); err != nil {
+		return "", err
+	}
+	data, err := base64.StdEncoding.DecodeString(base64Data)
+	if err != nil {
+		return "", errors.New("invalid base64 upload data")
+	}
+	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		return a.files.UploadBytes(ctx, session.TransferFiles, session.RemoveUploadTemp, sessionId, remotePath, bytes.NewReader(data), int64(len(data)))
+	})
+	if err != nil {
+		return "", err
+	}
+	return remotePath, nil
+}
+
+func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
+	if err := validRemote(remotePath); err != nil {
+		return "", err
+	}
+	if a.dialogs.SelectDownload == nil {
+		return "", errors.New("native file dialog is unavailable")
+	}
+	target, err := a.dialogs.SelectDownload(path.Base(remotePath))
+	if err != nil || target == "" {
+		return "", err
+	}
+	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		return a.files.DownloadToPath(ctx, session.TransferFiles, sessionId, remotePath, target)
+	})
+	if err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+func (a *App) SftpCancelTransfer(transferId string) error { return a.files.Cancel(transferId) }
