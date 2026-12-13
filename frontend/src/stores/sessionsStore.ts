@@ -370,12 +370,15 @@ function buildSessionIndex(sessions: SessionInfo[]): Record<string, SessionInfo>
   return map
 }
 
-function deriveActiveSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
-  if (!activeTabId) return null
-  const tab = tabs.find((t) => t.tabId === activeTabId)
+function deriveTabSessionId(tab: WorkspaceTab | undefined): string | null {
   if (!tab) return null
   const focused = findLeafPane(tab.root, tab.focusedPaneId)
   return focused?.sessionId ?? tab.primarySessionId ?? null
+}
+
+function deriveActiveSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
+  if (!activeTabId) return null
+  return deriveTabSessionId(tabs.find((t) => t.tabId === activeTabId))
 }
 
 function collectReferencedSessionIds(tabs: WorkspaceTab[]): Set<string> {
@@ -1030,9 +1033,11 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     setActiveShell: (sessionId, shellId) =>
-      set((s) => ({
-        activeShellBySession: { ...s.activeShellBySession, [sessionId]: shellId }
-      })),
+      set((s) =>
+        s.activeShellBySession[sessionId] === shellId
+          ? s
+          : { activeShellBySession: { ...s.activeShellBySession, [sessionId]: shellId } }
+      ),
 
     closeSession: async (sessionId) => {
       const target = get().sessionById[sessionId]
@@ -1113,7 +1118,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       set((s) => {
         const tab = s.tabs.find((t) => t.tabId === tabId)
         if (!tab) return s
-        const activeSessionId = deriveActiveSessionId(s.tabs, tabId)
+        const activeSessionId = deriveTabSessionId(tab)
+        if (
+          s.activeTabId === tabId &&
+          s.activeSessionId === activeSessionId &&
+          s.activeView === 'session'
+        ) {
+          return s
+        }
         return {
           activeTabId: tabId,
           activeSessionId,
@@ -1136,6 +1148,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
                   t.tabId === existingTab.tabId ? { ...t, focusedPaneId: hitLeaf.paneId } : t
                 )
               : s.tabs
+          if (
+            nextTabs === s.tabs &&
+            s.activeTabId === existingTab.tabId &&
+            s.activeSessionId === sessionId &&
+            s.activeView === 'session'
+          ) {
+            return s
+          }
           return {
             tabs: nextTabs,
             activeTabId: existingTab.tabId,
@@ -1156,8 +1176,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
       }),
 
-    switchToHosts: () => set({ activeView: 'hosts' }),
-    switchToServices: () => set({ activeView: 'services' }),
+    switchToHosts: () => set((s) => (s.activeView === 'hosts' ? s : { activeView: 'hosts' })),
+    switchToServices: () =>
+      set((s) => (s.activeView === 'services' ? s : { activeView: 'services' })),
 
     reorderTabs: (fromIdx, toIdx) =>
       set((s) => {
@@ -1461,22 +1482,32 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         if (!tab) return s
         const targetLeaf = findLeafPane(tab.root, paneId)
         if (!targetLeaf) return s
-        if (tab.focusedPaneId === paneId && s.activeSessionId === targetLeaf.sessionId) {
+        const nextActiveSessionId =
+          s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId
+        const shellUnchanged =
+          !targetLeaf.shellId || s.activeShellBySession[targetLeaf.sessionId] === targetLeaf.shellId
+        if (
+          tab.focusedPaneId === paneId &&
+          s.activeSessionId === nextActiveSessionId &&
+          shellUnchanged
+        ) {
           return s
         }
-        const nextTabs = s.tabs.map((item) =>
-          item.tabId === tabId ? { ...item, focusedPaneId: paneId } : item
-        )
+        const nextTabs =
+          tab.focusedPaneId === paneId
+            ? s.tabs
+            : s.tabs.map((item) =>
+                item.tabId === tabId ? { ...item, focusedPaneId: paneId } : item
+              )
         return {
           tabs: nextTabs,
-          activeSessionId:
-            s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId,
-          activeShellBySession: targetLeaf.shellId
-            ? {
+          activeSessionId: nextActiveSessionId,
+          activeShellBySession: shellUnchanged
+            ? s.activeShellBySession
+            : {
                 ...s.activeShellBySession,
                 [targetLeaf.sessionId]: targetLeaf.shellId
               }
-            : s.activeShellBySession
         }
       }),
 
@@ -1558,12 +1589,15 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }),
 
     setBroadcastEnabled: (enabled) =>
-      set((s) => ({
-        broadcast: { ...s.broadcast, enabled }
-      })),
+      set((s) =>
+        s.broadcast.enabled === enabled
+          ? s
+          : { broadcast: { ...s.broadcast, enabled } }
+      ),
 
     setBroadcastMode: (mode) =>
       set((s) => {
+        if (s.broadcast.mode === mode) return s
         let nextTargets = s.broadcast.targetPaneIds
         if (mode === 'custom' && nextTargets.length === 0) {
           const activeTab = s.tabs.find((t) => t.tabId === s.activeTabId)
@@ -1588,14 +1622,25 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }),
 
     setBroadcastTargets: (paneIds) =>
-      set((s) => ({
-        broadcast: { ...s.broadcast, targetPaneIds: Array.from(new Set(paneIds)) }
-      })),
+      set((s) => {
+        const unique = Array.from(new Set(paneIds))
+        if (
+          unique.length === s.broadcast.targetPaneIds.length &&
+          unique.every((id, idx) => id === s.broadcast.targetPaneIds[idx])
+        ) {
+          return s
+        }
+        return {
+          broadcast: { ...s.broadcast, targetPaneIds: unique }
+        }
+      }),
 
     setBroadcastInputMode: (inputMode) =>
-      set((s) => ({
-        broadcast: { ...s.broadcast, inputMode }
-      })),
+      set((s) =>
+        s.broadcast.inputMode === inputMode
+          ? s
+          : { broadcast: { ...s.broadcast, inputMode } }
+      ),
 
     sendBroadcastInput: (data, sourceShellId) => {
       if (!data) return 0

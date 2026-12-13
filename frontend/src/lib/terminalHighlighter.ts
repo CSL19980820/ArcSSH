@@ -40,6 +40,7 @@ interface MatchSpan {
 }
 
 const MAX_HIGHLIGHT_CHUNK_BYTES = 64 * 1024
+const SHORT_INTERACTIVE_MAX_BYTES = 8
 const SGR_RESET_FG = '\x1b[39m'
 
 const HEX6_RE = /^#?([0-9a-f]{6})$/i
@@ -118,7 +119,6 @@ export interface BuiltinRuleSpec {
  */
 export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
   {
-    // 日期时间：ISO8601 / RFC 风格 / syslog 风格
     id: 'builtin-datetime',
     name: '日期时间',
     pattern:
@@ -128,7 +128,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 100
   },
   {
-    // IPv4 地址与可选端口或掩码
     id: 'builtin-ip',
     name: 'IP 地址与端口',
     pattern:
@@ -138,7 +137,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 95
   },
   {
-    // 绝对路径（排除 HTTP/1.1 等协议斜杠，避免匹配纯单斜杠）
     id: 'builtin-path',
     name: '文件路径',
     pattern:
@@ -148,7 +146,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 85
   },
   {
-    // 错误与失败语义
     id: 'builtin-error',
     name: '错误与失败',
     pattern:
@@ -158,7 +155,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 80
   },
   {
-    // 警告与超时语义
     id: 'builtin-warn',
     name: '警告与超时',
     pattern: '\\b(?:WARNING|WARN|DEPRECATED|timeout|timed out)\\b',
@@ -167,7 +163,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 75
   },
   {
-    // 成功与运行态语义
     id: 'builtin-success',
     name: '成功与运行态',
     pattern:
@@ -177,7 +172,6 @@ export const BUILTIN_HIGHLIGHT_SPECS: readonly BuiltinRuleSpec[] = [
     priority: 70
   },
   {
-    // 语义版本号与 HTTP 状态码（引擎内部进一步按 5xx/4xx/2xx 分色）
     id: 'builtin-version-http',
     name: '版本号与 HTTP 状态',
     pattern: '\\bv\\d+\\.\\d+(?:\\.\\d+)?(?:[-+][A-Za-z0-9._-]+)?\\b|\\bHTTP/\\d(?:\\.\\d)?\\s+[2-5]\\d{2}\\b',
@@ -237,10 +231,9 @@ function compileRules(
       }
       if (!rule.enabled || !rule.pattern?.trim()) continue
       try {
-        const regex = new RegExp(rule.pattern, 'g')
         compiled.push({
           id: rule.id || `custom-${compiled.length}`,
-          regex,
+          regex: new RegExp(rule.pattern, 'g'),
           priority: customPriority,
           sgr: resolveColorSgr(rule.color || 'blue', mode, terminalTheme)
         })
@@ -255,7 +248,6 @@ function compileRules(
     if (disabledBuiltinIds.has(spec.id)) continue
     const effectiveColor = builtinColorOverrides.get(spec.id) || spec.color
     if (spec.id === 'builtin-version-http') {
-      // HTTP 状态码按 5xx/4xx/2xx 分语义着色，版本号走配置色（默认 purple）
       for (const sub of HTTP_STATUS_SUBRULES) {
         compiled.push({
           id: sub.id,
@@ -284,12 +276,10 @@ function compileRules(
 }
 
 function highlightPlainSegment(text: string, rules: readonly CompiledRule[]): string {
-  // 极短碎字符（单键回显或纯空白）零正则开销直接返回
-  if (text.length < 2) return text
-  if (rules.length === 0) return text
+  if (text.length < 2 || rules.length === 0) return text
   if (!/[A-Za-z0-9/]/.test(text)) return text
 
-  const spans: MatchSpan[] = []
+  let spans: MatchSpan[] | null = null
 
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i]
@@ -305,6 +295,7 @@ function highlightPlainSegment(text: string, rules: readonly CompiledRule[]): st
         re.lastIndex += 1
         continue
       }
+      if (!spans) spans = []
       spans.push({
         start: match.index,
         end: match.index + matched.length,
@@ -315,41 +306,55 @@ function highlightPlainSegment(text: string, rules: readonly CompiledRule[]): st
     }
   }
 
-  if (spans.length === 0) return text
+  if (!spans) return text
 
-  // 按起点升序；同起点优先更高优先级，其次更长区间
+  // 常见单区间命中快速路径：跳过排序与临时数组分配
+  if (spans.length === 1) {
+    const only = spans[0]
+    return `${text.slice(0, only.start)}${only.sgr}${text.slice(only.start, only.end)}${SGR_RESET_FG}${text.slice(only.end)}`
+  }
+
   spans.sort((a, b) => {
     if (a.start !== b.start) return a.start - b.start
     if (a.priority !== b.priority) return b.priority - a.priority
     return b.end - a.end
   })
 
-  // 贪心挑选互不重叠的区间，确保更高优先级长区间不被低优先级内部子串拆碎
-  const chosen: MatchSpan[] = []
-  let cursor = 0
+  const parts: string[] = []
+  let pos = 0
   for (let i = 0; i < spans.length; i += 1) {
     const span = spans[i]
-    if (span.start < cursor) continue
-    chosen.push(span)
-    cursor = span.end
-  }
-
-  if (chosen.length === 0) return text
-
-  let out = ''
-  let pos = 0
-  for (let i = 0; i < chosen.length; i += 1) {
-    const span = chosen[i]
+    if (span.start < pos) continue
     if (span.start > pos) {
-      out += text.slice(pos, span.start)
+      parts.push(text.slice(pos, span.start))
     }
-    out += span.sgr + text.slice(span.start, span.end) + SGR_RESET_FG
+    parts.push(span.sgr, text.slice(span.start, span.end), SGR_RESET_FG)
     pos = span.end
   }
+  if (pos === 0) return text
   if (pos < text.length) {
-    out += text.slice(pos)
+    parts.push(text.slice(pos))
   }
-  return out
+  return parts.join('')
+}
+
+/**
+ * 判断短交互回显包（<= 8 字节且不含换行/空格/斜杠/点号/冒号），并返回是否含 ESC 字节。
+ * 返回 null 表示不满足短包直通条件，需走常规解析。
+ */
+function inspectShortInteractivePayload(payload: Uint8Array): { hasEsc: boolean } | null {
+  const len = payload.byteLength
+  if (len > SHORT_INTERACTIVE_MAX_BYTES) return null
+  let hasEsc = false
+  for (let i = 0; i < len; i += 1) {
+    const b = payload[i]
+    // 0x0a(\n), 0x20( ), 0x2f(/), 0x2e(.), 0x3a(:)
+    if (b === 0x0a || b === 0x20 || b === 0x2f || b === 0x2e || b === 0x3a) {
+      return null
+    }
+    if (b === 0x1b) hasEsc = true
+  }
+  return { hasEsc }
 }
 
 type AnsiParserState =
@@ -363,12 +368,7 @@ type AnsiParserState =
   | 'charset'
 
 /**
- * 流式 ANSI 安全语义高亮处理器：
- * - 完整状态机解析 CSI / OSC / DCS / 字符集转义，支持任意 TCP/WS 拆包边界，绝不破坏控制序列；
- * - 跟踪 SGR 前景色与反色状态，绝不覆盖远端程序已显式着色的片段；
- * - 实时识别 alternate screen 切换序列（?1049h / ?47h / ?1047h），遇到 vim/top/htop 零干扰透传；
- * - 颜色直接取自当前终端主题的 ANSI 调色板，保证在全部 11 套深浅主题下和谐可读；
- * - 着色末尾只发 \x1b[39m 还原默认前景色，绝不破坏远端的粗体/下划线/背景色。
+ * 流式 ANSI 安全语义高亮处理器
  */
 export class TerminalSemanticHighlighter {
   private ansiState: AnsiParserState = 'text'
@@ -444,9 +444,8 @@ export class TerminalSemanticHighlighter {
     this.csiBuf = ''
 
     if (finalChar === 'm') {
-      // 仅处理标准 SGR（忽略带 ? / > / < 前缀的私有参数序列）
       if (buf === '' || /^[0-9;:]*$/.test(buf)) {
-        this.applySgrParams(buf.replace(/:/g, ';'))
+        this.applySgrParams(buf.includes(':') ? buf.replace(/:/g, ';') : buf)
       }
       return
     }
@@ -462,7 +461,7 @@ export class TerminalSemanticHighlighter {
   }
 
   /**
-   * 仅推进状态机（用于备用屏或超大流式输出时保持 SGR / AltScreen 状态同步而不做着色）
+   * 仅推进状态机（用于备用屏、后台标签节流或超大流式输出时保持 SGR / AltScreen 状态同步而不做着色与字符串分配）
    */
   public feedPassthrough(payload: Uint8Array): void {
     const text = this.decoder.decode(payload, { stream: true })
@@ -471,10 +470,19 @@ export class TerminalSemanticHighlighter {
   }
 
   /**
-   * 对普通缓冲区 PTY 输出做语义高亮；遇到备用屏或超大刷屏包直接原样返回零额外分配。
+   * 对普通缓冲区 PTY 输出做语义高亮；短交互回显包走 O(1) 快速通道零正则返回。
    */
   public transform(payload: Uint8Array, isNormalBuffer: boolean): Uint8Array {
     if (payload.byteLength === 0) return payload
+
+    const shortInfo = inspectShortInteractivePayload(payload)
+    if (shortInfo) {
+      if (shortInfo.hasEsc || this.ansiState !== 'text') {
+        this.feedPassthrough(payload)
+      }
+      return payload
+    }
+
     if (!isNormalBuffer || payload.byteLength > MAX_HIGHLIGHT_CHUNK_BYTES) {
       this.feedPassthrough(payload)
       return payload
@@ -489,54 +497,53 @@ export class TerminalSemanticHighlighter {
   }
 
   /**
-   * 纯文本辅助接口（可供单测或设置页预览调用）
+   * 纯文本辅助接口（供单测或设置页预览调用）
    */
   public highlightString(input: string): string {
     return this.processText(input, true).output
   }
 
   private processText(input: string, emitHighlight: boolean): { output: string; changed: boolean } {
-    let out = ''
-    let changed = false
+    let chunks: string[] | null = null
+    let rawCursor = 0
     let plainStart = -1
 
-    const flushPlain = (endIdx: number) => {
-      if (plainStart < 0 || endIdx <= plainStart) {
-        plainStart = -1
-        return
-      }
-      const seg = input.slice(plainStart, endIdx)
-      plainStart = -1
-      if (emitHighlight && !this.inAltScreen && !this.hasExplicitFg && !this.inInverse) {
-        const colored = highlightPlainSegment(seg, this.rules)
-        if (colored !== seg) changed = true
-        out += colored
-      } else {
-        out += seg
-      }
-    }
+    for (let i = 0; i <= input.length; i += 1) {
+      const atEnd = i === input.length
+      const code = atEnd ? 0 : input.charCodeAt(i)
+      const shouldFlush =
+        plainStart >= 0 &&
+        (atEnd ||
+          (this.ansiState === 'text' && (code === 0x1b || code === 0x0d || code === 0x0a)))
 
-    for (let i = 0; i < input.length; i += 1) {
-      const ch = input[i]
-      const code = input.charCodeAt(i)
+      if (shouldFlush) {
+        const start = plainStart
+        plainStart = -1
+        if (emitHighlight && !this.inAltScreen && !this.hasExplicitFg && !this.inInverse) {
+          const seg = input.slice(start, i)
+          const colored = highlightPlainSegment(seg, this.rules)
+          if (colored !== seg) {
+            if (!chunks) chunks = []
+            if (start > rawCursor) chunks.push(input.slice(rawCursor, start))
+            chunks.push(colored)
+            rawCursor = i
+          }
+        }
+      }
+
+      if (atEnd) break
 
       switch (this.ansiState) {
         case 'text': {
           if (code === 0x1b) {
-            flushPlain(i)
-            out += ch
             this.ansiState = 'esc'
-          } else if (code === 0x0d || code === 0x0a) {
-            // 换行/回车处分段刷出，避免跨行匹配误伤
-            flushPlain(i)
-            out += ch
-          } else {
-            if (plainStart < 0) plainStart = i
+          } else if (code !== 0x0d && code !== 0x0a && emitHighlight && plainStart < 0) {
+            plainStart = i
           }
           break
         }
         case 'esc': {
-          out += ch
+          const ch = input[i]
           if (ch === '[') {
             this.csiBuf = ''
             this.ansiState = 'csi'
@@ -552,22 +559,19 @@ export class TerminalSemanticHighlighter {
           break
         }
         case 'charset': {
-          out += ch
           this.ansiState = 'text'
           break
         }
         case 'csi': {
-          out += ch
           if (code >= 0x40 && code <= 0x7e) {
-            this.handleCsiFinal(ch)
+            this.handleCsiFinal(input[i])
             this.ansiState = 'text'
           } else if (this.csiBuf.length < 64) {
-            this.csiBuf += ch
+            this.csiBuf += input[i]
           }
           break
         }
         case 'osc': {
-          out += ch
           if (code === 0x07) {
             this.ansiState = 'text'
           } else if (code === 0x1b) {
@@ -576,8 +580,7 @@ export class TerminalSemanticHighlighter {
           break
         }
         case 'osc_esc': {
-          out += ch
-          if (ch === '\\') {
+          if (code === 0x5c) {
             this.ansiState = 'text'
           } else if (code !== 0x1b) {
             this.ansiState = 'osc'
@@ -585,15 +588,13 @@ export class TerminalSemanticHighlighter {
           break
         }
         case 'string_seq': {
-          out += ch
           if (code === 0x1b) {
             this.ansiState = 'string_esc'
           }
           break
         }
         case 'string_esc': {
-          out += ch
-          if (ch === '\\') {
+          if (code === 0x5c) {
             this.ansiState = 'text'
           } else if (code !== 0x1b) {
             this.ansiState = 'string_seq'
@@ -603,7 +604,12 @@ export class TerminalSemanticHighlighter {
       }
     }
 
-    flushPlain(input.length)
-    return { output: out, changed }
+    if (!chunks) {
+      return { output: input, changed: false }
+    }
+    if (rawCursor < input.length) {
+      chunks.push(input.slice(rawCursor))
+    }
+    return { output: chunks.join(''), changed: true }
   }
 }

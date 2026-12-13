@@ -4,6 +4,7 @@ import { fitTerminal, focusTerminal } from '@/lib/terminalRegistry'
 import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
 import type { ShellInfo } from '@/types/arcssh'
 import { TerminalPane } from '@/components/terminal/TerminalPane'
+import { isEditableElementActive } from '@/components/terminal/terminalUtils'
 
 export interface TerminalPaneSlotProps {
   paneId: string
@@ -27,8 +28,6 @@ export interface PaneSlotMeta {
   isMaximized: boolean
 }
 
-export type ShellSlotMeta = PaneSlotMeta
-
 const DEFAULT_SLOT_META: PaneSlotMeta = {
   paneId: '',
   sessionId: '',
@@ -40,10 +39,7 @@ const DEFAULT_SLOT_META: PaneSlotMeta = {
   isMaximized: false
 }
 
-// 按稳定的 paneId 持久化维护唯一 DOM 容器：
-// 1. 切换标签、调整分屏树、最大化/还原或原地重连更换 shellId 时，原 xterm 实例与屏幕历史 100% 保留；
-// 2. 同会话多分屏重连时每个 paneId 独占各自容器，彻底杜绝多窗格互抢 DOM 变空白；
-// 3. 切焦点不触发 DOM 拆插与停放区搬运，零抖动闪烁。
+// 按稳定的 paneId 持久化维护唯一 DOM 容器，切换标签与重组分屏零重建、零抖动
 const hostDivs = new Map<string, HTMLDivElement>()
 const slotMetaMap = new Map<string, PaneSlotMeta>()
 const slotMetaListeners = new Map<string, Set<() => void>>()
@@ -138,9 +134,6 @@ export function usePaneSlotMeta(paneId: string): PaneSlotMeta {
   return useSyncExternalStore(subscribe, getSnapshot, () => DEFAULT_SLOT_META)
 }
 
-/** 兼容旧命名导出 */
-export const useShellSlotMeta = usePaneSlotMeta
-
 /**
  * 自由分屏窗格槽位：将对应 paneId 的持久化终端 DOM 无缝挂载到当前分屏节点中。
  */
@@ -158,7 +151,6 @@ export const TerminalPaneSlot = React.memo(function TerminalPaneSlot({
   const shellIdRef = useRef(shellId)
   shellIdRef.current = shellId
 
-  // 同步当前槽位元信息到对应 pane 的 TerminalPane（零全局状态污染）
   useLayoutEffect(() => {
     if (!paneId) return
     setPaneSlotMeta(paneId, {
@@ -173,7 +165,7 @@ export const TerminalPaneSlot = React.memo(function TerminalPaneSlot({
     })
   }, [paneId, sessionId, shellId, visible, focused, inBroadcast, isMultiPane, isMaximized])
 
-  // 搬运容器 DOM：依赖严格收窄为 [paneId, visible]，切焦点与重连换 shellId 绝不拆插 DOM 造成抖动
+  // 依赖严格收窄为 [paneId, visible]，切焦点与重连换 shellId 绝不拆插 DOM
   useLayoutEffect(() => {
     const slot = slotRef.current
     if (!paneId || !slot) return
@@ -199,7 +191,6 @@ export const TerminalPaneSlot = React.memo(function TerminalPaneSlot({
 
     return () => {
       cancelAnimationFrame(rafId)
-      // 仅当 host 仍停留在本槽位时迁回停放区，防止分屏重排瞬间误移走已被新槽位接管的节点
       if (host.parentElement === slot) {
         parkHostDiv(paneId)
         markPaneSlotHidden(paneId)
@@ -207,12 +198,10 @@ export const TerminalPaneSlot = React.memo(function TerminalPaneSlot({
     }
   }, [paneId, visible])
 
-  // 聚焦逻辑独立于 DOM 搬运之外：切焦点 0 次 DOM 拆插，且避免抢走输入框焦点
   useEffect(() => {
     if (!visible || !focused || !shellId) return
     const rafId = requestAnimationFrame(() => {
-      const activeTag = document.activeElement?.tagName
-      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
+      if (isEditableElementActive()) return
       focusTerminal(shellId)
     })
     return () => cancelAnimationFrame(rafId)
@@ -228,37 +217,6 @@ export const TerminalPaneSlot = React.memo(function TerminalPaneSlot({
   )
 })
 
-/**
- * 过渡兼容别名：保留旧版按 sessionId 挂载调用方式，内部查找对应窗格叶子。
- */
-export function TerminalSlot({ sessionId, active }: { sessionId: string; active: boolean }) {
-  const leafInfo = useSessionsStore((s) => {
-    for (const tab of s.tabs) {
-      const leaf = collectLeafPanes(tab.root).find((l) => l.sessionId === sessionId)
-      if (leaf) return leaf
-    }
-    const fallbackShell =
-      s.activeShellBySession[sessionId] || s.sessionById[sessionId]?.shells[0]?.shellId || ''
-    return fallbackShell
-      ? { paneId: `legacy-${sessionId}`, sessionId, shellId: fallbackShell }
-      : null
-  })
-
-  if (!leafInfo) return <div className="h-full w-full min-h-0 min-w-0" />
-  return (
-    <TerminalPaneSlot
-      paneId={leafInfo.paneId}
-      sessionId={leafInfo.sessionId}
-      shellId={leafInfo.shellId}
-      visible={active}
-      focused={active}
-      inBroadcast={false}
-      isMultiPane={false}
-      isMaximized={false}
-    />
-  )
-}
-
 interface LivePaneEntry {
   paneId: string
   sessionId: string
@@ -268,7 +226,6 @@ interface LivePaneEntry {
 
 /**
  * 持久化终端宿主：全局按稳定 paneId 挂载所有分屏窗格终端实例。
- * 切换标签、自由分屏重组或原地重连更换 shellId 时，原 xterm 实例与屏幕历史 100% 留存且绝不互抢 DOM。
  */
 export function PersistentTerminalHost() {
   const tabs = useSessionsStore((s) => s.tabs)
