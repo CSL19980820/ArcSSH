@@ -270,8 +270,8 @@ function CommandPaletteInner() {
         id: `host:${h.id}`,
         category: 'host',
         title: h.name,
-        subtitle: `${h.username}@${h.host}:${h.port}${h.tags && h.tags.length > 0 ? ` · ${h.tags.join(', ')}` : ''}`,
-        hint: activeContext ? 'Enter 连接 · Shift+Enter 分屏' : 'Enter 连接',
+        subtitle: `${h.username}@${h.host}:${h.port}${h.tags && h.tags.length > 0 ? ` [${h.tags.join(', ')}]` : ''}`,
+        hint: activeContext ? 'Enter 连接 / Shift+Enter 分屏' : 'Enter 连接',
         colorDot: h.color ? HOST_ENV_DOT[h.color] : undefined,
         keywords: kw,
         run: async (opts) => {
@@ -306,8 +306,8 @@ function CommandPaletteInner() {
         subtitle: sn.body.replace(/\s+/g, ' ').slice(0, 80),
         hint: activeContext
           ? sn.dangerous
-            ? '高危 · 确认执行'
-            : 'Enter 执行 · Shift+Enter 填入'
+            ? '高危需确认执行'
+            : 'Enter 执行 / Shift+Enter 填入'
           : 'Enter 复制',
         keywords: kw,
         run: async (opts) => {
@@ -337,8 +337,8 @@ function CommandPaletteInner() {
           id: `hist:${entry.command}`,
           category: 'history',
           title: entry.command,
-          subtitle: `本地历史 · 使用 ${entry.count} 次`,
-          hint: activeContext ? 'Enter 填入 · Shift+Enter 执行' : 'Enter 复制',
+          subtitle: `本地历史（使用 ${entry.count} 次）`,
+          hint: activeContext ? 'Enter 填入 / Shift+Enter 执行' : 'Enter 复制',
           keywords: entry.command.toLowerCase(),
           run: async (opts) => {
             if (!activeContext?.shellId) {
@@ -364,7 +364,7 @@ function CommandPaletteInner() {
           id: `svc:${svc.id}`,
           category: 'service',
           title: svc.name,
-          subtitle: `${svc.appType.toUpperCase()} · ${svc.workDir || `:${svc.frontendPort || svc.backendPorts[0] || ''}`}`,
+          subtitle: `${svc.appType.toUpperCase()} ${svc.workDir || `:${svc.frontendPort || svc.backendPorts[0] || ''}`}`,
           hint: '打开目录',
           keywords: kw,
           run: async () => {
@@ -530,7 +530,7 @@ function CommandPaletteInner() {
         out.push({
           id: `theme:${theme.id}`,
           category: 'theme',
-          title: `切换主题 · ${theme.name}`,
+          title: `切换主题：${theme.name}`,
           subtitle: theme.subtitle,
           hint: theme.id === currentTheme ? '当前使用' : theme.mode === 'light' ? '浅色' : '深色',
           themePreview: [theme.previewColors[0], theme.previewColors[2]],
@@ -649,7 +649,7 @@ function CommandPaletteInner() {
               }}
               title="返回命令面板"
               aria-label="返回命令面板"
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,transform] duration-120 active:scale-95 hover:bg-hover hover:text-foreground"
             >
               <ArrowLeft className="size-4" />
             </button>
@@ -666,10 +666,10 @@ function CommandPaletteInner() {
             }}
             placeholder={
               mode === 'theme'
-                ? '搜索配色主题（深色 / 浅色 / 名称）...'
+                ? '搜索配色主题'
                 : activeContext
-                  ? '搜索主机、命令，或输入 /path 编辑远端文件、user@host 直连...'
-                  : '输入 user@host:port 快速直连，或搜索主机、快捷命令、主题...'
+                  ? '搜索主机、命令，或输入 /path、user@host'
+                  : '输入 user@host:port 直连，或搜索主机、命令'
             }
             autoFocus
             className="h-7 border-0 bg-transparent px-0 text-md shadow-none focus-visible:border-0 focus-visible:bg-transparent focus-visible:ring-0"
@@ -732,7 +732,7 @@ function CommandPaletteInner() {
                     executeItem(item, { shiftKey: e.shiftKey, modKey: e.ctrlKey || e.metaKey })
                   }
                   className={cn(
-                    'flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left transition-colors duration-150',
+                    'flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left transition-[color,background-color,transform] duration-120 active:scale-[0.99]',
                     active ? 'bg-selected text-foreground' : 'text-foreground hover:bg-hover'
                   )}
                 >

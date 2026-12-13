@@ -415,7 +415,7 @@ function MonitorPaneContent({
     const cores = Math.max(1, cpuCoresCount)
     const ratio = (snap.load1 / cores) * 100
     const status = ratio >= 100 ? '高负荷排队' : ratio >= 70 ? '负载偏高' : '负载充裕'
-    return `${cores} 核 · 1m 利用率 ${ratio.toFixed(0)}% · ${status}`
+    return `${cores} 核  1m 利用率 ${ratio.toFixed(0)}%  ${status}`
   }, [snap, cpuCoresCount])
 
   const memDetail = useMemo(() => {
@@ -424,20 +424,20 @@ function MonitorPaneContent({
       return {
         label: '活跃已用',
         value: `${fmtBytes(snap.memUsedBytes)} (${memStats.usedPct.toFixed(1)}%)`,
-        note: '进程与内核常驻占用'
+        note: '进程与内核占用'
       }
     }
     if (memHoverSeg === 'cached') {
       return {
         label: '系统缓存',
         value: `${fmtBytes(snap.memCachedBytes)} (${memStats.cachedPct.toFixed(1)}%)`,
-        note: '文件页缓存，内存紧张时可快速回收'
+        note: '可快速回收缓存'
       }
     }
     return {
       label: '完全空闲',
       value: `${fmtBytes(snap.memFreeBytes)} (${memStats.freePct.toFixed(1)}%)`,
-      note: '可立即分配给新进程'
+      note: '可直接分配空闲'
     }
   }, [snap, memHoverSeg, memStats])
 
@@ -598,9 +598,9 @@ function MonitorPaneContent({
               {activeCpuPoint && cpuHoverIdx !== null
                 ? fmtAgo(cpuCoords.length - 1 - cpuHoverIdx, activeIntervalMs)
                 : coreHoverIdx !== null && snap?.cpuCores[coreHoverIdx] !== undefined
-                  ? `核 #${coreHoverIdx} · ${snap.cpuCores[coreHoverIdx].toFixed(1)}%`
+                  ? `核 #${coreHoverIdx} ${snap.cpuCores[coreHoverIdx].toFixed(1)}%`
                   : cpuCoresCount > 0
-                    ? `${cpuCoresCount} 核 · 峰值 ${cpuPeakCore.toFixed(0)}%`
+                    ? `${cpuCoresCount} 核 峰值 ${cpuPeakCore.toFixed(0)}%`
                     : '采样中'}
             </span>
           </div>
@@ -1166,7 +1166,7 @@ function MonitorPaneContent({
                             <span>PID {procHover.pid}</span>
                             <span>{procHover.user || 'root'}</span>
                             <span>
-                              CPU {procHover.cpuPercent.toFixed(1)}% · 内存{' '}
+                              CPU {procHover.cpuPercent.toFixed(1)}% / 内存{' '}
                               {procHover.memPercent.toFixed(1)}%
                             </span>
                           </div>
@@ -1179,7 +1179,7 @@ function MonitorPaneContent({
                   </div>
                 </div>
               ) : (
-                <div className="text-xs text-subtle-foreground">等待进程采样...</div>
+                <div className="text-xs text-subtle-foreground">等待进程采样</div>
               )}
             </div>
           </div>

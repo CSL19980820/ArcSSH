@@ -270,7 +270,7 @@ export function ServiceMonitorView() {
             onClick={() => void probeOnce(filtered.map((s) => s.id))}
           >
             <RefreshCw className={cn('size-4', probing && 'animate-spin')} />
-            <span>探测</span>
+            <span>刷新探测</span>
           </Button>
 
           <Button
@@ -282,7 +282,7 @@ export function ServiceMonitorView() {
             }}
           >
             <Plus className="size-4" />
-            <span>手动挂载</span>
+            <span>挂载服务</span>
           </Button>
 
           <Button size="md" onClick={() => setDiscoveryOpen(true)}>
@@ -363,7 +363,7 @@ export function ServiceMonitorView() {
                     }}
                   >
                     <Plus className="size-4" />
-                    <span>手动挂载</span>
+                    <span>挂载服务</span>
                   </Button>
                 </>
               }
@@ -454,7 +454,7 @@ export function ServiceMonitorView() {
                       </div>
                       <div className="mt-0.5 pl-6 text-sm text-muted-foreground tabular-nums">
                         {probe?.pid ? `PID ${probe.pid}` : svc.matchPattern}
-                        {probe?.uptimeSeconds != null && ` · ${fmtUptime(probe.uptimeSeconds)}`}
+                        {probe?.uptimeSeconds != null && ` / 运行 ${fmtUptime(probe.uptimeSeconds)}`}
                       </div>
                     </td>
 
@@ -476,7 +476,7 @@ export function ServiceMonitorView() {
                       </div>
                       <div className="text-sm text-muted-foreground">
                         {probe?.memPercent != null ? `${probe.memPercent.toFixed(1)}%` : '—'}
-                        {probe?.cpuPercent != null ? ` · ${probe.cpuPercent.toFixed(1)}%` : ''}
+                        {probe?.cpuPercent != null ? ` / CPU ${probe.cpuPercent.toFixed(1)}%` : ''}
                       </div>
                     </td>
 
@@ -689,7 +689,7 @@ export function ServiceMonitorView() {
         title="取消挂载服务"
         description={
           deleteTarget
-            ? `将「${deleteTarget.name}」从监控台账移除，不会影响远端运行进程。`
+            ? `仅移除「${deleteTarget.name}」监控记录，不影响远端进程。`
             : undefined
         }
         confirmText="确认移除"

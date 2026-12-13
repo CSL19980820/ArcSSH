@@ -252,7 +252,7 @@ export function PiSkillsManagerModal({ open, onOpenChange }: PiSkillsManagerModa
       <AppModal
         open={open}
         onOpenChange={onOpenChange}
-        title="AI 助手 Skills 管理"
+        title="AI 助手技能管理"
         icon={<BookMarked className="size-4" />}
         size="xl"
         height="lg"
@@ -279,8 +279,8 @@ export function PiSkillsManagerModal({ open, onOpenChange }: PiSkillsManagerModa
               variant="ghost"
               disabled={skillsLoading}
               onClick={() => void loadSkills().catch(() => {})}
-              title="重新扫描 Skills"
-              aria-label="重新扫描 Skills"
+              title="重新扫描技能"
+              aria-label="重新扫描技能"
             >
               {skillsLoading ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -293,12 +293,12 @@ export function PiSkillsManagerModal({ open, onOpenChange }: PiSkillsManagerModa
         footerLeft={
           <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
             <ShieldCheck className="size-3.5 text-success" />
-            <span>本机外部 Skills 默认严格隔离，仅勾选后通过显式白名单挂载</span>
+            <span>外部技能默认隔离，开启后生效</span>
           </span>
         }
         footerRight={
           <Button variant="secondary" size="md" onClick={() => onOpenChange(false)}>
-            完成
+            关闭窗口
           </Button>
         }
       >
@@ -422,7 +422,7 @@ export function PiSkillsManagerModal({ open, onOpenChange }: PiSkillsManagerModa
               </>
             ) : (
               <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-                选择左侧任意 Skill 查看只读内容
+                选择左侧技能查看内容
               </div>
             )}
           </div>
@@ -437,7 +437,7 @@ export function PiSkillsManagerModal({ open, onOpenChange }: PiSkillsManagerModa
         title="删除自定义技能"
         description={
           deleteTarget
-            ? `确定删除「${deleteTarget.name}」吗？删除后将从 ArcSSH 自定义技能目录移除。`
+            ? `删除后将从「${deleteTarget.name}」移除，不可恢复。`
             : undefined
         }
         tone="danger"

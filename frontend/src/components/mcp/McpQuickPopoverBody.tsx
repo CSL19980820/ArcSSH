@@ -160,7 +160,7 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
           </StatusBadge>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-          {accessLevelShortLabel(policy?.defaultAccess)} · {openHostCount}/{totalHostCount}
+          {accessLevelShortLabel(policy?.defaultAccess)} {openHostCount}/{totalHostCount}
         </span>
       </div>
 
@@ -239,15 +239,15 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
               {status?.httpToken && (
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="font-mono text-xs text-muted-foreground">
-                    Token: ••••••••••••
+                    密钥 ••••••••••••
                   </span>
                   <Button
                     size="xs"
                     variant="ghost"
-                    onClick={() => void handleCopyText(status.httpToken, 'Bearer Token')}
+                    onClick={() => void handleCopyText(status.httpToken, '访问密钥')}
                   >
                     <KeyRound className="size-3.5" />
-                    <span>复制 Token</span>
+                    <span>复制密钥</span>
                   </Button>
                 </div>
               )}
@@ -288,9 +288,9 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
       <button
         type="button"
         onClick={handleOpenSettings}
-        className="flex h-7 w-full items-center justify-between rounded-md px-2 text-sm font-medium text-brand transition-colors hover:bg-hover"
+        className="flex h-7 w-full items-center justify-between rounded-md px-2 text-sm font-medium text-brand transition-[background-color,transform] duration-125 active:scale-[0.985] hover:bg-hover"
       >
-        <span>打开完整 MCP 设置</span>
+        <span>完整权限与配置</span>
         <ArrowRight className="size-3.5" />
       </button>
     </div>

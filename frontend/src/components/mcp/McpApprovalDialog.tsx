@@ -165,7 +165,7 @@ function McpApprovalDialogInner() {
         {isProduction && (
           <div className="flex items-center gap-2 rounded-lg bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-base font-medium text-danger">
             <ShieldAlert className="size-4 shrink-0" />
-            <span>目标为生产保护主机，请逐字核对以下完整命令后再决定是否放行。</span>
+            <span>目标为生产主机，请核对命令后放行。</span>
           </div>
         )}
 

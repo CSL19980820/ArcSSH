@@ -223,10 +223,10 @@ function PiAgentDrawerInner() {
               size="sm"
               className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
               onClick={() => setSkillsModalOpen(true)}
-              title="管理内置与隔离 Skills"
+              title="管理助手技能"
             >
               <BookMarked className="size-3.5" />
-              <span>Skills</span>
+              <span>技能</span>
               <span className="rounded-sm bg-hover px-1 text-xs font-medium text-foreground tabular-nums">
                 {enabledSkillsCount}
               </span>
@@ -421,7 +421,7 @@ function PiAgentDrawerInner() {
 
                 {(msg.inputTokens != null || msg.outputTokens != null) && (
                   <div className="text-xs text-subtle-foreground tabular-nums">
-                    Token：输入 {msg.inputTokens ?? 0} · 输出 {msg.outputTokens ?? 0}
+                    Token 输入 {msg.inputTokens ?? 0} / 输出 {msg.outputTokens ?? 0}
                   </div>
                 )}
               </div>
@@ -539,7 +539,7 @@ function PiAgentDrawerInner() {
               {running ? (
                 <Button size="md" variant="destructive" onClick={() => void abortRun()}>
                   <Square className="size-3.5" />
-                  <span>中止</span>
+                  <span>中止排查</span>
                 </Button>
               ) : (
                 <Button
@@ -548,7 +548,7 @@ function PiAgentDrawerInner() {
                   onClick={() => void sendPrompt()}
                 >
                   <Send className="size-3.5" />
-                  <span>发送</span>
+                  <span>发送问题</span>
                 </Button>
               )}
             </div>

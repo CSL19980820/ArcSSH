@@ -59,7 +59,7 @@ export function SegmentedTabs<T extends string>({
             disabled={item.disabled}
             onClick={() => onChange(item.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-160 ease-[var(--ease-spring)] outline-none active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:shrink-0',
+              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-130 ease-[var(--ease-spring)] outline-none active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:shrink-0',
               ITEM_SIZE[size],
               fullWidth && 'flex-1',
               active

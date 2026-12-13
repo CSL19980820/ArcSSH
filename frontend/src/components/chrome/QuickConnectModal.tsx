@@ -158,7 +158,7 @@ function QuickConnectModalInner() {
             取消
           </Button>
           <Button type="submit" form="quick-connect-form" size="lg" disabled={connecting}>
-            {connecting ? '连接中...' : '立即连接'}
+            {connecting ? '连接中' : '立即连接'}
           </Button>
         </>
       }
@@ -168,7 +168,7 @@ function QuickConnectModalInner() {
           <Input
             value={quickLine}
             onChange={(e) => applyQuickLine(e.target.value)}
-            placeholder="输入 root@10.0.0.12:2222 或 ssh -p 2222 admin@10.0.0.12"
+            placeholder="root@10.0.0.12:2222 或 ssh -p 2222 admin@10.0.0.12"
             className="font-mono"
             autoFocus={!host}
           />
@@ -264,7 +264,7 @@ function QuickConnectModalInner() {
                   type="password"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="无口令可留空"
+                  placeholder="留空无口令"
                   className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
                 />
               </SettingRow>
@@ -273,7 +273,7 @@ function QuickConnectModalInner() {
         </SectionCard>
 
         <SectionCard>
-          <SettingRow label="顺手保存到主机列表">
+          <SettingRow label="保存到主机列表">
             <Switch checked={saveHost} onCheckedChange={setSaveHost} />
           </SettingRow>
 
@@ -317,7 +317,7 @@ function QuickConnectModalInner() {
                           title="无环境色标"
                           onClick={() => setColor('')}
                           className={cn(
-                            'inline-flex h-6 shrink-0 items-center rounded-md px-2 text-sm transition-colors duration-150',
+                            'inline-flex h-6 shrink-0 items-center rounded-md px-2 text-sm transition-[color,background-color,transform] duration-125 active:scale-95',
                             active
                               ? 'bg-selected font-medium text-foreground'
                               : 'bg-hover text-muted-foreground hover:text-foreground'
@@ -336,7 +336,7 @@ function QuickConnectModalInner() {
                         aria-pressed={active}
                         onClick={() => setColor(opt.value)}
                         className={cn(
-                          'inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-105',
+                          'inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-transform duration-125 hover:scale-105 active:scale-95',
                           opt.dotClass,
                           active && 'ring-2 ring-foreground/70 ring-offset-2 ring-offset-popover'
                         )}

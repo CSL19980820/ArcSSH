@@ -666,10 +666,9 @@ export function McpAccessTree({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="inherit">继承 ({LEVEL_LABELS[inheritedLevel]})</SelectItem>
-              <SelectItem value="none">禁止 (none)</SelectItem>
-              <SelectItem value="read">只读 (read)</SelectItem>
-              <SelectItem value="write">读写 (write)</SelectItem>
-              <SelectItem value="full">完全 (full)</SelectItem>
+              {(['none', 'read', 'write', 'full'] as const).map((lv) => (
+                <SelectItem key={lv} value={lv}>{LEVEL_LABELS[lv]}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </td>
@@ -847,10 +846,9 @@ export function McpAccessTree({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="inherit">继承 ({LEVEL_LABELS[inherited.level]})</SelectItem>
-                <SelectItem value="none">禁止 (none)</SelectItem>
-                <SelectItem value="read">只读 (read)</SelectItem>
-                <SelectItem value="write">读写 (write)</SelectItem>
-                <SelectItem value="full">完全 (full)</SelectItem>
+                {(['none', 'read', 'write', 'full'] as const).map((lv) => (
+                  <SelectItem key={lv} value={lv}>{LEVEL_LABELS[lv]}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </td>
@@ -870,7 +868,7 @@ export function McpAccessTree({
               </StatusBadge>
               <span className="truncate text-xs text-muted-foreground">
                 {draft.visibility === 'selected' && triState === 'indeterminate'
-                  ? `半选 · ${groupSourceLabel}`
+                  ? `半选 ${groupSourceLabel}`
                   : draft.visibility === 'selected' && triState === 'unchecked'
                     ? '仅选中可见'
                     : groupSourceLabel}
@@ -955,10 +953,10 @@ export function McpAccessTree({
         }}
         tone="warning"
         icon={<ShieldAlert className="size-4" />}
-        title="确认授予完全权限 (full)？"
+        title="授予完全权限"
         description={
           pendingFull
-            ? `将为 ${pendingFull.name} 开放高危命令执行能力（仍受调用确认与只读/生产红线保护）。`
+            ? `将为 ${pendingFull.name} 开放高危命令。`
             : undefined
         }
         confirmText="确认授予"
@@ -973,7 +971,7 @@ export function McpAccessTree({
         {pendingFull?.isProduction && (
           <div className="flex items-center gap-2 rounded-md bg-[var(--status-danger-bg)] px-3 py-2 text-sm text-danger">
             <StatusBadge tone="danger">生产</StatusBadge>
-            <span>目标主机「{pendingFull.name}」已启用生产保护，所有高危操作仍会强制逐次人工审核。</span>
+            <span>目标为生产主机，高危操作仍需逐次人工审核。</span>
           </div>
         )}
       </ConfirmDialog>
@@ -983,7 +981,7 @@ export function McpAccessTree({
         onOpenChange={(open) => {
           if (!open) setPathEditor(null)
         }}
-        title={pathEditor ? `目录白名单 · ${pathEditor.hostName}` : '目录白名单'}
+        title={pathEditor ? `目录白名单（${pathEditor.hostName}）` : '目录白名单'}
         description={pathEditor?.hostAddr}
         icon={<FolderLock className="size-4" />}
         size="sm"
@@ -993,7 +991,7 @@ export function McpAccessTree({
               取消
             </Button>
             <Button size="lg" onClick={handleSavePathScope}>
-              确定
+              保存白名单
             </Button>
           </>
         }
@@ -1063,7 +1061,7 @@ export function McpAccessTree({
 
             {pathEditor.pathScope === 'none' && (
               <div className="rounded-md bg-[var(--status-warning-bg)] px-3 py-2 text-sm text-warning">
-                将禁止 MCP 在该主机上执行任何 SFTP 目录浏览、读写及文件传输工具。
+                将禁止外部工具读写或浏览该主机文件。
               </div>
             )}
           </div>

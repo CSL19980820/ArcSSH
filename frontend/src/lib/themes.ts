@@ -477,7 +477,7 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'catppuccin-latte',
     name: 'Catppuccin Latte',
-    subtitle: '柔和米灰浅色主题，日间不刺眼',
+    subtitle: '柔和米灰浅色',
     mode: 'light',
     bgRgb: [230, 233, 239],
     previewColors: ['#eff1f5', '#e6e9ef', '#1e66f5', '#3c3f57'],
@@ -572,7 +572,7 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'github-light',
     name: 'GitHub 亮白',
-    subtitle: '纯白清爽的无框经典浅色',
+    subtitle: '纯白清爽浅色',
     mode: 'light',
     bgRgb: [246, 248, 250],
     previewColors: ['#ffffff', '#f6f8fa', '#0969da', '#1f2328'],

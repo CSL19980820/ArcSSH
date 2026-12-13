@@ -372,7 +372,7 @@ function ImportExportModalContent() {
       footerRight={
         <>
           <Button variant="secondary" size="lg" onClick={closeModal}>
-            关闭
+            关闭窗口
           </Button>
           {tab === 'ssh-config' ? (
             <Button
@@ -382,7 +382,7 @@ function ImportExportModalContent() {
             >
               <Upload className="size-4" />
               <span>
-                {importingSsh ? '导入中...' : `导入选中 (${selectedCandidates.length})`}
+                {importingSsh ? '导入中' : `导入主机 (${selectedCandidates.length})`}
               </span>
             </Button>
           ) : (
@@ -543,7 +543,7 @@ function ImportExportModalContent() {
                   onClick={() => void handleExportCopy()}
                 >
                   <Copy className="size-3.5" />
-                  <span>复制 JSON</span>
+                  <span>复制备份</span>
                 </Button>
                 <Button
                   variant="secondary"
@@ -552,13 +552,13 @@ function ImportExportModalContent() {
                   onClick={() => void handleExportDownload()}
                 >
                   <Download className="size-3.5" />
-                  <span>下载文件</span>
+                  <span>导出文件</span>
                 </Button>
               </>
             }
           >
             <SettingRow
-              label="包含凭据（仅限本机备份）"
+              label="包含密码与私钥"
               description={includeSecrets ? '含明文密码与私钥，切勿外传' : undefined}
             >
               <Switch checked={includeSecrets} onCheckedChange={setIncludeSecrets} />
@@ -608,7 +608,7 @@ function ImportExportModalContent() {
                   setJsonText(e.target.value)
                   setJsonFeedback(null)
                 }}
-                placeholder="在此粘贴导出的 JSON 内容，或点击右上角选择本地 .json 文件"
+                placeholder="粘贴 JSON 备份内容或选择本地文件"
                 className="font-mono text-sm leading-relaxed"
               />
               {jsonPreview && (

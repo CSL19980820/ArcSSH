@@ -36,14 +36,14 @@ function SelectTrigger({
       data-slot="select-trigger"
       data-size={size}
       className={cn(
-        "group/select flex w-fit cursor-pointer items-center justify-between gap-2 rounded-md border border-line bg-[var(--control-bg)] px-2.5 text-base text-foreground whitespace-nowrap shadow-[var(--btn-secondary-shadow)] transition-[color,border-color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-spring)] outline-none active:scale-[0.98] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-visible:border-brand focus-visible:ring-2 focus-visible:ring-brand/25 disabled:cursor-not-allowed disabled:opacity-45 aria-invalid:border-danger aria-invalid:ring-2 aria-invalid:ring-danger/20 data-[placeholder]:text-subtle-foreground data-[size=default]:h-7 data-[size=sm]:h-7 data-[size=xs]:h-6 data-[size=xs]:px-2 data-[size=xs]:text-sm *:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-muted-foreground",
+        "group/select flex w-fit cursor-pointer items-center justify-between gap-2 rounded-md border border-line bg-[var(--control-bg)] px-2.5 text-base text-foreground whitespace-nowrap shadow-[var(--btn-secondary-shadow)] transition-[color,border-color,background-color,box-shadow,transform] duration-125 ease-[var(--ease-press)] outline-none active:scale-[0.985] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-visible:border-brand/80 focus-visible:ring-2 focus-visible:ring-brand/25 disabled:cursor-not-allowed disabled:opacity-45 aria-invalid:border-danger aria-invalid:ring-2 aria-invalid:ring-danger/25 data-[placeholder]:text-subtle-foreground data-[size=default]:h-7 data-[size=sm]:h-7 data-[size=xs]:h-6 data-[size=xs]:px-2 data-[size=xs]:text-sm *:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-muted-foreground",
         className
       )}
       {...props}
     >
       {children}
       <SelectPrimitive.Icon asChild>
-        <ChevronDownIcon className="size-3.5 text-muted-foreground transition-transform duration-180 ease-[var(--ease-spring)] group-data-[state=open]/select:rotate-180" />
+        <ChevronDownIcon className="size-3.5 text-muted-foreground transition-transform duration-140 ease-[var(--ease-spring)] group-data-[state=open]/select:rotate-180" />
       </SelectPrimitive.Icon>
     </SelectPrimitive.Trigger>
   )
@@ -108,7 +108,7 @@ function SelectItem({
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        "relative flex h-7 w-full cursor-pointer items-center gap-2 rounded-md pr-7 pl-2 text-base outline-hidden select-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-muted-foreground *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
+        "relative flex h-7 w-full cursor-pointer items-center gap-2 rounded-md pr-7 pl-2 text-base outline-hidden select-none transition-[color,background-color,transform] duration-115 ease-[var(--ease-press)] active:scale-[0.985] focus:bg-accent focus:text-accent-foreground data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 [&_svg:not([class*='text-'])]:text-muted-foreground *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
         className
       )}
       {...props}

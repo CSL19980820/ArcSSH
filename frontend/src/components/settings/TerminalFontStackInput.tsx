@@ -168,7 +168,7 @@ export function TerminalFontStackInput({
           onBlur={() => {
             if (inputVal.trim()) addFont(inputVal)
           }}
-          placeholder={fonts.length === 0 ? '输入字体名后回车' : '添加字体...'}
+          placeholder={fonts.length === 0 ? '输入字体名后回车' : '添加备选字体'}
           className="h-6 min-w-24 flex-1 bg-transparent px-1 font-mono text-sm text-foreground outline-none placeholder:text-subtle-foreground"
         />
       </div>

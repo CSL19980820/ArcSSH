@@ -192,7 +192,7 @@ function QuitConfirmDialogInner() {
       title="退出应用"
       description={
         activeSessions.length > 0
-          ? `当前有 ${activeSessions.length} 个活跃 SSH 会话，退出将断开全部连接。`
+          ? `有 ${activeSessions.length} 个活跃会话，退出将全部断开。`
           : '确定退出当前应用？'
       }
       size="sm"

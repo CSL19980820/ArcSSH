@@ -529,14 +529,14 @@ function HostEditModalContent() {
             取消
           </Button>
           <Button size="lg" disabled={saving || loadingHost} onClick={handleSave}>
-            {saving ? '保存中...' : editingHostId ? '保存修改' : '创建主机'}
+            {saving ? '保存中' : editingHostId ? '保存主机' : '创建主机'}
           </Button>
         </>
       }
     >
       {loadingHost ? (
         <div className="flex h-48 items-center justify-center text-base text-muted-foreground">
-          正在读取主机配置...
+          正在读取主机配置
         </div>
       ) : (
         <div className="space-y-5" onKeyDown={handleFormKeyDown}>
@@ -748,7 +748,7 @@ function HostEditModalContent() {
                             auth: { ...f.auth, password: e.target.value }
                           }))
                         }
-                        placeholder="留空则连接时询问"
+                        placeholder="留空连接时询问"
                         className="pr-8 font-mono"
                       />
                       <button
@@ -836,7 +836,7 @@ function HostEditModalContent() {
                               auth: { ...f.auth, passphrase: e.target.value }
                             }))
                           }
-                          placeholder="无口令可留空"
+                          placeholder="留空无口令"
                           className="w-44 font-mono"
                         />
                         <Button
@@ -911,7 +911,7 @@ function HostEditModalContent() {
                           removeTag(tags[tags.length - 1])
                         }
                       }}
-                      placeholder="输入标签后按回车或逗号添加，如：网关、核心库"
+                      placeholder="回车或逗号添加，如 网关"
                     />
                   </div>
                 </SettingRow>
@@ -921,19 +921,19 @@ function HostEditModalContent() {
                     rows={2}
                     value={form.note}
                     onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
-                    placeholder="业务用途或值班说明（可选）"
+                    placeholder="用途或值班说明"
                   />
                 </SettingRow>
               </SectionCard>
 
               <SectionCard title="安全保护">
-                <SettingRow label="只读保护（禁止 MCP 写入）">
+                <SettingRow label="只读保护（禁外部写入）">
                   <Switch
                     checked={Boolean(form.readOnly)}
                     onCheckedChange={(v) => setForm((f) => ({ ...f, readOnly: v }))}
                   />
                 </SettingRow>
-                <SettingRow label="生产保护（高危强制人工审核）">
+                <SettingRow label="生产保护（高危强制审核）">
                   <Switch
                     checked={Boolean(form.isProduction)}
                     onCheckedChange={(v) => setForm((f) => ({ ...f, isProduction: v }))}
@@ -991,7 +991,7 @@ function HostEditModalContent() {
                   className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
-              <SettingRow label="终端类型（TERM）">
+              <SettingRow label="终端类型">
                 <Select
                   value={form.prefs.termType}
                   onValueChange={(v) =>
@@ -1124,7 +1124,7 @@ function HostEditModalContent() {
                       />
                     </div>
                   </SettingRow>
-                  <SettingRow label="代理用户名（可选）">
+                  <SettingRow label="代理用户名">
                     <Input
                       value={form.proxy.username}
                       onChange={(e) =>
@@ -1133,11 +1133,11 @@ function HostEditModalContent() {
                           proxy: { ...f.proxy, username: e.target.value }
                         }))
                       }
-                      placeholder="用户名"
+                      placeholder="可选"
                       className={SETTING_CONTROL_WIDTH.text}
                     />
                   </SettingRow>
-                  <SettingRow label="代理密码（可选）">
+                  <SettingRow label="代理密码">
                     <Input
                       type="password"
                       value={form.proxy.password}
@@ -1147,7 +1147,7 @@ function HostEditModalContent() {
                           proxy: { ...f.proxy, password: e.target.value }
                         }))
                       }
-                      placeholder="密码"
+                      placeholder="可选"
                       className={SETTING_CONTROL_WIDTH.text}
                     />
                   </SettingRow>
@@ -1167,7 +1167,7 @@ function HostEditModalContent() {
                       prefs: { ...f.prefs, defaultRemoteDir: e.target.value }
                     }))
                   }
-                  placeholder="/etc/nginx（留空为家目录）"
+                  placeholder="/etc/nginx，留空为家目录"
                   className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
                 />
               </SettingRow>

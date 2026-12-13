@@ -1,96 +1,30 @@
-import {
-  Suspense,
-  lazy,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ComponentType,
-  type ReactNode
-} from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import {
-  AlertTriangle,
-  BookMarked,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  ExternalLink,
-  FolderOpen,
-  Info,
-  Keyboard,
-  Loader2,
-  Network,
-  Palette,
-  Pencil,
-  Plus,
-  Puzzle,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Server,
-  Terminal,
-  Trash2,
-  X
+  AlertTriangle, BookMarked, Check, CheckCircle2, ChevronDown, ChevronRight, Download,
+  ExternalLink, FolderOpen, Info, Keyboard, Loader2, Network, Palette, Pencil,
+  Plus, Puzzle, RefreshCw, RotateCcw, Search, Server, Terminal, Trash2, X
 } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { backendApi } from '@/api/backend'
 import {
-  SHORTCUT_DEFINITIONS,
-  detectKeybindingConflicts,
-  findShortcutConflict,
-  formatShortcutDisplay,
-  formatShortcutFromEvent,
-  getDefaultKeybindings,
-  resolveKeybindings,
-  type ShortcutCategory,
-  type ShortcutId
+  SHORTCUT_DEFINITIONS, detectKeybindingConflicts, findShortcutConflict, formatShortcutDisplay,
+  formatShortcutFromEvent, getDefaultKeybindings, resolveKeybindings, type ShortcutCategory, type ShortcutId
 } from '@/lib/keybindings'
-import {
-  BUILTIN_HIGHLIGHT_SPECS,
-  HIGHLIGHT_COLOR_PALETTE,
-  validateHighlightPattern,
-  type HighlightColorKey
-} from '@/lib/terminalHighlighter'
-import {
-  ACCENT_PRESETS,
-  ARC_THEMES,
-  UI_FONT_PRESETS,
-  getThemeDefinition,
-  isDefaultUiFont
-} from '@/lib/themes'
+import { BUILTIN_HIGHLIGHT_SPECS, HIGHLIGHT_COLOR_PALETTE, validateHighlightPattern, type HighlightColorKey } from '@/lib/terminalHighlighter'
+import { ACCENT_PRESETS, ARC_THEMES, UI_FONT_PRESETS, getThemeDefinition, isDefaultUiFont } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { usePiStore } from '@/stores/piStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore, type SettingsTab } from '@/stores/uiStore'
-import type {
-  AppPrefs,
-  BuildInfo,
-  EditorOpenMode,
-  EditorSplitLayout,
-  EditorTabSize,
-  PiEnvMutation,
-  RightClickAction,
-  SftpDockMode,
-  TerminalFontWeight,
-  TerminalHighlightRule,
-  UpdateCheckResult
-} from '@/types/arcssh'
+import type { AppPrefs, BuildInfo, EditorOpenMode, EditorSplitLayout, EditorTabSize, PiEnvMutation, RightClickAction, SftpDockMode, TerminalFontWeight, UpdateCheckResult } from '@/types/arcssh'
 import { TabbedModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue
-} from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { StatusBadge } from '@/components/ui/status-badge'
 import {
   KeyValueGrid,
@@ -105,7 +39,6 @@ import { TerminalFontStackInput } from '@/components/settings/TerminalFontStackI
 const LazyMcpSettingsPanel = lazy(() =>
   import('@/components/mcp/McpSettingsPanel').then((m) => ({ default: m.McpSettingsPanel }))
 )
-
 const LazyPiSkillsManagerModal = lazy(() =>
   import('@/components/pi/PiSkillsManagerModal').then((m) => ({
     default: m.PiSkillsManagerModal
@@ -140,126 +73,43 @@ type NavSubId =
   | 'about-version'
   | 'about-data'
 
-interface NavSubItem {
-  id: NavSubId
-  label: string
-}
-
 interface NavGroupDef {
   id: NavGroupId
   label: string
   icon: ComponentType<{ className?: string }>
-  children: NavSubItem[]
+  children: Array<{ id: NavSubId; label: string }>
 }
 
 const NAV_GROUPS: NavGroupDef[] = [
-  {
-    id: 'general',
-    label: '通用',
-    icon: Palette,
-    children: [
-      { id: 'general-appearance', label: '外观' },
-      { id: 'general-behavior', label: '启动与行为' }
-    ]
-  },
-  {
-    id: 'terminal',
-    label: '终端',
-    icon: Terminal,
-    children: [
-      { id: 'terminal-font', label: '字体' },
-      { id: 'terminal-interaction', label: '交互' },
-      { id: 'terminal-colors', label: '配色' },
-      { id: 'terminal-highlight', label: '语义高亮' }
-    ]
-  },
-  {
-    id: 'ssh',
-    label: 'SSH 连接',
-    icon: Network,
-    children: [{ id: 'ssh-defaults', label: '新建主机默认值' }]
-  },
-  {
-    id: 'files',
-    label: '文件与编辑器',
-    icon: FolderOpen,
-    children: [
-      { id: 'files-tree', label: '文件树' },
-      { id: 'files-editor', label: '编辑器' }
-    ]
-  },
-  {
-    id: 'hosts',
-    label: '主机列表',
-    icon: Server,
-    children: [{ id: 'hosts-list', label: '显示与监控' }]
-  },
-  {
-    id: 'shortcuts',
-    label: '快捷键',
-    icon: Keyboard,
-    children: [{ id: 'shortcuts-all', label: '全部快捷键' }]
-  },
-  {
-    id: 'extensions',
-    label: '扩展',
-    icon: Puzzle,
-    children: [
-      { id: 'ext-mcp', label: 'MCP' },
-      { id: 'ext-pi', label: 'Pi 助手' },
-      { id: 'ext-services', label: '服务监控' }
-    ]
-  },
-  {
-    id: 'about',
-    label: '关于',
-    icon: Info,
-    children: [
-      { id: 'about-version', label: '版本信息' },
-      { id: 'about-data', label: '数据目录与更新' }
-    ]
-  }
+  { id: 'general', label: '通用', icon: Palette, children: [{ id: 'general-appearance', label: '外观' }, { id: 'general-behavior', label: '启动与行为' }] },
+  { id: 'terminal', label: '终端', icon: Terminal, children: [{ id: 'terminal-font', label: '字体' }, { id: 'terminal-interaction', label: '交互' }, { id: 'terminal-colors', label: '配色' }, { id: 'terminal-highlight', label: '语义高亮' }] },
+  { id: 'ssh', label: 'SSH 连接', icon: Network, children: [{ id: 'ssh-defaults', label: '新建主机默认值' }] },
+  { id: 'files', label: '文件与编辑器', icon: FolderOpen, children: [{ id: 'files-tree', label: '文件树' }, { id: 'files-editor', label: '编辑器' }] },
+  { id: 'hosts', label: '主机列表', icon: Server, children: [{ id: 'hosts-list', label: '显示与监控' }] },
+  { id: 'shortcuts', label: '快捷键', icon: Keyboard, children: [{ id: 'shortcuts-all', label: '全部快捷键' }] },
+  { id: 'extensions', label: '扩展', icon: Puzzle, children: [{ id: 'ext-mcp', label: 'MCP' }, { id: 'ext-pi', label: 'Pi 助手' }, { id: 'ext-services', label: '服务监控' }] },
+  { id: 'about', label: '关于', icon: Info, children: [{ id: 'about-version', label: '版本信息' }, { id: 'about-data', label: '数据目录与更新' }] }
 ]
 
-const SUB_TO_GROUP: Record<NavSubId, NavGroupId> = NAV_GROUPS.reduce(
-  (acc, g) => {
-    for (const c of g.children) acc[c.id] = g.id
-    return acc
-  },
-  {} as Record<NavSubId, NavGroupId>
-)
+const SUB_TO_GROUP = Object.fromEntries(
+  NAV_GROUPS.flatMap((g) => g.children.map((c) => [c.id, g.id]))
+) as Record<NavSubId, NavGroupId>
 
-const SUB_META: Record<NavSubId, { groupLabel: string; subLabel: string }> = NAV_GROUPS.reduce(
-  (acc, g) => {
-    for (const c of g.children) {
-      acc[c.id] = { groupLabel: g.label, subLabel: c.label }
-    }
-    return acc
-  },
-  {} as Record<NavSubId, { groupLabel: string; subLabel: string }>
-)
+const SUB_META = Object.fromEntries(
+  NAV_GROUPS.flatMap((g) =>
+    g.children.map((c) => [c.id, { groupLabel: g.label, subLabel: c.label }])
+  )
+) as Record<NavSubId, { groupLabel: string; subLabel: string }>
 
-function mapExternalTabToSub(tab: SettingsTab): NavSubId {
-  switch (tab) {
-    case 'appearance':
-      return 'general-appearance'
-    case 'terminal':
-      return 'terminal-font'
-    case 'files':
-      return 'files-tree'
-    case 'shortcuts':
-      return 'shortcuts-all'
-    case 'mcp':
-      return 'ext-mcp'
-    case 'pi':
-      return 'ext-pi'
-    case 'extensions':
-      return 'ext-services'
-    case 'about':
-      return 'about-version'
-    default:
-      return 'general-appearance'
-  }
+const TAB_TO_SUB: Record<SettingsTab, NavSubId> = {
+  appearance: 'general-appearance',
+  terminal: 'terminal-font',
+  files: 'files-tree',
+  shortcuts: 'shortcuts-all',
+  mcp: 'ext-mcp',
+  pi: 'ext-pi',
+  extensions: 'ext-services',
+  about: 'about-version'
 }
 
 function mapSubToExternalTab(sub: NavSubId): SettingsTab {
@@ -274,41 +124,21 @@ function mapSubToExternalTab(sub: NavSubId): SettingsTab {
   return 'appearance'
 }
 
-const DENSITY_OPTIONS: Array<{ value: AppPrefs['uiDensity']; label: string }> = [
-  { value: 'compact', label: '紧凑' },
-  { value: 'default', label: '标准' },
-  { value: 'comfortable', label: '宽松' }
-]
-
 const NORMAL_WEIGHT_OPTIONS: Array<{ value: TerminalFontWeight; label: string }> = [
-  { value: '300', label: '300 · 细体' },
-  { value: '400', label: '400 · 常规 (normal)' },
-  { value: '500', label: '500 · 中等' },
-  { value: '600', label: '600 · 半粗' },
-  { value: '700', label: '700 · 粗体' }
+  { value: '300', label: '300 细体' },
+  { value: '400', label: '400 常规' },
+  { value: '500', label: '500 中等' },
+  { value: '600', label: '600 半粗' },
+  { value: '700', label: '700 粗体' }
 ]
 
 const BOLD_WEIGHT_OPTIONS: Array<{ value: TerminalFontWeight; label: string }> = [
-  { value: '500', label: '500 · 中等' },
-  { value: '600', label: '600 · 半粗' },
-  { value: '700', label: '700 · 粗体 (bold)' },
-  { value: '800', label: '800 · 特粗' },
-  { value: '900', label: '900 · 黑体' }
+  { value: '500', label: '500 中等' },
+  { value: '600', label: '600 半粗' },
+  { value: '700', label: '700 粗体' },
+  { value: '800', label: '800 特粗' },
+  { value: '900', label: '900 黑体' }
 ]
-
-const TERM_TYPE_OPTIONS = [
-  'xterm-256color',
-  'xterm',
-  'screen-256color',
-  'tmux-256color',
-  'vt100'
-] as const
-
-const ENCODING_OPTIONS = [
-  { value: 'utf-8', label: 'UTF-8' },
-  { value: 'gbk', label: 'GBK' },
-  { value: 'gb18030', label: 'GB18030' }
-] as const
 
 const HOST_COLUMN_OPTIONS = [
   { id: 'address', label: '地址' },
@@ -318,7 +148,6 @@ const HOST_COLUMN_OPTIONS = [
 ] as const
 
 const CATEGORY_ORDER: ShortcutCategory[] = ['tabs', 'panes', 'terminal', 'workspace', 'app']
-
 const CATEGORY_LABELS: Record<string, string> = {
   tabs: '标签切换',
   panes: '分屏与窗格',
@@ -326,7 +155,6 @@ const CATEGORY_LABELS: Record<string, string> = {
   workspace: '工作区与广播',
   app: '应用'
 }
-
 const SHORTCUT_LABEL_MAP = new Map<ShortcutId, string>(
   SHORTCUT_DEFINITIONS.map((def) => [def.id, def.label])
 )
@@ -344,9 +172,6 @@ function dataDirModeLabel(mode?: string): string {
   return '标准安装'
 }
 
-/**
- * 关键词高亮：仅在搜索激活时渲染克制品牌浅底
- */
 function HighlightText({ text, query }: { text: string; query: string }) {
   const q = query.trim()
   if (!q) return <>{text}</>
@@ -363,9 +188,32 @@ function HighlightText({ text, query }: { text: string; query: string }) {
   )
 }
 
-/**
- * 失焦/回车自动校验并提交的数字输入框，避免清空重输时抖动
- */
+function SettingItemRow({
+  title,
+  query,
+  align = 'center',
+  children
+}: {
+  title: string
+  query: string
+  align?: 'center' | 'start'
+  children: ReactNode
+}) {
+  return (
+    <div
+      className={cn(
+        'flex min-h-11 justify-between gap-6 px-4 py-2',
+        align === 'start' ? 'items-start' : 'items-center'
+      )}
+    >
+      <div className={cn('min-w-0 flex-1 text-base font-medium text-foreground', align === 'start' && 'py-1')}>
+        <HighlightText text={title} query={query} />
+      </div>
+      {children}
+    </div>
+  )
+}
+
 function PrefsNumberInput({
   value,
   min,
@@ -388,7 +236,6 @@ function PrefsNumberInput({
   className?: string
 }) {
   const [text, setText] = useState(String(value))
-
   useEffect(() => {
     setText(String(value))
   }, [value])
@@ -400,67 +247,42 @@ function PrefsNumberInput({
       return
     }
     const clamped = Math.min(max, Math.max(min, parsed))
-    const normalized =
-      decimals > 0 ? Number(clamped.toFixed(decimals)) : Math.round(clamped)
+    const normalized = decimals > 0 ? Number(clamped.toFixed(decimals)) : Math.round(clamped)
     setText(String(normalized))
-    if (normalized !== value) {
-      onCommit(normalized)
-    }
+    if (normalized !== value) onCommit(normalized)
   }
 
-  const rangeTitle = unit ? `范围 ${min}–${max} ${unit}` : `范围 ${min}–${max}`
-
-  if (unit) {
-    return (
-      <div className={cn('relative flex items-center', className ?? 'w-28')}>
-        <Input
-          type="number"
-          min={min}
-          max={max}
-          step={step}
-          value={text}
-          title={rangeTitle}
-          placeholder={placeholder}
-          onChange={(e) => setText(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.currentTarget.blur()
-            }
-          }}
-          className="w-full pr-8 text-right font-mono tabular-nums"
-        />
-        <span className="pointer-events-none absolute right-2.5 text-xs text-subtle-foreground select-none">
-          {unit}
-        </span>
-      </div>
-    )
-  }
-
-  return (
+  const inputEl = (
     <Input
       type="number"
       min={min}
       max={max}
       step={step}
       value={text}
-      title={rangeTitle}
+      title={unit ? `范围 ${min}–${max} ${unit}` : `范围 ${min}–${max}`}
       placeholder={placeholder}
       onChange={(e) => setText(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.currentTarget.blur()
-        }
+        if (e.key === 'Enter') e.currentTarget.blur()
       }}
-      className={cn(SETTING_CONTROL_WIDTH.number, 'text-right font-mono tabular-nums', className)}
+      className={cn(
+        unit ? 'w-full pr-8 text-right font-mono tabular-nums' : cn(SETTING_CONTROL_WIDTH.number, 'text-right font-mono tabular-nums', className)
+      )}
     />
+  )
+
+  if (!unit) return inputEl
+  return (
+    <div className={cn('relative flex items-center', className ?? 'w-28')}>
+      {inputEl}
+      <span className="pointer-events-none absolute right-2.5 text-xs text-subtle-foreground select-none">
+        {unit}
+      </span>
+    </div>
   )
 }
 
-/**
- * 失焦/回车提交的短文本输入框
- */
 function PrefsTextInput({
   value,
   placeholder,
@@ -475,16 +297,13 @@ function PrefsTextInput({
   className?: string
 }) {
   const [text, setText] = useState(value)
-
   useEffect(() => {
     setText(value)
   }, [value])
 
   const commit = () => {
     const trimmed = text.trim()
-    if (trimmed !== value) {
-      onCommit(trimmed)
-    }
+    if (trimmed !== value) onCommit(trimmed)
   }
 
   return (
@@ -501,19 +320,7 @@ function PrefsTextInput({
   )
 }
 
-/**
- * 搜索设置条目元数据定义
- */
-interface SearchableSettingEntry {
-  id: string
-  subId: NavSubId
-  groupId: NavGroupId
-  title: string
-  description?: string
-  keywords: string[]
-  render: (highlightQuery: string) => ReactNode
-}
-
+/* ---------- 关于页 ---------- */
 function AboutSettingsPane({
   section,
   query
@@ -532,13 +339,9 @@ function AboutSettingsPane({
     setLoadingInfo(true)
     void backendApi
       .getAppBuildInfo()
-      .then((info) => {
-        if (alive) setBuildInfo(info)
-      })
+      .then((info) => alive && setBuildInfo(info))
       .catch(() => {})
-      .finally(() => {
-        if (alive) setLoadingInfo(false)
-      })
+      .finally(() => alive && setLoadingInfo(false))
     return () => {
       alive = false
     }
@@ -559,9 +362,7 @@ function AboutSettingsPane({
     try {
       const res = await backendApi.checkForUpdates()
       setUpdateResult(res)
-      if (!res.hasUpdate) {
-        toast.success(`当前已是最新版本 v${res.currentVersion}`)
-      }
+      if (!res.hasUpdate) toast.success(`当前已是最新版本 v${res.currentVersion}`)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setUpdateError(msg)
@@ -573,41 +374,21 @@ function AboutSettingsPane({
 
   if (section === 'about-version') {
     return (
-      <SectionCard title={query ? '关于 · 版本信息' : undefined} padding="none">
+      <SectionCard title={query ? '关于 / 版本信息' : undefined} padding="none">
         {loadingInfo ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground">
             <Loader2 className="size-3.5 animate-spin" />
-            <span>正在读取版本信息...</span>
+            <span>读取版本信息中</span>
           </div>
         ) : buildInfo ? (
           <KeyValueGrid
             bare
             columns={2}
             items={[
-              {
-                label: '版本号',
-                value: `v${buildInfo.version}`,
-                mono: true,
-                copyValue: `v${buildInfo.version}`
-              },
-              {
-                label: '运行平台',
-                value: `${buildInfo.os} / ${buildInfo.arch}`,
-                mono: true,
-                copyValue: `${buildInfo.os}/${buildInfo.arch}`
-              },
-              {
-                label: '构建提交',
-                value: buildInfo.commit || 'dev',
-                mono: true,
-                copyValue: buildInfo.commit || 'dev'
-              },
-              {
-                label: '构建时间',
-                value: buildInfo.buildDate || '-',
-                mono: true,
-                copyValue: buildInfo.buildDate || undefined
-              }
+              { label: '版本号', value: `v${buildInfo.version}`, mono: true, copyValue: `v${buildInfo.version}` },
+              { label: '运行平台', value: `${buildInfo.os} / ${buildInfo.arch}`, mono: true, copyValue: `${buildInfo.os}/${buildInfo.arch}` },
+              { label: '构建提交', value: buildInfo.commit || 'dev', mono: true, copyValue: buildInfo.commit || 'dev' },
+              { label: '构建时间', value: buildInfo.buildDate || '-', mono: true, copyValue: buildInfo.buildDate || undefined }
             ]}
           />
         ) : (
@@ -625,7 +406,7 @@ function AboutSettingsPane({
         action={
           <Button size="sm" variant="secondary" onClick={() => void handleOpenDataDir()}>
             <FolderOpen className="size-3.5" />
-            <span>打开数据目录</span>
+            <span>打开目录</span>
           </Button>
         }
       >
@@ -636,19 +417,12 @@ function AboutSettingsPane({
             {
               label: '存储模式',
               value: (
-                <StatusBadge
-                  tone={buildInfo?.dataDirMode === 'standard' ? 'success' : 'neutral'}
-                >
+                <StatusBadge tone={buildInfo?.dataDirMode === 'standard' ? 'success' : 'neutral'}>
                   {dataDirModeLabel(buildInfo?.dataDirMode)}
                 </StatusBadge>
               )
             },
-            {
-              label: '目录路径',
-              value: buildInfo?.dataDir || '-',
-              mono: true,
-              copyValue: buildInfo?.dataDir || undefined
-            }
+            { label: '目录路径', value: buildInfo?.dataDir || '-', mono: true, copyValue: buildInfo?.dataDir || undefined }
           ]}
         />
       </SectionCard>
@@ -669,30 +443,17 @@ function AboutSettingsPane({
           description={updateResult?.publishedAt ? `发布于 ${updateResult.publishedAt}` : undefined}
         >
           <div className="flex items-center gap-2">
-            {updateResult && !updateResult.hasUpdate && (
-              <CheckCircle2 className="size-4 text-success" />
-            )}
-            <Button
-              size="md"
-              variant="secondary"
-              disabled={checkingUpdate}
-              onClick={() => void handleCheckUpdate()}
-            >
-              {checkingUpdate ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="size-3.5" />
-              )}
+            {updateResult && !updateResult.hasUpdate && <CheckCircle2 className="size-4 text-success" />}
+            <Button size="md" variant="secondary" disabled={checkingUpdate} onClick={() => void handleCheckUpdate()}>
+              {checkingUpdate ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
               <span>{checkingUpdate ? '检查中' : '检查更新'}</span>
             </Button>
           </div>
         </SettingRow>
 
-        {updateError && (
-          <div className="px-4 py-3 text-sm text-danger">{updateError}</div>
-        )}
+        {updateError && <div className="px-4 py-3 text-sm text-danger">{updateError}</div>}
 
-        {updateResult && updateResult.hasUpdate && (
+        {updateResult?.hasUpdate && (
           <div className="space-y-2.5 px-4 py-3">
             <div className="flex items-center justify-between gap-2">
               <StatusBadge tone="success" mono>
@@ -703,23 +464,17 @@ function AboutSettingsPane({
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={() =>
-                      window.open(updateResult.releaseUrl, '_blank', 'noopener,noreferrer')
-                    }
+                    onClick={() => window.open(updateResult.releaseUrl, '_blank', 'noopener,noreferrer')}
                   >
                     <ExternalLink className="size-3.5" />
-                    <span>更新说明</span>
+                    <span>查看说明</span>
                   </Button>
                 )}
                 {(updateResult.downloadUrl || updateResult.releaseUrl) && (
                   <Button
                     size="sm"
                     onClick={() =>
-                      window.open(
-                        updateResult.downloadUrl || updateResult.releaseUrl,
-                        '_blank',
-                        'noopener,noreferrer'
-                      )
+                      window.open(updateResult.downloadUrl || updateResult.releaseUrl, '_blank', 'noopener,noreferrer')
                     }
                   >
                     <Download className="size-3.5" />
@@ -745,13 +500,12 @@ function AboutSettingsPane({
   )
 }
 
+/* ---------- 快捷键页 ---------- */
 function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
   const customBindings = useHostsStore((s) => s.prefs.keybindings)
   const updatePrefs = useHostsStore((s) => s.updatePrefs)
-
   const [filter, setFilter] = useState('')
   const [recordingId, setRecordingId] = useState<ShortcutId | null>(null)
-
   const effectiveQuery = (globalQuery || filter).trim().toLowerCase()
 
   const platformDefaults = useMemo(() => getDefaultKeybindings(), [])
@@ -762,10 +516,7 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
     const map = new Map<ShortcutId, ShortcutId[]>()
     for (const c of allConflicts) {
       for (const id of c.shortcutIds) {
-        map.set(
-          id,
-          c.shortcutIds.filter((other) => other !== id)
-        )
+        map.set(id, c.shortcutIds.filter((other) => other !== id))
       }
     }
     return map
@@ -778,13 +529,10 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
 
   const saveBinding = useCallback(
     async (id: ShortcutId, nextBinding: string) => {
-      const defaultForPlatform = platformDefaults[id] ?? ''
+      const defBinding = platformDefaults[id] ?? ''
       const nextOverrides: Record<string, string> = { ...(customBindings ?? {}) }
-      if (nextBinding === defaultForPlatform) {
-        delete nextOverrides[id]
-      } else {
-        nextOverrides[id] = nextBinding
-      }
+      if (nextBinding === defBinding) delete nextOverrides[id]
+      else nextOverrides[id] = nextBinding
 
       if (nextBinding) {
         const conflicts = findShortcutConflict(resolved, id, nextBinding)
@@ -793,7 +541,6 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
           toast.warning(`快捷键 ${formatShortcutDisplay(nextBinding)} 与「${names}」冲突`)
         }
       }
-
       await updatePrefs({ keybindings: nextOverrides })
     },
     [customBindings, platformDefaults, resolved, updatePrefs]
@@ -801,11 +548,9 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
 
   useEffect(() => {
     if (!recordingId) return
-
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault()
       e.stopPropagation()
-
       if (e.key === 'Escape') {
         setRecordingId(null)
         return
@@ -816,27 +561,22 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
         void saveBinding(target, '')
         return
       }
-
       const formatted = formatShortcutFromEvent(e)
       if (!formatted) return
-
       const target = recordingId
       setRecordingId(null)
       void saveBinding(target, formatted)
     }
-
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [recordingId, saveBinding])
 
   const grouped = useMemo(() => {
-    const orderedCategories: string[] = [...CATEGORY_ORDER]
+    const ordered: string[] = [...CATEGORY_ORDER]
     for (const def of SHORTCUT_DEFINITIONS) {
-      if (!orderedCategories.includes(def.category)) {
-        orderedCategories.push(def.category)
-      }
+      if (!ordered.includes(def.category)) ordered.push(def.category)
     }
-    return orderedCategories
+    return ordered
       .map((category) => {
         const label = CATEGORY_LABELS[category] ?? category
         const items = SHORTCUT_DEFINITIONS.filter((def) => {
@@ -864,7 +604,7 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
             <Input
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="筛选快捷键..."
+              placeholder="筛选快捷键"
               className="pl-8"
             />
           </div>
@@ -880,9 +620,7 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
             disabled={!hasCustomOverride}
             onClick={() => {
               setRecordingId(null)
-              void updatePrefs({ keybindings: {} }).then(() =>
-                toast.success('已恢复全部默认快捷键')
-              )
+              void updatePrefs({ keybindings: {} }).then(() => toast.success('已恢复全部默认快捷键'))
             }}
           >
             <RotateCcw className="size-3.5" />
@@ -898,27 +636,21 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
           <SectionCard key={group.category} title={group.label} padding="none">
             {group.items.map((def) => {
               const current = resolved[def.id] ?? ''
-              const defaultForPlatform = platformDefaults[def.id] ?? ''
+              const defBinding = platformDefaults[def.id] ?? ''
               const isRecording = recordingId === def.id
-              const isModified = current !== defaultForPlatform
               const conflicts = conflictMap.get(def.id) ?? []
 
               return (
-                <div
-                  key={def.id}
-                  className="flex min-h-11 items-center justify-between gap-4 px-4 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-base font-medium text-foreground">
-                        <HighlightText text={def.label} query={globalQuery || filter} />
+                <div key={def.id} className="flex min-h-11 items-center justify-between gap-4 px-4 py-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="truncate text-base font-medium text-foreground">
+                      <HighlightText text={def.label} query={globalQuery || filter} />
+                    </span>
+                    {conflicts.length > 0 && (
+                      <span className="truncate text-xs text-danger">
+                        与「{conflicts.map((cid) => SHORTCUT_LABEL_MAP.get(cid) ?? cid).join('、')}」冲突
                       </span>
-                      {conflicts.length > 0 && (
-                        <span className="truncate text-xs text-danger">
-                          与「{conflicts.map((cid) => SHORTCUT_LABEL_MAP.get(cid) ?? cid).join('、')}」冲突
-                        </span>
-                      )}
-                    </div>
+                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -926,14 +658,14 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
                       type="button"
                       onClick={() => setRecordingId(isRecording ? null : def.id)}
                       className={cn(
-                        'inline-flex h-7 min-w-28 items-center justify-center rounded-md border px-2.5 font-mono text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        'inline-flex h-7 min-w-28 items-center justify-center rounded-md border px-2.5 font-mono text-sm transition-[color,background-color,border-color,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                         isRecording
                           ? 'border-brand bg-brand/12 text-brand'
                           : conflicts.length > 0
                             ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-danger'
                             : 'border-line bg-[var(--control-bg)] text-foreground hover:border-line-strong hover:bg-[var(--control-bg-hover)]'
                       )}
-                      title="点击录制新快捷键（Esc 取消，Backspace 清除）"
+                      title="点击录制新快捷键，Esc 取消，Backspace 清除"
                     >
                       {isRecording ? '请按键 (Esc)' : formatShortcutDisplay(current)}
                     </button>
@@ -942,9 +674,9 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
                       type="button"
                       size="icon-md"
                       variant="ghost"
-                      disabled={!isModified}
-                      onClick={() => void saveBinding(def.id, defaultForPlatform)}
-                      title={`恢复默认 (${formatShortcutDisplay(defaultForPlatform)})`}
+                      disabled={current === defBinding}
+                      onClick={() => void saveBinding(def.id, defBinding)}
+                      title={`恢复默认 (${formatShortcutDisplay(defBinding)})`}
                     >
                       <RotateCcw className="size-3.5" />
                     </Button>
@@ -959,6 +691,7 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
   )
 }
 
+/* ---------- 语义高亮页 ---------- */
 const HIGHLIGHT_COLOR_CHOICES: Array<{ value: HighlightColorKey; label: string }> = [
   { value: 'cyan', label: '青' },
   { value: 'blue', label: '蓝' },
@@ -981,7 +714,7 @@ const BUILTIN_SAMPLE_MAP: Record<string, string> = {
   'builtin-error': 'ERROR / refused',
   'builtin-warn': 'WARN / timeout',
   'builtin-success': 'OK / active (running)',
-  'builtin-version-http': 'v2.4.1 · HTTP/1.1 502'
+  'builtin-version-http': 'v2.4.1 / HTTP 502'
 }
 
 function resolveHighlightCssColor(
@@ -990,26 +723,19 @@ function resolveHighlightCssColor(
 ): string {
   const key = colorKey.trim().toLowerCase()
   const term = themeDef.terminal
-  switch (key) {
-    case 'cyan':
-      return term.cyan ?? '#67d4e0'
-    case 'blue':
-      return term.blue ?? '#6eb2f5'
-    case 'green':
-      return term.green ?? '#66cc8e'
-    case 'yellow':
-    case 'amber':
-      return term.yellow ?? '#e6c876'
-    case 'red':
-      return term.red ?? '#ec767e'
-    case 'purple':
-      return term.magenta ?? '#ba98f2'
-    default: {
-      if (/^#[0-9a-f]{6}$/i.test(key)) return key
-      const fallback = HIGHLIGHT_COLOR_PALETTE.blue[themeDef.mode]
-      return `rgb(${fallback[0]}, ${fallback[1]}, ${fallback[2]})`
-    }
+  const map: Record<string, string | undefined> = {
+    cyan: term.cyan ?? '#67d4e0',
+    blue: term.blue ?? '#6eb2f5',
+    green: term.green ?? '#66cc8e',
+    yellow: term.yellow ?? '#e6c876',
+    amber: term.yellow ?? '#e6c876',
+    red: term.red ?? '#ec767e',
+    purple: term.magenta ?? '#ba98f2'
   }
+  if (map[key]) return map[key]!
+  if (/^#[0-9a-f]{6}$/i.test(key)) return key
+  const fallback = HIGHLIGHT_COLOR_PALETTE.blue[themeDef.mode]
+  return `rgb(${fallback[0]}, ${fallback[1]}, ${fallback[2]})`
 }
 
 interface PreviewRuleItem {
@@ -1024,66 +750,39 @@ function renderPreviewSegments(
   rules: PreviewRuleItem[]
 ): { nodes: ReactNode[]; draftHits: number } {
   if (rules.length === 0) return { nodes: [line], draftHits: 0 }
-  const spans: Array<{
-    start: number
-    end: number
-    priority: number
-    color: string
-    isDraft?: boolean
-  }> = []
+  const spans: Array<{ start: number; end: number; priority: number; color: string; isDraft?: boolean }> = []
 
   for (const r of rules) {
     r.regex.lastIndex = 0
     let m: RegExpExecArray | null
     let guard = 0
     while ((m = r.regex.exec(line)) !== null) {
-      guard += 1
-      if (guard > 200) break
+      if (++guard > 200) break
       if (!m[0]) {
         r.regex.lastIndex += 1
         continue
       }
-      spans.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        priority: r.priority,
-        color: r.color,
-        isDraft: r.isDraft
-      })
+      spans.push({ start: m.index, end: m.index + m[0].length, priority: r.priority, color: r.color, isDraft: r.isDraft })
       if (!r.regex.global) break
     }
   }
 
   if (spans.length === 0) return { nodes: [line], draftHits: 0 }
-
-  spans.sort((a, b) => {
-    if (a.start !== b.start) return a.start - b.start
-    if (a.priority !== b.priority) return b.priority - a.priority
-    return b.end - b.start - (a.end - a.start)
-  })
-
-  const accepted: typeof spans = []
-  let cursor = 0
-  for (const s of spans) {
-    if (s.start < cursor) continue
-    accepted.push(s)
-    cursor = s.end
-  }
+  spans.sort((a, b) => a.start - b.start || b.priority - a.priority || b.end - b.start - (a.end - a.start))
 
   const nodes: ReactNode[] = []
   let pos = 0
   let draftHits = 0
-  for (let i = 0; i < accepted.length; i += 1) {
-    const s = accepted[i]
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i]
+    if (s.start < pos) continue
     if (s.start > pos) nodes.push(line.slice(pos, s.start))
     if (s.isDraft) draftHits += 1
     nodes.push(
       <span
         key={`${i}-${s.start}`}
         style={{ color: s.color }}
-        className={
-          s.isDraft ? 'rounded-sm bg-hover px-0.5 underline decoration-dotted underline-offset-2' : undefined
-        }
+        className={s.isDraft ? 'rounded-sm bg-hover px-0.5 underline decoration-dotted underline-offset-2' : undefined}
       >
         {line.slice(s.start, s.end)}
       </span>
@@ -1105,15 +804,11 @@ function TerminalHighlightSettingsPane() {
   const [ruleColor, setRuleColor] = useState<HighlightColorKey>('cyan')
 
   const rules = prefs.terminalHighlightRules ?? []
-
   const disabledBuiltinIds = useMemo(() => {
     const set = new Set<string>()
-    for (const r of rules) {
-      if (r.builtin && r.enabled === false) set.add(r.id)
-    }
+    for (const r of rules) if (r.builtin && r.enabled === false) set.add(r.id)
     return set
   }, [rules])
-
   const customRules = useMemo(() => rules.filter((r) => !r.builtin), [rules])
 
   const patternValidation = useMemo(() => {
@@ -1129,10 +824,7 @@ function TerminalHighlightSettingsPane() {
         totalDraftHits: 0
       }
     }
-
     const compiled: PreviewRuleItem[] = []
-
-    // 正在输入的草稿正则给最高预览优先级，实现 WindTerm 风格所见即所得实时预览
     if (patternValidation.valid) {
       try {
         compiled.push({
@@ -1142,10 +834,9 @@ function TerminalHighlightSettingsPane() {
           isDraft: true
         })
       } catch {
-        // 已由 validateHighlightPattern 拦住
+        // 已拦截非法正则
       }
     }
-
     let customPrio = 88
     for (const r of customRules) {
       if (!r.enabled || !r.pattern.trim() || r.id === editingId) continue
@@ -1160,7 +851,6 @@ function TerminalHighlightSettingsPane() {
         // 忽略非法正则
       }
     }
-
     for (const spec of BUILTIN_HIGHLIGHT_SPECS) {
       if (disabledBuiltinIds.has(spec.id)) continue
       compiled.push({
@@ -1169,49 +859,23 @@ function TerminalHighlightSettingsPane() {
         color: resolveHighlightCssColor(spec.color, themeDef)
       })
     }
-
     let totalDraftHits = 0
     const lines = HIGHLIGHT_PREVIEW_LINES.map((line) => {
       const rendered = renderPreviewSegments(line, compiled)
       totalDraftHits += rendered.draftHits
       return rendered
     })
-
     return { lines, totalDraftHits }
-  }, [
-    prefs.terminalHighlightEnabled,
-    patternValidation.valid,
-    rulePattern,
-    ruleColor,
-    themeDef,
-    customRules,
-    editingId,
-    disabledBuiltinIds
-  ])
+  }, [prefs.terminalHighlightEnabled, patternValidation.valid, rulePattern, ruleColor, themeDef, customRules, editingId, disabledBuiltinIds])
 
   const toggleBuiltinRule = (specId: string, enabled: boolean) => {
     const spec = BUILTIN_HIGHLIGHT_SPECS.find((s) => s.id === specId)
     if (!spec) return
-    const withoutTarget = rules.filter((r) => r.id !== specId)
-    const nextRules: TerminalHighlightRule[] = enabled
-      ? withoutTarget
-      : [
-          ...withoutTarget,
-          {
-            id: spec.id,
-            name: spec.name,
-            pattern: spec.pattern,
-            color: spec.color,
-            enabled: false,
-            builtin: true
-          }
-        ]
-    void updatePrefs({ terminalHighlightRules: nextRules })
-  }
-
-  const enableAllBuiltins = () => {
-    const nextRules = rules.filter((r) => !r.builtin)
-    void updatePrefs({ terminalHighlightRules: nextRules })
+    const next = rules.filter((r) => r.id !== specId)
+    if (!enabled) {
+      next.push({ id: spec.id, name: spec.name, pattern: spec.pattern, color: spec.color, enabled: false, builtin: true })
+    }
+    void updatePrefs({ terminalHighlightRules: next })
   }
 
   const resetForm = () => {
@@ -1223,53 +887,18 @@ function TerminalHighlightSettingsPane() {
 
   const submitCustomRule = () => {
     const pat = rulePattern.trim()
-    const check = validateHighlightPattern(pat)
-    if (!check.valid) return
+    if (!validateHighlightPattern(pat).valid) return
     const name = ruleName.trim() || pat
-    if (editingId) {
-      const nextRules = rules.map((r) =>
-        r.id === editingId ? { ...r, name, pattern: pat, color: ruleColor } : r
-      )
-      void updatePrefs({ terminalHighlightRules: nextRules })
-      resetForm()
-      toast.success('已更新高亮规则')
-      return
-    }
-    const nextRule: TerminalHighlightRule = {
-      id: `hl-${Date.now()}`,
-      name,
-      pattern: pat,
-      color: ruleColor,
-      enabled: true
-    }
-    void updatePrefs({ terminalHighlightRules: [...rules, nextRule] })
+    const nextRules = editingId
+      ? rules.map((r) => (r.id === editingId ? { ...r, name, pattern: pat, color: ruleColor } : r))
+      : [...rules, { id: `hl-${Date.now()}`, name, pattern: pat, color: ruleColor, enabled: true }]
+    void updatePrefs({ terminalHighlightRules: nextRules })
     resetForm()
-    toast.success('已添加高亮规则')
-  }
-
-  const startEditCustomRule = (rule: TerminalHighlightRule) => {
-    setEditingId(rule.id)
-    setRuleName(rule.name)
-    setRulePattern(rule.pattern)
-    const normalized = rule.color.trim().toLowerCase()
-    const matched = HIGHLIGHT_COLOR_CHOICES.find((c) => c.value === normalized)
-    setRuleColor(matched ? matched.value : 'cyan')
-  }
-
-  const toggleCustomRule = (id: string, enabled: boolean) => {
-    const nextRules = rules.map((r) => (r.id === id ? { ...r, enabled } : r))
-    void updatePrefs({ terminalHighlightRules: nextRules })
-  }
-
-  const deleteCustomRule = (id: string) => {
-    if (editingId === id) resetForm()
-    const nextRules = rules.filter((r) => r.id !== id)
-    void updatePrefs({ terminalHighlightRules: nextRules })
+    toast.success(editingId ? '已更新高亮规则' : '已添加高亮规则')
   }
 
   return (
     <div className="space-y-6">
-      {/* 总开关 + 实时预览条 */}
       <SectionCard padding="none">
         <SettingRow label="终端输出语义高亮">
           <Switch
@@ -1295,13 +924,12 @@ function TerminalHighlightSettingsPane() {
         </div>
       </SectionCard>
 
-      {/* 内置规则逐条开关（不可删除） */}
       <SectionCard
         title="内置规则"
         padding="none"
         action={
           disabledBuiltinIds.size > 0 ? (
-            <Button size="sm" variant="ghost" onClick={enableAllBuiltins}>
+            <Button size="sm" variant="ghost" onClick={() => void updatePrefs({ terminalHighlightRules: rules.filter((r) => !r.builtin) })}>
               全部开启
             </Button>
           ) : null
@@ -1312,23 +940,12 @@ function TerminalHighlightSettingsPane() {
           const swatch = resolveHighlightCssColor(spec.color, themeDef)
           const sample = BUILTIN_SAMPLE_MAP[spec.id]
           return (
-            <div
-              key={spec.id}
-              className="flex min-h-10 items-center justify-between gap-4 px-4 py-1.5"
-            >
+            <div key={spec.id} className="flex min-h-10 items-center justify-between gap-4 px-4 py-1.5">
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <span
-                  className="size-2.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: swatch }}
-                />
-                <span className="truncate text-base font-medium text-foreground">
-                  {spec.name}
-                </span>
+                <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: swatch }} />
+                <span className="truncate text-base font-medium text-foreground">{spec.name}</span>
                 {sample && (
-                  <code
-                    className="hidden truncate font-mono text-xs sm:inline"
-                    style={{ color: enabled ? swatch : undefined }}
-                  >
+                  <code className="hidden truncate font-mono text-xs sm:inline" style={{ color: enabled ? swatch : undefined }}>
                     {sample}
                   </code>
                 )}
@@ -1344,16 +961,10 @@ function TerminalHighlightSettingsPane() {
         })}
       </SectionCard>
 
-      {/* 自定义正则高亮规则 */}
       <SectionCard title="自定义规则" padding="none">
         <div className="space-y-2.5 px-4 py-3">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
-            <Input
-              value={ruleName}
-              onChange={(e) => setRuleName(e.target.value)}
-              placeholder="规则名称"
-              className="sm:col-span-2"
-            />
+            <Input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="规则名称" className="sm:col-span-2" />
             <Input
               value={rulePattern}
               onChange={(e) => setRulePattern(e.target.value)}
@@ -1378,7 +989,6 @@ function TerminalHighlightSettingsPane() {
               <div className="flex items-center gap-1.5">
                 {HIGHLIGHT_COLOR_CHOICES.map((opt) => {
                   const active = ruleColor === opt.value
-                  const cssColor = resolveHighlightCssColor(opt.value, themeDef)
                   return (
                     <Tooltip key={opt.value}>
                       <TooltipTrigger asChild>
@@ -1387,11 +997,10 @@ function TerminalHighlightSettingsPane() {
                           aria-label={`高亮色：${opt.label}`}
                           onClick={() => setRuleColor(opt.value)}
                           className={cn(
-                            'inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-transform outline-none hover:scale-110 focus-visible:ring-2 focus-visible:ring-brand/45 focus-visible:ring-offset-2 focus-visible:ring-offset-popover',
-                            active &&
-                              'ring-2 ring-foreground/85 ring-offset-2 ring-offset-popover'
+                            'inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-transform duration-125 outline-none hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-brand/45 focus-visible:ring-offset-2 focus-visible:ring-offset-popover',
+                            active && 'ring-2 ring-foreground/85 ring-offset-2 ring-offset-popover'
                           )}
-                          style={{ backgroundColor: cssColor }}
+                          style={{ backgroundColor: resolveHighlightCssColor(opt.value, themeDef) }}
                         >
                           {active && <Check className="size-3 text-surface-0" />}
                         </button>
@@ -1403,9 +1012,7 @@ function TerminalHighlightSettingsPane() {
               </div>
               {patternValidation.valid && (
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {previewData.totalDraftHits > 0
-                    ? `预览命中 ${previewData.totalDraftHits} 处`
-                    : '预览样本未命中'}
+                  {previewData.totalDraftHits > 0 ? `预览命中 ${previewData.totalDraftHits} 处` : '预览样本未命中'}
                 </span>
               )}
             </div>
@@ -1416,12 +1023,7 @@ function TerminalHighlightSettingsPane() {
                   取消
                 </Button>
               )}
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={!patternValidation.valid}
-                onClick={submitCustomRule}
-              >
+              <Button size="sm" variant="secondary" disabled={!patternValidation.valid} onClick={submitCustomRule}>
                 <Plus className="size-3.5" />
                 <span>{editingId ? '保存修改' : '添加规则'}</span>
               </Button>
@@ -1429,65 +1031,64 @@ function TerminalHighlightSettingsPane() {
           </div>
         </div>
 
-        {customRules.map((rule) => {
-          const cssColor = resolveHighlightCssColor(rule.color, themeDef)
-          return (
-            <div
-              key={rule.id}
-              className="flex min-h-11 items-center justify-between gap-3 px-4 py-2"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <Switch
-                  size="sm"
-                  checked={rule.enabled}
-                  disabled={!prefs.terminalHighlightEnabled}
-                  onCheckedChange={(v) => toggleCustomRule(rule.id, v)}
-                />
-                <span
-                  className="size-2.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: cssColor }}
-                />
-                <span className="truncate text-base font-medium text-foreground">{rule.name}</span>
-                <code className="max-w-52 truncate rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                  {rule.pattern}
-                </code>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  title="编辑规则"
-                  onClick={() => startEditCustomRule(rule)}
-                >
-                  <Pencil className="size-3.5" />
-                </Button>
-                <Button
-                  size="icon-sm"
-                  variant="destructive-ghost"
-                  title="删除规则"
-                  onClick={() => deleteCustomRule(rule.id)}
-                >
-                  <Trash2 className="size-3.5" />
-                </Button>
-              </div>
+        {customRules.map((rule) => (
+          <div key={rule.id} className="flex min-h-11 items-center justify-between gap-3 px-4 py-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <Switch
+                size="sm"
+                checked={rule.enabled}
+                disabled={!prefs.terminalHighlightEnabled}
+                onCheckedChange={(v) =>
+                  void updatePrefs({
+                    terminalHighlightRules: rules.map((r) => (r.id === rule.id ? { ...r, enabled: v } : r))
+                  })
+                }
+              />
+              <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: resolveHighlightCssColor(rule.color, themeDef) }} />
+              <span className="truncate text-base font-medium text-foreground">{rule.name}</span>
+              <code className="max-w-52 truncate rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                {rule.pattern}
+              </code>
             </div>
-          )
-        })}
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                title="编辑规则"
+                onClick={() => {
+                  setEditingId(rule.id)
+                  setRuleName(rule.name)
+                  setRulePattern(rule.pattern)
+                  const matched = HIGHLIGHT_COLOR_CHOICES.find((c) => c.value === rule.color.trim().toLowerCase())
+                  setRuleColor(matched ? matched.value : 'cyan')
+                }}
+              >
+                <Pencil className="size-3.5" />
+              </Button>
+              <Button
+                size="icon-sm"
+                variant="destructive-ghost"
+                title="删除规则"
+                onClick={() => {
+                  if (editingId === rule.id) resetForm()
+                  void updatePrefs({ terminalHighlightRules: rules.filter((r) => r.id !== rule.id) })
+                }}
+              >
+                <Trash2 className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+        ))}
       </SectionCard>
     </div>
   )
 }
 
+/* ---------- Pi 助手扩展页 ---------- */
 function PiExtensionSettingsPane() {
   const { status, loadStatusAndConfig, saveConfig } = usePiStore(
-    useShallow((s) => ({
-      status: s.status,
-      loadStatusAndConfig: s.loadStatusAndConfig,
-      saveConfig: s.saveConfig
-    }))
+    useShallow((s) => ({ status: s.status, loadStatusAndConfig: s.loadStatusAndConfig, saveConfig: s.saveConfig }))
   )
-
   const [piCliPath, setPiCliPath] = useState('')
   const [piModel, setPiModel] = useState('default')
   const [piThinking, setPiThinking] = useState('medium')
@@ -1502,9 +1103,7 @@ function PiExtensionSettingsPane() {
   const refreshSkillsCount = useCallback(() => {
     void backendApi
       .listPiSkills()
-      .then((list) => {
-        setEnabledSkillsCount(list.filter((item) => item.enabled).length)
-      })
+      .then((list) => setEnabledSkillsCount(list.filter((item) => item.enabled).length))
       .catch(() => {})
   }, [])
 
@@ -1518,14 +1117,7 @@ function PiExtensionSettingsPane() {
         setPiModel(cfg.model || 'default')
         setPiThinking(cfg.thinkingLevel || 'medium')
         setPiAllowWrites(Boolean(cfg.allowWrites))
-        setPiEnvRows(
-          (cfg.env ?? []).map((item) => ({
-            key: item.key,
-            hasValue: item.hasValue,
-            dirtyValue: '',
-            cleared: false
-          }))
-        )
+        setPiEnvRows((cfg.env ?? []).map((item) => ({ key: item.key, hasValue: item.hasValue, dirtyValue: '', cleared: false })))
       })
       .catch(() => {})
   }, [loadStatusAndConfig, refreshSkillsCount])
@@ -1533,17 +1125,14 @@ function PiExtensionSettingsPane() {
   const addEnvRow = () => {
     const k = newEnvKey.trim()
     if (!k) {
-      toast.warning('请输入环境变量名称')
+      toast.warning('请填写变量名称')
       return
     }
     if (piEnvRows.some((r) => r.key.toUpperCase() === k.toUpperCase())) {
       toast.warning(`变量 ${k} 已存在`)
       return
     }
-    setPiEnvRows([
-      ...piEnvRows,
-      { key: k, hasValue: false, dirtyValue: newEnvVal, cleared: false }
-    ])
+    setPiEnvRows([...piEnvRows, { key: k, hasValue: false, dirtyValue: newEnvVal, cleared: false }])
     setNewEnvKey('')
     setNewEnvVal('')
   }
@@ -1553,24 +1142,15 @@ function PiExtensionSettingsPane() {
     try {
       const envMutations: PiEnvMutation[] = []
       for (const row of piEnvRows) {
-        if (row.cleared) {
-          envMutations.push({ key: row.key, action: 'clear' })
-        } else if (row.dirtyValue !== '') {
-          envMutations.push({ key: row.key, action: 'set', value: row.dirtyValue })
-        } else if (row.hasValue) {
-          envMutations.push({ key: row.key, action: 'keep' })
-        }
+        if (row.cleared) envMutations.push({ key: row.key, action: 'clear' })
+        else if (row.dirtyValue !== '') envMutations.push({ key: row.key, action: 'set', value: row.dirtyValue })
+        else if (row.hasValue) envMutations.push({ key: row.key, action: 'keep' })
       }
       if (newEnvKey.trim() && newEnvVal.trim()) {
-        envMutations.push({
-          key: newEnvKey.trim(),
-          action: 'set',
-          value: newEnvVal.trim()
-        })
+        envMutations.push({ key: newEnvKey.trim(), action: 'set', value: newEnvVal.trim() })
         setNewEnvKey('')
         setNewEnvVal('')
       }
-
       const saved = await saveConfig({
         cliPath: piCliPath.trim(),
         model: piModel.trim() || 'default',
@@ -1578,15 +1158,8 @@ function PiExtensionSettingsPane() {
         allowWrites: piAllowWrites,
         env: envMutations
       })
-      setPiEnvRows(
-        (saved.env ?? []).map((item) => ({
-          key: item.key,
-          hasValue: item.hasValue,
-          dirtyValue: '',
-          cleared: false
-        }))
-      )
-      toast.success('Pi 助手配置已保存')
+      setPiEnvRows((saved.env ?? []).map((item) => ({ key: item.key, hasValue: item.hasValue, dirtyValue: '', cleared: false })))
+      toast.success('已保存 Pi 助手配置')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -1597,12 +1170,12 @@ function PiExtensionSettingsPane() {
   return (
     <div className="space-y-6">
       <SectionCard
-        title="Pi CLI 运行时"
+        title="Pi CLI 运行环境"
         padding="none"
         action={
           <Button size="sm" variant="secondary" onClick={() => void loadStatusAndConfig()}>
             <RefreshCw className="size-3.5" />
-            <span>重新检测</span>
+            <span>检测环境</span>
           </Button>
         }
       >
@@ -1618,31 +1191,22 @@ function PiExtensionSettingsPane() {
                 </StatusBadge>
               )
             },
-            {
-              label: '可执行路径',
-              value: status?.resolvedPath || status?.error || '等待检测',
-              mono: true,
-              copyValue: status?.resolvedPath || undefined
-            }
+            { label: '可执行路径', value: status?.resolvedPath || status?.error || '等待检测', mono: true, copyValue: status?.resolvedPath || undefined }
           ]}
         />
       </SectionCard>
 
-      <SectionCard title="Skills 隔离管理" padding="none">
-        <SettingRow label="内置手册 · 自定义导入 · 本机技能隔离">
+      <SectionCard title="技能与白名单隔离" padding="none">
+        <SettingRow label="内置与外部技能">
           <div className="flex items-center gap-2">
             {enabledSkillsCount !== null && (
               <StatusBadge tone={enabledSkillsCount > 0 ? 'success' : 'neutral'} mono>
                 已启 {enabledSkillsCount}
               </StatusBadge>
             )}
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setSkillsModalOpen(true)}
-            >
+            <Button size="sm" variant="secondary" onClick={() => setSkillsModalOpen(true)}>
               <BookMarked className="size-3.5" />
-              <span>管理 Skills</span>
+              <span>管理技能</span>
             </Button>
           </div>
         </SettingRow>
@@ -1653,25 +1217,15 @@ function PiExtensionSettingsPane() {
         padding="none"
         action={
           <Button size="sm" disabled={savingPi} onClick={() => void savePiSettings()}>
-            {savingPi ? '保存中...' : '保存 Pi 配置'}
+            {savingPi ? '保存中' : '保存配置'}
           </Button>
         }
       >
-        <SettingRow label="Pi CLI 路径">
-          <Input
-            value={piCliPath}
-            onChange={(e) => setPiCliPath(e.target.value)}
-            placeholder="留空自动使用内置或系统路径"
-            className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
-          />
+        <SettingRow label="程序路径">
+          <Input value={piCliPath} onChange={(e) => setPiCliPath(e.target.value)} placeholder="留空自动探测" className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')} />
         </SettingRow>
         <SettingRow label="默认模型">
-          <Input
-            value={piModel}
-            onChange={(e) => setPiModel(e.target.value)}
-            placeholder="default"
-            className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
-          />
+          <Input value={piModel} onChange={(e) => setPiModel(e.target.value)} placeholder="default" className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')} />
         </SettingRow>
         <SettingRow label="思考深度">
           <Select value={piThinking} onValueChange={setPiThinking}>
@@ -1679,17 +1233,17 @@ function PiExtensionSettingsPane() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="off">关闭 (off)</SelectItem>
-              <SelectItem value="low">低 (low)</SelectItem>
-              <SelectItem value="medium">中 (medium)</SelectItem>
-              <SelectItem value="high">高 (high)</SelectItem>
+              <SelectItem value="off">关闭</SelectItem>
+              <SelectItem value="low">低</SelectItem>
+              <SelectItem value="medium">中</SelectItem>
+              <SelectItem value="high">高</SelectItem>
             </SelectContent>
           </Select>
         </SettingRow>
-        <SettingRow label="允许执行写入类运维命令">
+        <SettingRow label="允许写入运维命令">
           <Switch checked={piAllowWrites} onCheckedChange={setPiAllowWrites} />
         </SettingRow>
-        <SettingRow label="环境变量（已加密存储）" wide>
+        <SettingRow label="环境变量" wide>
           <div className="space-y-2">
             {piEnvRows.map((row, idx) => (
               <div key={row.key} className="flex items-center gap-2">
@@ -1699,20 +1253,10 @@ function PiExtensionSettingsPane() {
                 <Input
                   type="password"
                   value={row.cleared ? '' : row.dirtyValue}
-                  placeholder={
-                    row.cleared
-                      ? '待清除'
-                      : row.hasValue
-                        ? '••••••••（留空不变）'
-                        : '输入变量值'
-                  }
+                  placeholder={row.cleared ? '待清除' : row.hasValue ? '••••••••（留空不变）' : '输入变量值'}
                   onChange={(e) => {
                     const val = e.target.value
-                    setPiEnvRows((prev) =>
-                      prev.map((r, i) =>
-                        i === idx ? { ...r, dirtyValue: val, cleared: false } : r
-                      )
-                    )
+                    setPiEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, dirtyValue: val, cleared: false } : r)))
                   }}
                   className="flex-1 font-mono"
                 />
@@ -1721,35 +1265,19 @@ function PiExtensionSettingsPane() {
                   variant="destructive-ghost"
                   title="清除变量"
                   onClick={() =>
-                    setPiEnvRows((prev) =>
-                      prev.map((r, i) =>
-                        i === idx ? { ...r, dirtyValue: '', cleared: true } : r
-                      )
-                    )
+                    setPiEnvRows((prev) => prev.map((r, i) => (i === idx ? { ...r, dirtyValue: '', cleared: true } : r)))
                   }
                 >
                   <Trash2 className="size-3.5" />
                 </Button>
               </div>
             ))}
-
             <div className="flex items-center gap-2">
-              <Input
-                value={newEnvKey}
-                onChange={(e) => setNewEnvKey(e.target.value)}
-                placeholder="变量名"
-                className="w-40 font-mono"
-              />
-              <Input
-                type="password"
-                value={newEnvVal}
-                onChange={(e) => setNewEnvVal(e.target.value)}
-                placeholder="变量值"
-                className="flex-1 font-mono"
-              />
+              <Input value={newEnvKey} onChange={(e) => setNewEnvKey(e.target.value)} placeholder="变量名" className="w-40 font-mono" />
+              <Input type="password" value={newEnvVal} onChange={(e) => setNewEnvVal(e.target.value)} placeholder="变量值" className="flex-1 font-mono" />
               <Button size="md" variant="secondary" onClick={addEnvRow}>
                 <Plus className="size-3.5" />
-                <span>添加</span>
+                <span>添加变量</span>
               </Button>
             </div>
           </div>
@@ -1771,15 +1299,85 @@ function PiExtensionSettingsPane() {
   )
 }
 
+/* ---------- 数据驱动常规设置项清单 ---------- */
+interface SearchableSettingEntry {
+  id: string
+  subId: NavSubId
+  groupId: NavGroupId
+  title: string
+  keywords: string[]
+  render: (highlightQuery: string) => ReactNode
+}
+
+type RequiredPrefs = { [K in keyof AppPrefs]-?: AppPrefs[K] }
+type BoolPrefKey = { [K in keyof RequiredPrefs]: RequiredPrefs[K] extends boolean ? K : never }[keyof RequiredPrefs]
+type NumPrefKey = { [K in keyof RequiredPrefs]: RequiredPrefs[K] extends number ? K : never }[keyof RequiredPrefs]
+
+interface SwitchSpec { id: string; subId: NavSubId; groupId: NavGroupId; key: BoolPrefKey; title: string; keywords: string[] }
+interface NumberSpec { id: string; subId: NavSubId; groupId: NavGroupId; key: NumPrefKey; title: string; min: number; max: number; step?: number; decimals?: number; unit?: string; placeholder?: string; keywords: string[] }
+interface SelectSpec { id: string; subId: NavSubId; groupId: NavGroupId; key: keyof RequiredPrefs; title: string; mono?: boolean; keywords: string[]; options: Array<{ value: string; label: string }> }
+interface SegmentSpec { id: string; subId: NavSubId; groupId: NavGroupId; key: keyof RequiredPrefs; title: string; isNumeric?: boolean; keywords: string[]; items: Array<{ value: string; label: string }> }
+
+const sw = (id: string, subId: NavSubId, key: BoolPrefKey, title: string, keywords: string[]): SwitchSpec => ({ id, subId, groupId: SUB_TO_GROUP[subId], key, title, keywords })
+const num = (id: string, subId: NavSubId, key: NumPrefKey, title: string, min: number, max: number, keywords: string[], opts?: Pick<NumberSpec, 'step' | 'decimals' | 'unit' | 'placeholder'>): NumberSpec => ({ id, subId, groupId: SUB_TO_GROUP[subId], key, title, min, max, keywords, ...opts })
+
+const SWITCH_SPECS: SwitchSpec[] = [
+  sw('behavior-close-to-tray', 'general-behavior', 'closeToTray', '关闭窗口时最小化到托盘', ['托盘', '最小化', '后台', '关闭窗口', 'tray']),
+  sw('behavior-reconnect', 'general-behavior', 'autoReconnect', '断线自动重连', ['自动重连', '断线', '重连', 'reconnect']),
+  sw('behavior-paste-confirm', 'general-behavior', 'confirmMultiLinePaste', '多行粘贴前确认', ['多行粘贴', '粘贴确认', '二次确认', '防误触', 'paste']),
+  sw('behavior-snippet-bar', 'general-behavior', 'showSnippetBar', '底部快捷命令常驻栏', ['快捷命令', '命令片段', '常驻栏', 'snippet']),
+  sw('terminal-inline-ghost', 'terminal-interaction', 'terminalInlineGhost', '输入时显示历史联想', ['行内联想', '命令联想', '历史联想', '自动补全', '幽灵提示', 'ghost', 'autocomplete']),
+  sw('terminal-copy-on-select', 'terminal-interaction', 'copyOnSelect', '选中即复制', ['选中复制', '复制', '划词', 'copy']),
+  sw('terminal-cursor-blink', 'terminal-interaction', 'terminalCursorBlink', '光标闪烁', ['光标闪烁', '闪烁', 'blink']),
+  sw('ssh-compression', 'ssh-defaults', 'defaultHostCompression', '默认启用 SSH 压缩', ['压缩', '传输压缩', '低带宽', 'compression', 'ssh']),
+  sw('ssh-follow-cwd', 'ssh-defaults', 'defaultHostFollowCwd', '文件树跟随终端目录', ['跟随目录', 'cwd', '同步目录', 'cd']),
+  sw('ssh-open-files', 'ssh-defaults', 'defaultHostOpenFiles', '连接后默认打开文件栏', ['文件栏', 'sftp', '默认打开', 'openFiles']),
+  sw('ssh-open-monitor', 'ssh-defaults', 'defaultHostOpenMonitor', '连接后默认打开监控栏', ['监控栏', '系统监控', '默认打开', 'openMonitor']),
+  sw('files-show-hidden', 'files-tree', 'sftpShowHidden', '显示隐藏文件', ['隐藏文件', '点文件', 'dotfiles', '.env', '.bashrc', 'sftpShowHidden']),
+  sw('editor-word-wrap', 'files-editor', 'editorWordWrap', '自动换行', ['自动换行', '折行', 'wordWrap', '编辑器']),
+  sw('editor-backup', 'files-editor', 'editorBackupBeforeSave', '保存前备份为 .bak', ['备份', 'bak', '副本', '安全保存', 'backup']),
+  sw('hosts-metrics', 'hosts-list', 'showHostMetrics', '实时采集主机资源', ['实时资源', 'cpu', '内存', '监控', '采集', 'showHostMetrics']),
+  sw('hosts-privacy', 'hosts-list', 'privacyMask', '隐藏主机地址与端口', ['隐私打码', '打码', '隐藏ip', '录屏', '演示', 'privacyMask'])
+]
+
+const NUMBER_SPECS: NumberSpec[] = [
+  num('terminal-font-size', 'terminal-font', 'fontSize', '字号', 11, 24, ['终端字号', '字号', '字体大小', 'fontSize'], { unit: 'px' }),
+  num('terminal-line-height', 'terminal-font', 'terminalLineHeight', '行高', 1, 2, ['行高', '行距', '间距', '行间距', '倍率', 'lineHeight'], { step: 0.05, decimals: 2, unit: '倍' }),
+  num('terminal-letter-spacing', 'terminal-font', 'terminalLetterSpacing', '字间距', -2, 6, ['字间距', '字距', '字符间距', 'letterSpacing'], { unit: 'px' }),
+  num('terminal-scrollback', 'terminal-font', 'scrollback', '保存行数', 500, 50000, ['保存行数', '回滚', '缓冲区', '历史行数', 'scrollback'], { step: 500, unit: '行' }),
+  num('ssh-timeout', 'ssh-defaults', 'defaultHostTimeoutMs', '默认连接超时', 1000, 120000, ['超时', '连接超时', '毫秒', 'ssh', 'timeout'], { step: 1000, unit: 'ms' }),
+  num('ssh-keepalive', 'ssh-defaults', 'defaultHostKeepaliveMs', '默认心跳间隔', 0, 300000, ['心跳', '保活', '关闭心跳', 'keepalive', 'ssh'], { step: 1000, unit: 'ms', placeholder: '0 关闭' }),
+  num('ssh-keepalive-max', 'ssh-defaults', 'defaultHostKeepaliveMaxCount', '心跳失联断开次数', 1, 30, ['心跳次数', '超时次数', '无响应', 'keepaliveMaxCount'], { unit: '次' }),
+  num('files-sidebar-width', 'files-tree', 'sftpSidebarWidth', '左侧文件树默认宽度', 200, 480, ['文件树宽度', '宽度', '侧栏宽度', 'sftpSidebarWidth'], { step: 10, unit: 'px' }),
+  num('editor-font-size', 'files-editor', 'editorFontSize', '编辑器字号', 11, 20, ['编辑器字号', '代码字号', 'editorFontSize'], { unit: 'px' }),
+  num('editor-max-size', 'files-editor', 'maxEditFileSizeMB', '在线编辑体积上限', 1, 100, ['体积上限', '文件大小', '上限', 'maxEditFileSizeMB'], { unit: 'MB' })
+]
+
+const SELECT_SPECS: SelectSpec[] = [
+  { id: 'terminal-font-weight', subId: 'terminal-font', groupId: 'terminal', key: 'terminalFontWeight', title: '普通字重', keywords: ['字重', '普通字重', '字体粗细', '非粗体', 'fontWeight'], options: NORMAL_WEIGHT_OPTIONS },
+  { id: 'terminal-font-weight-bold', subId: 'terminal-font', groupId: 'terminal', key: 'terminalFontWeightBold', title: '粗体字重', keywords: ['粗体字重', '加粗', '字体粗细', 'fontWeightBold', 'bold'], options: BOLD_WEIGHT_OPTIONS },
+  { id: 'terminal-right-click', subId: 'terminal-interaction', groupId: 'terminal', key: 'rightClickAction', title: '右键行为', keywords: ['右键', '粘贴', '菜单', 'rightClick'], options: [{ value: 'menu', label: '弹出右键菜单' }, { value: 'smart', label: '有选区复制，无选区粘贴' }, { value: 'paste', label: '直接粘贴' }] },
+  { id: 'terminal-cursor-style', subId: 'terminal-interaction', groupId: 'terminal', key: 'terminalCursorStyle', title: '光标样式', keywords: ['光标', '方块', '竖线', '下划线', 'cursor'], options: [{ value: 'block', label: '实心方块' }, { value: 'bar', label: '竖线' }, { value: 'underline', label: '下划线' }] },
+  { id: 'ssh-term-type', subId: 'ssh-defaults', groupId: 'ssh', key: 'defaultHostTermType', title: '默认终端类型', mono: true, keywords: ['term', 'xterm', '终端类型', '环境变量'], options: ['xterm-256color', 'xterm', 'screen-256color', 'tmux-256color', 'vt100'].map((v) => ({ value: v, label: v })) },
+  { id: 'ssh-encoding', subId: 'ssh-defaults', groupId: 'ssh', key: 'defaultHostEncoding', title: '默认字符编码', keywords: ['编码', '字符集', 'utf8', 'gbk', '乱码', 'encoding'], options: [{ value: 'utf-8', label: 'UTF-8' }, { value: 'gbk', label: 'GBK' }, { value: 'gb18030', label: 'GB18030' }] }
+]
+
+const SEGMENT_SPECS: SegmentSpec[] = [
+  { id: 'appearance-density', subId: 'general-appearance', groupId: 'general', key: 'uiDensity', title: '列表行高密度', keywords: ['密度', '行高', '紧凑', '标准', '宽松', 'density'], items: [{ value: 'compact', label: '紧凑' }, { value: 'default', label: '标准' }, { value: 'comfortable', label: '宽松' }] },
+  { id: 'files-dock-mode', subId: 'files-tree', groupId: 'files', key: 'sftpDockMode', title: '文件栏停靠位置', keywords: ['停靠位置', '侧边栏', '底部宽表', 'sftpDockMode'], items: [{ value: 'left', label: '左侧边栏' }, { value: 'bottom', label: '底部宽表' }] },
+  { id: 'editor-open-mode', subId: 'files-editor', groupId: 'files', key: 'editorOpenMode', title: '文件打开方式', keywords: ['打开方式', '分栏', '弹窗', '在线编辑', 'editorOpenMode'], items: [{ value: 'split', label: '终端分栏' }, { value: 'modal', label: '独立弹窗' }] },
+  { id: 'editor-split-layout', subId: 'files-editor', groupId: 'files', key: 'editorSplitLayout', title: '分栏布局位置', keywords: ['分栏位置', '上下分屏', '左右分屏', '布局', 'editorSplitLayout'], items: [{ value: 'top', label: '终端上方' }, { value: 'right', label: '右侧分栏' }] },
+  { id: 'editor-tab-size', subId: 'files-editor', groupId: 'files', key: 'editorTabSize', title: '缩进宽度', isNumeric: true, keywords: ['tab', '缩进', '空格', '制表符', 'tabSize'], items: [{ value: '2', label: '2 空格' }, { value: '4', label: '4 空格' }, { value: '8', label: '8 空格' }] }
+]
+
 function SettingsDialogInner() {
   const prefs = useHostsStore((s) => s.prefs)
   const updatePrefs = useHostsStore((s) => s.updatePrefs)
-
   const setOpen = useUiStore((s) => s.setSettingsModalOpen)
   const rawTab = useUiStore((s) => s.settingsTab)
   const setRawTab = useUiStore((s) => s.setSettingsTab)
 
-  const [activeSub, setActiveSub] = useState<NavSubId>(() => mapExternalTabToSub(rawTab))
+  const [activeSub, setActiveSub] = useState<NavSubId>(() => TAB_TO_SUB[rawTab] ?? 'general-appearance')
   const [searchQuery, setSearchQuery] = useState('')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [accentCustomInput, setAccentCustomInput] = useState(prefs.accentColor)
@@ -1792,15 +1390,14 @@ function SettingsDialogInner() {
   }, [prefs.accentColor])
 
   useEffect(() => {
-    const mapped = mapExternalTabToSub(rawTab)
+    const mapped = TAB_TO_SUB[rawTab] ?? 'general-appearance'
     setActiveSub((prev) => (mapSubToExternalTab(prev) === rawTab ? prev : mapped))
   }, [rawTab])
 
   const selectSub = useCallback(
     (sub: NavSubId) => {
       setActiveSub(sub)
-      const parentGroup = SUB_TO_GROUP[sub]
-      setCollapsedGroups((prev) => ({ ...prev, [parentGroup]: false }))
+      setCollapsedGroups((prev) => ({ ...prev, [SUB_TO_GROUP[sub]]: false }))
       const ext = mapSubToExternalTab(sub)
       if (ext !== rawTab) setRawTab(ext)
     },
@@ -1826,27 +1423,16 @@ function SettingsDialogInner() {
   const handleToggleExtensions = useCallback(
     (enabled: boolean) => {
       void updatePrefs({ showExtensions: enabled })
-      if (!enabled) {
-        if (useSessionsStore.getState().activeView === 'services') {
-          useSessionsStore.getState().switchToHosts()
-        }
+      if (!enabled && useSessionsStore.getState().activeView === 'services') {
+        useSessionsStore.getState().switchToHosts()
       }
     },
     [updatePrefs]
   )
 
-  // 注册全部可搜索设置项，支持标题、说明、中文别名（如搜「行距」命中「行高」）
   const searchableEntries = useMemo<SearchableSettingEntry[]>(() => {
-    const renderThemeRow = (
-      key: string,
-      label: string,
-      themes: typeof darkThemes,
-      q: string
-    ) => (
-      <div
-        key={key}
-        className="flex min-h-11 items-start justify-between gap-4 px-4 py-2.5"
-      >
+    const renderThemeRow = (key: string, label: string, themes: typeof darkThemes, q: string) => (
+      <div key={key} className="flex min-h-11 items-start justify-between gap-4 px-4 py-2.5">
         <div className="w-24 shrink-0 pt-1.5 text-base font-medium text-foreground">
           <HighlightText text={label} query={q} />
         </div>
@@ -1859,21 +1445,15 @@ function SettingsDialogInner() {
                 type="button"
                 onClick={() => void updatePrefs({ theme: theme.id })}
                 className={cn(
-                  'flex h-9 items-center gap-2 rounded-md px-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                  'flex h-9 items-center gap-2 rounded-md px-2.5 text-left transition-[color,background-color,box-shadow,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                   active
                     ? 'bg-selected text-foreground ring-1 ring-brand/65'
                     : 'bg-popover/70 text-muted-foreground hover:bg-hover hover:text-foreground'
                 )}
               >
                 <span className="flex size-4 shrink-0 overflow-hidden rounded-sm">
-                  <span
-                    className="h-full w-2.5"
-                    style={{ backgroundColor: theme.previewColors[0] }}
-                  />
-                  <span
-                    className="h-full w-1.5"
-                    style={{ backgroundColor: theme.previewColors[2] }}
-                  />
+                  <span className="h-full w-2.5" style={{ backgroundColor: theme.previewColors[0] }} />
+                  <span className="h-full w-1.5" style={{ backgroundColor: theme.previewColors[2] }} />
                 </span>
                 <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                   {theme.name}
@@ -1894,8 +1474,42 @@ function SettingsDialogInner() {
           ? prefs.uiFontFamily
           : '__custom'
 
-    return [
-      // === 通用 · 外观（单层平级左右结构，无多层标题与套娃边框） ===
+    const makeEntry = (sp: { id: string; subId: NavSubId; groupId: NavGroupId; title: string; keywords: string[] }, render: SearchableSettingEntry['render']): SearchableSettingEntry => ({
+      id: sp.id, subId: sp.subId, groupId: sp.groupId, title: sp.title, keywords: sp.keywords, render
+    })
+
+    const dataDrivenEntries: SearchableSettingEntry[] = [
+      ...SWITCH_SPECS.map((sp) => makeEntry(sp, (q) => (
+        <SettingItemRow key={sp.id} title={sp.title} query={q}>
+          <Switch checked={Boolean(prefs[sp.key])} onCheckedChange={(v) => void updatePrefs({ [sp.key]: v } as Partial<AppPrefs>)} />
+        </SettingItemRow>
+      ))),
+      ...NUMBER_SPECS.map((sp) => makeEntry(sp, (q) => (
+        <SettingItemRow key={sp.id} title={sp.title} query={q}>
+          <PrefsNumberInput value={Number(prefs[sp.key])} min={sp.min} max={sp.max} step={sp.step} decimals={sp.decimals} unit={sp.unit} placeholder={sp.placeholder} onCommit={(v) => void updatePrefs({ [sp.key]: v } as Partial<AppPrefs>)} />
+        </SettingItemRow>
+      ))),
+      ...SELECT_SPECS.map((sp) => makeEntry(sp, (q) => (
+        <SettingItemRow key={sp.id} title={sp.title} query={q}>
+          <Select value={String(prefs[sp.key])} onValueChange={(v) => void updatePrefs({ [sp.key]: v } as Partial<AppPrefs>)}>
+            <SelectTrigger className={cn(SETTING_CONTROL_WIDTH.select, sp.mono && 'font-mono')}><SelectValue /></SelectTrigger>
+            <SelectContent>{sp.options.map((opt) => <SelectItem key={opt.value} value={opt.value} className={sp.mono ? 'font-mono' : undefined}>{opt.label}</SelectItem>)}</SelectContent>
+          </Select>
+        </SettingItemRow>
+      ))),
+      ...SEGMENT_SPECS.map((sp) => makeEntry(sp, (q) => (
+        <SettingItemRow key={sp.id} title={sp.title} query={q}>
+          <SegmentedTabs<string>
+            size="sm"
+            items={sp.items}
+            value={String(prefs[sp.key])}
+            onChange={(val) => void updatePrefs({ [sp.key]: sp.isNumeric ? (Number(val) as EditorTabSize) : (val as SftpDockMode | EditorOpenMode | EditorSplitLayout | RightClickAction) } as Partial<AppPrefs>)}
+          />
+        </SettingItemRow>
+      )))
+    ]
+
+    const customEntries: SearchableSettingEntry[] = [
       {
         id: 'appearance-theme-dark',
         subId: 'general-appearance',
@@ -1919,10 +1533,7 @@ function SettingsDialogInner() {
         title: '强调色',
         keywords: ['强调色', '品牌色', '主色', '颜色', 'accent', 'color'],
         render: (q) => (
-          <div
-            key="accent"
-            className="flex min-h-11 items-center justify-between gap-4 px-4 py-2"
-          >
+          <div key="accent" className="flex min-h-11 items-center justify-between gap-4 px-4 py-2">
             <div className="w-24 shrink-0 text-base font-medium text-foreground">
               <HighlightText text="强调色" query={q} />
             </div>
@@ -1931,7 +1542,7 @@ function SettingsDialogInner() {
                 type="button"
                 onClick={() => void updatePrefs({ accentColor: '' })}
                 className={cn(
-                  'inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                  'inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-sm transition-[color,background-color,transform] duration-125 active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                   prefs.accentColor === ''
                     ? 'bg-selected font-medium text-foreground ring-1 ring-brand/65'
                     : 'bg-popover/70 text-muted-foreground hover:bg-hover hover:text-foreground'
@@ -1939,11 +1550,9 @@ function SettingsDialogInner() {
               >
                 跟随主题
               </button>
-
               <div className="flex shrink-0 items-center gap-1.5 px-0.5">
                 {ACCENT_PRESETS.filter((p) => p.color).map((preset) => {
-                  const active =
-                    prefs.accentColor.toLowerCase() === preset.color.toLowerCase()
+                  const active = prefs.accentColor.toLowerCase() === preset.color.toLowerCase()
                   return (
                     <Tooltip key={preset.label}>
                       <TooltipTrigger asChild>
@@ -1952,9 +1561,8 @@ function SettingsDialogInner() {
                           aria-label={`强调色：${preset.label}`}
                           onClick={() => void updatePrefs({ accentColor: preset.color })}
                           className={cn(
-                            'inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-transform outline-none hover:scale-110 focus-visible:ring-2 focus-visible:ring-brand/45 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-2',
-                            active &&
-                              'ring-2 ring-foreground/85 ring-offset-2 ring-offset-surface-2'
+                            'inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-transform duration-125 outline-none hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-brand/45 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-2',
+                            active && 'ring-2 ring-foreground/85 ring-offset-2 ring-offset-surface-2'
                           )}
                           style={{ backgroundColor: preset.color }}
                         >
@@ -1966,7 +1574,6 @@ function SettingsDialogInner() {
                   )
                 })}
               </div>
-
               <Input
                 value={accentCustomInput}
                 onChange={(e) => setAccentCustomInput(e.target.value)}
@@ -1992,16 +1599,7 @@ function SettingsDialogInner() {
         title: '界面字体',
         keywords: ['界面字体', '字体', '无衬线', 'sans', 'font'],
         render: (q) => (
-          <div
-            key="ui-font"
-            className={cn(
-              'flex min-h-11 justify-between gap-6 px-4 py-2',
-              uiFontSelectValue === '__custom' ? 'items-start' : 'items-center'
-            )}
-          >
-            <div className="min-w-0 flex-1 py-1 text-base font-medium text-foreground">
-              <HighlightText text="界面字体" query={q} />
-            </div>
+          <SettingItemRow key="ui-font" title="界面字体" query={q} align={uiFontSelectValue === '__custom' ? 'start' : 'center'}>
             <div className="flex shrink-0 flex-col items-end gap-2">
               <Select
                 value={uiFontSelectValue}
@@ -2029,16 +1627,14 @@ function SettingsDialogInner() {
               {uiFontSelectValue === '__custom' && (
                 <PrefsTextInput
                   value={prefs.uiFontFamily}
-                  placeholder="输入自定义字体族"
+                  placeholder="字体族名称"
                   mono
-                  onCommit={(v) =>
-                    void updatePrefs({ uiFontFamily: v || UI_FONT_PRESETS[0].value })
-                  }
+                  onCommit={(v) => void updatePrefs({ uiFontFamily: v || UI_FONT_PRESETS[0].value })}
                   className={SETTING_CONTROL_WIDTH.select}
                 />
               )}
             </div>
-          </div>
+          </SettingItemRow>
         )
       },
       {
@@ -2048,13 +1644,7 @@ function SettingsDialogInner() {
         title: '界面字号',
         keywords: ['界面字号', '字号', '缩放', '字体大小', 'fontSize', 'scale'],
         render: (q) => (
-          <div
-            key="ui-size"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="界面字号" query={q} />
-            </div>
+          <SettingItemRow key="ui-size" title="界面字号" query={q}>
             <div className="flex shrink-0 items-center gap-2">
               <SegmentedTabs<string>
                 size="sm"
@@ -2075,120 +1665,9 @@ function SettingsDialogInner() {
                 className="w-16 text-center"
               />
             </div>
-          </div>
+          </SettingItemRow>
         )
       },
-      {
-        id: 'appearance-density',
-        subId: 'general-appearance',
-        groupId: 'general',
-        title: '列表行高密度',
-        keywords: ['密度', '行高', '紧凑', '标准', '宽松', 'density'],
-        render: (q) => (
-          <div
-            key="density"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="列表行高密度" query={q} />
-            </div>
-            <SegmentedTabs
-              size="sm"
-              items={DENSITY_OPTIONS}
-              value={prefs.uiDensity}
-              onChange={(val) => void updatePrefs({ uiDensity: val })}
-            />
-          </div>
-        )
-      },
-
-      // === 通用 · 启动与行为 ===
-      {
-        id: 'behavior-close-to-tray',
-        subId: 'general-behavior',
-        groupId: 'general',
-        title: '关闭窗口时最小化到托盘',
-        keywords: ['托盘', '最小化', '后台', '关闭窗口', 'tray'],
-        render: (q) => (
-          <div
-            key="close-to-tray"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="关闭窗口时最小化到托盘" query={q} />
-            </div>
-            <Switch
-              checked={prefs.closeToTray}
-              onCheckedChange={(v) => void updatePrefs({ closeToTray: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'behavior-reconnect',
-        subId: 'general-behavior',
-        groupId: 'general',
-        title: '断线自动重连',
-        keywords: ['自动重连', '断线', '重连', 'reconnect'],
-        render: (q) => (
-          <div
-            key="reconnect"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="断线自动重连" query={q} />
-            </div>
-            <Switch
-              checked={prefs.autoReconnect}
-              onCheckedChange={(v) => void updatePrefs({ autoReconnect: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'behavior-paste-confirm',
-        subId: 'general-behavior',
-        groupId: 'general',
-        title: '多行粘贴前确认',
-        keywords: ['多行粘贴', '粘贴确认', '二次确认', '防误触', 'paste'],
-        render: (q) => (
-          <div
-            key="paste-confirm"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="多行粘贴前确认" query={q} />
-            </div>
-            <Switch
-              checked={prefs.confirmMultiLinePaste}
-              onCheckedChange={(v) => void updatePrefs({ confirmMultiLinePaste: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'behavior-snippet-bar',
-        subId: 'general-behavior',
-        groupId: 'general',
-        title: '底部快捷命令常驻栏',
-        keywords: ['快捷命令', '命令片段', '常驻栏', 'snippet'],
-        render: (q) => (
-          <div
-            key="snippet-bar"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="底部快捷命令常驻栏" query={q} />
-            </div>
-            <Switch
-              checked={prefs.showSnippetBar}
-              onCheckedChange={(v) => void updatePrefs({ showSnippetBar: v })}
-            />
-          </div>
-        )
-      },
-
-      // === 终端 · 字体 ===
       {
         id: 'terminal-font-stack',
         subId: 'terminal-font',
@@ -2200,10 +1679,7 @@ function SettingsDialogInner() {
             <div className="text-base font-medium text-foreground">
               <HighlightText text="终端字体" query={q} />
             </div>
-            <TerminalFontStackInput
-              value={prefs.fontFamily}
-              onChange={(next) => void updatePrefs({ fontFamily: next })}
-            />
+            <TerminalFontStackInput value={prefs.fontFamily} onChange={(next) => void updatePrefs({ fontFamily: next })} />
             <div
               className="truncate rounded-md bg-terminal px-3 py-2 text-foreground"
               style={{
@@ -2227,304 +1703,6 @@ function SettingsDialogInner() {
         )
       },
       {
-        id: 'terminal-font-weight',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '普通字重',
-        keywords: ['字重', '普通字重', '字体粗细', '非粗体', 'fontWeight'],
-        render: (q) => (
-          <div
-            key="term-weight"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="普通字重" query={q} />
-            </div>
-            <Select
-              value={prefs.terminalFontWeight}
-              onValueChange={(v) =>
-                void updatePrefs({ terminalFontWeight: v as TerminalFontWeight })
-              }
-            >
-              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {NORMAL_WEIGHT_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'terminal-font-weight-bold',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '粗体字重',
-        keywords: ['粗体字重', '加粗', '字体粗细', 'fontWeightBold', 'bold'],
-        render: (q) => (
-          <div
-            key="term-weight-bold"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="粗体字重" query={q} />
-            </div>
-            <Select
-              value={prefs.terminalFontWeightBold}
-              onValueChange={(v) =>
-                void updatePrefs({ terminalFontWeightBold: v as TerminalFontWeight })
-              }
-            >
-              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {BOLD_WEIGHT_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'terminal-font-size',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '字号',
-        keywords: ['终端字号', '字号', '字体大小', 'fontSize'],
-        render: (q) => (
-          <div
-            key="term-size"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="字号" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.fontSize}
-              min={11}
-              max={24}
-              unit="px"
-              onCommit={(v) => void updatePrefs({ fontSize: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'terminal-line-height',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '行高',
-        keywords: ['行高', '行距', '间距', '行间距', '倍率', 'lineHeight'],
-        render: (q) => (
-          <div
-            key="term-lh"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="行高" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.terminalLineHeight}
-              min={1}
-              max={2}
-              step={0.05}
-              decimals={2}
-              unit="倍"
-              onCommit={(v) => void updatePrefs({ terminalLineHeight: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'terminal-letter-spacing',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '字间距',
-        keywords: ['字间距', '字距', '字符间距', 'letterSpacing'],
-        render: (q) => (
-          <div
-            key="term-ls"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="字间距" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.terminalLetterSpacing}
-              min={-2}
-              max={6}
-              unit="px"
-              onCommit={(v) => void updatePrefs({ terminalLetterSpacing: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'terminal-scrollback',
-        subId: 'terminal-font',
-        groupId: 'terminal',
-        title: '保存行数',
-        keywords: ['保存行数', '回滚', '缓冲区', '历史行数', 'scrollback'],
-        render: (q) => (
-          <div
-            key="term-scrollback"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="保存行数" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.scrollback}
-              min={500}
-              max={50000}
-              step={500}
-              unit="行"
-              onCommit={(v) => void updatePrefs({ scrollback: v })}
-            />
-          </div>
-        )
-      },
-
-      // === 终端 · 交互 ===
-      {
-        id: 'terminal-inline-ghost',
-        subId: 'terminal-interaction',
-        groupId: 'terminal',
-        title: '输入时显示历史联想',
-        keywords: ['行内联想', '命令联想', '历史联想', '自动补全', '幽灵提示', 'ghost', 'autocomplete'],
-        render: (q) => (
-          <div
-            key="term-ghost"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="输入时显示历史联想" query={q} />
-            </div>
-            <Switch
-              checked={prefs.terminalInlineGhost}
-              onCheckedChange={(v) => void updatePrefs({ terminalInlineGhost: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'terminal-copy-on-select',
-        subId: 'terminal-interaction',
-        groupId: 'terminal',
-        title: '选中即复制',
-        keywords: ['选中复制', '复制', '划词', 'copy'],
-        render: (q) => (
-          <div
-            key="term-copy"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="选中即复制" query={q} />
-            </div>
-            <Switch
-              checked={prefs.copyOnSelect}
-              onCheckedChange={(v) => void updatePrefs({ copyOnSelect: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'terminal-right-click',
-        subId: 'terminal-interaction',
-        groupId: 'terminal',
-        title: '右键行为',
-        keywords: ['右键', '粘贴', '菜单', 'rightClick'],
-        render: (q) => (
-          <div
-            key="term-rclick"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="右键行为" query={q} />
-            </div>
-            <Select
-              value={prefs.rightClickAction}
-              onValueChange={(v) => void updatePrefs({ rightClickAction: v as RightClickAction })}
-            >
-              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="menu">弹出右键菜单</SelectItem>
-                <SelectItem value="smart">有选区复制，无选区粘贴</SelectItem>
-                <SelectItem value="paste">直接粘贴</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'terminal-cursor-style',
-        subId: 'terminal-interaction',
-        groupId: 'terminal',
-        title: '光标样式',
-        keywords: ['光标', '方块', '竖线', '下划线', 'cursor'],
-        render: (q) => (
-          <div
-            key="term-cursor"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="光标样式" query={q} />
-            </div>
-            <Select
-              value={prefs.terminalCursorStyle}
-              onValueChange={(v) =>
-                void updatePrefs({
-                  terminalCursorStyle: v as AppPrefs['terminalCursorStyle']
-                })
-              }
-            >
-              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="block">实心方块</SelectItem>
-                <SelectItem value="bar">竖线</SelectItem>
-                <SelectItem value="underline">下划线</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'terminal-cursor-blink',
-        subId: 'terminal-interaction',
-        groupId: 'terminal',
-        title: '光标闪烁',
-        keywords: ['光标闪烁', '闪烁', 'blink'],
-        render: (q) => (
-          <div
-            key="term-blink"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="光标闪烁" query={q} />
-            </div>
-            <Switch
-              checked={prefs.terminalCursorBlink}
-              onCheckedChange={(v) => void updatePrefs({ terminalCursorBlink: v })}
-            />
-          </div>
-        )
-      },
-
-      // === 终端 · 配色 ===
-      {
         id: 'terminal-color-scheme',
         subId: 'terminal-colors',
         groupId: 'terminal',
@@ -2533,29 +1711,17 @@ function SettingsDialogInner() {
         render: (q) => {
           const term = activeThemeDef.terminal
           const swatches = [
-            term.black,
-            term.red,
-            term.green,
-            term.yellow,
-            term.blue,
-            term.magenta,
-            term.cyan,
-            term.white,
-            term.brightBlack,
-            term.brightRed,
-            term.brightGreen,
-            term.brightYellow,
-            term.brightBlue,
-            term.brightMagenta,
-            term.brightCyan,
-            term.brightWhite
+            term.black, term.red, term.green, term.yellow,
+            term.blue, term.magenta, term.cyan, term.white,
+            term.brightBlack, term.brightRed, term.brightGreen, term.brightYellow,
+            term.brightBlue, term.brightMagenta, term.brightCyan, term.brightWhite
           ]
           return (
             <div key="term-colors" className="space-y-3 px-4 py-3">
               <div className="flex items-center justify-between gap-4">
                 <div className="flex min-w-0 items-center gap-2">
                   <div className="text-base font-medium text-foreground">
-                    <HighlightText text="终端 ANSI 配色" query={q} />
+                    <HighlightText text="终端配色" query={q} />
                   </div>
                   <StatusBadge tone="neutral">{activeThemeDef.name}</StatusBadge>
                 </div>
@@ -2572,316 +1738,12 @@ function SettingsDialogInner() {
               </div>
               <div className="grid grid-cols-8 gap-1.5 rounded-md bg-terminal p-2">
                 {swatches.map((hex, i) => (
-                  <div
-                    key={i}
-                    title={hex}
-                    className="h-6 rounded-sm"
-                    style={{ backgroundColor: hex }}
-                  />
+                  <div key={i} title={hex} className="h-6 rounded-sm" style={{ backgroundColor: hex }} />
                 ))}
               </div>
             </div>
           )
         }
-      },
-
-      // === SSH 连接 · 新建主机默认值 ===
-      {
-        id: 'ssh-timeout',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '默认连接超时',
-        keywords: ['超时', '连接超时', '毫秒', 'ssh', 'timeout'],
-        render: (q) => (
-          <div
-            key="ssh-timeout"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认连接超时" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.defaultHostTimeoutMs}
-              min={1000}
-              max={120000}
-              step={1000}
-              unit="ms"
-              onCommit={(v) => void updatePrefs({ defaultHostTimeoutMs: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-keepalive',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '默认心跳间隔',
-        keywords: ['心跳', '保活', '关闭心跳', 'keepalive', 'ssh'],
-        render: (q) => (
-          <div
-            key="ssh-keepalive"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认心跳间隔" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.defaultHostKeepaliveMs}
-              min={0}
-              max={300000}
-              step={1000}
-              unit="ms"
-              placeholder="0 关闭"
-              onCommit={(v) => void updatePrefs({ defaultHostKeepaliveMs: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-keepalive-max',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '心跳失联断开次数',
-        keywords: ['心跳次数', '超时次数', '无响应', 'keepaliveMaxCount'],
-        render: (q) => (
-          <div
-            key="ssh-keepalive-max"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="心跳失联断开次数" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.defaultHostKeepaliveMaxCount}
-              min={1}
-              max={30}
-              unit="次"
-              onCommit={(v) => void updatePrefs({ defaultHostKeepaliveMaxCount: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-term-type',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '默认终端类型 (TERM)',
-        keywords: ['term', 'xterm', '终端类型', '环境变量'],
-        render: (q) => (
-          <div
-            key="ssh-term"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认终端类型 (TERM)" query={q} />
-            </div>
-            <Select
-              value={prefs.defaultHostTermType}
-              onValueChange={(v) => void updatePrefs({ defaultHostTermType: v })}
-            >
-              <SelectTrigger className={cn(SETTING_CONTROL_WIDTH.select, 'font-mono')}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {TERM_TYPE_OPTIONS.map((t) => (
-                  <SelectItem key={t} value={t} className="font-mono">
-                    {t}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'ssh-encoding',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '默认字符编码',
-        keywords: ['编码', '字符集', 'utf8', 'gbk', '乱码', 'encoding'],
-        render: (q) => (
-          <div
-            key="ssh-enc"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认字符编码" query={q} />
-            </div>
-            <Select
-              value={prefs.defaultHostEncoding}
-              onValueChange={(v) => void updatePrefs({ defaultHostEncoding: v })}
-            >
-              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {ENCODING_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )
-      },
-      {
-        id: 'ssh-compression',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '默认启用 SSH 压缩',
-        keywords: ['压缩', '传输压缩', '低带宽', 'compression', 'ssh'],
-        render: (q) => (
-          <div
-            key="ssh-comp"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认启用 SSH 压缩" query={q} />
-            </div>
-            <Switch
-              checked={prefs.defaultHostCompression}
-              onCheckedChange={(v) => void updatePrefs({ defaultHostCompression: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-follow-cwd',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '文件树跟随终端目录',
-        keywords: ['跟随目录', 'cwd', '同步目录', 'cd'],
-        render: (q) => (
-          <div
-            key="ssh-cwd"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="文件树跟随终端目录" query={q} />
-            </div>
-            <Switch
-              checked={prefs.defaultHostFollowCwd}
-              onCheckedChange={(v) => void updatePrefs({ defaultHostFollowCwd: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-open-files',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '连接后默认打开文件栏',
-        keywords: ['文件栏', 'sftp', '默认打开', 'openFiles'],
-        render: (q) => (
-          <div
-            key="ssh-files"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="连接后默认打开文件栏" query={q} />
-            </div>
-            <Switch
-              checked={prefs.defaultHostOpenFiles}
-              onCheckedChange={(v) => void updatePrefs({ defaultHostOpenFiles: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'ssh-open-monitor',
-        subId: 'ssh-defaults',
-        groupId: 'ssh',
-        title: '连接后默认打开监控栏',
-        keywords: ['监控栏', '系统监控', '默认打开', 'openMonitor'],
-        render: (q) => (
-          <div
-            key="ssh-mon"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="连接后默认打开监控栏" query={q} />
-            </div>
-            <Switch
-              checked={prefs.defaultHostOpenMonitor}
-              onCheckedChange={(v) => void updatePrefs({ defaultHostOpenMonitor: v })}
-            />
-          </div>
-        )
-      },
-
-      // === 文件与编辑器 · 文件树 ===
-      {
-        id: 'files-show-hidden',
-        subId: 'files-tree',
-        groupId: 'files',
-        title: '显示隐藏文件',
-        keywords: ['隐藏文件', '点文件', 'dotfiles', '.env', '.bashrc', 'sftpShowHidden'],
-        render: (q) => (
-          <div
-            key="files-hidden"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="显示隐藏文件" query={q} />
-            </div>
-            <Switch
-              checked={prefs.sftpShowHidden}
-              onCheckedChange={(v) => void updatePrefs({ sftpShowHidden: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'files-dock-mode',
-        subId: 'files-tree',
-        groupId: 'files',
-        title: '文件栏停靠位置',
-        keywords: ['停靠位置', '侧边栏', '底部宽表', 'sftpDockMode'],
-        render: (q) => (
-          <div
-            key="files-dock"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="文件栏停靠位置" query={q} />
-            </div>
-            <SegmentedTabs<SftpDockMode>
-              size="sm"
-              value={prefs.sftpDockMode}
-              onChange={(mode) => void updatePrefs({ sftpDockMode: mode })}
-              items={[
-                { value: 'left', label: '左侧边栏' },
-                { value: 'bottom', label: '底部宽表' }
-              ]}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'files-sidebar-width',
-        subId: 'files-tree',
-        groupId: 'files',
-        title: '左侧文件树默认宽度',
-        keywords: ['文件树宽度', '宽度', '侧栏宽度', 'sftpSidebarWidth'],
-        render: (q) => (
-          <div
-            key="files-width"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="左侧文件树默认宽度" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.sftpSidebarWidth}
-              min={200}
-              max={480}
-              step={10}
-              unit="px"
-              onCommit={(v) => void updatePrefs({ sftpSidebarWidth: v })}
-            />
-          </div>
-        )
       },
       {
         id: 'files-download-dir',
@@ -2890,235 +1752,14 @@ function SettingsDialogInner() {
         title: '默认下载目录',
         keywords: ['下载目录', '保存路径', '保存对话框', 'sftp', 'download'],
         render: (q) => (
-          <div
-            key="files-dl"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="默认下载目录" query={q} />
-            </div>
+          <SettingItemRow key="files-dl" title="默认下载目录" query={q}>
             <PrefsTextInput
               value={prefs.defaultDownloadDir}
-              placeholder="留空则每次询问"
+              placeholder="留空每次询问"
               mono
               onCommit={(v) => void updatePrefs({ defaultDownloadDir: v })}
             />
-          </div>
-        )
-      },
-
-      // === 文件与编辑器 · 编辑器 ===
-      {
-        id: 'editor-open-mode',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '文件打开方式',
-        keywords: ['打开方式', '分栏', '弹窗', '在线编辑', 'editorOpenMode'],
-        render: (q) => (
-          <div
-            key="ed-mode"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="文件打开方式" query={q} />
-            </div>
-            <SegmentedTabs<EditorOpenMode>
-              size="sm"
-              value={prefs.editorOpenMode}
-              onChange={(mode) => void updatePrefs({ editorOpenMode: mode })}
-              items={[
-                { value: 'split', label: '终端分栏' },
-                { value: 'modal', label: '独立弹窗' }
-              ]}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-split-layout',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '分栏布局位置',
-        keywords: ['分栏位置', '上下分屏', '左右分屏', '布局', 'editorSplitLayout'],
-        render: (q) => (
-          <div
-            key="ed-layout"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="分栏布局位置" query={q} />
-            </div>
-            <SegmentedTabs<EditorSplitLayout>
-              size="sm"
-              value={prefs.editorSplitLayout}
-              onChange={(layout) => void updatePrefs({ editorSplitLayout: layout })}
-              items={[
-                { value: 'top', label: '终端上方' },
-                { value: 'right', label: '右侧分栏' }
-              ]}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-word-wrap',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '自动换行',
-        keywords: ['自动换行', '折行', 'wordWrap', '编辑器'],
-        render: (q) => (
-          <div
-            key="ed-wrap"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="自动换行" query={q} />
-            </div>
-            <Switch
-              checked={prefs.editorWordWrap}
-              onCheckedChange={(v) => void updatePrefs({ editorWordWrap: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-tab-size',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: 'Tab 缩进宽度',
-        keywords: ['tab', '缩进', '空格', '制表符', 'tabSize'],
-        render: (q) => (
-          <div
-            key="ed-tab"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="Tab 缩进宽度" query={q} />
-            </div>
-            <SegmentedTabs<string>
-              size="sm"
-              value={String(prefs.editorTabSize)}
-              onChange={(v) => void updatePrefs({ editorTabSize: Number(v) as EditorTabSize })}
-              items={[
-                { value: '2', label: '2 空格' },
-                { value: '4', label: '4 空格' },
-                { value: '8', label: '8 空格' }
-              ]}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-font-size',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '编辑器字号',
-        keywords: ['编辑器字号', '代码字号', 'editorFontSize'],
-        render: (q) => (
-          <div
-            key="ed-size"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="编辑器字号" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.editorFontSize}
-              min={11}
-              max={20}
-              unit="px"
-              onCommit={(v) => void updatePrefs({ editorFontSize: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-backup',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '保存前备份为 .bak',
-        keywords: ['备份', 'bak', '副本', '安全保存', 'backup'],
-        render: (q) => (
-          <div
-            key="ed-bak"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="保存前备份为 .bak" query={q} />
-            </div>
-            <Switch
-              checked={prefs.editorBackupBeforeSave}
-              onCheckedChange={(v) => void updatePrefs({ editorBackupBeforeSave: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'editor-max-size',
-        subId: 'files-editor',
-        groupId: 'files',
-        title: '在线编辑体积上限',
-        keywords: ['体积上限', '文件大小', '上限', 'maxEditFileSizeMB'],
-        render: (q) => (
-          <div
-            key="ed-max"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="在线编辑体积上限" query={q} />
-            </div>
-            <PrefsNumberInput
-              value={prefs.maxEditFileSizeMB}
-              min={1}
-              max={100}
-              unit="MB"
-              onCommit={(v) => void updatePrefs({ maxEditFileSizeMB: v })}
-            />
-          </div>
-        )
-      },
-
-      // === 主机列表 ===
-      {
-        id: 'hosts-metrics',
-        subId: 'hosts-list',
-        groupId: 'hosts',
-        title: '实时采集主机资源',
-        keywords: ['实时资源', 'cpu', '内存', '监控', '采集', 'showHostMetrics'],
-        render: (q) => (
-          <div
-            key="hosts-metrics"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="实时采集主机资源" query={q} />
-            </div>
-            <Switch
-              checked={prefs.showHostMetrics}
-              onCheckedChange={(v) => void updatePrefs({ showHostMetrics: v })}
-            />
-          </div>
-        )
-      },
-      {
-        id: 'hosts-privacy',
-        subId: 'hosts-list',
-        groupId: 'hosts',
-        title: '隐藏主机地址与端口',
-        keywords: ['隐私打码', '打码', '隐藏ip', '录屏', '演示', 'privacyMask'],
-        render: (q) => (
-          <div
-            key="hosts-privacy"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="隐藏主机地址与端口" query={q} />
-            </div>
-            <Switch
-              checked={prefs.privacyMask}
-              onCheckedChange={(v) => void updatePrefs({ privacyMask: v })}
-            />
-          </div>
+          </SettingItemRow>
         )
       },
       {
@@ -3128,59 +1769,29 @@ function SettingsDialogInner() {
         title: '列表显示列',
         keywords: ['显示列', '列设置', '表头', '备注', '延迟', '地址', 'visibleColumns'],
         render: (q) => (
-          <div
-            key="hosts-cols"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="列表显示列" query={q} />
-            </div>
+          <SettingItemRow key="hosts-cols" title="列表显示列" query={q}>
             <div className="flex flex-wrap items-center justify-end gap-3">
-              {HOST_COLUMN_OPTIONS.map((col) => {
-                const checked = prefs.visibleColumns.includes(col.id)
-                return (
-                  <label
-                    key={col.id}
-                    className="inline-flex cursor-pointer items-center gap-1.5 text-sm text-foreground select-none"
-                  >
-                    <Checkbox
-                      checked={checked}
-                      onCheckedChange={(v) => toggleVisibleColumn(col.id, Boolean(v))}
-                    />
-                    <span>{col.label}</span>
-                  </label>
-                )
-              })}
+              {HOST_COLUMN_OPTIONS.map((col) => (
+                <label key={col.id} className="inline-flex cursor-pointer items-center gap-1.5 text-sm text-foreground select-none">
+                  <Checkbox
+                    checked={prefs.visibleColumns.includes(col.id)}
+                    onCheckedChange={(v) => toggleVisibleColumn(col.id, Boolean(v))}
+                  />
+                  <span>{col.label}</span>
+                </label>
+              ))}
             </div>
-          </div>
+          </SettingItemRow>
         )
       },
-
-      // === 终端 · 语义高亮（快速入口与开关） ===
       {
         id: 'terminal-highlight-enabled',
         subId: 'terminal-highlight',
         groupId: 'terminal',
         title: '终端输出语义高亮',
-        keywords: [
-          '语义高亮',
-          '高亮',
-          '着色',
-          '日志高亮',
-          '正则',
-          'error',
-          'warn',
-          'highlight',
-          'colorize'
-        ],
+        keywords: ['语义高亮', '高亮', '着色', '日志高亮', '正则', 'error', 'warn', 'highlight', 'colorize'],
         render: (q) => (
-          <div
-            key="term-hl-toggle"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="终端输出语义高亮" query={q} />
-            </div>
+          <SettingItemRow key="term-hl-toggle" title="终端输出语义高亮" query={q}>
             <div className="flex items-center gap-2">
               {q && (
                 <Button
@@ -3199,11 +1810,9 @@ function SettingsDialogInner() {
                 onCheckedChange={(v) => void updatePrefs({ terminalHighlightEnabled: v })}
               />
             </div>
-          </div>
+          </SettingItemRow>
         )
       },
-
-      // === 扩展 ===
       {
         id: 'ext-services-toggle',
         subId: 'ext-services',
@@ -3211,56 +1820,46 @@ function SettingsDialogInner() {
         title: '启用服务监控',
         keywords: ['服务监控', '扩展', '巡检', 'showExtensions'],
         render: (q) => (
-          <div
-            key="ext-toggle"
-            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
-          >
-            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="启用服务监控" query={q} />
-            </div>
-            <Switch
-              checked={prefs.showExtensions}
-              onCheckedChange={handleToggleExtensions}
-            />
-          </div>
+          <SettingItemRow key="ext-toggle" title="启用服务监控" query={q}>
+            <Switch checked={prefs.showExtensions} onCheckedChange={handleToggleExtensions} />
+          </SettingItemRow>
         )
       }
     ]
-  }, [
-    accentCustomInput,
-    activeThemeDef,
-    darkThemes,
-    handleToggleExtensions,
-    lightThemes,
-    prefs,
-    selectSub,
-    toggleVisibleColumn,
-    uiFontCustomMode,
-    updatePrefs
-  ])
+
+    const orderMap: Record<NavSubId, string[]> = {
+      'general-appearance': ['appearance-theme-dark', 'appearance-theme-light', 'appearance-accent', 'appearance-ui-font', 'appearance-ui-size', 'appearance-density'],
+      'general-behavior': ['behavior-close-to-tray', 'behavior-reconnect', 'behavior-paste-confirm', 'behavior-snippet-bar'],
+      'terminal-font': ['terminal-font-stack', 'terminal-font-weight', 'terminal-font-weight-bold', 'terminal-font-size', 'terminal-line-height', 'terminal-letter-spacing', 'terminal-scrollback'],
+      'terminal-interaction': ['terminal-inline-ghost', 'terminal-copy-on-select', 'terminal-right-click', 'terminal-cursor-style', 'terminal-cursor-blink'],
+      'terminal-colors': ['terminal-color-scheme'],
+      'terminal-highlight': ['terminal-highlight-enabled'],
+      'ssh-defaults': ['ssh-timeout', 'ssh-keepalive', 'ssh-keepalive-max', 'ssh-term-type', 'ssh-encoding', 'ssh-compression', 'ssh-follow-cwd', 'ssh-open-files', 'ssh-open-monitor'],
+      'files-tree': ['files-show-hidden', 'files-dock-mode', 'files-sidebar-width', 'files-download-dir'],
+      'files-editor': ['editor-open-mode', 'editor-split-layout', 'editor-word-wrap', 'editor-tab-size', 'editor-font-size', 'editor-backup', 'editor-max-size'],
+      'hosts-list': ['hosts-metrics', 'hosts-privacy', 'hosts-columns'],
+      'shortcuts-all': [],
+      'ext-mcp': [],
+      'ext-pi': [],
+      'ext-services': ['ext-services-toggle'],
+      'about-version': [],
+      'about-data': []
+    }
+    const orderIdx = new Map<string, number>()
+    Object.values(orderMap).flat().forEach((id, i) => orderIdx.set(id, i))
+    return [...customEntries, ...dataDrivenEntries].sort((a, b) => (orderIdx.get(a.id) ?? 999) - (orderIdx.get(b.id) ?? 999))
+  }, [accentCustomInput, activeThemeDef, darkThemes, handleToggleExtensions, lightThemes, prefs, selectSub, toggleVisibleColumn, uiFontCustomMode, updatePrefs])
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
   const isSearching = trimmedQuery.length > 0
 
-  // 搜索匹配逻辑：包含常规设置项 + 快捷跳转到特殊模块（快捷键 / MCP / Pi / 关于）
   const searchResults = useMemo(() => {
     if (!trimmedQuery) return null
-
     const matchedEntries = searchableEntries.filter((entry) => {
       const meta = SUB_META[entry.subId]
-      const hay = [
-        entry.title,
-        entry.description ?? '',
-        meta.groupLabel,
-        meta.subLabel,
-        ...entry.keywords
-      ]
-        .join(' ')
-        .toLowerCase()
-      return hay.includes(trimmedQuery)
+      return [entry.title, meta.groupLabel, meta.subLabel, ...entry.keywords].join(' ').toLowerCase().includes(trimmedQuery)
     })
 
-    // 匹配快捷键定义（功能名、分类名、按键绑定与格式化显示）
     const resolvedShortcuts = resolveKeybindings(prefs.keybindings)
     const matchedShortcutHit =
       '快捷键 keybinding 绑定 录制'.includes(trimmedQuery) ||
@@ -3275,14 +1874,9 @@ function SettingsDialogInner() {
         )
       })
 
-    // 匹配 MCP / Pi / 关于 特殊页
     const matchedMcp = 'mcp 接入 权限 审批 审计 http stdio token 桥接 规则'.includes(trimmedQuery)
-    const matchedPi = 'pi 助手 cli 模型 思考深度 环境变量 ai skills 技能 隔离 手册'.includes(
-      trimmedQuery
-    )
-    const matchedAboutVersion = '关于 版本 构建 平台 提交 version build about'.includes(
-      trimmedQuery
-    )
+    const matchedPi = 'pi 助手 cli 模型 思考深度 环境变量 ai skills 技能 隔离 手册'.includes(trimmedQuery)
+    const matchedAboutVersion = '关于 版本 构建 平台 提交 version build about'.includes(trimmedQuery)
     const matchedAboutData = '数据目录 更新 检查更新 安装包 update data'.includes(trimmedQuery)
 
     const groupedEntries = new Map<NavSubId, SearchableSettingEntry[]>()
@@ -3302,17 +1896,8 @@ function SettingsDialogInner() {
     const hitGroupIds = new Set<NavGroupId>()
     for (const subId of hitSubIds) hitGroupIds.add(SUB_TO_GROUP[subId])
 
-    return {
-      groupedEntries,
-      hitSubIds,
-      hitGroupIds,
-      matchedShortcutHit,
-      matchedMcp,
-      matchedPi,
-      matchedAboutVersion,
-      matchedAboutData
-    }
-  }, [searchableEntries, trimmedQuery])
+    return { groupedEntries, hitSubIds, hitGroupIds, matchedShortcutHit, matchedMcp, matchedPi, matchedAboutVersion, matchedAboutData }
+  }, [searchableEntries, trimmedQuery, prefs.keybindings])
 
   const visibleNavGroups = useMemo(() => {
     if (!isSearching || !searchResults) return NAV_GROUPS
@@ -3322,14 +1907,11 @@ function SettingsDialogInner() {
     }))
   }, [isSearching, searchResults])
 
-  const renderSubEntries = (subId: NavSubId, title?: string) => {
-    const items = searchableEntries.filter((e) => e.subId === subId)
-    return (
-      <SectionCard title={title} padding="none">
-        {items.map((item) => item.render(''))}
-      </SectionCard>
-    )
-  }
+  const renderSubEntries = (subId: NavSubId) => (
+    <SectionCard padding="none">
+      {searchableEntries.filter((e) => e.subId === subId).map((item) => item.render(''))}
+    </SectionCard>
+  )
 
   const navHeader = (
     <div className="relative">
@@ -3361,6 +1943,8 @@ function SettingsDialogInner() {
     </div>
   )
 
+  const navBtnCls = 'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40'
+
   const navContent = (
     <div className="space-y-1">
       {visibleNavGroups.length === 0 ? (
@@ -3379,19 +1963,10 @@ function SettingsDialogInner() {
               <button
                 key={group.id}
                 type="button"
-                onClick={() => {
-                  setSearchQuery('')
-                  selectSub(onlySub.id)
-                }}
-                className={cn(
-                  'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
-                  active
-                    ? 'bg-selected font-medium text-foreground'
-                    : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-                )}
+                onClick={() => { setSearchQuery(''); selectSub(onlySub.id) }}
+                className={cn(navBtnCls, active ? 'bg-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-hover hover:text-foreground')}
               >
-                <Icon className="size-4 shrink-0" />
-                <span className="truncate">{group.label}</span>
+                <Icon className="size-4 shrink-0" /><span className="truncate">{group.label}</span>
               </button>
             )
           }
@@ -3401,38 +1976,14 @@ function SettingsDialogInner() {
               <button
                 type="button"
                 onClick={() => {
-                  if (isSearching) {
-                    setSearchQuery('')
-                    selectSub(group.children[0].id)
-                    return
-                  }
-                  if (!isGroupActive) {
-                    setCollapsedGroups((prev) => ({ ...prev, [group.id]: false }))
-                    selectSub(group.children[0].id)
-                    return
-                  }
-                  if (!isOpen) {
-                    setCollapsedGroups((prev) => ({ ...prev, [group.id]: false }))
-                  } else {
-                    setCollapsedGroups((prev) => ({ ...prev, [group.id]: true }))
-                  }
+                  if (isSearching) { setSearchQuery(''); selectSub(group.children[0].id); return }
+                  if (!isGroupActive) { setCollapsedGroups((prev) => ({ ...prev, [group.id]: false })); selectSub(group.children[0].id); return }
+                  setCollapsedGroups((prev) => ({ ...prev, [group.id]: isOpen }))
                 }}
-                className={cn(
-                  'flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left text-base transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
-                  isGroupActive
-                    ? 'text-foreground hover:bg-hover'
-                    : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-                )}
+                className={cn(navBtnCls, 'justify-between gap-1.5', isGroupActive ? 'text-foreground hover:bg-hover' : 'text-muted-foreground hover:bg-hover hover:text-foreground')}
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Icon className="size-4 shrink-0" />
-                  <span className="truncate font-medium">{group.label}</span>
-                </span>
-                {isOpen ? (
-                  <ChevronDown className="size-3 shrink-0 text-subtle-foreground" />
-                ) : (
-                  <ChevronRight className="size-3 shrink-0 text-subtle-foreground" />
-                )}
+                <span className="flex min-w-0 items-center gap-2"><Icon className="size-4 shrink-0" /><span className="truncate font-medium">{group.label}</span></span>
+                {isOpen ? <ChevronDown className="size-3 shrink-0 text-subtle-foreground" /> : <ChevronRight className="size-3 shrink-0 text-subtle-foreground" />}
               </button>
 
               {isOpen && (
@@ -3443,16 +1994,8 @@ function SettingsDialogInner() {
                       <button
                         key={child.id}
                         type="button"
-                        onClick={() => {
-                          setSearchQuery('')
-                          selectSub(child.id)
-                        }}
-                        className={cn(
-                          'flex h-7 w-full items-center rounded-md px-2.5 text-left text-base transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
-                          active
-                            ? 'bg-selected font-medium text-foreground'
-                            : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-                        )}
+                        onClick={() => { setSearchQuery(''); selectSub(child.id) }}
+                        className={cn(navBtnCls, 'px-2.5', active ? 'bg-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-hover hover:text-foreground')}
                       >
                         <span className="truncate">{child.label}</span>
                       </button>
@@ -3467,8 +2010,6 @@ function SettingsDialogInner() {
     </div>
   )
 
-  const isWideMcpView = !isSearching && activeSub === 'ext-mcp'
-
   return (
     <TabbedModal
       open
@@ -3480,136 +2021,82 @@ function SettingsDialogInner() {
       onTabChange={selectSub}
       navHeader={navHeader}
       navContent={navContent}
-      contentClassName={isWideMcpView ? 'max-w-none' : undefined}
+      contentClassName={!isSearching && activeSub === 'ext-mcp' ? 'max-w-none' : undefined}
       footerRight={
         <Button variant="secondary" size="lg" onClick={() => setOpen(false)}>
-          关闭
+          关闭窗口
         </Button>
       }
     >
       {isSearching && searchResults ? (
         searchResults.hitSubIds.size === 0 ? (
-          <div className="py-12 text-center text-base text-muted-foreground">
-            没有匹配的设置
-          </div>
+          <div className="py-12 text-center text-base text-muted-foreground">没有匹配的设置</div>
         ) : (
           <div className="space-y-6">
             {Array.from(searchResults.groupedEntries.entries()).map(([subId, entries]) => {
               const meta = SUB_META[subId]
               return (
-                <SectionCard
-                  key={subId}
-                  title={`${meta.groupLabel} · ${meta.subLabel}`}
-                  padding="none"
-                >
+                <SectionCard key={subId} title={`${meta.groupLabel} / ${meta.subLabel}`} padding="none">
                   {entries.map((entry) => entry.render(searchQuery))}
                 </SectionCard>
               )
             })}
-
             {searchResults.matchedShortcutHit && (
               <div className="space-y-2">
-                <h3 className="px-0.5 text-base font-semibold text-foreground">
-                  快捷键
-                </h3>
+                <h3 className="px-0.5 text-base font-semibold text-foreground">快捷键</h3>
                 <ShortcutsSettingsPane globalQuery={searchQuery} />
               </div>
             )}
-
-            {searchResults.matchedMcp && (
-              <SectionCard title="扩展 · MCP" padding="none">
-                <SettingRow label="SSH MCP 服务与权限管理">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setSearchQuery('')
-                      selectSub('ext-mcp')
-                    }}
-                  >
-                    前往配置
-                  </Button>
-                </SettingRow>
-              </SectionCard>
-            )}
-
-            {searchResults.matchedPi && (
-              <SectionCard title="扩展 · Pi 助手" padding="none">
-                <SettingRow label="Pi CLI、模型与环境变量">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setSearchQuery('')
-                      selectSub('ext-pi')
-                    }}
-                  >
-                    前往配置
-                  </Button>
-                </SettingRow>
-              </SectionCard>
-            )}
-
-            {searchResults.matchedAboutVersion && (
-              <AboutSettingsPane section="about-version" query={searchQuery} />
-            )}
-
-            {searchResults.matchedAboutData && (
-              <AboutSettingsPane section="about-data" query={searchQuery} />
-            )}
+            {[
+              { hit: searchResults.matchedMcp, title: '扩展 / MCP', label: 'MCP 服务与权限管理', sub: 'ext-mcp' as const },
+              { hit: searchResults.matchedPi, title: '扩展 / Pi 助手', label: 'Pi CLI、模型与环境变量', sub: 'ext-pi' as const }
+            ]
+              .filter((x) => x.hit)
+              .map((x) => (
+                <SectionCard key={x.sub} title={x.title} padding="none">
+                  <SettingRow label={x.label}>
+                    <Button size="sm" variant="secondary" onClick={() => { setSearchQuery(''); selectSub(x.sub) }}>
+                      前往配置
+                    </Button>
+                  </SettingRow>
+                </SectionCard>
+              ))}
+            {searchResults.matchedAboutVersion && <AboutSettingsPane section="about-version" query={searchQuery} />}
+            {searchResults.matchedAboutData && <AboutSettingsPane section="about-data" query={searchQuery} />}
           </div>
         )
+      ) : activeSub === 'terminal-highlight' ? (
+        <TerminalHighlightSettingsPane />
+      ) : activeSub === 'shortcuts-all' ? (
+        <ShortcutsSettingsPane />
+      ) : activeSub === 'ext-mcp' ? (
+        <Suspense fallback={<div className="py-10 text-center text-sm text-muted-foreground">正在加载配置</div>}>
+          <LazyMcpSettingsPanel />
+        </Suspense>
+      ) : activeSub === 'ext-pi' ? (
+        <PiExtensionSettingsPane />
+      ) : activeSub === 'ext-services' ? (
+        <SectionCard padding="none">
+          {searchableEntries.filter((e) => e.subId === 'ext-services').map((item) => item.render(''))}
+          {prefs.showExtensions && (
+            <SettingRow label="服务台账与端口巡检">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setOpen(false)
+                  useSessionsStore.getState().switchToServices()
+                }}
+              >
+                打开服务监控
+              </Button>
+            </SettingRow>
+          )}
+        </SectionCard>
+      ) : activeSub === 'about-version' || activeSub === 'about-data' ? (
+        <AboutSettingsPane section={activeSub} query="" />
       ) : (
-        <>
-          {activeSub === 'general-appearance' && renderSubEntries('general-appearance')}
-          {activeSub === 'general-behavior' && renderSubEntries('general-behavior')}
-          {activeSub === 'terminal-font' && renderSubEntries('terminal-font')}
-          {activeSub === 'terminal-interaction' && renderSubEntries('terminal-interaction')}
-          {activeSub === 'terminal-colors' && renderSubEntries('terminal-colors')}
-          {activeSub === 'terminal-highlight' && <TerminalHighlightSettingsPane />}
-          {activeSub === 'ssh-defaults' && renderSubEntries('ssh-defaults')}
-          {activeSub === 'files-tree' && renderSubEntries('files-tree')}
-          {activeSub === 'files-editor' && renderSubEntries('files-editor')}
-          {activeSub === 'hosts-list' && renderSubEntries('hosts-list')}
-          {activeSub === 'shortcuts-all' && <ShortcutsSettingsPane />}
-          {activeSub === 'ext-mcp' && (
-            <Suspense
-              fallback={
-                <div className="py-10 text-center text-sm text-muted-foreground">
-                  正在加载 MCP 配置...
-                </div>
-              }
-            >
-              <LazyMcpSettingsPanel />
-            </Suspense>
-          )}
-          {activeSub === 'ext-pi' && <PiExtensionSettingsPane />}
-          {activeSub === 'ext-services' && (
-            <SectionCard padding="none">
-              {searchableEntries
-                .filter((e) => e.subId === 'ext-services')
-                .map((item) => item.render(''))}
-              {prefs.showExtensions && (
-                <SettingRow label="免连接服务台账与端口巡检">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setOpen(false)
-                      useSessionsStore.getState().switchToServices()
-                    }}
-                  >
-                    打开服务监控
-                  </Button>
-                </SettingRow>
-              )}
-            </SectionCard>
-          )}
-          {activeSub === 'about-version' && (
-            <AboutSettingsPane section="about-version" query="" />
-          )}
-          {activeSub === 'about-data' && <AboutSettingsPane section="about-data" query="" />}
-        </>
+        renderSubEntries(activeSub)
       )}
     </TabbedModal>
   )

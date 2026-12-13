@@ -95,7 +95,7 @@ function ModalChromeHeader({
           {headerExtra}
           {showCloseButton && (
             <DialogClose
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,transform] duration-120 ease-[var(--ease-press)] active:scale-[0.94] hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
               aria-label="关闭"
             >
               <XIcon className="size-4" />
@@ -298,7 +298,7 @@ export function TabbedModal<T extends string>({
                       type="button"
                       onClick={() => onTabChange(tab.id)}
                       className={cn(
-                        'flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-base transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        'flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-base transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] outline-none active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-brand/40',
                         active
                           ? 'bg-selected font-medium text-foreground'
                           : 'text-muted-foreground hover:bg-hover hover:text-foreground'

@@ -36,11 +36,11 @@ export const McpQuickPopover = React.memo(function McpQuickPopover() {
 
   const tooltipLabel =
     approvalCount > 0
-      ? `MCP · ${approvalCount} 条操作待审核`
+      ? `MCP ${approvalCount} 条操作待审核`
       : emergencyReadOnly
-        ? 'MCP · 急停只读锁已开启'
+        ? 'MCP 急停只读锁已开启'
         : bridgeReady
-          ? 'MCP · 已就绪'
+          ? 'MCP 已就绪'
           : 'MCP 快捷控制'
 
   return (
@@ -72,7 +72,7 @@ export const McpQuickPopover = React.memo(function McpQuickPopover() {
           <Suspense
             fallback={
               <div className="py-6 text-center text-sm text-muted-foreground">
-                正在加载 MCP 面板...
+                正在加载面板
               </div>
             }
           >

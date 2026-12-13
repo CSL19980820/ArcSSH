@@ -13,7 +13,7 @@ import { Slot } from "radix-ui"
  * 尺寸：xs/sm = 24px（字 12、图标 14），md/default = 28px（字 13、图标 16），lg = 32px（字 13、图标 16）
  */
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap select-none transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-150 ease-[var(--ease-spring)] outline-none active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 aria-invalid:ring-2 aria-invalid:ring-danger/30 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap select-none transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-125 ease-[var(--ease-press)] outline-none active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 aria-invalid:ring-2 aria-invalid:ring-danger/30 [&_svg]:pointer-events-none [&_svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -39,8 +39,8 @@ const buttonVariants = cva(
         md: "h-7 px-2.5 text-base [&_svg:not([class*='size-'])]:size-4",
         default: "h-7 px-2.5 text-base [&_svg:not([class*='size-'])]:size-4",
         lg: "h-8 px-3.5 text-base [&_svg:not([class*='size-'])]:size-4",
-        "icon-xs": "size-6 active:scale-[0.93] [&_svg:not([class*='size-'])]:size-3.5",
-        "icon-sm": "size-6 active:scale-[0.93] [&_svg:not([class*='size-'])]:size-3.5",
+        "icon-xs": "size-6 active:scale-[0.94] [&_svg:not([class*='size-'])]:size-3.5",
+        "icon-sm": "size-6 active:scale-[0.94] [&_svg:not([class*='size-'])]:size-3.5",
         "icon-md": "size-7 active:scale-[0.94] [&_svg:not([class*='size-'])]:size-4",
         icon: "size-7 active:scale-[0.94] [&_svg:not([class*='size-'])]:size-4",
         "icon-lg": "size-8 active:scale-[0.94] [&_svg:not([class*='size-'])]:size-4",

@@ -109,7 +109,7 @@ const ExtensionServicesNav = memo(function ExtensionServicesNav({ active }: { ac
       onClick={() => useSessionsStore.getState().switchToServices()}
       aria-current={active ? 'page' : undefined}
       className={cn(
-        'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-base transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+        'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-base transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
         active
           ? 'bg-selected font-medium text-foreground'
           : 'text-muted-foreground hover:bg-hover hover:text-foreground'
@@ -459,7 +459,7 @@ export function TitleBar() {
               onClick={() => useSessionsStore.getState().switchToHosts()}
               aria-current={activeView === 'hosts' ? 'page' : undefined}
               className={cn(
-                'inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 text-base transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                'inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 text-base transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                 isMobile ? 'h-8' : 'h-7',
                 activeView === 'hosts'
                   ? 'bg-selected font-medium text-foreground'
@@ -504,7 +504,7 @@ export function TitleBar() {
                 '双击重命名'
               ]
                 .filter(Boolean)
-                .join(' · ')
+                .join(' / ')
 
               return (
                 <ContextMenu key={tab.tabId}>
@@ -564,7 +564,7 @@ export function TitleBar() {
                       }}
                       title={tabTitle}
                       className={cn(
-                        'group/tab relative inline-flex max-w-50 items-center gap-1.5 overflow-hidden rounded-md pl-2.5 pr-1.5 text-base whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-spring)] active:scale-[0.98] outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        'group/tab relative inline-flex max-w-50 items-center gap-1.5 overflow-hidden rounded-md pl-2.5 pr-1.5 text-base whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                         isMobile ? 'h-8 px-2.5' : 'h-7',
                         isInlineEditing
                           ? 'cursor-text'
@@ -638,7 +638,7 @@ export function TitleBar() {
                             e.stopPropagation()
                             useSessionsStore.getState().togglePinTab(tab.tabId)
                           }}
-                          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-[color,background-color,transform] duration-120 ease-[var(--ease-press)] active:scale-90 hover:bg-pressed hover:text-foreground"
                         >
                           <Pin className="size-3" />
                         </button>
@@ -652,7 +652,7 @@ export function TitleBar() {
                             void handleCloseTab(tab)
                           }}
                           className={cn(
-                            'inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-[opacity,background-color,color] duration-150 hover:bg-hover hover:text-foreground focus-visible:opacity-100',
+                            'inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-[opacity,background-color,color,transform] duration-120 ease-[var(--ease-press)] active:scale-90 hover:bg-pressed hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-brand/40',
                             isMobile ? 'opacity-75' : 'opacity-0 group-hover/tab:opacity-100'
                           )}
                         >
@@ -736,7 +736,7 @@ export function TitleBar() {
                   onClick={() => useUiStore.getState().openQuickConnectModal('')}
                 >
                   <Zap className="size-3.5 text-warning" />
-                  <span className="font-medium">快速直连...</span>
+                  <span className="font-medium">快速直连</span>
                 </DropdownMenuItem>
                 {quickHosts.length > 0 && <DropdownMenuSeparator />}
                 {quickHosts.map((h) => {
@@ -761,7 +761,7 @@ export function TitleBar() {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onClick={() => useUiStore.getState().openNewHostModal('')}>
                   <Plus className="size-3.5" />
-                  <span>新建主机配置...</span>
+                  <span>新建主机</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -816,7 +816,7 @@ export function TitleBar() {
                 onClick={() => windowMinimise()}
                 title="最小化"
                 aria-label="最小化"
-                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-120 hover:bg-hover hover:text-foreground active:bg-pressed"
               >
                 <Minus className="size-3.5" />
               </button>
@@ -825,7 +825,7 @@ export function TitleBar() {
                 onClick={handleToggleMax}
                 title={maximised ? '还原窗口' : '最大化窗口'}
                 aria-label={maximised ? '还原窗口' : '最大化窗口'}
-                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-120 hover:bg-hover hover:text-foreground active:bg-pressed"
               >
                 {maximised ? <Copy className="size-3" /> : <Square className="size-3" />}
               </button>
@@ -834,7 +834,7 @@ export function TitleBar() {
                 onClick={handleQuitClick}
                 title="关闭"
                 aria-label="关闭"
-                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-150 hover:bg-[#C42B1C] hover:text-white"
+                className="inline-flex h-10 w-[46px] items-center justify-center rounded-none text-muted-foreground transition-colors duration-120 hover:bg-[#C42B1C] hover:text-white active:bg-[#A62216]"
               >
                 <X className="size-3.5" />
               </button>
@@ -848,14 +848,14 @@ export function TitleBar() {
         onOpenChange={(open) => {
           if (!open) setRenameTarget(null)
         }}
-        title="临时重命名标签"
-        label="标签名称（留空恢复默认主机名）"
+        title="重命名标签"
+        label="标签名称"
         value={renameTarget?.value ?? ''}
         onValueChange={(value) =>
           setRenameTarget((prev) => (prev ? { ...prev, value } : null))
         }
-        placeholder="输入自定义标签名"
-        confirmText="保存"
+        placeholder="留空恢复主机名"
+        confirmText="保存名称"
         onSubmit={submitRename}
       />
 

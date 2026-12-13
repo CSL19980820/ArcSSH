@@ -582,6 +582,20 @@ const ResponsiveToaster = memo(function ResponsiveToaster() {
   return <Toaster position="bottom-right" offset={{ bottom: 36, right: 12 }} richColors />
 })
 
+const SessionTabShell = memo(function SessionTabShell({
+  tab,
+  visible
+}: {
+  tab: ReturnType<typeof useSessionsStore.getState>['tabs'][number]
+  visible: boolean
+}) {
+  return (
+    <div className={visible ? 'h-full w-full arc-pane-contain' : 'hidden arc-pane-contain'}>
+      <LazySessionWorkspace tab={tab} visible={visible} />
+    </div>
+  )
+})
+
 export default function App() {
   const { activeView, activeTabId, tabs, hasSessions } = useSessionsStore(
     useShallow((s) => ({
@@ -738,12 +752,18 @@ export default function App() {
 
         <main className="min-h-0 flex flex-1 overflow-hidden">
           <div className="min-w-0 flex-1 overflow-hidden">
-            <div className={activeView === 'hosts' ? 'h-full w-full arc-view-enter' : 'hidden'}>
+            <div
+              className={
+                activeView === 'hosts'
+                  ? 'h-full w-full arc-view-enter arc-pane-contain'
+                  : 'hidden arc-pane-contain'
+              }
+            >
               <HostManagerView visible={activeView === 'hosts'} />
             </div>
 
             {showExtensions && activeView === 'services' && (
-              <div className="h-full w-full arc-view-enter">
+              <div className="h-full w-full arc-view-enter arc-pane-contain">
                 <Suspense fallback={null}>
                   <LazyServiceMonitorView />
                 </Suspense>
@@ -751,19 +771,15 @@ export default function App() {
             )}
 
             {tabs.length > 0 && (
-              <div className={activeView === 'session' ? 'h-full w-full' : 'hidden'}>
+              <div className={activeView === 'session' ? 'h-full w-full arc-pane-contain' : 'hidden arc-pane-contain'}>
                 <Suspense fallback={null}>
-                  {tabs.map((tab) => {
-                    const isTabVisible = activeView === 'session' && activeTabId === tab.tabId
-                    return (
-                      <div
-                        key={tab.tabId}
-                        className={isTabVisible ? 'h-full w-full' : 'hidden'}
-                      >
-                        <LazySessionWorkspace tab={tab} visible={isTabVisible} />
-                      </div>
-                    )
-                  })}
+                  {tabs.map((tab) => (
+                    <SessionTabShell
+                      key={tab.tabId}
+                      tab={tab}
+                      visible={activeView === 'session' && activeTabId === tab.tabId}
+                    />
+                  ))}
                 </Suspense>
               </div>
             )}

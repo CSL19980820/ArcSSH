@@ -161,13 +161,13 @@ export function ServiceDiscoveryDialog({
       footerLeft={
         <span className="text-sm text-muted-foreground tabular-nums">
           {discoveryResult && discoveryResult.hostId === hostId
-            ? `已识别 ${discoveryResult.services?.length ?? 0} 个实例，当前显示 ${rows.length} 条`
+            ? `已识别 ${discoveryResult.services?.length ?? 0} 项，显示 ${rows.length} 项`
             : '选择主机开始扫描'}
         </span>
       }
       footerRight={
         <Button size="lg" variant="secondary" onClick={() => onOpenChange(false)}>
-          关闭
+          关闭窗口
         </Button>
       }
     >
@@ -330,7 +330,7 @@ export function ServiceDiscoveryDialog({
                       ) : (
                         <Button size="sm" variant="secondary" onClick={() => handleMount(svc)}>
                           <Pin className="size-3.5" />
-                          <span>挂载</span>
+                          <span>挂载服务</span>
                         </Button>
                       )}
                     </td>

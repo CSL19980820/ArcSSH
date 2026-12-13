@@ -216,7 +216,7 @@ function CopyValueButton({ value }: { value: string }) {
         })
       }}
       className={cn(
-        'inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[opacity,background-color,color] duration-150 hover:bg-hover hover:text-foreground focus-visible:opacity-100',
+        'inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[opacity,background-color,color,transform] duration-120 ease-[var(--ease-press)] active:scale-[0.94] hover:bg-hover hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
         copied ? 'opacity-100' : 'opacity-0 group-hover/kv:opacity-100'
       )}
     >

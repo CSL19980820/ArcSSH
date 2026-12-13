@@ -150,7 +150,7 @@ export function ServiceEditDialog({
             取消
           </Button>
           <Button size="lg" disabled={saving} onClick={() => void handleSave()}>
-            {saving ? '保存中...' : '保存'}
+            {saving ? '保存中' : '保存配置'}
           </Button>
         </>
       }
@@ -290,7 +290,7 @@ export function ServiceEditDialog({
               rows={2}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="维护说明或用途（勿存明文密码）"
+              placeholder="维护说明或用途，勿填密码"
             />
           </SettingRow>
         </SectionCard>

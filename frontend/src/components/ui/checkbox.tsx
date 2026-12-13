@@ -14,7 +14,7 @@ function Checkbox({
     <CheckboxPrimitive.Root
       data-slot="checkbox"
       className={cn(
-        "peer inline-flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-[1.5px] border-[var(--checkbox-border)] bg-transparent transition-[background-color,border-color,box-shadow] duration-150 outline-none hover:border-[var(--checkbox-border-hover)] focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 aria-invalid:border-danger data-[state=checked]:border-brand data-[state=checked]:bg-brand data-[state=checked]:text-brand-foreground data-[state=indeterminate]:border-brand data-[state=indeterminate]:bg-brand data-[state=indeterminate]:text-brand-foreground",
+        "peer inline-flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-[1.5px] border-[var(--checkbox-border)] bg-transparent transition-[background-color,border-color,box-shadow,transform] duration-120 ease-[var(--ease-press)] outline-none active:scale-[0.94] hover:border-[var(--checkbox-border-hover)] focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 aria-invalid:border-danger data-[state=checked]:border-brand data-[state=checked]:bg-brand data-[state=checked]:text-brand-foreground data-[state=indeterminate]:border-brand data-[state=indeterminate]:bg-brand data-[state=indeterminate]:text-brand-foreground",
         className
       )}
       {...props}
