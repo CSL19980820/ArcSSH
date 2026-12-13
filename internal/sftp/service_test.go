@@ -251,11 +251,14 @@ func TestBatchDirectoryTransferAndOpenSSH(t *testing.T) {
 		opens++
 		return c, func() { c.Close(); require(t, cmd.Wait()) }, nil
 	}
+	var receiptsMu sync.Mutex
 	var receipts []model.TransferProgress
 	s := New(func(_ string, v any) {
 		p := v.(model.TransferProgress)
 		if p.Status == "done" {
+			receiptsMu.Lock()
 			receipts = append(receipts, p)
+			receiptsMu.Unlock()
 		}
 	})
 	dir := filepath.Join(t.TempDir(), "tree")
@@ -277,8 +280,11 @@ func TestBatchDirectoryTransferAndOpenSSH(t *testing.T) {
 	require(t, s.DownloadToPath(ctx, open, "test", "tree/sub/large", out))
 	data, err := os.ReadFile(out)
 	require(t, err)
-	if !bytes.Equal(data, body) || len(receipts) != 3 {
-		t.Fatal("unexpected transfer result")
+	receiptsMu.Lock()
+	gotReceipts := append([]model.TransferProgress(nil), receipts...)
+	receiptsMu.Unlock()
+	if !bytes.Equal(data, body) || len(gotReceipts) != 3 {
+		t.Fatalf("unexpected transfer result: len(receipts)=%d, equal=%v", len(gotReceipts), bytes.Equal(data, body))
 	}
 	src, finishSrc, err := open(ctx)
 	require(t, err)
@@ -293,7 +299,10 @@ func TestBatchDirectoryTransferAndOpenSSH(t *testing.T) {
 	if count != int64(len(body)) || !bytes.Equal(relayed, body) {
 		t.Fatal("relay content differs")
 	}
-	for _, p := range receipts {
+	receiptsMu.Lock()
+	allReceipts := append([]model.TransferProgress(nil), receipts...)
+	receiptsMu.Unlock()
+	for _, p := range allReceipts {
 		if p.BytesDone != p.BytesTotal || p.BytesPerSec <= 0 {
 			t.Fatal(p)
 		}

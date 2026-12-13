@@ -743,11 +743,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (candidate.isNullOrBlank()) {
-            candidate = URLUtil.guessFileName(url, contentDisposition, mimeType)
-        }
+        val resolvedCandidate = candidate?.takeIf { it.isNotBlank() }
+            ?: URLUtil.guessFileName(url, contentDisposition, mimeType).orEmpty()
 
-        val cleaned = candidate
+        val cleaned = resolvedCandidate
             .replace('\\', '/')
             .substringAfterLast('/')
             .replace(Regex("[\\x00-\\x1F<>:\"|?*]"), "_")

@@ -36,9 +36,19 @@ jobs:
         run: go vet ./internal/... ./cmd/... ./pkg/...
 
       - name: Go test (cross-platform core & CLI)
+        shell: bash
         env:
           ARCSSH_KEYSTORE: file
-        run: go test -count=1 ./internal/... ./cmd/... ./pkg/...
+        run: |
+          set +e
+          go test -count=1 ./internal/... ./cmd/... ./pkg/... 2>&1 | tee "${RUNNER_TEMP}/go-test.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "${rc}" -ne 0 ]]; then
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/go-test.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Go test failed (exit ${rc}):%0A${err_tail}"
+            exit "${rc}"
+          fi
 
   cross-compile:
     name: Cross-Platform Compile Gate
@@ -150,9 +160,12 @@ jobs:
 
       - name: Set up Android SDK & NDK r28
         uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
 
       - name: Install Android SDK components & NDK
         run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.0.13004108" >> "${GITHUB_ENV}"
 
@@ -164,4 +177,13 @@ jobs:
       - name: Build arm64-v8a Debug APK & verify 16 KB ELF alignment
         env:
           ANDROID_ABIS: arm64-v8a
-        run: bash scripts/build-android-apk.sh debug
+        run: |
+          set +e
+          bash scripts/build-android-apk.sh debug 2>&1 | tee "${RUNNER_TEMP}/android-debug.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "${rc}" -ne 0 ]]; then
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/android-debug.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Android debug APK build failed (exit ${rc}):%0A${err_tail}"
+            exit "${rc}"
+          fi

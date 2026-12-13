@@ -3,7 +3,9 @@
 package app_test
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -16,6 +18,20 @@ func assertPrivateFileACL(t *testing.T, path string) {
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		t.Fatalf("expected private file permissions (0700/0600), got %04o on %s", perm, path)
 	}
+}
+
+func isLinuxZombieOrDead(pid int) bool {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	idx := strings.LastIndexByte(text, ')')
+	if idx < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(text[idx+1:])
+	return len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X')
 }
 
 func assertProcessesExited(t *testing.T, pids ...int) {
@@ -31,6 +47,9 @@ func assertProcessesExited(t *testing.T, pids ...int) {
 		}
 		for {
 			if err := proc.Signal(syscall.Signal(0)); err != nil {
+				break
+			}
+			if isLinuxZombieOrDead(pid) {
 				break
 			}
 			if time.Now().After(deadline) {

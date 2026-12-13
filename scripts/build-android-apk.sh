@@ -131,15 +131,15 @@ for abi in "${ABI_LIST[@]}"; do
   # 3. Verify Android 15+ 16 KB page alignment on 64-bit ABIs
   if [[ -n "${READELF_BIN}" && ("${abi}" == "arm64-v8a" || "${abi}" == "x86_64") ]]; then
     echo "    Verifying 16 KB (0x4000) ELF LOAD alignment for ${abi}..."
-    LOAD_LINES="$("${READELF_BIN}" -l "${OUT_SO}" | grep -E '^[[:space:]]*LOAD' || true)"
+    LOAD_LINES="$("${READELF_BIN}" -lW "${OUT_SO}" | grep -E '^[[:space:]]*LOAD' || true)"
     if [[ -z "${LOAD_LINES}" ]]; then
       echo "error: could not parse LOAD segments from ${OUT_SO}" >&2
       exit 1
     fi
     while IFS= read -r line; do
       align="$(echo "${line}" | awk '{print $NF}')"
-      if [[ "${align}" != "0x4000" && "${align}" != "0x10000" ]]; then
-        echo "error: ${OUT_SO} LOAD alignment is '${align}' (expected >= 0x4000 for Android 15+ 16 KB pages)" >&2
+      if ! [[ "${align}" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || (( align < 16384 )); then
+        echo "error: ${OUT_SO} LOAD alignment is '${align}' (expected >= 0x4000 / 16384 for Android 15+ 16 KB pages)" >&2
         echo "${LOAD_LINES}" >&2
         exit 1
       fi

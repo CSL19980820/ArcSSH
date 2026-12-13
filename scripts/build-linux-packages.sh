@@ -104,7 +104,8 @@ fi
 if command -v appimagetool >/dev/null 2>&1; then
   echo "==> Packaging .AppImage via appimagetool"
   APPDIR="$(mktemp -d)"
-  trap 'rm -rf "${APPDIR}"' EXIT
+  EXTRACT_DIR=""
+  trap 'rm -rf "${APPDIR}" "${EXTRACT_DIR}"' EXIT
   mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons/hicolor/512x512/apps"
   cp "${BIN_APP}" "${APPDIR}/usr/bin/arcssh"
   cp "${BIN_MCP}" "${APPDIR}/usr/bin/arcssh-mcp"
@@ -121,7 +122,18 @@ EOF
   chmod +x "${APPDIR}/AppRun"
 
   APPIMAGE_OUT="${DIST_DIR}/ArcSSH-${VERSION}-linux-${GO_ARCH}.AppImage"
-  ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 appimagetool --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"
+  APPIMAGETOOL_BIN="$(command -v appimagetool)"
+  EXTRACT_DIR="$(mktemp -d)"
+  (cd "${EXTRACT_DIR}" && "${APPIMAGETOOL_BIN}" --appimage-extract >/dev/null 2>&1 || true)
+  if [[ -x "${EXTRACT_DIR}/squashfs-root/AppRun" ]]; then
+    echo "    Running extracted appimagetool (FUSE-free mode)"
+    ARCH="${APPIMAGE_ARCH}" "${EXTRACT_DIR}/squashfs-root/AppRun" --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"
+  else
+    ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL_BIN}" --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"
+  fi
+  chmod +x "${APPIMAGE_OUT}"
+  rm -rf "${EXTRACT_DIR}"
+  EXTRACT_DIR=""
   update_sums "${APPIMAGE_OUT}"
 else
   echo "==> appimagetool not found; skipping .AppImage generation."

@@ -323,7 +323,11 @@ func (s *Service) complete(ctx context.Context, p model.TransferProgress, err er
 		p.Error = err.Error()
 	}
 	s.mu.Lock()
-	if elapsed := now.Sub(s.active[p.TransferID].started); elapsed > 0 {
+	elapsed := now.Sub(s.active[p.TransferID].started)
+	if p.BytesDone > 0 {
+		if elapsed <= 0 {
+			elapsed = time.Microsecond
+		}
 		p.BytesPerSec = int64(float64(p.BytesDone) / elapsed.Seconds())
 	}
 	if p.Status == "done" {

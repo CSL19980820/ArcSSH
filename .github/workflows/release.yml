@@ -227,7 +227,7 @@ jobs:
       - name: Install Linux desktop dependencies, Wails, nfpm & appimagetool
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config rpm
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config rpm squashfs-tools desktop-file-utils xvfb dbus-x11 file
           sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
 
           WAILS_VER="$(awk '/github.com\/wailsapp\/wails\/v2 / {print $2; exit}' go.mod)"
@@ -242,7 +242,17 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: amd64
-        run: bash scripts/build-linux-packages.sh
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          set +e
+          xvfb-run -a dbus-run-session -- bash scripts/build-linux-packages.sh 2>&1 | tee "${RUNNER_TEMP}/linux-build.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "${rc}" -ne 0 ]]; then
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/linux-build.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Linux package build failed (exit ${rc}):%0A${err_tail}"
+            exit "${rc}"
+          fi
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
@@ -288,9 +298,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
 
       - name: Install Android SDK 35 & NDK r28
         run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.0.13004108" >> "${GITHUB_ENV}"
 
@@ -314,7 +327,16 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bash scripts/build-android-apk.sh release
+        run: |
+          set +e
+          bash scripts/build-android-apk.sh release 2>&1 | tee "${RUNNER_TEMP}/android-release.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "${rc}" -ne 0 ]]; then
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/android-release.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Android release APK build failed (exit ${rc}):%0A${err_tail}"
+            exit "${rc}"
+          fi
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
