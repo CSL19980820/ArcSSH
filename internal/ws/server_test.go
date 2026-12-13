@@ -374,6 +374,7 @@ func TestFlowControlAckBackpressureAndCompatibility(t *testing.T) {
 		recvCh := make(chan int, 256)
 		readErrCh := make(chan error, 1)
 		go func() {
+			defer close(recvCh)
 			for {
 				kind, msg, err := conn.ReadMessage()
 				if err != nil {
@@ -399,50 +400,40 @@ func TestFlowControlAckBackpressureAndCompatibility(t *testing.T) {
 
 		// Read initial window (512 KiB) without sending more ACKs.
 		received := 0
-		for received < wsFlowWindowBytes {
-			select {
-			case n := <-recvCh:
-				received += n
-			case err := <-readErrCh:
-				t.Fatal(err)
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for initial window, received=%d", received)
+		readUntil := func(target int, label string) {
+			t.Helper()
+			for received < target {
+				select {
+				case n, ok := <-recvCh:
+					if !ok {
+						t.Fatalf("%s: stream closed early at %d/%d bytes: %v", label, received, target, <-readErrCh)
+					}
+					received += n
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for %s, received=%d", label, received)
+				}
 			}
 		}
+		readUntil(wsFlowWindowBytes, "initial window")
 		if received != wsFlowWindowBytes {
 			t.Fatalf("expected exactly %d bytes before next ACK, got %d", wsFlowWindowBytes, received)
 		}
 
 		// Server must pause when credit is exhausted.
 		select {
-		case n := <-recvCh:
+		case n, ok := <-recvCh:
+			if !ok {
+				t.Fatalf("stream closed during credit pause: %v", <-readErrCh)
+			}
 			t.Fatalf("server sent %d extra bytes beyond 512 KiB ACK credit window", n)
 		case <-time.After(40 * time.Millisecond):
 		}
 
 		// Return credit in two steps and drain the rest cleanly.
 		sendAck(256 * 1024)
-		for received < 768*1024 {
-			select {
-			case n := <-recvCh:
-				received += n
-			case err := <-readErrCh:
-				t.Fatal(err)
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out after first ACK, received=%d", received)
-			}
-		}
+		readUntil(768*1024, "after first ACK")
 		sendAck(512 * 1024)
-		for received < total {
-			select {
-			case n := <-recvCh:
-				received += n
-			case err := <-readErrCh:
-				t.Fatal(err)
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out after second ACK, received=%d", received)
-			}
-		}
+		readUntil(total, "after second ACK")
 		if received != total {
 			t.Fatalf("received %d bytes, want %d", received, total)
 		}

@@ -155,6 +155,9 @@ export PATH="${HERE}/usr/bin:${PATH}"
 exec "${HERE}/usr/bin/arcssh" "$@"
 EOF
   chmod +x "${APPDIR}/AppRun"
+  chmod 0755 "${APPDIR}"
+  chmod -R a+rX "${APPDIR}"
+  chmod a+rx "${APPDIR}/AppRun"
 
   APPIMAGE_OUT="${DIST_DIR}/ArcSSH-${VERSION}-linux-${GO_ARCH}.AppImage"
   APPIMAGETOOL_BIN="$(command -v appimagetool)"
