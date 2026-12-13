@@ -170,8 +170,20 @@ func (s *Server) Close(ctx context.Context) error {
 	s.closeMu.Unlock()
 
 	s.events.close()
+	s.httpSrv.SetKeepAlivesEnabled(false)
 	httpErr := s.httpSrv.Shutdown(ctx)
-	appErr := app.Shutdown(ctx, s.app)
+	if httpErr != nil {
+		_ = s.httpSrv.Close()
+	}
+	appWait := 2 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > appWait {
+			appWait = rem
+		}
+	}
+	appCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), appWait)
+	defer cancel()
+	appErr := app.Shutdown(appCtx, s.app)
 	return errors.Join(httpErr, appErr)
 }
 

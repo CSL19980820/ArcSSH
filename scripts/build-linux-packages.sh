@@ -85,18 +85,55 @@ update_sums() {
   echo "  -> ${artifact} (sha256: ${hash})"
 }
 
+APPDIR=""
+EXTRACT_DIR=""
+NFPM_TMP_CFG=""
+cleanup_linux_pkg() {
+  rm -rf "${APPDIR}" "${EXTRACT_DIR}"
+  rm -f "${NFPM_TMP_CFG}"
+}
+trap cleanup_linux_pkg EXIT
+
 if command -v nfpm >/dev/null 2>&1; then
   export VERSION NFPM_ARCH BIN_APP BIN_MCP
   DEB_OUT="${DIST_DIR}/ArcSSH-${VERSION}-linux-${GO_ARCH}.deb"
   RPM_OUT="${DIST_DIR}/ArcSSH-${VERSION}-linux-${GO_ARCH}.rpm"
 
+  NFPM_TMP_CFG="$(mktemp)"
+  python3 - "${REPO_ROOT}/build/linux/nfpm.yaml" "${NFPM_TMP_CFG}" "${VERSION}" "${NFPM_ARCH}" "build/bin/arcssh" "build/bin/arcssh-mcp" <<'PY'
+import re, sys
+
+src, dst, ver, arch, bin_app, bin_mcp = sys.argv[1:7]
+with open(src, "r", encoding="utf-8") as f:
+    text = f.read()
+
+replacements = {
+    "${VERSION}": ver,
+    "${NFPM_ARCH}": arch,
+    "${BIN_APP}": bin_app,
+    "${BIN_MCP}": bin_mcp,
+}
+for k, v in replacements.items():
+    text = text.replace(k, v)
+
+leftover = re.findall(r"\$\{[A-Za-z0-9_]+\}", text)
+if leftover:
+    raise SystemExit(f"unexpanded nfpm variables: {leftover}")
+
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+
   echo "==> Packaging .deb via nfpm"
-  nfpm pkg --config "${REPO_ROOT}/build/linux/nfpm.yaml" --packager deb --target "${DEB_OUT}"
+  nfpm pkg --config "${NFPM_TMP_CFG}" --packager deb --target "${DEB_OUT}"
   update_sums "${DEB_OUT}"
 
   echo "==> Packaging .rpm via nfpm"
-  nfpm pkg --config "${REPO_ROOT}/build/linux/nfpm.yaml" --packager rpm --target "${RPM_OUT}"
+  nfpm pkg --config "${NFPM_TMP_CFG}" --packager rpm --target "${RPM_OUT}"
   update_sums "${RPM_OUT}"
+
+  rm -f "${NFPM_TMP_CFG}"
+  NFPM_TMP_CFG=""
 else
   echo "warning: nfpm not found; skipping .deb and .rpm packaging." >&2
 fi
@@ -104,8 +141,6 @@ fi
 if command -v appimagetool >/dev/null 2>&1; then
   echo "==> Packaging .AppImage via appimagetool"
   APPDIR="$(mktemp -d)"
-  EXTRACT_DIR=""
-  trap 'rm -rf "${APPDIR}" "${EXTRACT_DIR}"' EXIT
   mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons/hicolor/512x512/apps"
   cp "${BIN_APP}" "${APPDIR}/usr/bin/arcssh"
   cp "${BIN_MCP}" "${APPDIR}/usr/bin/arcssh-mcp"

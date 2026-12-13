@@ -31,7 +31,7 @@ func TestMobileBridgeAuthCookieAPIAndDownload(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := srv.Close(ctx); err != nil {
 				t.Fatalf("bridge close failed: %v", err)
@@ -42,6 +42,7 @@ func TestMobileBridgeAuthCookieAPIAndDownload(t *testing.T) {
 		rawClient := &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
+		defer rawClient.CloseIdleConnections()
 
 		// 1. Unauthenticated requests must be rejected with 403.
 		for _, reqSpec := range []struct {
@@ -108,6 +109,7 @@ func TestMobileBridgeAuthCookieAPIAndDownload(t *testing.T) {
 		// Authenticated client with cookie jar.
 		jar, _ := cookiejar.New(nil)
 		client := &http.Client{Jar: jar}
+		defer client.CloseIdleConnections()
 		indexResp, err := client.Get(srv.BootURL())
 		if err != nil {
 			t.Fatal(err)
@@ -188,7 +190,7 @@ func TestMobileBridgeDemoDownloadAndZeroLeak(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := srv.Close(ctx); err != nil {
 				t.Fatalf("close failed: %v", err)
@@ -203,6 +205,7 @@ func TestMobileBridgeDemoDownloadAndZeroLeak(t *testing.T) {
 
 		jar, _ := cookiejar.New(nil)
 		client := &http.Client{Jar: jar}
+		defer client.CloseIdleConnections()
 		resp, err := client.Get(srv.BootURL())
 		if err != nil {
 			t.Fatal(err)

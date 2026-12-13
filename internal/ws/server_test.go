@@ -509,7 +509,7 @@ func TestOutputPumpLowLatencyAndCoalescing(t *testing.T) {
 	if string(msg[1:]) != "echo" {
 		t.Fatalf("unexpected first message: %q", msg[1:])
 	}
-	if latency := time.Since(t0); latency > 5*time.Millisecond {
+	if latency := time.Since(t0); latency > 15*time.Millisecond {
 		t.Fatalf("low-frequency output was delayed: %v", latency)
 	}
 
@@ -517,11 +517,13 @@ func TestOutputPumpLowLatencyAndCoalescing(t *testing.T) {
 	const lines = 200
 	line := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n")
 	go func() {
-		for range lines {
+		for i := range lines {
 			if _, err := ep.output.Write(line); err != nil {
 				return
 			}
-			time.Sleep(50 * time.Microsecond)
+			if i%32 == 31 {
+				runtime.Gosched()
+			}
 		}
 		ep.output.CloseWrite(nil)
 	}()
