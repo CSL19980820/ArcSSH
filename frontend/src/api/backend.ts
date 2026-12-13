@@ -30,6 +30,7 @@ import type {
   ServiceProbeResult,
   SessionInfo,
   SftpEntry,
+  SftpSaveEditableResult,
   ShellInfo,
   Snippet,
   SshConfigCandidate,
@@ -296,6 +297,23 @@ export const backendApi = {
     content: string,
     encoding: string
   ) => callBackend<void>('SftpWriteEditableFile', sessionId, remotePath, content, encoding),
+  sftpSaveEditableFile: (
+    sessionId: string,
+    remotePath: string,
+    content: string,
+    encoding: string,
+    expectedModTime: number,
+    expectedSize: number
+  ) =>
+    callBackend<SftpSaveEditableResult>(
+      'SftpSaveEditableFile',
+      sessionId,
+      remotePath,
+      content,
+      encoding,
+      expectedModTime,
+      expectedSize
+    ),
   sftpUploadDialog: (sessionId: string, remoteDir: string) =>
     callBackend<string[]>('SftpUploadDialog', sessionId, remoteDir),
   sftpUploadDirectoryDialog: (sessionId: string, remoteDir: string) =>

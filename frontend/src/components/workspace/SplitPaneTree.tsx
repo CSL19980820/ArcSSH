@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef } from 'react'
+import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef } from 'react'
 import { toast } from 'sonner'
 import {
   Group,
@@ -19,9 +19,14 @@ import {
 } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
 import type { SftpEntry } from '@/types/arcssh'
-import { InlineFileEditorPane } from '@/components/sftp/InlineFileEditorPane'
 import { SftpPane, type SftpRelayAction } from '@/components/sftp/SftpPane'
 import { TerminalPaneSlot } from '@/components/terminal/TerminalPortalHost'
+
+const LazyInlineFileEditorPane = lazy(() =>
+  import('@/components/sftp/InlineFileEditorPane').then((m) => ({
+    default: m.InlineFileEditorPane
+  }))
+)
 
 export interface SplitPaneTreeProps {
   tabId: string
@@ -181,7 +186,9 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
       className="h-full w-full"
     >
       <Panel id={`pane-editor-${leaf.paneId}`} defaultSize="52%" minSize={140}>
-        <InlineFileEditorPane sessionId={leaf.sessionId} shellId={leaf.shellId} />
+        <Suspense fallback={null}>
+          <LazyInlineFileEditorPane sessionId={leaf.sessionId} shellId={leaf.shellId} />
+        </Suspense>
       </Panel>
       <Separator className="arc-split-handle-h" />
       <Panel id={`pane-term-${leaf.paneId}`} minSize={120}>

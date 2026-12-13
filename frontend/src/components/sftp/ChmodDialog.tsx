@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { Shield } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import type { SftpEntry } from '@/types/arcssh'
+import { chmodEntriesInBucket, parentDir, runOptimisticDirMutation } from '@/components/sftp/sftpCache'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -13,6 +14,7 @@ interface ChmodDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   sessionId: string
+  showHidden?: boolean
   entries: SftpEntry[]
   onApplied: () => void
 }
@@ -52,6 +54,7 @@ export function ChmodDialog({
   open,
   onOpenChange,
   sessionId,
+  showHidden = false,
   entries,
   onApplied
 }: ChmodDialogProps) {
@@ -61,6 +64,7 @@ export function ChmodDialog({
       open={open}
       onOpenChange={onOpenChange}
       sessionId={sessionId}
+      showHidden={showHidden}
       entries={entries}
       onApplied={onApplied}
     />
@@ -71,6 +75,7 @@ function ChmodDialogInner({
   open,
   onOpenChange,
   sessionId,
+  showHidden = false,
   entries,
   onApplied
 }: ChmodDialogProps) {
@@ -121,23 +126,33 @@ function ChmodDialogInner({
   const handleSubmit = async () => {
     if (!isValid || parsedInput === null || submitting) return
     const targetMode = formatOctal(parsedInput)
+    const snapshotEntries = [...entries]
+    const affectedParents = snapshotEntries.map((e) => parentDir(e.path))
     setSubmitting(true)
+    onOpenChange(false)
     try {
-      for (const entry of entries) {
-        await backendApi.sftpChmodRecursive(
-          sessionId,
-          entry.path,
-          targetMode,
-          entry.isDir ? recursive : false
-        )
-      }
+      await runOptimisticDirMutation(
+        sessionId,
+        showHidden,
+        affectedParents,
+        (bucket) => chmodEntriesInBucket(bucket, snapshotEntries, targetMode),
+        async () => {
+          for (const entry of snapshotEntries) {
+            await backendApi.sftpChmodRecursive(
+              sessionId,
+              entry.path,
+              targetMode,
+              entry.isDir ? recursive : false
+            )
+          }
+        }
+      )
       toast.success(
-        entries.length === 1
+        snapshotEntries.length === 1
           ? `已修改权限为 ${targetMode}`
-          : `已批量修改 ${entries.length} 项权限为 ${targetMode}`
+          : `已批量修改 ${snapshotEntries.length} 项权限为 ${targetMode}`
       )
       onApplied()
-      onOpenChange(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {

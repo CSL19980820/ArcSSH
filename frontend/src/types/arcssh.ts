@@ -197,6 +197,18 @@ export interface EditableFile {
   size: number
   isBinary: boolean
   maxSizeMB: number
+  modTime?: number
+  mode?: string
+  permOctal?: string
+}
+
+export interface SftpSaveEditableResult {
+  saved: boolean
+  conflict: boolean
+  modTime: number
+  size: number
+  mode: string
+  permOctal: string
 }
 
 export interface HostListPayload {

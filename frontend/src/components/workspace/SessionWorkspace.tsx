@@ -21,11 +21,6 @@ import {
 } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
-import {
-  FOCUS_EDITOR_EVENT,
-  InlineFileEditorPane,
-  QuickOpenRemoteFileDialog
-} from '@/components/sftp/InlineFileEditorPane'
 import { SftpPane } from '@/components/sftp/SftpPane'
 import { PinnedSnippetBar } from '@/components/terminal/PinnedSnippetBar'
 import { TerminalStatusBar } from '@/components/terminal/TerminalStatusBar'
@@ -34,6 +29,18 @@ import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import { BroadcastBar } from '@/components/workspace/BroadcastBar'
 import { SplitPaneTree } from '@/components/workspace/SplitPaneTree'
 
+const FOCUS_EDITOR_EVENT = 'arcssh:focus-editor'
+
+const LazyInlineFileEditorPane = lazy(() =>
+  import('@/components/sftp/InlineFileEditorPane').then((m) => ({
+    default: m.InlineFileEditorPane
+  }))
+)
+const LazyQuickOpenRemoteFileDialog = lazy(() =>
+  import('@/components/sftp/QuickOpenRemoteFileDialog').then((m) => ({
+    default: m.QuickOpenRemoteFileDialog
+  }))
+)
 const LazyMonitorPane = lazy(() =>
   import('@/components/monitor/MonitorPane').then((m) => ({ default: m.MonitorPane }))
 )
@@ -633,7 +640,9 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         className="h-full w-full"
       >
         <Panel id="inline-editor-top" defaultSize="58%" minSize={160}>
-          <InlineFileEditorPane sessionId={focusedSessionId} shellId={focusedShellId} />
+          <Suspense fallback={null}>
+            <LazyInlineFileEditorPane sessionId={focusedSessionId} shellId={focusedShellId} />
+          </Suspense>
         </Panel>
         <Separator className="arc-split-handle-h" />
         <Panel id="terminal-bottom" minSize={120}>
@@ -660,11 +669,13 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   const rightPanelContent = !showRightPanel ? null : activeRightView === 'editor' &&
     rightHasEditor ? (
     <div className="flex h-full w-full flex-col overflow-hidden border-l border-line-subtle bg-surface-2">
-      <InlineFileEditorPane
-        sessionId={focusedSessionId}
-        shellId={focusedShellId}
-        headerPrefix={rightPaneSegmentTabs}
-      />
+      <Suspense fallback={null}>
+        <LazyInlineFileEditorPane
+          sessionId={focusedSessionId}
+          shellId={focusedShellId}
+          headerPrefix={rightPaneSegmentTabs}
+        />
+      </Suspense>
     </div>
   ) : (
     <div className="flex h-full w-full flex-col overflow-hidden border-l border-line-subtle bg-surface-1">
@@ -729,10 +740,12 @@ export const SessionWorkspace = memo(function SessionWorkspace({
                       visible={visible && mobilePanel === 'files'}
                     />
                   ) : mobilePanel === 'editor' ? (
-                    <InlineFileEditorPane
-                      sessionId={focusedSessionId}
-                      shellId={focusedShellId}
-                    />
+                    <Suspense fallback={null}>
+                      <LazyInlineFileEditorPane
+                        sessionId={focusedSessionId}
+                        shellId={focusedShellId}
+                      />
+                    </Suspense>
                   ) : (
                     <Suspense fallback={null}>
                       <LazyMonitorPane
@@ -910,11 +923,13 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         {/* 编辑器铺满放大覆盖层（保留下方终端与文件树不销毁，Esc 一键还原） */}
         {!isMobile && editorMaximized && (
           <div className="absolute inset-0 z-30 flex flex-col bg-surface-2">
-            <InlineFileEditorPane
-              sessionId={focusedSessionId}
-              shellId={focusedShellId}
-              maximized
-            />
+            <Suspense fallback={null}>
+              <LazyInlineFileEditorPane
+                sessionId={focusedSessionId}
+                shellId={focusedShellId}
+                maximized
+              />
+            </Suspense>
           </div>
         )}
       </div>
@@ -934,15 +949,19 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         onToggleDock={handleToggleDock}
       />
 
-      {/* Ctrl+P 快速打开远端文件浮层 */}
-      <QuickOpenRemoteFileDialog
-        sessionId={focusedSessionId}
-        shellId={focusedShellId}
-        open={visible && quickOpenOpen}
-        onOpenChange={(next) => {
-          if (!next) useUiStore.getState().closeQuickOpenFile()
-        }}
-      />
+      {/* Ctrl+P 快速打开远端文件浮层（按需懒加载挂载） */}
+      {visible && quickOpenOpen && (
+        <Suspense fallback={null}>
+          <LazyQuickOpenRemoteFileDialog
+            sessionId={focusedSessionId}
+            shellId={focusedShellId}
+            open
+            onOpenChange={(next) => {
+              if (!next) useUiStore.getState().closeQuickOpenFile()
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 })
