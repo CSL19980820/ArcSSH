@@ -20,7 +20,7 @@ body:
     attributes:
       label: ArcSSH Version
       description: Copy from Settings → About (or run `arcssh-mcp --version`)
-      placeholder: "e.g. 0.10.0 (abc1234)"
+      placeholder: "e.g. 0.11.0 (abc1234)"
     validations:
       required: true
   - type: textarea

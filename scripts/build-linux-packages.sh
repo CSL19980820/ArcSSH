@@ -18,7 +18,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 VERSION="${VERSION#v}"
-VERSION="${VERSION:-0.10.0}"
+VERSION="${VERSION:-0.11.0}"
 
 ARCH="${ARCH:-$(go env GOARCH)}"
 case "${ARCH}" in

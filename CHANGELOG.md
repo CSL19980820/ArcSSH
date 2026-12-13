@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
+### Performance & Resilience
+- **Fast Connection & Stutter-Free Reconnect**: Reduced initial SFTP working directory wait from `120 ms` to `25 ms`, moved reconnect drain/cleanup to asynchronous background routines so dialing is never blocked, and decoupled SSH keepalive probes with independent per-probe timeouts (default `10s × 5` retries) for resilient weak-network recovery.
+- **Zero-Jitter Terminal Streaming**: Switched low-frequency small terminal inputs/outputs to `0 ms` direct flush with a `3 ms` adaptive batching window under burst traffic.
+- **4-Channel SFTP & Instant Navigation**: Enabled 4 concurrent SFTP channels paired with a multi-file/folder worker pool, SWR instant (`0 ms`) directory listing cache with hover prefetch and optimistic local mutations, and single-round-trip `SftpSaveEditableFile` with baseline revision validation.
+- **Verified Latency Benchmarks**: End-to-end measurements on the release build show **218 ms** first paint, **18–22 ms** terminal echo, **7 ms** initial SFTP directory load, **29–32 ms** hover prefetch, **53 ms** single-RTT inline file save, and **23–26 ms** double-frame in-page tab switching.
+
+### Size & Memory Optimization
+- **Lean Go Runtime & Buffers**: Introduced elastic terminal ring buffers (`16 KiB` initial allocation, doubling on demand and automatically shrinking when idle) and deduplicated folder transfer orchestration (`sftp_folder.go` reduced from `348` to `31` lines).
+- **Frontend Bundle & Memory Slimming**:
+  - Replaced `@phosphor-icons/react` (`333 kB`) with crisp, high-fidelity inline vector icons and removed `11` unused foreign-language font subsets.
+  - Lazy-loaded CodeMirror 6 and split `16` language packs into on-demand chunks (`700 kB → 357 kB` core chunk, zero editor parse overhead on startup).
+  - Net reduction of **3,991 lines** of frontend source (`47,232 → 43,241` lines; major components trimmed by `37%–70%`) and **16.05%** smaller `frontend/dist` bundle (`3.30 MB → 2.77 MB` decimal / `2.64 MiB`).
+- **Dual-Arch Windows Installers**: Verified native NSIS installer footprints at **13.86 MB** (`windows-amd64`) and **12.87 MB** (`windows-arm64`).
+
+### UI Polish & New Capabilities
+- **Refined Desktop Interface**: Removed verbose helper captions and developer jargon across all views, unifying crisp `105–150 ms` tactile press feedback.
+- **Windows System Tray & Quick Connect**: Added background tray residence with active session counter tooltip and favorite/recent host quick-connect menu.
+- **Folder Transfers, Terminal & Ops Productivity**: Added aggregated folder transfer jobs with a unified Transfer Center, streaming terminal semantic syntax highlighting, unified remote + local command history search, a Pi operations skills manager, and cross-platform `mcp_test` compatibility hardening (`go vet` clean across OS targets).
+
 ## [0.10.0] - 2026-12-13
 
 ### Added

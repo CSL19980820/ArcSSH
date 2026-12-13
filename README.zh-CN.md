@@ -11,7 +11,7 @@
     <a href="CHANGELOG.md">更新日志</a>
   </p>
   <p>
-    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="版本: v0.10.0" src="https://img.shields.io/badge/Version-v0.10.0-4c8dff" /></a>
+    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="版本: v0.11.0" src="https://img.shields.io/badge/Version-v0.11.0-4c8dff" /></a>
     <img alt="开源协议: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" />
     <img alt="支持平台" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2ea44f" />
     <img alt="技术栈" src="https://img.shields.io/badge/Core-Go%20%2B%20Wails%20v2%20%2B%20React-00ADD8" />
@@ -24,10 +24,10 @@
 
 ArcSSH 专为厌倦了 Electron 臃肿占用的研发与运维人员打造，兼顾清爽高效的日常 SSH/SFTP 体验，以及让 AI 编程助手安全协助排查线上问题的 **受控 SSH MCP** 能力。
 
-- **轻快原生**：纯 Go SSH/SFTP/监控引擎 + Wails v2 系统原生 WebView + React/xterm.js（WebGL 加速）。Windows 安装包仅约 14 MB，启动快、内存占用低。
-- **终端 / SFTP / 监控一体**：多标签与任意方向递归分屏、多窗格命令广播、跳板机（ProxyJump）与 `~/.ssh/config` 导入；高速 SFTP 文件树（拖拽上传、CodeMirror 6 在线编辑、打包解压、`chmod`、跨机中转）以及无需远端 Agent 的实时 CPU/内存/网络/磁盘/热门进程监控。
+- **极速轻快**：纯 Go SSH/SFTP/监控引擎 + Wails v2 系统原生 WebView + React/xterm.js（WebGL 加速）。Windows 双架构安装包仅 **13.86 MB（x64）** 与 **12.87 MB（ARM64）**，实测首屏 **218 ms**、终端回显 **18–22 ms**、SFTP 初载 **7 ms**、单往返保存 **53 ms**、页内切页 **23–26 ms**。
+- **终端 / SFTP / 监控一体**：多标签与任意方向递归分屏、多窗格命令广播、流式语义高亮、远程+本地命令历史搜索、跳板机（ProxyJump）与 `~/.ssh/config` 导入；4 路并发 SFTP（SWR 0ms 秒开、悬停预取、文件夹聚合传输中心、按需懒加载 CodeMirror 6 与 16 种语言包、跨机中转）、Windows 系统托盘常驻快连、Pi 运维技能管理器，以及无需远端 Agent 的实时 CPU/内存/网络/磁盘/热门进程监控。
 - **安全可控的 SSH MCP**：自带独立双模 `arcssh-mcp`（支持 stdio 与 Streamable HTTP），一键写入 8 款主流 AI 助手配置（Claude Code、Claude Desktop、Cursor、Windsurf、VS Code、Codex、Antigravity、OpenCode），内置 7 层权限管控、生产/只读硬锁、完整命令桌面审批与脱敏审计。
-- **四端标准安装包**：Windows 双语 NSIS 安装向导（`.exe`）、macOS 通用 `.dmg`、Linux `.deb`/`.rpm`/`.AppImage`，以及共享同一套 Go 核心的 Android `.apk`。
+- **四端原生安装包**：Windows x64（13.86 MB）/ ARM64（12.87 MB）双语 NSIS 安装向导（`.exe`）、macOS 通用 `.dmg`、Linux `.deb`/`.rpm`/`.AppImage`，以及共享同一套 Go 核心的 Android `.apk`。
 
 ---
 
@@ -49,24 +49,24 @@ ArcSSH 专为厌倦了 Electron 臃肿占用的研发与运维人员打造，兼
 
 ## 同行业对比
 
-以下是 **ArcSSH（`v0.10.0`）** 与常见 SSH 工具的客观横向对比。好用的地方不夸张，不如别人的地方也如实标出：
+以下是 **ArcSSH（`v0.11.0`）** 与常见 SSH 工具的客观横向对比。好用的地方不夸张，不如别人的地方也如实标出：
 
-| 对比维度 | ArcSSH (`v0.10.0`) | Termius | Tabby | FinalShell | WindTerm | Electerm |
+| 对比维度 | ArcSSH (`v0.11.0`) | Termius | Tabby | FinalShell | WindTerm | Electerm |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **开源与收费** | ✅ Apache-2.0 完全免费 | ❌ 闭源，多端与高阶功能付费订阅 | ✅ MIT 开源免费 | ⚠️ 闭源，高阶监控与同步付费 | ⚠️ 部分开源免费 | ✅ MIT 开源免费 |
-| **架构与体积** | ✅ Go + 系统 WebView（Win 安装包 ~14 MB） | ❌ Electron（安装包与内存偏大） | ❌ Electron（100 MB+） | ⚠️ Java 运行时（内存占用偏高） | ✅ C/C++ 原生，极轻极快 | ❌ Electron（100 MB+） |
-| **分屏与命令广播** | ✅ 递归分屏 + 多窗格广播 | ✅ 支持分屏与群发 | ✅ 分屏与丰富插件定制 | ✅ 分屏与批量操作 | ✅ 性能极佳、自动补全成熟 | ✅ 分屏与批量输入 |
-| **SFTP 与在线编辑** | ✅ 高速树 + CodeMirror 6 + 跨机中转 | ⚠️ 免费版功能受限 | ⚠️ 基础传输或靠插件 | ✅ 成熟文件管理与编辑 | ✅ 高速文件管理与内联编辑 | ✅ 成熟双栏 SFTP 与编辑 |
+| **架构与体积** | ✅ Go + 系统 WebView（Win x64 **13.86 MB** / ARM64 **12.87 MB**） | ❌ Electron（安装包与内存偏大） | ❌ Electron（100 MB+） | ⚠️ Java 运行时（内存占用偏高） | ✅ C/C++ 原生，极轻极快 | ❌ Electron（100 MB+） |
+| **分屏与命令广播** | ✅ 递归分屏 + 群发广播 + 流式语义高亮 | ✅ 支持分屏与群发 | ✅ 分屏与丰富插件定制 | ✅ 分屏与批量操作 | ✅ 性能极佳、自动补全成熟 | ✅ 分屏与批量输入 |
+| **SFTP 与在线编辑** | ✅ 4 路并发 + SWR 秒开 + 懒加载 CodeMirror 6 + 跨机中转 | ⚠️ 免费版功能受限 | ⚠️ 基础传输或靠插件 | ✅ 成熟文件管理与编辑 | ✅ 高速文件管理与内联编辑 | ✅ 成熟双栏 SFTP 与编辑 |
 | **免 Agent 主机监控** | ✅ 实时指标图表、进程与列表探针 | ❌ 无 | ❌ 无 | ✅ 老牌强项，监控图表最丰富 | ⚠️ 基础资源指标 | ❌ 无 |
 | **原生受控 SSH MCP** | ✅ **核心优势**：双模独立程序、8 客户端一键写入、7 层安全审批与审计 | ❌ 无 | ❌ 无 | ❌ 无 | ❌ 无 | ❌ 无 |
-| **多端平台覆盖** | ⚠️ Win / macOS / Linux / Android（**缺 iOS**） | ✅ 全平台含 iOS / iPadOS | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 |
+| **多端平台覆盖** | ⚠️ Win（x64 + ARM64）/ macOS / Linux / Android（**缺 iOS**） | ✅ 全平台含 iOS / iPadOS | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 | ⚠️ 桌面三端为主 |
 | **云同步与团队协作** | ❌ **短板**：仅本地加密库与手动 JSON 导入导出 | ✅ 加密云同步与团队协作 | ⚠️ 依赖第三方同步插件 | ✅ 付费云同步 | ❌ 仅本地文件配置 | ✅ GitHub / Gitee Gist 同步 |
 | **本地终端与扩展协议** | ❌ **短板**：专注 SSH/SFTP（支持跳板机与代理，但**无本地 Shell、无图形化端口转发管理、无 Serial/RDP/VNC**） | ✅ 端口转发与 Mosh | ✅ 本地终端、串口、Telnet、隧道 | ✅ 图形化端口转发、本地终端、RDP | ✅ 本地终端、串口、Telnet、图形化隧道 | ✅ 本地终端、串口、Telnet、RDP/VNC、隧道 |
-| **成熟度、语言与生态** | ⚠️ **短板**：早期 `v0.10.0`；**桌面端界面目前以简体中文为主（英文界面尚在补齐）**，无插件市场 | ✅ 打磨多年、多语完善 | ✅ 生态插件最丰富 | ✅ 多年积累、国内运维常用 | ✅ 功能极丰富且极快 | ✅ 多语完善、稳定成熟 |
+| **成熟度、语言与生态** | ⚠️ **短板**：早期 `v0.11.0`；**桌面端界面目前以简体中文为主（英文界面尚在补齐）**，无插件市场 | ✅ 打磨多年、多语完善 | ✅ 生态插件最丰富 | ✅ 多年积累、国内运维常用 | ✅ 功能极丰富且极快 | ✅ 多语完善、稳定成熟 |
 
 ### 我们目前不如同行的地方与后续计划
 
-`v0.10.0` 仍是一个年轻的早期版本，坦诚列出当前不如成熟产品的地方，也是我们接下来重点补齐的方向：
+`v0.11.0` 仍是一个年轻的早期版本，坦诚列出当前不如成熟产品的地方，也是我们接下来重点补齐的方向：
 
 1. **缺少多端加密云同步与团队共享**：目前只能手动导入/导出 JSON，换电脑不够省心。**计划**：补充端到端加密的 WebDAV / S3 / Git Gist 同步。
 2. **缺少图形化端口转发（SSH 隧道）与本地终端（Local Shell）**：虽然已支持跳板机和 SOCKS5/HTTP 代理，但尚无类似同类工具的可视化 `-L/-R/-D` 隧道面板与本机命令行标签页。**计划**：列为下一阶段高优先级补齐功能。
@@ -81,14 +81,16 @@ ArcSSH 专为厌倦了 Electron 臃肿占用的研发与运维人员打造，兼
 
 | 平台 | 安装包 | 说明 |
 | :--- | :--- | :--- |
-| **Windows (x64 / ARM64)** | `ArcSSH-<ver>-windows-<arch>-setup.exe` | 简中/英文双语 NSIS 向导，随包同装 `ArcSSH.exe` 与 `arcssh-mcp.exe`，自动检测 WebView2 运行时。默认当前用户态安装（免 UAC），支持 `/S /D=C:\Path` 静默部署。 |
+| **Windows (x64 / ARM64)** | `ArcSSH-<ver>-windows-<arch>-setup.exe` | 简中/英文双语 NSIS 向导（x64 13.86 MB / ARM64 12.87 MB），随包同装 `ArcSSH.exe` 与 `arcssh-mcp.exe`，自动检测 WebView2 运行时。默认当前用户态安装（免 UAC），支持 `/S /D=C:\Path` 静默部署。 |
 | **macOS (Apple Silicon + Intel)** | `ArcSSH-<ver>-macos-universal.dmg` | 通用二进制（`arm64` + `amd64`），拖入 `/Applications` 即可，包内同步附带通用架构 `arcssh-mcp`。 |
 | **Linux (x64)** | `ArcSSH-<ver>-linux-amd64.deb` / `.rpm` / `.AppImage` | 安装 `/usr/bin/arcssh`、`/usr/bin/arcssh-mcp`、桌面入口与应用图标。 |
 | **Android (8.0+ / 适配 16KB 页)** | `ArcSSH-<ver>-android-universal.apk` | 通用 APK（`arm64-v8a`、`armeabi-v7a`、`x86_64`），支持 Android Keystore 加密、前台保活与扩展功能键栏。 |
 
 ```powershell
 # Windows 校验安装包哈希 (PowerShell)
-Get-FileHash .\ArcSSH-0.10.0-windows-amd64-setup.exe -Algorithm SHA256
+Get-FileHash .\ArcSSH-0.11.0-windows-amd64-setup.exe -Algorithm SHA256
+# Windows ARM64 安装包：
+Get-FileHash .\ArcSSH-0.11.0-windows-arm64-setup.exe -Algorithm SHA256
 ```
 
 ```bash

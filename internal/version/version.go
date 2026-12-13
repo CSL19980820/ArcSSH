@@ -9,7 +9,7 @@ import (
 
 var (
 	// Version, Commit, and BuildDate are overridden at build time via -ldflags.
-	Version   = "0.10.0"
+	Version   = "0.11.0"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -31,18 +31,18 @@ func FileVersion() string {
 		core = core[:idx]
 	}
 	parts := strings.Split(core, ".")
-	nums := [4]int{0, 10, 0, 0}
+	nums := [4]int{0, 11, 0, 0}
 	valid := false
 	for i := 0; i < len(parts) && i < 3; i++ {
 		n, err := strconv.Atoi(parts[i])
 		if err != nil || n < 0 {
-			return "0.10.0.0"
+			return "0.11.0.0"
 		}
 		nums[i] = n
 		valid = true
 	}
 	if !valid {
-		return "0.10.0.0"
+		return "0.11.0.0"
 	}
 	return fmt.Sprintf("%d.%d.%d.%d", nums[0], nums[1], nums[2], nums[3])
 }
