@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -61,7 +62,11 @@ func TestVaultSecretsAndGroupDeletion(t *testing.T) {
 			t.Fatal("plaintext credential persisted")
 		}
 	}
-	if strings.Count(string(raw), "dpapi:v1:") != 8 || original.Auth.Password != copy.Auth.Password || original.Proxy.Password != copy.Proxy.Password {
+	wantPrefix := "gcm:v1:"
+	if runtime.GOOS == "windows" {
+		wantPrefix = "dpapi:v1:"
+	}
+	if strings.Count(string(raw), wantPrefix) != 8 || original.Auth.Password != copy.Auth.Password || original.Proxy.Password != copy.Proxy.Password {
 		t.Fatal("duplicate did not preserve encrypted credentials")
 	}
 	if err := s.Close(); err != nil {
@@ -81,7 +86,7 @@ func TestVaultSecretsAndGroupDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"dpapi:v1:", "unique-", `"privateKeyPath"`, `"auth"`} {
+	for _, secret := range []string{"dpapi:v1:", "gcm:v1:", "unique-", `"privateKeyPath"`, `"auth"`} {
 		if strings.Contains(string(data), secret) {
 			t.Fatal("secret field in host list")
 		}
@@ -110,7 +115,11 @@ func TestCopyConnectionQuotesPowerShellArgument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(text, "ssh 'name with space '' ; $(@host' -p 22") {
+	wantSuffix := "ssh 'name with space '\\'' ; $(@host' -p 22"
+	if runtime.GOOS == "windows" {
+		wantSuffix = "ssh 'name with space '' ; $(@host' -p 22"
+	}
+	if !strings.HasSuffix(text, wantSuffix) {
 		t.Fatalf("unexpected command: %q", text)
 	}
 }
