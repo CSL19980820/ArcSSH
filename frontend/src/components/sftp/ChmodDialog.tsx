@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { Shield } from 'lucide-react'
+import { Shield } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import type { SftpEntry } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'

@@ -7,7 +7,13 @@ import type {
 } from '@/types/arcssh'
 
 export const TELEMETRY_HISTORY_LIMIT = 24
-const MAX_TRANSFERS_PER_SESSION = 20
+const MAX_TRANSFERS_PER_SESSION = 50
+
+export interface TransferRecord extends TransferProgress {
+  startedAt: number
+  updatedAt: number
+  endedAt?: number
+}
 
 export interface TelemetryHistory {
   cpu: number[]
@@ -30,21 +36,55 @@ function pushBounded(prev: number[] | undefined, value: number): number[] {
 }
 
 function appendTransfer(
-  prevMap: Record<string, TransferProgress[]>,
+  prevMap: Record<string, TransferRecord[]>,
   sessionId: string,
   prog: TransferProgress
-): Record<string, TransferProgress[]> {
+): Record<string, TransferRecord[]> {
   if (!sessionId) return prevMap
   const prev = prevMap[sessionId] ?? []
   const idx = prev.findIndex((t) => t.transferId === prog.transferId)
-  const next = idx >= 0 ? prev.map((t, i) => (i === idx ? prog : t)) : [prog, ...prev]
+  const now = Date.now()
+  const incoming = prog as TransferProgress & { startedAt?: number; updatedAt?: number }
+  const isFinished = prog.status !== 'running'
+
+  let record: TransferRecord
+  if (idx >= 0) {
+    const old = prev[idx]
+    record = {
+      ...prog,
+      startedAt:
+        typeof incoming.startedAt === 'number' && incoming.startedAt > 0
+          ? incoming.startedAt
+          : old.startedAt || now,
+      updatedAt:
+        typeof incoming.updatedAt === 'number' && incoming.updatedAt > 0
+          ? incoming.updatedAt
+          : now,
+      endedAt: isFinished ? (old.endedAt ?? now) : undefined
+    }
+  } else {
+    record = {
+      ...prog,
+      startedAt:
+        typeof incoming.startedAt === 'number' && incoming.startedAt > 0
+          ? incoming.startedAt
+          : now,
+      updatedAt:
+        typeof incoming.updatedAt === 'number' && incoming.updatedAt > 0
+          ? incoming.updatedAt
+          : now,
+      endedAt: isFinished ? now : undefined
+    }
+  }
+
+  const next = idx >= 0 ? prev.map((t, i) => (i === idx ? record : t)) : [record, ...prev]
   return { ...prevMap, [sessionId]: next.slice(0, MAX_TRANSFERS_PER_SESSION) }
 }
 
 interface TelemetryState {
   monitorsBySession: Record<string, MonitorSnapshot>
   historyBySession: Record<string, TelemetryHistory>
-  transfersBySession: Record<string, TransferProgress[]>
+  transfersBySession: Record<string, TransferRecord[]>
   cwdByShell: Record<string, string>
   monitorPausedBySession: Record<string, boolean>
   monitorIntervalOverrideBySession: Record<string, number>
@@ -60,6 +100,7 @@ interface TelemetryState {
   clearMonitorIntervalOverride: (sessionId: string) => void
   clearSessionTelemetry: (sessionId: string) => void
   clearFinishedTransfers: (sessionId: string) => void
+  removeTransfer: (sessionId: string, transferId: string) => void
 }
 
 let unsubEvents: Array<() => void> = []
@@ -228,6 +269,19 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       if (running.length === list.length) return s
       return {
         transfersBySession: { ...s.transfersBySession, [sessionId]: running }
+      }
+    })
+  },
+
+  removeTransfer: (sessionId, transferId) => {
+    if (!sessionId || !transferId) return
+    set((s) => {
+      const list = s.transfersBySession[sessionId]
+      if (!list || list.length === 0) return s
+      const next = list.filter((t) => t.transferId !== transferId)
+      if (next.length === list.length) return s
+      return {
+        transfersBySession: { ...s.transfersBySession, [sessionId]: next }
       }
     })
   }

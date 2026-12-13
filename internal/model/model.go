@@ -106,6 +106,22 @@ type HostSummary struct {
 	UpdatedAt            int64    `json:"updatedAt"`
 }
 
+type GlobalBookmark struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	HostID string `json:"hostId,omitempty"`
+}
+
+type TerminalHighlightRule struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
+	Color   string `json:"color"`
+	Enabled bool   `json:"enabled"`
+	Builtin bool   `json:"builtin,omitempty"`
+}
+
 type AppPrefs struct {
 	Theme                        string            `json:"theme"`
 	AccentColor                  string            `json:"accentColor"`
@@ -123,6 +139,7 @@ type AppPrefs struct {
 	PrivacyMask                  bool              `json:"privacyMask"`
 	ShowHostMetrics              bool              `json:"showHostMetrics"`
 	SidebarCollapsed             bool              `json:"sidebarCollapsed"`
+	CloseToTray                  bool              `json:"closeToTray"`
 	FontFamily                   string            `json:"fontFamily"`
 	FontSize                     int               `json:"fontSize"`
 	Scrollback                   int               `json:"scrollback"`
@@ -150,9 +167,12 @@ type AppPrefs struct {
 	DefaultHostEncoding          string            `json:"defaultHostEncoding"`
 	DefaultHostCompression       bool              `json:"defaultHostCompression"`
 	DefaultHostFollowCwd         bool              `json:"defaultHostFollowCwd"`
-	DefaultHostOpenFiles         bool              `json:"defaultHostOpenFiles"`
-	DefaultHostOpenMonitor       bool              `json:"defaultHostOpenMonitor"`
-	Keybindings                  map[string]string `json:"keybindings,omitempty"`
+	DefaultHostOpenFiles         bool                    `json:"defaultHostOpenFiles"`
+	DefaultHostOpenMonitor       bool                    `json:"defaultHostOpenMonitor"`
+	Keybindings                  map[string]string       `json:"keybindings,omitempty"`
+	Bookmarks                    []GlobalBookmark        `json:"bookmarks"`
+	TerminalHighlightEnabled     bool                    `json:"terminalHighlightEnabled"`
+	TerminalHighlightRules       []TerminalHighlightRule `json:"terminalHighlightRules"`
 }
 
 type HostListPayload struct {
@@ -368,6 +388,8 @@ type TransferProgress struct {
 	BytesTotal   int64  `json:"bytesTotal"`
 	Status       string `json:"status"`
 	Error        string `json:"error"`
+	StartedAt    int64  `json:"startedAt,omitempty"`
+	UpdatedAt    int64  `json:"updatedAt,omitempty"`
 }
 
 type DiskMount struct {
@@ -721,4 +743,15 @@ type PiRunView struct {
 	Error     string `json:"error"`
 	StartedAt int64  `json:"startedAt"`
 	EndedAt   int64  `json:"endedAt"`
+}
+
+type PiSkillInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+	Origin      string `json:"origin,omitempty"`
+	Path        string `json:"path"`
+	Enabled     bool   `json:"enabled"`
+	Editable    bool   `json:"editable"`
 }

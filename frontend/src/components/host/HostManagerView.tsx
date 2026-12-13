@@ -50,7 +50,7 @@ import {
   Trash2,
   X,
   Zap
-} from 'lucide-react'
+} from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import {
   copyTextCrossPlatform,
@@ -88,6 +88,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 const VIRTUALIZE_THRESHOLD = 60
@@ -199,16 +200,20 @@ function fmtBytesShort(bytes: number): string {
 }
 
 function fmtRateShort(bps: number): string {
-  if (!bps || bps <= 0) return '0 B/s'
-  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
-  if (bps >= 1024) return `${(bps / 1024).toFixed(1)} KB/s`
-  return `${Math.round(bps)} B/s`
+  if (!bps || bps <= 0) return '0B'
+  if (bps >= 1024 * 1024 * 1024) return `${(bps / (1024 * 1024 * 1024)).toFixed(1)}G`
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)}M`
+  if (bps >= 1024) {
+    const kb = bps / 1024
+    return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)}K`
+  }
+  return `${Math.round(bps)}B`
 }
 
 function metricBarColor(pct: number): string {
-  if (pct > 90) return 'bg-danger'
+  if (pct >= 85) return 'bg-danger'
   if (pct >= 70) return 'bg-warning'
-  return 'bg-muted-foreground'
+  return 'bg-info'
 }
 
 function hostOnlineDotClass(probe: HostProbeResult | undefined): string {
@@ -507,14 +512,15 @@ function buildTableLayout(
     metrics: boolean
     note: boolean
   },
-  showHostMetrics: boolean,
+  _showHostMetrics: boolean,
   containerWidth: number
 ): TableLayoutConfig {
-  // 容器宽度断点：<960 隐藏备注，<880 资源压单行，<760 隐藏资源并将地址折至名称下
+  // 容器宽度断点：<1020 隐藏备注，<900 资源压单行，<760 隐藏资源并将地址折至名称下
   const isNarrow = containerWidth > 0 && containerWidth < 760
-  const compactMetrics = containerWidth > 0 && containerWidth < 880 && !isNarrow
-  const showNoteCol = cols.note && (containerWidth === 0 || containerWidth >= 960)
-  const showMetricsCol = cols.metrics && showHostMetrics && !isNarrow
+  const compactMetrics = containerWidth > 0 && containerWidth < 900 && !isNarrow
+  const showNoteCol = cols.note && (containerWidth === 0 || containerWidth >= 1020)
+  // 实时资源列默认常驻展示（表头内置开关控制是否采集，避免开关时整列跳闪）
+  const showMetricsCol = cols.metrics && !isNarrow
   const showAddressCol = cols.address && !isNarrow
   const showLatencyCol = cols.latency
   const stackAddress = cols.address && isNarrow
@@ -523,24 +529,24 @@ function buildTableLayout(
   let minWidthPx = 32
 
   // 名称列始终显示
-  tracks.push(isNarrow ? 'minmax(180px, 1fr)' : 'minmax(200px, 2fr)')
-  minWidthPx += isNarrow ? 180 : 200
+  tracks.push(isNarrow ? 'minmax(180px, 1fr)' : 'minmax(196px, 1.8fr)')
+  minWidthPx += isNarrow ? 180 : 196
 
   if (showAddressCol) {
-    tracks.push('minmax(160px, 1.4fr)')
-    minWidthPx += 160
+    tracks.push('minmax(156px, 1.3fr)')
+    minWidthPx += 156
   }
   if (showLatencyCol) {
     tracks.push('72px')
     minWidthPx += 72
   }
   if (showMetricsCol) {
-    tracks.push(compactMetrics ? 'minmax(176px, 1.3fr)' : 'minmax(200px, 1.6fr)')
-    minWidthPx += compactMetrics ? 176 : 200
+    tracks.push(compactMetrics ? 'minmax(188px, 1.35fr)' : 'minmax(276px, 2.2fr)')
+    minWidthPx += compactMetrics ? 188 : 276
   }
   if (showNoteCol) {
-    tracks.push('minmax(120px, 1fr)')
-    minWidthPx += 120
+    tracks.push('minmax(112px, 0.9fr)')
+    minWidthPx += 112
   }
 
   // 操作列固定 136px sticky right-0
@@ -570,6 +576,7 @@ interface HostRowProps {
   isSelected: boolean
   isConnecting: boolean
   activeSessionCount: number
+  metricsEnabled: boolean
   privacyMask: boolean
   showExtensions: boolean
   offsetY?: number
@@ -592,6 +599,7 @@ const HostRow = React.memo(function HostRow({
   isSelected,
   isConnecting,
   activeSessionCount,
+  metricsEnabled,
   privacyMask,
   showExtensions,
   offsetY,
@@ -618,7 +626,8 @@ const HostRow = React.memo(function HostRow({
     .filter(Boolean)
     .join(' · ')
 
-  const needsTallRow = (layout.showMetricsCol && !layout.compactMetrics) || layout.stackAddress
+  const needsTallRow =
+    (layout.showMetricsCol && metricsEnabled && !layout.compactMetrics) || layout.stackAddress
 
   const rowStyle = useMemo<React.CSSProperties>(
     () =>
@@ -666,7 +675,7 @@ const HostRow = React.memo(function HostRow({
       }}
       className={cn(
         'group/row relative grid w-full items-center rounded-md text-base cursor-pointer select-none arc-row-contain transition-colors duration-150',
-        needsTallRow ? 'min-h-[max(var(--row-height),44px)] py-1' : 'h-[var(--row-height)]',
+        needsTallRow ? 'min-h-[max(var(--row-height),48px)] py-1.5' : 'h-[var(--row-height)]',
         isSelected
           ? 'bg-selected text-foreground'
           : isChecked
@@ -709,7 +718,7 @@ const HostRow = React.memo(function HostRow({
             }}
             onDoubleClick={(e) => e.stopPropagation()}
             className={cn(
-              'inline-flex size-5 shrink-0 items-center justify-center rounded-sm transition-[color,background-color] duration-150 hover:bg-hover',
+              'inline-flex size-5 shrink-0 items-center justify-center rounded-sm transition-[color,background-color,transform] duration-150 ease-[var(--ease-spring)] active:scale-75 hover:bg-hover',
               host.favorite
                 ? 'text-warning'
                 : 'text-subtle-foreground hover:text-warning'
@@ -805,68 +814,147 @@ const HostRow = React.memo(function HostRow({
         </div>
       )}
 
-      {/* 实时资源列：展示类内容保留左起双行对齐网格，整体居中放置；不可采集显示 — */}
+      {/* 实时资源列：开启时优雅展示核心/内存/网速/磁盘四维实时状态且绝不裁切；关闭采集或离线显示轻柔 — */}
       {layout.showMetricsCol && (
-        <div className="flex min-w-0 items-center justify-center overflow-hidden px-2.5" title={metricsTooltip}>
-          {!probe || !probe.reachable || !metrics ? (
-            <span className="text-base text-subtle-foreground">—</span>
+        <div
+          className="flex min-w-0 items-center justify-center overflow-hidden px-2.5"
+          title={metricsEnabled ? metricsTooltip : '已关闭实时资源采集（可点击表头开关开启）'}
+        >
+          {!metricsEnabled ? (
+            <span className="text-sm text-subtle-foreground">—</span>
+          ) : !probe || !probe.reachable || !metrics ? (
+            <span className="text-sm text-subtle-foreground">—</span>
           ) : layout.compactMetrics ? (
             <div className="flex items-center gap-2.5 whitespace-nowrap">
               <div className="flex items-center gap-1.5">
                 <span className="text-xs text-subtle-foreground">CPU</span>
-                <span className="h-1 w-9 overflow-hidden rounded-xs bg-hover">
+                <span className="h-1 w-9 overflow-hidden rounded-full bg-hover">
                   <span
-                    className={cn('block h-full rounded-xs', metricBarColor(metrics.cpuPercent))}
+                    className={cn(
+                      'block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
+                      metricBarColor(metrics.cpuPercent)
+                    )}
                     style={{ width: `${Math.min(100, Math.max(0, metrics.cpuPercent))}%` }}
                   />
                 </span>
-                <span className="w-10 text-right text-sm text-foreground tabular-nums">
+                <span className="w-9 text-right font-mono text-xs text-foreground tabular-nums">
                   {metrics.cpuPercent.toFixed(0)}%
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="text-xs text-subtle-foreground">内存</span>
-                <span className="h-1 w-9 overflow-hidden rounded-xs bg-hover">
+                <span className="h-1 w-9 overflow-hidden rounded-full bg-hover">
                   <span
-                    className={cn('block h-full rounded-xs', metricBarColor(metrics.memPercent))}
+                    className={cn(
+                      'block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
+                      metricBarColor(metrics.memPercent)
+                    )}
                     style={{ width: `${Math.min(100, Math.max(0, metrics.memPercent))}%` }}
                   />
                 </span>
-                <span className="w-10 text-right text-sm text-foreground tabular-nums">
+                <span className="w-9 text-right font-mono text-xs text-foreground tabular-nums">
                   {metrics.memPercent.toFixed(0)}%
                 </span>
               </div>
             </div>
           ) : (
-            <div className="flex max-w-full flex-col gap-0.5 whitespace-nowrap">
-              <div className="grid grid-cols-[28px_48px_44px_minmax(0,1fr)] items-center gap-1.5">
-                <span className="text-xs text-subtle-foreground">CPU</span>
-                <span className="h-1 w-12 overflow-hidden rounded-xs bg-hover">
+            <div className="grid w-full max-w-[332px] grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-x-3.5 gap-y-1 whitespace-nowrap">
+              {/* 左上：核心 */}
+              <div className="flex min-w-0 items-center justify-between gap-1.5">
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  核心{metrics.cpuCores > 0 ? `(${metrics.cpuCores}C)` : ''}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="h-1 w-8 overflow-hidden rounded-full bg-hover">
+                    <span
+                      className={cn(
+                        'block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
+                        metricBarColor(metrics.cpuPercent)
+                      )}
+                      style={{ width: `${Math.min(100, Math.max(0, metrics.cpuPercent))}%` }}
+                    />
+                  </span>
                   <span
-                    className={cn('block h-full rounded-xs', metricBarColor(metrics.cpuPercent))}
-                    style={{ width: `${Math.min(100, Math.max(0, metrics.cpuPercent))}%` }}
-                  />
-                </span>
-                <span className="text-right text-sm text-foreground tabular-nums">
-                  {metrics.cpuPercent.toFixed(1)}%
-                </span>
-                <span className="truncate text-xs text-subtle-foreground tabular-nums">
-                  ↑{fmtRateShort(metrics.netTxBytesPerSec)} ↓{fmtRateShort(metrics.netRxBytesPerSec)}
+                    className={cn(
+                      'w-10 text-right font-mono text-xs tabular-nums',
+                      metrics.cpuPercent >= 85
+                        ? 'font-semibold text-danger'
+                        : metrics.cpuPercent >= 70
+                          ? 'font-medium text-warning'
+                          : 'text-foreground'
+                    )}
+                  >
+                    {metrics.cpuPercent.toFixed(1)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* 右上：网速 */}
+              <div className="flex min-w-0 items-center justify-between gap-1.5 font-mono text-xs tabular-nums">
+                <span className="shrink-0 font-sans text-muted-foreground">网速</span>
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <span className="text-success">↑{fmtRateShort(metrics.netTxBytesPerSec)}</span>
+                  <span className="text-info">↓{fmtRateShort(metrics.netRxBytesPerSec)}</span>
                 </span>
               </div>
-              <div className="grid grid-cols-[28px_48px_44px_minmax(0,1fr)] items-center gap-1.5">
-                <span className="text-xs text-subtle-foreground">内存</span>
-                <span className="h-1 w-12 overflow-hidden rounded-xs bg-hover">
+
+              {/* 左下：内存 */}
+              <div className="flex min-w-0 items-center justify-between gap-1.5">
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  内存{metrics.memTotalBytes > 0 ? `(${fmtBytesShort(metrics.memTotalBytes)})` : ''}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="h-1 w-8 overflow-hidden rounded-full bg-hover">
+                    <span
+                      className={cn(
+                        'block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
+                        metricBarColor(metrics.memPercent)
+                      )}
+                      style={{ width: `${Math.min(100, Math.max(0, metrics.memPercent))}%` }}
+                    />
+                  </span>
                   <span
-                    className={cn('block h-full rounded-xs', metricBarColor(metrics.memPercent))}
-                    style={{ width: `${Math.min(100, Math.max(0, metrics.memPercent))}%` }}
+                    className={cn(
+                      'w-10 text-right font-mono text-xs tabular-nums',
+                      metrics.memPercent >= 85
+                        ? 'font-semibold text-danger'
+                        : metrics.memPercent >= 70
+                          ? 'font-medium text-warning'
+                          : 'text-foreground'
+                    )}
+                  >
+                    {metrics.memPercent.toFixed(1)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* 右下：磁盘 */}
+              <div className="flex min-w-0 items-center justify-between gap-1.5 tabular-nums">
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  磁盘{metrics.diskTotalBytes > 0 ? `(${fmtBytesShort(metrics.diskTotalBytes)})` : ''}
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono text-xs">
+                  <span
+                    className={cn(
+                      'size-1.5 shrink-0 rounded-full',
+                      metrics.diskPercent >= 85
+                        ? 'bg-danger'
+                        : metrics.diskPercent >= 70
+                          ? 'bg-warning'
+                          : 'bg-success'
+                    )}
                   />
-                </span>
-                <span className="text-right text-sm text-foreground tabular-nums">
-                  {metrics.memPercent.toFixed(1)}%
-                </span>
-                <span className="truncate text-xs text-subtle-foreground tabular-nums">
-                  盘 {metrics.diskPercent.toFixed(0)}%
+                  <span
+                    className={cn(
+                      metrics.diskPercent >= 85
+                        ? 'font-semibold text-danger'
+                        : metrics.diskPercent >= 70
+                          ? 'text-warning'
+                          : 'text-foreground'
+                    )}
+                  >
+                    {metrics.diskPercent.toFixed(1)}%
+                  </span>
                 </span>
               </div>
             </div>
@@ -1452,6 +1540,34 @@ export const HostManagerView = React.memo(function HostManagerView({
 
   // 搜索框本地即时态 + 120ms 防抖写入 Store
   const [searchInput, setSearchInput] = useState(searchQuery)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const moreMenuCloseTimerRef = useRef<number | null>(null)
+
+  const openMoreMenuHover = useCallback(() => {
+    if (moreMenuCloseTimerRef.current !== null) {
+      window.clearTimeout(moreMenuCloseTimerRef.current)
+      moreMenuCloseTimerRef.current = null
+    }
+    setMoreMenuOpen(true)
+  }, [])
+
+  const scheduleCloseMoreMenu = useCallback(() => {
+    if (moreMenuCloseTimerRef.current !== null) {
+      window.clearTimeout(moreMenuCloseTimerRef.current)
+    }
+    moreMenuCloseTimerRef.current = window.setTimeout(() => {
+      moreMenuCloseTimerRef.current = null
+      setMoreMenuOpen(false)
+    }, 160)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (moreMenuCloseTimerRef.current !== null) {
+        window.clearTimeout(moreMenuCloseTimerRef.current)
+      }
+    }
+  }, [])
   useEffect(() => {
     setSearchInput(searchQuery)
   }, [searchQuery])
@@ -1627,12 +1743,21 @@ export const HostManagerView = React.memo(function HostManagerView({
 
   const estimatedRowPx = useMemo(() => {
     if (isMobile) return MOBILE_CARD_SLOT_PX
-    const needsTall = (tableLayout.showMetricsCol && !tableLayout.compactMetrics) || tableLayout.stackAddress
+    const needsTall =
+      (tableLayout.showMetricsCol && prefs.showHostMetrics && !tableLayout.compactMetrics) ||
+      tableLayout.stackAddress
     if (needsTall) {
-      return Math.max(cssRowHeightPx, 44)
+      return Math.max(cssRowHeightPx, 48)
     }
     return cssRowHeightPx
-  }, [isMobile, cssRowHeightPx, tableLayout.showMetricsCol, tableLayout.compactMetrics, tableLayout.stackAddress])
+  }, [
+    isMobile,
+    cssRowHeightPx,
+    tableLayout.showMetricsCol,
+    tableLayout.compactMetrics,
+    tableLayout.stackAddress,
+    prefs.showHostMetrics
+  ])
 
   const rowVirtualizer = useVirtualizer({
     count: useVirtual ? filteredHosts.length : 0,
@@ -2415,10 +2540,13 @@ export const HostManagerView = React.memo(function HostManagerView({
 
             {active || expanded ? (
               <FolderOpen
-                className={cn('size-4 shrink-0', active ? 'text-foreground' : 'text-muted-foreground')}
+                className={cn(
+                  'size-4 shrink-0 transition-colors duration-150',
+                  active ? 'text-info' : 'text-info/80'
+                )}
               />
             ) : (
-              <Folder className="size-4 shrink-0 text-muted-foreground" />
+              <Folder className="size-4 shrink-0 text-info/70 transition-colors duration-150 group-hover/grp:text-info" />
             )}
 
             <span className="min-w-0 flex-1 truncate">{grp.name}</span>
@@ -2474,6 +2602,7 @@ export const HostManagerView = React.memo(function HostManagerView({
       label: '全部主机',
       count: hosts.length,
       icon: Layers,
+      tone: 'text-info',
       droppable: true
     },
     {
@@ -2481,6 +2610,7 @@ export const HostManagerView = React.memo(function HostManagerView({
       label: '收藏',
       count: favoriteHosts.length,
       icon: Star,
+      tone: 'text-warning',
       droppable: false
     },
     {
@@ -2488,6 +2618,7 @@ export const HostManagerView = React.memo(function HostManagerView({
       label: '最近',
       count: recentHosts.length,
       icon: Clock,
+      tone: 'text-success',
       droppable: false
     },
     {
@@ -2495,6 +2626,7 @@ export const HostManagerView = React.memo(function HostManagerView({
       label: '常用',
       count: frequentHosts.length,
       icon: Flame,
+      tone: 'text-env-orange',
       droppable: false
     }
   ] as const
@@ -2562,18 +2694,19 @@ export const HostManagerView = React.memo(function HostManagerView({
                       }
                       onDrop={item.droppable ? (e) => handleGroupDrop(e, '') : undefined}
                       className={cn(
-                        'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-[color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-spring)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
                         isDragOver
                           ? 'bg-selected text-foreground ring-1 ring-brand/60'
                           : active
-                            ? 'bg-selected font-medium text-foreground'
+                            ? 'bg-selected font-medium text-foreground shadow-[var(--btn-secondary-shadow)]'
                             : 'text-muted-foreground hover:bg-hover hover:text-foreground'
                       )}
                     >
                       <Icon
                         className={cn(
-                          'size-4 shrink-0',
-                          active ? 'text-foreground' : 'text-muted-foreground'
+                          'size-4 shrink-0 transition-opacity duration-150',
+                          item.tone,
+                          active ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
                         )}
                       />
                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
@@ -2764,9 +2897,6 @@ export const HostManagerView = React.memo(function HostManagerView({
               >
                 <Menu className="size-4 shrink-0 text-muted-foreground" />
                 <span className="truncate">{currentNavTitle}</span>
-                <span className="text-base font-normal text-subtle-foreground tabular-nums">
-                  {filteredHosts.length}
-                </span>
               </button>
 
               <div className="flex shrink-0 items-center gap-1">
@@ -2867,11 +2997,11 @@ export const HostManagerView = React.memo(function HostManagerView({
             </div>
           </header>
         ) : (
-          /* 桌面端工具栏 44px L2 底，左右 16px */
+          /* 桌面端工具栏 44px L2 底，左右 16px（侧栏展开时不再重复展示当前组名与统计） */
           <header className="flex h-11 shrink-0 items-center justify-between gap-3 bg-surface-2 px-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="flex shrink-0 items-center gap-2">
-                {prefs.sidebarCollapsed && (
+            <div className="flex min-w-0 items-center gap-2.5">
+              {prefs.sidebarCollapsed && (
+                <div className="flex shrink-0 items-center gap-1.5">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -2885,17 +3015,14 @@ export const HostManagerView = React.memo(function HostManagerView({
                     </TooltipTrigger>
                     <TooltipContent>展开侧栏</TooltipContent>
                   </Tooltip>
-                )}
-                <h2 className="text-md font-semibold tracking-[-0.01em] text-foreground whitespace-nowrap">
-                  {currentNavTitle}
-                </h2>
-                <span className="text-base text-subtle-foreground tabular-nums">
-                  {filteredHosts.length}
-                </span>
-              </div>
+                  <h2 className="text-md font-semibold tracking-[-0.01em] text-foreground whitespace-nowrap">
+                    {currentNavTitle}
+                  </h2>
+                </div>
+              )}
 
               {/* 280px 搜索框（可缩到 200px），框内右侧幽灵下拉切换范围 */}
-              <div className="flex h-7 w-70 min-w-50 shrink items-center rounded-md border border-line bg-[var(--control-bg)] transition-[border-color,box-shadow] duration-150 hover:border-line-strong focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/25">
+              <div className="flex h-7 w-70 min-w-50 shrink items-center rounded-md border border-line bg-[var(--control-bg)] shadow-[var(--btn-secondary-shadow)] transition-[border-color,background-color,box-shadow] duration-180 ease-[var(--ease-spring)] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-within:border-brand/80 focus-within:bg-[var(--control-bg-focus)] focus-within:ring-[3px] focus-within:ring-brand/20">
                 <Search className="ml-2.5 size-3.5 shrink-0 text-subtle-foreground" />
                 <input
                   ref={searchInputRef}
@@ -2951,58 +3078,86 @@ export const HostManagerView = React.memo(function HostManagerView({
               </div>
             </div>
 
-            {/* 工具栏右侧：实时资源、隐私打码幽灵开关 + ⋯ 菜单 + 全页唯一实底主按钮 */}
+            {/* 工具栏右侧：新建置左（简约二字）+ 实体按钮组（资源、隐私）+ 最右侧「更多」悬停即展 */}
             <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                variant="default"
+                size="md"
+                onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}
+              >
+                <Plus className="size-3.5" />
+                <span>新建</span>
+              </Button>
+
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
-                    variant="ghost"
-                    size="icon-md"
+                    variant="secondary"
+                    size="md"
                     aria-pressed={prefs.showHostMetrics}
                     aria-label="实时资源"
                     onClick={() => void handleToggleMetrics(!prefs.showHostMetrics)}
                   >
-                    <Activity className="size-4" />
+                    <Activity className="size-3.5" />
+                    <span>资源</span>
+                    {prefs.showHostMetrics && (
+                      <span className="arc-status-pulse size-1.5 rounded-full bg-success text-success" />
+                    )}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {prefs.showHostMetrics ? '关闭实时资源采集' : '开启实时资源采集'}
+                  {prefs.showHostMetrics ? '点击关闭实时资源采集' : '开启主机实时资源采集'}
                 </TooltipContent>
               </Tooltip>
 
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
-                    variant="ghost"
-                    size="icon-md"
+                    variant="secondary"
+                    size="md"
                     aria-pressed={prefs.privacyMask}
                     aria-label="隐私打码"
                     onClick={() => void updatePrefs({ privacyMask: !prefs.privacyMask })}
                   >
                     {prefs.privacyMask ? (
-                      <EyeOff className="size-4" />
+                      <EyeOff className="size-3.5" />
                     ) : (
-                      <Eye className="size-4" />
+                      <Eye className="size-3.5" />
                     )}
+                    <span>隐私</span>
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {prefs.privacyMask ? '已隐藏地址尾段（点击显示完整地址）' : '隐私打码（隐藏地址尾段）'}
+                  {prefs.privacyMask ? '已隐藏地址尾段（点击恢复显示）' : '隐藏主机地址尾段'}
                 </TooltipContent>
               </Tooltip>
 
-              <DropdownMenu>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="ghost" size="icon-md" aria-label="更多选项">
-                        <MoreHorizontal className="size-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                  </TooltipTrigger>
-                  <TooltipContent>更多操作与列设置</TooltipContent>
-                </Tooltip>
-                <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenu modal={false} open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    aria-label="更多操作"
+                    onMouseEnter={openMoreMenuHover}
+                    onMouseLeave={scheduleCloseMoreMenu}
+                  >
+                    <MoreHorizontal className="size-3.5" />
+                    <span>更多</span>
+                    <ChevronDown
+                      className={cn(
+                        'size-3 text-muted-foreground transition-transform duration-180 ease-[var(--ease-spring)]',
+                        moreMenuOpen && 'rotate-180'
+                      )}
+                    />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  sideOffset={6}
+                  className="w-48"
+                  onMouseEnter={openMoreMenuHover}
+                  onMouseLeave={scheduleCloseMoreMenu}
+                >
                   <DropdownMenuItem
                     onClick={() => useUiStore.getState().openImportExportModal('ssh-config')}
                   >
@@ -3031,16 +3186,6 @@ export const HostManagerView = React.memo(function HostManagerView({
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-
-              <Button
-                variant="default"
-                size="md"
-                className="ml-1"
-                onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}
-              >
-                <Plus className="size-4" />
-                <span>新建主机</span>
-              </Button>
             </div>
           </header>
         )}
@@ -3248,7 +3393,11 @@ export const HostManagerView = React.memo(function HostManagerView({
               )}
             </div>
           ) : (
-            <div style={{ minWidth: `${tableLayout.minWidthPx}px` }} className="w-full px-2 pb-2">
+            <div
+              key={selectedNav}
+              style={{ minWidth: `${tableLayout.minWidthPx}px` }}
+              className="w-full px-2 pb-2 arc-view-enter"
+            >
               {/* 吸顶表头：32px 高，12px/500 次色，下缘 1px 细线；操作格留空不放齿轮 */}
               <div
                 role="row"
@@ -3274,7 +3423,17 @@ export const HostManagerView = React.memo(function HostManagerView({
                 <div className="px-2.5 text-center">名称</div>
                 {tableLayout.showAddressCol && <div className="px-2.5 text-center">地址</div>}
                 {tableLayout.showLatencyCol && <div className="px-2.5 text-center">延迟</div>}
-                {tableLayout.showMetricsCol && <div className="px-2.5 text-center">实时资源</div>}
+                {tableLayout.showMetricsCol && (
+                  <div className="flex items-center justify-center gap-1.5 px-2.5">
+                    <span>实时资源</span>
+                    <Switch
+                      size="sm"
+                      aria-label="开关实时资源采集"
+                      checked={prefs.showHostMetrics}
+                      onCheckedChange={(v) => void handleToggleMetrics(v)}
+                    />
+                  </div>
+                )}
                 {tableLayout.showNoteCol && <div className="px-2.5 text-center">备注</div>}
                 <div className="sticky right-0 z-20 flex h-full items-center justify-center bg-surface-2 px-1.5">
                   操作
@@ -3302,6 +3461,7 @@ export const HostManagerView = React.memo(function HostManagerView({
                           isSelected={selectedHostId === row.id}
                           isConnecting={connectingIds.has(row.id)}
                           activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
+                          metricsEnabled={prefs.showHostMetrics}
                           privacyMask={prefs.privacyMask}
                           showExtensions={prefs.showExtensions}
                           onSelect={handleSelectRow}
@@ -3329,6 +3489,7 @@ export const HostManagerView = React.memo(function HostManagerView({
                         isSelected={selectedHostId === row.id}
                         isConnecting={connectingIds.has(row.id)}
                         activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
+                        metricsEnabled={prefs.showHostMetrics}
                         privacyMask={prefs.privacyMask}
                         showExtensions={prefs.showExtensions}
                         onSelect={handleSelectRow}

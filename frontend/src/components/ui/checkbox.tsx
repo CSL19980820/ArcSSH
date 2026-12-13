@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import { cn } from "@/lib/utils"
-import { CheckIcon, MinusIcon } from "lucide-react"
+import { CheckIcon, MinusIcon } from "@/components/icons"
 import { Checkbox as CheckboxPrimitive } from "radix-ui"
 
 /** 复选框：14px、1.5px 清晰边框，选中走品牌色 */

@@ -8,7 +8,7 @@ import {
   Plug,
   ShieldAlert,
   ShieldOff
-} from 'lucide-react'
+} from '@/components/icons'
 import {
   STDIO_CLIENT_TEMPLATES,
   renderClientConfigSnippet

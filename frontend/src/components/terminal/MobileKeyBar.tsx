@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useSyncExternalStore } from 'react'
-import { ClipboardPaste, KeyboardOff } from 'lucide-react'
+import { ClipboardPaste, KeyboardOff } from '@/components/icons'
 import {
   isAndroidApp,
   isDesktopShell,

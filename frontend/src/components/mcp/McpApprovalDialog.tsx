@@ -6,7 +6,7 @@ import {
   Clock,
   ShieldAlert,
   XCircle
-} from 'lucide-react'
+} from '@/components/icons'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useMcpStore } from '@/stores/mcpStore'

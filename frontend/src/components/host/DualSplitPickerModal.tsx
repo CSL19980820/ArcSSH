@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Columns2, Search, Server } from 'lucide-react'
+import { Columns2, Search, Server } from '@/components/icons'
 import { cn } from '@/lib/utils'
 import type { HostSummary } from '@/types/arcssh'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
@@ -69,6 +69,8 @@ export function DualSplitPickerModal({
       icon={<Columns2 className="size-4" />}
       title="打开双栏工作区"
       size="md"
+      height="md"
+      bodyScrollable={false}
       footerRight={
         <>
           <Button variant="secondary" size="lg" disabled={busy} onClick={onClose}>
@@ -86,9 +88,9 @@ export function DualSplitPickerModal({
       }
     >
       {sourceHost && (
-        <div className="space-y-4">
+        <div className="flex min-h-0 flex-1 flex-col gap-4">
           {/* 左栏已选主机 */}
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-group px-3.5 py-2.5">
+          <div className="flex shrink-0 items-center justify-between gap-3 rounded-lg bg-group px-3.5 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="shrink-0 rounded-sm bg-selected px-1.5 py-0.5 text-xs font-medium text-foreground">
                 左栏
@@ -104,8 +106,8 @@ export function DualSplitPickerModal({
           </div>
 
           {/* 右栏搜索与选择 */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-3">
               <span className="text-sm font-medium text-foreground">选择右栏主机</span>
               <div className="relative w-56">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle-foreground" />
@@ -125,9 +127,9 @@ export function DualSplitPickerModal({
               </div>
             </div>
 
-            <div className="max-h-64 overflow-y-auto rounded-lg bg-group arc-group-divided">
+            <div className="min-h-0 flex-1 overflow-y-auto rounded-lg bg-group arc-group-divided">
               {candidates.length === 0 ? (
-                <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
                   <Server className="size-4 text-subtle-foreground" />
                   <span>没有匹配的主机</span>
                 </div>

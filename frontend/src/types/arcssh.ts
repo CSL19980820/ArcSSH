@@ -121,6 +121,22 @@ export interface HostSummary {
   updatedAt: number
 }
 
+export interface GlobalBookmark {
+  id: string
+  name: string
+  path: string
+  hostId?: string
+}
+
+export interface TerminalHighlightRule {
+  id: string
+  name: string
+  pattern: string
+  color: string
+  enabled: boolean
+  builtin?: boolean
+}
+
 export interface AppPrefs {
   theme: string
   accentColor: string
@@ -138,6 +154,7 @@ export interface AppPrefs {
   privacyMask: boolean
   showHostMetrics: boolean
   sidebarCollapsed: boolean
+  closeToTray: boolean
   fontFamily: string
   fontSize: number
   scrollback: number
@@ -168,6 +185,9 @@ export interface AppPrefs {
   defaultHostOpenFiles: boolean
   defaultHostOpenMonitor: boolean
   keybindings?: Record<string, string>
+  bookmarks: GlobalBookmark[]
+  terminalHighlightEnabled: boolean
+  terminalHighlightRules: TerminalHighlightRule[]
 }
 
 export interface EditableFile {
@@ -244,6 +264,7 @@ export interface ShellInfo {
   sessionId: string
   title: string
   wsUrl: string
+  cwd?: string
   createdAt: number
 }
 
@@ -300,6 +321,8 @@ export interface TransferProgress {
   bytesTotal: number
   status: 'running' | 'done' | 'error' | 'cancelled'
   error: string
+  startedAt?: number
+  updatedAt?: number
 }
 
 export interface DiskMount {
@@ -746,4 +769,15 @@ export interface PiRunView {
   error: string
   startedAt: number
   endedAt: number
+}
+
+export interface PiSkillInfo {
+  id: string
+  name: string
+  description: string
+  source: 'builtin' | 'custom' | 'system'
+  origin?: string
+  path: string
+  enabled: boolean
+  editable: boolean
 }

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useState } from 'react'
-import { Plug } from 'lucide-react'
+import { Plug } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { cn } from '@/lib/utils'
 import { useMcpStore } from '@/stores/mcpStore'

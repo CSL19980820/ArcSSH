@@ -23,6 +23,7 @@ import type {
   PiModelInfo,
   PiRunRequest,
   PiRunView,
+  PiSkillInfo,
   PiStatus,
   QuickConnectRequest,
   ServiceDiscovery,
@@ -216,6 +217,7 @@ export const backendApi = {
   saveTextFileDialog: (defaultName: string, content: string) =>
     callBackend<string>('SaveTextFileDialog', defaultName, content),
   forceQuit: () => callBackend<void>('ForceQuit'),
+  hideToTray: () => callBackend<void>('HideToTray'),
   getAppBuildInfo: () => callBackend<BuildInfo>('GetAppBuildInfo'),
   checkForUpdates: () => callBackend<UpdateCheckResult>('CheckForUpdates'),
   openDataDir: () => callBackend<void>('OpenDataDir'),
@@ -246,6 +248,8 @@ export const backendApi = {
   listSessions: () => callBackend<SessionInfo[]>('ListSessions'),
   getShellCwd: (sessionId: string, shellId: string) =>
     callBackend<string>('GetShellCwd', sessionId, shellId),
+  getRemoteShellHistory: (sessionId: string, limit?: number) =>
+    callBackend<string[]>('GetRemoteShellHistory', sessionId, limit ?? 300),
 
   sftpList: (sessionId: string, path: string, showHidden: boolean) =>
     callBackend<SftpEntry[]>('SftpList', sessionId, path, showHidden),
@@ -294,6 +298,8 @@ export const backendApi = {
   ) => callBackend<void>('SftpWriteEditableFile', sessionId, remotePath, content, encoding),
   sftpUploadDialog: (sessionId: string, remoteDir: string) =>
     callBackend<string[]>('SftpUploadDialog', sessionId, remoteDir),
+  sftpUploadDirectoryDialog: (sessionId: string, remoteDir: string) =>
+    callBackend<string[]>('SftpUploadDirectoryDialog', sessionId, remoteDir),
   sftpUploadPaths: (sessionId: string, remoteDir: string, localPaths: string[]) =>
     callBackend<string[]>('SftpUploadPaths', sessionId, remoteDir, localPaths),
   sftpUploadBytes: (sessionId: string, remotePath: string, base64Data: string) =>
@@ -376,5 +382,11 @@ export const backendApi = {
   listPiModels: () => callBackend<PiModelInfo[]>('ListPiModels'),
   startPiRun: (req: PiRunRequest) => callBackend<string>('StartPiRun', req),
   abortPiRun: (runId: string) => callBackend<void>('AbortPiRun', runId),
-  getPiRun: (runId: string) => callBackend<PiRunView>('GetPiRun', runId)
+  getPiRun: (runId: string) => callBackend<PiRunView>('GetPiRun', runId),
+  listPiSkills: () => callBackend<PiSkillInfo[]>('ListPiSkills'),
+  setPiSkillEnabled: (id: string, enabled: boolean) =>
+    callBackend<PiSkillInfo[]>('SetPiSkillEnabled', id, enabled),
+  importPiSkillDialog: () => callBackend<PiSkillInfo[]>('ImportPiSkillDialog'),
+  deleteCustomPiSkill: (id: string) => callBackend<PiSkillInfo[]>('DeleteCustomPiSkill', id),
+  readPiSkillContent: (id: string) => callBackend<string>('ReadPiSkillContent', id)
 }

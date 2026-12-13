@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { AlertTriangle, FileCode2, LogOut } from 'lucide-react'
+import { AlertTriangle, FileCode2, LogOut } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { backendApi, isWailsRuntime, quitApp } from '@/api/backend'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { getDirtyEditorFiles, saveAllDirtyEditors, useUiStore } from '@/stores/uiStore'
-import { AppModal, ConfirmDialog } from '@/components/ui/app-dialog'
+import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 
 function QuitConfirmDialogInner() {
@@ -30,22 +30,23 @@ function QuitConfirmDialogInner() {
 
   const executeQuit = async () => {
     setQuitting(true)
-    try {
-      const allSessions = useSessionsStore.getState().sessions
-      await Promise.all(
-        allSessions.map((s) => useSessionsStore.getState().closeSession(s.sessionId).catch(() => {}))
-      )
-    } finally {
-      setOpen(false)
-      if (isWailsRuntime()) {
-        try {
-          await backendApi.forceQuit()
-          return
-        } catch {
-          // 降级走常规退出
-        }
+    setOpen(false)
+    if (isWailsRuntime()) {
+      try {
+        await backendApi.forceQuit()
+        return
+      } catch {
+        // 降级走常规退出
       }
-      quitApp()
+    }
+    quitApp()
+  }
+
+  const handleMinimizeToTray = async () => {
+    if (busy) return
+    setOpen(false)
+    if (isWailsRuntime()) {
+      await backendApi.hideToTray().catch(() => {})
     }
   }
 
@@ -181,7 +182,7 @@ function QuitConfirmDialogInner() {
   }
 
   return (
-    <ConfirmDialog
+    <AppModal
       open
       onOpenChange={(next) => {
         if (!busy) setOpen(next)
@@ -194,10 +195,37 @@ function QuitConfirmDialogInner() {
           ? `当前有 ${activeSessions.length} 个活跃 SSH 会话，退出将断开全部连接。`
           : '确定退出当前应用？'
       }
-      confirmText="仍要退出"
-      cancelText="取消"
-      loading={busy}
-      onConfirm={handleConfirmQuit}
+      size="sm"
+      footerRight={
+        <>
+          <Button
+            variant="secondary"
+            size="lg"
+            disabled={busy}
+            onClick={() => setOpen(false)}
+          >
+            取消
+          </Button>
+          {isWailsRuntime() && activeSessions.length > 0 && (
+            <Button
+              variant="secondary"
+              size="lg"
+              disabled={busy}
+              onClick={() => void handleMinimizeToTray()}
+            >
+              最小化到托盘
+            </Button>
+          )}
+          <Button
+            variant="destructive"
+            size="lg"
+            disabled={busy}
+            onClick={() => void handleConfirmQuit()}
+          >
+            {quitting ? '退出中...' : '仍要退出'}
+          </Button>
+        </>
+      }
     >
       {previewNames.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
@@ -223,7 +251,7 @@ function QuitConfirmDialogInner() {
           )}
         </div>
       )}
-    </ConfirmDialog>
+    </AppModal>
   )
 }
 

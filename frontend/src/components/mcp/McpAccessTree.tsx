@@ -13,7 +13,7 @@ import {
   Server,
   ShieldAlert,
   Trash2
-} from 'lucide-react'
+} from '@/components/icons'
 import { buildGroupTree, type GroupTreeNode } from '@/stores/hostsStore'
 import { cloneMcpPolicy } from '@/stores/mcpStore'
 import type {

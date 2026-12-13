@@ -12,7 +12,7 @@ import {
   KeyRound,
   RefreshCw,
   Upload
-} from 'lucide-react'
+} from '@/components/icons'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'

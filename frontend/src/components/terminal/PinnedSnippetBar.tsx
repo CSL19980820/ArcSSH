@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { Pin, Play, ShieldAlert, Terminal } from 'lucide-react'
+import { Pin, Play, ShieldAlert, Terminal } from '@/components/icons'
 import { modKeyLabel } from '@/lib/platform'
 import { useHostsStore } from '@/stores/hostsStore'
 import { selectPinnedSnippets, useSnippetsStore } from '@/stores/snippetsStore'

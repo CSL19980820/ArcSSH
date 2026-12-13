@@ -2,7 +2,9 @@ package main
 
 import (
 	"arcssh/internal/app"
+	"arcssh/internal/model"
 	"arcssh/internal/paths"
+	"cmp"
 	"context"
 	"embed"
 	"encoding/json"
@@ -11,6 +13,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,13 +32,16 @@ var assets embed.FS
 //go:embed build/appicon.png
 var appIcon []byte
 
+//go:embed build/windows/icon.ico
+var trayIconICO []byte
+
 type bootAppearance struct {
 	bg      *options.RGBA
 	isLight bool
 }
 
 var bootThemes = map[string]bootAppearance{
-	"obsidian":         {bg: options.NewRGB(17, 19, 23), isLight: false},
+	"obsidian":         {bg: options.NewRGB(18, 18, 18), isLight: false},
 	"tokyo-night":      {bg: options.NewRGB(26, 27, 38), isLight: false},
 	"catppuccin-mocha": {bg: options.NewRGB(30, 30, 46), isLight: false},
 	"nord":             {bg: options.NewRGB(36, 41, 51), isLight: false},
@@ -43,7 +50,7 @@ var bootThemes = map[string]bootAppearance{
 	"one-dark":         {bg: options.NewRGB(30, 34, 42), isLight: false},
 	"graphite":         {bg: options.NewRGB(15, 15, 17), isLight: false},
 	"catppuccin-latte": {bg: options.NewRGB(239, 241, 245), isLight: true},
-	"paper-light":      {bg: options.NewRGB(247, 248, 250), isLight: true},
+	"paper-light":      {bg: options.NewRGB(248, 248, 247), isLight: true},
 	"github-light":     {bg: options.NewRGB(255, 255, 255), isLight: true},
 }
 
@@ -74,6 +81,53 @@ func main() {
 	}
 }
 
+func buildQuickTrayHosts(hosts []model.HostSummary) []trayHostItem {
+	if len(hosts) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(hosts)
+	slices.SortStableFunc(sorted, func(a, b model.HostSummary) int {
+		if a.Favorite != b.Favorite {
+			if a.Favorite {
+				return -1
+			}
+			return 1
+		}
+		if a.LastConnectedAt != b.LastConnectedAt {
+			return cmp.Compare(b.LastConnectedAt, a.LastConnectedAt)
+		}
+		return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+	limit := min(len(sorted), 8)
+	items := make([]trayHostItem, 0, limit)
+	for _, h := range sorted[:limit] {
+		name := strings.ReplaceAll(strings.TrimSpace(h.Name), "&", "&&")
+		if name == "" {
+			name = h.Host
+		}
+		addr := fmt.Sprintf("%s:%d", h.Host, h.Port)
+		prefix := ""
+		if h.Favorite {
+			prefix = "★ "
+		}
+		items = append(items, trayHostItem{
+			ID:    h.ID,
+			Label: fmt.Sprintf("%s%s  (%s)", prefix, name, addr),
+		})
+	}
+	return items
+}
+
+func countActiveSessions(sessions []model.SessionInfo) int {
+	n := 0
+	for _, s := range sessions {
+		if s.Status == "connected" || s.Status == "connecting" {
+			n++
+		}
+	}
+	return n
+}
+
 func run() error {
 	resolved, err := paths.ResolveDataDir()
 	if err != nil {
@@ -82,8 +136,92 @@ func run() error {
 
 	var runtimeCtx atomic.Pointer[context.Context]
 	var forceQuit atomic.Bool
-	var started, stopped sync.Once
+	var windowHidden atomic.Bool
+	var trayPtr atomic.Pointer[systemTray]
+	var started, stopped, quitOnce sync.Once
 	ready, shutdown := make(chan struct{}), make(chan struct{})
+
+	var backend *app.App
+
+	stopTray := func() {
+		if t := trayPtr.Swap(nil); t != nil {
+			t.Close()
+		}
+	}
+
+	refreshTrayTooltip := func() {
+		t := trayPtr.Load()
+		if t == nil || backend == nil {
+			return
+		}
+		sessions, err := backend.ListSessions()
+		if err != nil {
+			return
+		}
+		active := countActiveSessions(sessions)
+		if active > 0 {
+			t.UpdateTooltip(fmt.Sprintf("ArcSSH — %d 个活跃会话", active))
+		} else {
+			t.UpdateTooltip("ArcSSH")
+		}
+	}
+
+	showMainWindow := func() {
+		if ctx := runtimeCtx.Load(); ctx != nil {
+			windowHidden.Store(false)
+			runtime.WindowUnminimise(*ctx)
+			runtime.WindowShow(*ctx)
+		}
+	}
+
+	hideMainWindow := func() {
+		if ctx := runtimeCtx.Load(); ctx != nil {
+			windowHidden.Store(true)
+			runtime.WindowHide(*ctx)
+		}
+	}
+
+	var shutdownErr error
+	closeApp := func() {
+		stopped.Do(func() {
+			stopTray()
+			close(shutdown)
+			runtimeCtx.Store(nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			shutdownErr = app.Shutdown(ctx, backend)
+		})
+	}
+
+	// Hide the native window immediately before WebView2 tears down to eliminate white-screen flashes,
+	// and trigger runtime.Quit asynchronously to prevent deadlocks when invoked from JS bindings or Win32 tray callbacks.
+	initiateQuit := func() {
+		quitOnce.Do(func() {
+			forceQuit.Store(true)
+			if ctx := runtimeCtx.Load(); ctx != nil {
+				windowHidden.Store(true)
+				runtime.WindowHide(*ctx)
+			}
+			stopTray()
+			go func() {
+				if ctx := runtimeCtx.Load(); ctx != nil {
+					runtime.Quit(*ctx)
+				}
+			}()
+			go func() {
+				select {
+				case <-shutdown:
+					// Give Wails a brief window to finish process exit normally.
+					time.Sleep(1200 * time.Millisecond)
+					os.Exit(0)
+				case <-time.After(3 * time.Second):
+					closeApp()
+					os.Exit(0)
+				}
+			}()
+		})
+	}
+
 	dialogContext := func() (context.Context, error) {
 		select {
 		case <-ready:
@@ -100,9 +238,13 @@ func run() error {
 			return nil, errors.New("ArcSSH is shutting down")
 		}
 	}
-	backend, err := app.New(resolved.Dir, app.EmitterFunc(func(name string, value any) {
+
+	backend, err = app.New(resolved.Dir, app.EmitterFunc(func(name string, value any) {
 		if ctx := runtimeCtx.Load(); ctx != nil {
 			runtime.EventsEmit(*ctx, name, value)
+		}
+		if name == "session:status" || name == "session:closed" {
+			go refreshTrayTooltip()
 		}
 	}), app.Dialogs{
 		SelectPrivateKey: func() (string, error) {
@@ -147,27 +289,20 @@ func run() error {
 				},
 			})
 		},
-		ForceQuit: func() {
-			forceQuit.Store(true)
-			if ctx := runtimeCtx.Load(); ctx != nil {
-				runtime.Quit(*ctx)
-			}
-		},
+		ForceQuit:  initiateQuit,
+		HideToTray: hideMainWindow,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize ArcSSH: %w", err)
 	}
-	var shutdownErr error
-	closeApp := func() {
-		stopped.Do(func() {
-			close(shutdown)
-			runtimeCtx.Store(nil)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			shutdownErr = app.Shutdown(ctx, backend)
-		})
-	}
 	registerPlatformAttention(&runtimeCtx)
+
+	emitTrayAction := func(action string) {
+		showMainWindow()
+		if ctx := runtimeCtx.Load(); ctx != nil {
+			runtime.EventsEmit(*ctx, "tray:action", action)
+		}
+	}
 
 	appearance := resolveBootAppearance(resolved.Dir)
 	appOpts := &options.App{
@@ -187,22 +322,70 @@ func run() error {
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId: paths.SingleInstanceID(resolved.Dir),
 			OnSecondInstanceLaunch: func(options.SecondInstanceData) {
-				if ctx := runtimeCtx.Load(); ctx != nil {
-					runtime.WindowUnminimise(*ctx)
-					runtime.Show(*ctx)
-				}
+				showMainWindow()
 			},
 		},
 		OnStartup: func(ctx context.Context) {
-			started.Do(func() { runtimeCtx.Store(&ctx); close(ready) })
+			started.Do(func() {
+				runtimeCtx.Store(&ctx)
+				close(ready)
+				tray := startSystemTray(trayIconICO, trayCallbacks{
+					Snapshot: func() traySnapshot {
+						payload, _ := backend.ListHosts()
+						sessions, _ := backend.ListSessions()
+						return traySnapshot{
+							WindowHidden: windowHidden.Load(),
+							ActiveCount:  countActiveSessions(sessions),
+							CloseToTray:  payload.Prefs.CloseToTray,
+							QuickHosts:   buildQuickTrayHosts(payload.Hosts),
+						}
+					},
+					ShowWindow:     showMainWindow,
+					HideWindow:     hideMainWindow,
+					QuickConnect:   func() { emitTrayAction("quick-connect") },
+					CommandPalette: func() { emitTrayAction("command-palette") },
+					NewHost:        func() { emitTrayAction("new-host") },
+					ConnectHost: func(hostID string) {
+						showMainWindow()
+						if c := runtimeCtx.Load(); c != nil {
+							runtime.EventsEmit(*c, "tray:connect-host", hostID)
+						}
+					},
+					DisconnectAll: func() {
+						_ = backend.CloseAllSessions()
+						refreshTrayTooltip()
+					},
+					OpenSettings: func() { emitTrayAction("settings") },
+					OpenDataDir:  func() { _ = backend.OpenDataDir() },
+					ToggleCloseTray: func() {
+						prefs := backend.GetAppPrefs()
+						prefs.CloseToTray = !prefs.CloseToTray
+						if err := backend.SaveAppPrefs(prefs); err == nil {
+							if c := runtimeCtx.Load(); c != nil {
+								runtime.EventsEmit(*c, "app:prefs-updated", prefs)
+							}
+						}
+					},
+					Quit: initiateQuit,
+				})
+				trayPtr.Store(tray)
+			})
 		},
 		OnBeforeClose: func(ctx context.Context) bool {
 			if !forceQuit.Load() {
-				if sessions, err := backend.ListSessions(); err == nil && len(sessions) > 0 {
+				if backend.GetAppPrefs().CloseToTray {
+					hideMainWindow()
+					return true
+				}
+				if sessions, err := backend.ListSessions(); err == nil && countActiveSessions(sessions) > 0 {
 					runtime.EventsEmit(ctx, "app:request-quit")
 					return true
 				}
 			}
+			// Hide native window and remove tray icon immediately before teardown to prevent white-screen freeze.
+			windowHidden.Store(true)
+			runtime.WindowHide(ctx)
+			stopTray()
 			return false
 		},
 		OnShutdown: func(context.Context) { closeApp() },

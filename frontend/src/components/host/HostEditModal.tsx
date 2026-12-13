@@ -19,7 +19,7 @@ import {
   Sliders,
   TerminalSquare,
   X
-} from 'lucide-react'
+} from '@/components/icons'
 import { backendApi, isWailsRuntime } from '@/api/backend'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'

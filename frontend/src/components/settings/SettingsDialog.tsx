@@ -11,6 +11,7 @@ import {
 import { toast } from 'sonner'
 import {
   AlertTriangle,
+  BookMarked,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -23,6 +24,7 @@ import {
   Loader2,
   Network,
   Palette,
+  Pencil,
   Plus,
   Puzzle,
   RefreshCw,
@@ -32,7 +34,7 @@ import {
   Terminal,
   Trash2,
   X
-} from 'lucide-react'
+} from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { backendApi } from '@/api/backend'
 import {
@@ -46,6 +48,12 @@ import {
   type ShortcutCategory,
   type ShortcutId
 } from '@/lib/keybindings'
+import {
+  BUILTIN_HIGHLIGHT_SPECS,
+  HIGHLIGHT_COLOR_PALETTE,
+  validateHighlightPattern,
+  type HighlightColorKey
+} from '@/lib/terminalHighlighter'
 import {
   ACCENT_PRESETS,
   ARC_THEMES,
@@ -68,6 +76,7 @@ import type {
   RightClickAction,
   SftpDockMode,
   TerminalFontWeight,
+  TerminalHighlightRule,
   UpdateCheckResult
 } from '@/types/arcssh'
 import { TabbedModal } from '@/components/ui/app-dialog'
@@ -97,6 +106,12 @@ const LazyMcpSettingsPanel = lazy(() =>
   import('@/components/mcp/McpSettingsPanel').then((m) => ({ default: m.McpSettingsPanel }))
 )
 
+const LazyPiSkillsManagerModal = lazy(() =>
+  import('@/components/pi/PiSkillsManagerModal').then((m) => ({
+    default: m.PiSkillsManagerModal
+  }))
+)
+
 type NavGroupId =
   | 'general'
   | 'terminal'
@@ -113,6 +128,7 @@ type NavSubId =
   | 'terminal-font'
   | 'terminal-interaction'
   | 'terminal-colors'
+  | 'terminal-highlight'
   | 'ssh-defaults'
   | 'files-tree'
   | 'files-editor'
@@ -153,7 +169,8 @@ const NAV_GROUPS: NavGroupDef[] = [
     children: [
       { id: 'terminal-font', label: '字体' },
       { id: 'terminal-interaction', label: '交互' },
-      { id: 'terminal-colors', label: '配色' }
+      { id: 'terminal-colors', label: '配色' },
+      { id: 'terminal-highlight', label: '语义高亮' }
     ]
   },
   {
@@ -942,9 +959,527 @@ function ShortcutsSettingsPane({ globalQuery = '' }: { globalQuery?: string }) {
   )
 }
 
-function PiExtensionSettingsPane() {
+const HIGHLIGHT_COLOR_CHOICES: Array<{ value: HighlightColorKey; label: string }> = [
+  { value: 'cyan', label: '青' },
+  { value: 'blue', label: '蓝' },
+  { value: 'green', label: '绿' },
+  { value: 'yellow', label: '黄' },
+  { value: 'red', label: '红' },
+  { value: 'purple', label: '紫' }
+]
+
+const HIGHLIGHT_PREVIEW_LINES = [
+  '2026-12-13 22:40:07 [OK] 172.16.23.200:8080 HTTP/1.1 200 active (running) v2.4.1',
+  'WARN timeout reading /etc/nginx/conf.d/gateway.conf HTTP/1.1 404',
+  'ERROR Connection refused on 10.0.8.12:3306 /var/log/app/error.log HTTP/1.1 502'
+]
+
+const BUILTIN_SAMPLE_MAP: Record<string, string> = {
+  'builtin-datetime': '2026-12-13 22:40:07',
+  'builtin-ip': '172.16.23.200:8080',
+  'builtin-path': '/etc/nginx/gateway.conf',
+  'builtin-error': 'ERROR / refused',
+  'builtin-warn': 'WARN / timeout',
+  'builtin-success': 'OK / active (running)',
+  'builtin-version-http': 'v2.4.1 · HTTP/1.1 502'
+}
+
+function resolveHighlightCssColor(
+  colorKey: string,
+  themeDef: ReturnType<typeof getThemeDefinition>
+): string {
+  const key = colorKey.trim().toLowerCase()
+  const term = themeDef.terminal
+  switch (key) {
+    case 'cyan':
+      return term.cyan ?? '#67d4e0'
+    case 'blue':
+      return term.blue ?? '#6eb2f5'
+    case 'green':
+      return term.green ?? '#66cc8e'
+    case 'yellow':
+    case 'amber':
+      return term.yellow ?? '#e6c876'
+    case 'red':
+      return term.red ?? '#ec767e'
+    case 'purple':
+      return term.magenta ?? '#ba98f2'
+    default: {
+      if (/^#[0-9a-f]{6}$/i.test(key)) return key
+      const fallback = HIGHLIGHT_COLOR_PALETTE.blue[themeDef.mode]
+      return `rgb(${fallback[0]}, ${fallback[1]}, ${fallback[2]})`
+    }
+  }
+}
+
+interface PreviewRuleItem {
+  regex: RegExp
+  priority: number
+  color: string
+  isDraft?: boolean
+}
+
+function renderPreviewSegments(
+  line: string,
+  rules: PreviewRuleItem[]
+): { nodes: ReactNode[]; draftHits: number } {
+  if (rules.length === 0) return { nodes: [line], draftHits: 0 }
+  const spans: Array<{
+    start: number
+    end: number
+    priority: number
+    color: string
+    isDraft?: boolean
+  }> = []
+
+  for (const r of rules) {
+    r.regex.lastIndex = 0
+    let m: RegExpExecArray | null
+    let guard = 0
+    while ((m = r.regex.exec(line)) !== null) {
+      guard += 1
+      if (guard > 200) break
+      if (!m[0]) {
+        r.regex.lastIndex += 1
+        continue
+      }
+      spans.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        priority: r.priority,
+        color: r.color,
+        isDraft: r.isDraft
+      })
+      if (!r.regex.global) break
+    }
+  }
+
+  if (spans.length === 0) return { nodes: [line], draftHits: 0 }
+
+  spans.sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start
+    if (a.priority !== b.priority) return b.priority - a.priority
+    return b.end - b.start - (a.end - a.start)
+  })
+
+  const accepted: typeof spans = []
+  let cursor = 0
+  for (const s of spans) {
+    if (s.start < cursor) continue
+    accepted.push(s)
+    cursor = s.end
+  }
+
+  const nodes: ReactNode[] = []
+  let pos = 0
+  let draftHits = 0
+  for (let i = 0; i < accepted.length; i += 1) {
+    const s = accepted[i]
+    if (s.start > pos) nodes.push(line.slice(pos, s.start))
+    if (s.isDraft) draftHits += 1
+    nodes.push(
+      <span
+        key={`${i}-${s.start}`}
+        style={{ color: s.color }}
+        className={
+          s.isDraft ? 'rounded-sm bg-hover px-0.5 underline decoration-dotted underline-offset-2' : undefined
+        }
+      >
+        {line.slice(s.start, s.end)}
+      </span>
+    )
+    pos = s.end
+  }
+  if (pos < line.length) nodes.push(line.slice(pos))
+  return { nodes, draftHits }
+}
+
+function TerminalHighlightSettingsPane() {
   const prefs = useHostsStore((s) => s.prefs)
   const updatePrefs = useHostsStore((s) => s.updatePrefs)
+  const themeDef = useMemo(() => getThemeDefinition(prefs.theme), [prefs.theme])
+
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [ruleName, setRuleName] = useState('')
+  const [rulePattern, setRulePattern] = useState('')
+  const [ruleColor, setRuleColor] = useState<HighlightColorKey>('cyan')
+
+  const rules = prefs.terminalHighlightRules ?? []
+
+  const disabledBuiltinIds = useMemo(() => {
+    const set = new Set<string>()
+    for (const r of rules) {
+      if (r.builtin && r.enabled === false) set.add(r.id)
+    }
+    return set
+  }, [rules])
+
+  const customRules = useMemo(() => rules.filter((r) => !r.builtin), [rules])
+
+  const patternValidation = useMemo(() => {
+    if (!rulePattern.trim()) return { valid: false, empty: true, error: '' }
+    const res = validateHighlightPattern(rulePattern)
+    return { valid: res.valid, empty: false, error: res.error ?? '' }
+  }, [rulePattern])
+
+  const previewData = useMemo(() => {
+    if (!prefs.terminalHighlightEnabled) {
+      return {
+        lines: HIGHLIGHT_PREVIEW_LINES.map((line) => ({ nodes: [line] as ReactNode[], draftHits: 0 })),
+        totalDraftHits: 0
+      }
+    }
+
+    const compiled: PreviewRuleItem[] = []
+
+    // 正在输入的草稿正则给最高预览优先级，实现 WindTerm 风格所见即所得实时预览
+    if (patternValidation.valid) {
+      try {
+        compiled.push({
+          regex: new RegExp(rulePattern.trim(), 'g'),
+          priority: 120,
+          color: resolveHighlightCssColor(ruleColor, themeDef),
+          isDraft: true
+        })
+      } catch {
+        // 已由 validateHighlightPattern 拦住
+      }
+    }
+
+    let customPrio = 88
+    for (const r of customRules) {
+      if (!r.enabled || !r.pattern.trim() || r.id === editingId) continue
+      try {
+        compiled.push({
+          regex: new RegExp(r.pattern, 'g'),
+          priority: customPrio,
+          color: resolveHighlightCssColor(r.color, themeDef)
+        })
+        customPrio = Math.max(60, customPrio - 0.1)
+      } catch {
+        // 忽略非法正则
+      }
+    }
+
+    for (const spec of BUILTIN_HIGHLIGHT_SPECS) {
+      if (disabledBuiltinIds.has(spec.id)) continue
+      compiled.push({
+        regex: new RegExp(spec.pattern, spec.flags),
+        priority: spec.priority,
+        color: resolveHighlightCssColor(spec.color, themeDef)
+      })
+    }
+
+    let totalDraftHits = 0
+    const lines = HIGHLIGHT_PREVIEW_LINES.map((line) => {
+      const rendered = renderPreviewSegments(line, compiled)
+      totalDraftHits += rendered.draftHits
+      return rendered
+    })
+
+    return { lines, totalDraftHits }
+  }, [
+    prefs.terminalHighlightEnabled,
+    patternValidation.valid,
+    rulePattern,
+    ruleColor,
+    themeDef,
+    customRules,
+    editingId,
+    disabledBuiltinIds
+  ])
+
+  const toggleBuiltinRule = (specId: string, enabled: boolean) => {
+    const spec = BUILTIN_HIGHLIGHT_SPECS.find((s) => s.id === specId)
+    if (!spec) return
+    const withoutTarget = rules.filter((r) => r.id !== specId)
+    const nextRules: TerminalHighlightRule[] = enabled
+      ? withoutTarget
+      : [
+          ...withoutTarget,
+          {
+            id: spec.id,
+            name: spec.name,
+            pattern: spec.pattern,
+            color: spec.color,
+            enabled: false,
+            builtin: true
+          }
+        ]
+    void updatePrefs({ terminalHighlightRules: nextRules })
+  }
+
+  const enableAllBuiltins = () => {
+    const nextRules = rules.filter((r) => !r.builtin)
+    void updatePrefs({ terminalHighlightRules: nextRules })
+  }
+
+  const resetForm = () => {
+    setEditingId(null)
+    setRuleName('')
+    setRulePattern('')
+    setRuleColor('cyan')
+  }
+
+  const submitCustomRule = () => {
+    const pat = rulePattern.trim()
+    const check = validateHighlightPattern(pat)
+    if (!check.valid) return
+    const name = ruleName.trim() || pat
+    if (editingId) {
+      const nextRules = rules.map((r) =>
+        r.id === editingId ? { ...r, name, pattern: pat, color: ruleColor } : r
+      )
+      void updatePrefs({ terminalHighlightRules: nextRules })
+      resetForm()
+      toast.success('已更新高亮规则')
+      return
+    }
+    const nextRule: TerminalHighlightRule = {
+      id: `hl-${Date.now()}`,
+      name,
+      pattern: pat,
+      color: ruleColor,
+      enabled: true
+    }
+    void updatePrefs({ terminalHighlightRules: [...rules, nextRule] })
+    resetForm()
+    toast.success('已添加高亮规则')
+  }
+
+  const startEditCustomRule = (rule: TerminalHighlightRule) => {
+    setEditingId(rule.id)
+    setRuleName(rule.name)
+    setRulePattern(rule.pattern)
+    const normalized = rule.color.trim().toLowerCase()
+    const matched = HIGHLIGHT_COLOR_CHOICES.find((c) => c.value === normalized)
+    setRuleColor(matched ? matched.value : 'cyan')
+  }
+
+  const toggleCustomRule = (id: string, enabled: boolean) => {
+    const nextRules = rules.map((r) => (r.id === id ? { ...r, enabled } : r))
+    void updatePrefs({ terminalHighlightRules: nextRules })
+  }
+
+  const deleteCustomRule = (id: string) => {
+    if (editingId === id) resetForm()
+    const nextRules = rules.filter((r) => r.id !== id)
+    void updatePrefs({ terminalHighlightRules: nextRules })
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* 总开关 + 实时预览条 */}
+      <SectionCard padding="none">
+        <SettingRow label="终端输出语义高亮">
+          <Switch
+            checked={prefs.terminalHighlightEnabled}
+            onCheckedChange={(v) => void updatePrefs({ terminalHighlightEnabled: v })}
+          />
+        </SettingRow>
+        <div className="px-4 py-3">
+          <div
+            className="space-y-1 overflow-x-auto rounded-md bg-terminal px-3.5 py-2.5 font-mono text-sm leading-relaxed text-foreground"
+            style={{
+              fontFamily: prefs.fontFamily,
+              backgroundColor: themeDef.terminal.background,
+              color: themeDef.terminal.foreground
+            }}
+          >
+            {previewData.lines.map((item, idx) => (
+              <div key={idx} className="whitespace-pre">
+                {item.nodes}
+              </div>
+            ))}
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* 内置规则逐条开关（不可删除） */}
+      <SectionCard
+        title="内置规则"
+        padding="none"
+        action={
+          disabledBuiltinIds.size > 0 ? (
+            <Button size="sm" variant="ghost" onClick={enableAllBuiltins}>
+              全部开启
+            </Button>
+          ) : null
+        }
+      >
+        {BUILTIN_HIGHLIGHT_SPECS.map((spec) => {
+          const enabled = !disabledBuiltinIds.has(spec.id)
+          const swatch = resolveHighlightCssColor(spec.color, themeDef)
+          const sample = BUILTIN_SAMPLE_MAP[spec.id]
+          return (
+            <div
+              key={spec.id}
+              className="flex min-h-10 items-center justify-between gap-4 px-4 py-1.5"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <span
+                  className="size-2.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: swatch }}
+                />
+                <span className="truncate text-base font-medium text-foreground">
+                  {spec.name}
+                </span>
+                {sample && (
+                  <code
+                    className="hidden truncate font-mono text-xs sm:inline"
+                    style={{ color: enabled ? swatch : undefined }}
+                  >
+                    {sample}
+                  </code>
+                )}
+              </div>
+              <Switch
+                size="sm"
+                checked={enabled}
+                disabled={!prefs.terminalHighlightEnabled}
+                onCheckedChange={(v) => toggleBuiltinRule(spec.id, v)}
+              />
+            </div>
+          )
+        })}
+      </SectionCard>
+
+      {/* 自定义正则高亮规则 */}
+      <SectionCard title="自定义规则" padding="none">
+        <div className="space-y-2.5 px-4 py-3">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+            <Input
+              value={ruleName}
+              onChange={(e) => setRuleName(e.target.value)}
+              placeholder="规则名称"
+              className="sm:col-span-2"
+            />
+            <Input
+              value={rulePattern}
+              onChange={(e) => setRulePattern(e.target.value)}
+              placeholder="正则表达式，如 OrderService|gateway"
+              aria-invalid={!patternValidation.empty && !patternValidation.valid}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && patternValidation.valid) {
+                  e.preventDefault()
+                  submitCustomRule()
+                }
+              }}
+              className="font-mono sm:col-span-3"
+            />
+          </div>
+
+          {!patternValidation.empty && !patternValidation.valid && (
+            <div className="text-xs text-danger">{patternValidation.error}</div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                {HIGHLIGHT_COLOR_CHOICES.map((opt) => {
+                  const active = ruleColor === opt.value
+                  const cssColor = resolveHighlightCssColor(opt.value, themeDef)
+                  return (
+                    <Tooltip key={opt.value}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={`高亮色：${opt.label}`}
+                          onClick={() => setRuleColor(opt.value)}
+                          className={cn(
+                            'inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-transform outline-none hover:scale-110 focus-visible:ring-2 focus-visible:ring-brand/45 focus-visible:ring-offset-2 focus-visible:ring-offset-popover',
+                            active &&
+                              'ring-2 ring-foreground/85 ring-offset-2 ring-offset-popover'
+                          )}
+                          style={{ backgroundColor: cssColor }}
+                        >
+                          {active && <Check className="size-3 text-surface-0" />}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>{opt.label}</TooltipContent>
+                    </Tooltip>
+                  )
+                })}
+              </div>
+              {patternValidation.valid && (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {previewData.totalDraftHits > 0
+                    ? `预览命中 ${previewData.totalDraftHits} 处`
+                    : '预览样本未命中'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {editingId && (
+                <Button size="sm" variant="ghost" onClick={resetForm}>
+                  取消
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!patternValidation.valid}
+                onClick={submitCustomRule}
+              >
+                <Plus className="size-3.5" />
+                <span>{editingId ? '保存修改' : '添加规则'}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        {customRules.map((rule) => {
+          const cssColor = resolveHighlightCssColor(rule.color, themeDef)
+          return (
+            <div
+              key={rule.id}
+              className="flex min-h-11 items-center justify-between gap-3 px-4 py-2"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <Switch
+                  size="sm"
+                  checked={rule.enabled}
+                  disabled={!prefs.terminalHighlightEnabled}
+                  onCheckedChange={(v) => toggleCustomRule(rule.id, v)}
+                />
+                <span
+                  className="size-2.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: cssColor }}
+                />
+                <span className="truncate text-base font-medium text-foreground">{rule.name}</span>
+                <code className="max-w-52 truncate rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                  {rule.pattern}
+                </code>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="编辑规则"
+                  onClick={() => startEditCustomRule(rule)}
+                >
+                  <Pencil className="size-3.5" />
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="destructive-ghost"
+                  title="删除规则"
+                  onClick={() => deleteCustomRule(rule.id)}
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </div>
+            </div>
+          )
+        })}
+      </SectionCard>
+    </div>
+  )
+}
+
+function PiExtensionSettingsPane() {
   const { status, loadStatusAndConfig, saveConfig } = usePiStore(
     useShallow((s) => ({
       status: s.status,
@@ -961,9 +1496,20 @@ function PiExtensionSettingsPane() {
   const [newEnvKey, setNewEnvKey] = useState('')
   const [newEnvVal, setNewEnvVal] = useState('')
   const [savingPi, setSavingPi] = useState(false)
+  const [skillsModalOpen, setSkillsModalOpen] = useState(false)
+  const [enabledSkillsCount, setEnabledSkillsCount] = useState<number | null>(null)
+
+  const refreshSkillsCount = useCallback(() => {
+    void backendApi
+      .listPiSkills()
+      .then((list) => {
+        setEnabledSkillsCount(list.filter((item) => item.enabled).length)
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
-    if (!prefs.showExtensions) return
+    refreshSkillsCount()
     void loadStatusAndConfig()
       .then(() => {
         const cfg = usePiStore.getState().config
@@ -982,7 +1528,7 @@ function PiExtensionSettingsPane() {
         )
       })
       .catch(() => {})
-  }, [loadStatusAndConfig, prefs.showExtensions])
+  }, [loadStatusAndConfig, refreshSkillsCount])
 
   const addEnvRow = () => {
     const k = newEnvKey.trim()
@@ -1048,169 +1594,178 @@ function PiExtensionSettingsPane() {
     }
   }
 
-  const handleToggleExtensions = (enabled: boolean) => {
-    void updatePrefs({ showExtensions: enabled })
-    if (!enabled) {
-      useUiStore.getState().setPiDrawerOpen(false)
-      if (useSessionsStore.getState().activeView === 'services') {
-        useSessionsStore.getState().switchToHosts()
-      }
-    }
-  }
-
   return (
     <div className="space-y-6">
-      <SectionCard title="扩展功能开关" padding="none">
-        <SettingRow label="启用服务监控与 Pi 助手">
-          <Switch
-            checked={prefs.showExtensions}
-            onCheckedChange={handleToggleExtensions}
-          />
+      <SectionCard
+        title="Pi CLI 运行时"
+        padding="none"
+        action={
+          <Button size="sm" variant="secondary" onClick={() => void loadStatusAndConfig()}>
+            <RefreshCw className="size-3.5" />
+            <span>重新检测</span>
+          </Button>
+        }
+      >
+        <KeyValueGrid
+          bare
+          columns={2}
+          items={[
+            {
+              label: '运行状态',
+              value: (
+                <StatusBadge dot tone={status?.available ? 'success' : 'warning'}>
+                  {status?.available ? `${status.source} ${status.version}` : '未检测到'}
+                </StatusBadge>
+              )
+            },
+            {
+              label: '可执行路径',
+              value: status?.resolvedPath || status?.error || '等待检测',
+              mono: true,
+              copyValue: status?.resolvedPath || undefined
+            }
+          ]}
+        />
+      </SectionCard>
+
+      <SectionCard title="Skills 隔离管理" padding="none">
+        <SettingRow label="内置手册 · 自定义导入 · 本机技能隔离">
+          <div className="flex items-center gap-2">
+            {enabledSkillsCount !== null && (
+              <StatusBadge tone={enabledSkillsCount > 0 ? 'success' : 'neutral'} mono>
+                已启 {enabledSkillsCount}
+              </StatusBadge>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setSkillsModalOpen(true)}
+            >
+              <BookMarked className="size-3.5" />
+              <span>管理 Skills</span>
+            </Button>
+          </div>
         </SettingRow>
       </SectionCard>
 
-      {prefs.showExtensions && (
-        <>
-          <SectionCard
-            title="Pi CLI 运行时"
-            padding="none"
-            action={
-              <Button size="sm" variant="secondary" onClick={() => void loadStatusAndConfig()}>
-                <RefreshCw className="size-3.5" />
-                <span>重新检测</span>
-              </Button>
-            }
-          >
-            <KeyValueGrid
-              bare
-              columns={2}
-              items={[
-                {
-                  label: '运行状态',
-                  value: (
-                    <StatusBadge dot tone={status?.available ? 'success' : 'warning'}>
-                      {status?.available ? `${status.source} ${status.version}` : '未检测到'}
-                    </StatusBadge>
-                  )
-                },
-                {
-                  label: '可执行路径',
-                  value: status?.resolvedPath || status?.error || '等待检测',
-                  mono: true,
-                  copyValue: status?.resolvedPath || undefined
-                }
-              ]}
-            />
-          </SectionCard>
-
-          <SectionCard
-            title="模型与安全"
-            padding="none"
-            action={
-              <Button size="sm" disabled={savingPi} onClick={() => void savePiSettings()}>
-                {savingPi ? '保存中...' : '保存 Pi 配置'}
-              </Button>
-            }
-          >
-            <SettingRow label="Pi CLI 路径">
-              <Input
-                value={piCliPath}
-                onChange={(e) => setPiCliPath(e.target.value)}
-                placeholder="留空自动使用内置或系统路径"
-                className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
-              />
-            </SettingRow>
-            <SettingRow label="默认模型">
-              <Input
-                value={piModel}
-                onChange={(e) => setPiModel(e.target.value)}
-                placeholder="default"
-                className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
-              />
-            </SettingRow>
-            <SettingRow label="思考深度">
-              <Select value={piThinking} onValueChange={setPiThinking}>
-                <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="off">关闭 (off)</SelectItem>
-                  <SelectItem value="low">低 (low)</SelectItem>
-                  <SelectItem value="medium">中 (medium)</SelectItem>
-                  <SelectItem value="high">高 (high)</SelectItem>
-                </SelectContent>
-              </Select>
-            </SettingRow>
-            <SettingRow label="允许执行写入类运维命令">
-              <Switch checked={piAllowWrites} onCheckedChange={setPiAllowWrites} />
-            </SettingRow>
-            <SettingRow label="环境变量（已加密存储）" wide>
-              <div className="space-y-2">
-                {piEnvRows.map((row, idx) => (
-                  <div key={row.key} className="flex items-center gap-2">
-                    <code className="flex h-7 w-40 shrink-0 items-center truncate rounded-md bg-surface-1 px-2 font-mono text-sm text-foreground">
-                      {row.key}
-                    </code>
-                    <Input
-                      type="password"
-                      value={row.cleared ? '' : row.dirtyValue}
-                      placeholder={
-                        row.cleared
-                          ? '待清除'
-                          : row.hasValue
-                            ? '••••••••（留空不变）'
-                            : '输入变量值'
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setPiEnvRows((prev) =>
-                          prev.map((r, i) =>
-                            i === idx ? { ...r, dirtyValue: val, cleared: false } : r
-                          )
-                        )
-                      }}
-                      className="flex-1 font-mono"
-                    />
-                    <Button
-                      size="icon-md"
-                      variant="destructive-ghost"
-                      title="清除变量"
-                      onClick={() =>
-                        setPiEnvRows((prev) =>
-                          prev.map((r, i) =>
-                            i === idx ? { ...r, dirtyValue: '', cleared: true } : r
-                          )
-                        )
-                      }
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </div>
-                ))}
-
-                <div className="flex items-center gap-2">
-                  <Input
-                    value={newEnvKey}
-                    onChange={(e) => setNewEnvKey(e.target.value)}
-                    placeholder="变量名"
-                    className="w-40 font-mono"
-                  />
-                  <Input
-                    type="password"
-                    value={newEnvVal}
-                    onChange={(e) => setNewEnvVal(e.target.value)}
-                    placeholder="变量值"
-                    className="flex-1 font-mono"
-                  />
-                  <Button size="md" variant="secondary" onClick={addEnvRow}>
-                    <Plus className="size-3.5" />
-                    <span>添加</span>
-                  </Button>
-                </div>
+      <SectionCard
+        title="模型与安全"
+        padding="none"
+        action={
+          <Button size="sm" disabled={savingPi} onClick={() => void savePiSettings()}>
+            {savingPi ? '保存中...' : '保存 Pi 配置'}
+          </Button>
+        }
+      >
+        <SettingRow label="Pi CLI 路径">
+          <Input
+            value={piCliPath}
+            onChange={(e) => setPiCliPath(e.target.value)}
+            placeholder="留空自动使用内置或系统路径"
+            className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+          />
+        </SettingRow>
+        <SettingRow label="默认模型">
+          <Input
+            value={piModel}
+            onChange={(e) => setPiModel(e.target.value)}
+            placeholder="default"
+            className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+          />
+        </SettingRow>
+        <SettingRow label="思考深度">
+          <Select value={piThinking} onValueChange={setPiThinking}>
+            <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="off">关闭 (off)</SelectItem>
+              <SelectItem value="low">低 (low)</SelectItem>
+              <SelectItem value="medium">中 (medium)</SelectItem>
+              <SelectItem value="high">高 (high)</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingRow>
+        <SettingRow label="允许执行写入类运维命令">
+          <Switch checked={piAllowWrites} onCheckedChange={setPiAllowWrites} />
+        </SettingRow>
+        <SettingRow label="环境变量（已加密存储）" wide>
+          <div className="space-y-2">
+            {piEnvRows.map((row, idx) => (
+              <div key={row.key} className="flex items-center gap-2">
+                <code className="flex h-7 w-40 shrink-0 items-center truncate rounded-md bg-surface-1 px-2 font-mono text-sm text-foreground">
+                  {row.key}
+                </code>
+                <Input
+                  type="password"
+                  value={row.cleared ? '' : row.dirtyValue}
+                  placeholder={
+                    row.cleared
+                      ? '待清除'
+                      : row.hasValue
+                        ? '••••••••（留空不变）'
+                        : '输入变量值'
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setPiEnvRows((prev) =>
+                      prev.map((r, i) =>
+                        i === idx ? { ...r, dirtyValue: val, cleared: false } : r
+                      )
+                    )
+                  }}
+                  className="flex-1 font-mono"
+                />
+                <Button
+                  size="icon-md"
+                  variant="destructive-ghost"
+                  title="清除变量"
+                  onClick={() =>
+                    setPiEnvRows((prev) =>
+                      prev.map((r, i) =>
+                        i === idx ? { ...r, dirtyValue: '', cleared: true } : r
+                      )
+                    )
+                  }
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
               </div>
-            </SettingRow>
-          </SectionCard>
-        </>
+            ))}
+
+            <div className="flex items-center gap-2">
+              <Input
+                value={newEnvKey}
+                onChange={(e) => setNewEnvKey(e.target.value)}
+                placeholder="变量名"
+                className="w-40 font-mono"
+              />
+              <Input
+                type="password"
+                value={newEnvVal}
+                onChange={(e) => setNewEnvVal(e.target.value)}
+                placeholder="变量值"
+                className="flex-1 font-mono"
+              />
+              <Button size="md" variant="secondary" onClick={addEnvRow}>
+                <Plus className="size-3.5" />
+                <span>添加</span>
+              </Button>
+            </div>
+          </div>
+        </SettingRow>
+      </SectionCard>
+
+      {skillsModalOpen && (
+        <Suspense fallback={null}>
+          <LazyPiSkillsManagerModal
+            open={skillsModalOpen}
+            onOpenChange={(nextOpen: boolean) => {
+              setSkillsModalOpen(nextOpen)
+              if (!nextOpen) refreshSkillsCount()
+            }}
+          />
+        </Suspense>
       )}
     </div>
   )
@@ -1272,7 +1827,6 @@ function SettingsDialogInner() {
     (enabled: boolean) => {
       void updatePrefs({ showExtensions: enabled })
       if (!enabled) {
-        useUiStore.getState().setPiDrawerOpen(false)
         if (useSessionsStore.getState().activeView === 'services') {
           useSessionsStore.getState().switchToHosts()
         }
@@ -1549,6 +2103,27 @@ function SettingsDialogInner() {
       },
 
       // === 通用 · 启动与行为 ===
+      {
+        id: 'behavior-close-to-tray',
+        subId: 'general-behavior',
+        groupId: 'general',
+        title: '关闭窗口时最小化到托盘',
+        keywords: ['托盘', '最小化', '后台', '关闭窗口', 'tray'],
+        render: (q) => (
+          <div
+            key="close-to-tray"
+            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
+          >
+            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
+              <HighlightText text="关闭窗口时最小化到托盘" query={q} />
+            </div>
+            <Switch
+              checked={prefs.closeToTray}
+              onCheckedChange={(v) => void updatePrefs({ closeToTray: v })}
+            />
+          </div>
+        )
+      },
       {
         id: 'behavior-reconnect',
         subId: 'general-behavior',
@@ -2581,20 +3156,67 @@ function SettingsDialogInner() {
         )
       },
 
+      // === 终端 · 语义高亮（快速入口与开关） ===
+      {
+        id: 'terminal-highlight-enabled',
+        subId: 'terminal-highlight',
+        groupId: 'terminal',
+        title: '终端输出语义高亮',
+        keywords: [
+          '语义高亮',
+          '高亮',
+          '着色',
+          '日志高亮',
+          '正则',
+          'error',
+          'warn',
+          'highlight',
+          'colorize'
+        ],
+        render: (q) => (
+          <div
+            key="term-hl-toggle"
+            className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
+          >
+            <div className="min-w-0 flex-1 text-base font-medium text-foreground">
+              <HighlightText text="终端输出语义高亮" query={q} />
+            </div>
+            <div className="flex items-center gap-2">
+              {q && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setSearchQuery('')
+                    selectSub('terminal-highlight')
+                  }}
+                >
+                  管理规则
+                </Button>
+              )}
+              <Switch
+                checked={prefs.terminalHighlightEnabled}
+                onCheckedChange={(v) => void updatePrefs({ terminalHighlightEnabled: v })}
+              />
+            </div>
+          </div>
+        )
+      },
+
       // === 扩展 ===
       {
         id: 'ext-services-toggle',
         subId: 'ext-services',
         groupId: 'extensions',
-        title: '启用服务监控与 Pi 助手',
-        keywords: ['服务监控', '扩展', 'pi', '助手', 'showExtensions'],
+        title: '启用服务监控',
+        keywords: ['服务监控', '扩展', '巡检', 'showExtensions'],
         render: (q) => (
           <div
             key="ext-toggle"
             className="flex min-h-11 items-center justify-between gap-6 px-4 py-2"
           >
             <div className="min-w-0 flex-1 text-base font-medium text-foreground">
-              <HighlightText text="启用服务监控与 Pi 助手" query={q} />
+              <HighlightText text="启用服务监控" query={q} />
             </div>
             <Switch
               checked={prefs.showExtensions}
@@ -2655,7 +3277,9 @@ function SettingsDialogInner() {
 
     // 匹配 MCP / Pi / 关于 特殊页
     const matchedMcp = 'mcp 接入 权限 审批 审计 http stdio token 桥接 规则'.includes(trimmedQuery)
-    const matchedPi = 'pi 助手 cli 模型 思考深度 环境变量 ai'.includes(trimmedQuery)
+    const matchedPi = 'pi 助手 cli 模型 思考深度 环境变量 ai skills 技能 隔离 手册'.includes(
+      trimmedQuery
+    )
     const matchedAboutVersion = '关于 版本 构建 平台 提交 version build about'.includes(
       trimmedQuery
     )
@@ -2942,6 +3566,7 @@ function SettingsDialogInner() {
           {activeSub === 'terminal-font' && renderSubEntries('terminal-font')}
           {activeSub === 'terminal-interaction' && renderSubEntries('terminal-interaction')}
           {activeSub === 'terminal-colors' && renderSubEntries('terminal-colors')}
+          {activeSub === 'terminal-highlight' && <TerminalHighlightSettingsPane />}
           {activeSub === 'ssh-defaults' && renderSubEntries('ssh-defaults')}
           {activeSub === 'files-tree' && renderSubEntries('files-tree')}
           {activeSub === 'files-editor' && renderSubEntries('files-editor')}

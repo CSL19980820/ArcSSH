@@ -41,8 +41,8 @@ export default defineConfig({
               priority: 25
             },
             {
-              name: 'vendor-lucide',
-              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              name: 'vendor-phosphor',
+              test: /[\\/]node_modules[\\/]@phosphor-icons[\\/]/,
               priority: 20
             }
           ]

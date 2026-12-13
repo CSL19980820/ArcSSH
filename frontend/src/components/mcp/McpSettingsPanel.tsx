@@ -27,7 +27,7 @@ import {
   Trash2,
   Undo2,
   Wrench
-} from 'lucide-react'
+} from '@/components/icons'
 import {
   HTTP_CLIENT_TEMPLATES,
   STDIO_CLIENT_TEMPLATES,

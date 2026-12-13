@@ -17,11 +17,14 @@ import (
 )
 
 type settings struct {
-	CLIPath       string            `json:"cliPath"`
-	Model         string            `json:"model"`
-	ThinkingLevel string            `json:"thinkingLevel"`
-	AllowWrites   bool              `json:"allowWrites"`
-	Env           map[string]string `json:"env"`
+	CLIPath               string            `json:"cliPath"`
+	Model                 string            `json:"model"`
+	ThinkingLevel         string            `json:"thinkingLevel"`
+	AllowWrites           bool              `json:"allowWrites"`
+	Env                   map[string]string `json:"env"`
+	DisabledBuiltinSkills []string          `json:"disabledBuiltinSkills,omitempty"`
+	DisabledCustomSkills  []string          `json:"disabledCustomSkills,omitempty"`
+	EnabledExternalSkills []string          `json:"enabledExternalSkills,omitempty"`
 }
 type Config struct {
 	file string
@@ -117,4 +120,91 @@ func (c *Config) load() (settings, map[string]string, error) {
 		env[k] = value
 	}
 	return v, env, nil
+}
+
+type skillPrefs struct {
+	disabledBuiltin map[string]bool
+	disabledCustom  map[string]bool
+	enabledExternal map[string]bool
+}
+
+func toBoolSet(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out[item] = true
+		}
+	}
+	return out
+}
+
+func updateStringSet(items []string, id string, present bool) []string {
+	set := toBoolSet(items)
+	if present {
+		set[id] = true
+	} else {
+		delete(set, id)
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+func (c *Config) readSkillPrefs() (skillPrefs, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, err := c.read()
+	if err != nil {
+		return skillPrefs{}, err
+	}
+	return skillPrefs{
+		disabledBuiltin: toBoolSet(v.DisabledBuiltinSkills),
+		disabledCustom:  toBoolSet(v.DisabledCustomSkills),
+		enabledExternal: toBoolSet(v.EnabledExternalSkills),
+	}, nil
+}
+
+func (c *Config) setSkillEnabled(source, id string, enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, err := c.read()
+	if err != nil {
+		return err
+	}
+	switch source {
+	case "builtin":
+		v.DisabledBuiltinSkills = updateStringSet(v.DisabledBuiltinSkills, id, !enabled)
+	case "custom":
+		v.DisabledCustomSkills = updateStringSet(v.DisabledCustomSkills, id, !enabled)
+	case "system":
+		v.EnabledExternalSkills = updateStringSet(v.EnabledExternalSkills, id, enabled)
+	default:
+		return fmt.Errorf("unknown skill source %q", source)
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return store.WriteAtomic(c.file, data)
+}
+
+func (c *Config) removeCustomSkillPref(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, err := c.read()
+	if err != nil {
+		return err
+	}
+	next := updateStringSet(v.DisabledCustomSkills, id, false)
+	if slices.Equal(v.DisabledCustomSkills, next) {
+		return nil
+	}
+	v.DisabledCustomSkills = next
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return store.WriteAtomic(c.file, data)
 }

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, Radio, Send, X } from 'lucide-react'
+import { ChevronDown, Radio, Send, X } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { recordCommand } from '@/lib/commandHistory'
 import { cn } from '@/lib/utils'
@@ -341,22 +341,28 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
           <PopoverContent
             align="start"
             side="top"
-            className="w-72 space-y-2.5 rounded-lg border border-line bg-surface-3 p-2.5 shadow-[var(--shadow-popover)]"
+            collisionPadding={12}
+            className={cn(
+              'flex w-72 flex-col gap-2.5 overflow-hidden rounded-lg border border-line bg-surface-3 p-2.5 shadow-[var(--shadow-popover)]',
+              broadcast.mode === 'custom' && 'h-[min(360px,54vh)]'
+            )}
           >
-            <SegmentedTabs<'tab' | 'custom'>
-              size="xs"
-              fullWidth
-              value={broadcast.mode}
-              onChange={handleModeChange}
-              items={[
-                { value: 'tab', label: '当前标签全部窗格' },
-                { value: 'custom', label: '自定义勾选主机' }
-              ]}
-            />
+            <div className="shrink-0">
+              <SegmentedTabs<'tab' | 'custom'>
+                size="xs"
+                fullWidth
+                value={broadcast.mode}
+                onChange={handleModeChange}
+                items={[
+                  { value: 'tab', label: '当前标签全部窗格' },
+                  { value: 'custom', label: '自定义勾选主机' }
+                ]}
+              />
+            </div>
 
             {broadcast.mode === 'custom' && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
+              <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+                <div className="flex shrink-0 items-center justify-between text-xs">
                   <span className="text-muted-foreground">选择接收广播的终端</span>
                   <div className="flex items-center gap-2">
                     <button
@@ -385,7 +391,7 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
                     </button>
                   </div>
                 </div>
-                <div className="max-h-52 space-y-0.5 overflow-y-auto pr-0.5">
+                <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
                   {allPanes.map((pane) => {
                     const checked = broadcast.targetPaneIds.includes(pane.paneId)
                     const colorDot = COLOR_DOT_MAP[pane.color]

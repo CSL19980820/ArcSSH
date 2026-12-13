@@ -23,7 +23,7 @@ import {
   Radio,
   RefreshCw,
   Wifi
-} from 'lucide-react'
+} from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
@@ -138,7 +138,7 @@ const MicroMeterBar = React.memo(function MicroMeterBar({
     >
       <span
         className={cn(
-          'h-full w-full origin-left rounded-full transition-transform duration-150 ease-out',
+          'h-full w-full origin-left rounded-full transition-[transform,background-color] duration-300 ease-[var(--ease-spring)]',
           getMeterFillClass(clamped)
         )}
         style={{ transform: `scaleX(${scale})` }}
@@ -277,7 +277,8 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
             onMouseEnter={clearTimers}
             onMouseLeave={scheduleClose}
             style={{ right: popoverPos.right, bottom: popoverPos.bottom }}
-            className="fixed z-50 w-[272px] rounded-lg border border-line bg-surface-3 p-3.5 text-sm text-foreground shadow-[var(--shadow-popover)]"
+            data-state="open"
+            className="fixed z-50 w-[276px] rounded-xl p-3.5 text-sm text-foreground shadow-[var(--shadow-popover)] arc-glass-popover arc-popover-anim"
           >
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
@@ -630,7 +631,7 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
     sessionInfo?.status === 'connected'
       ? 'bg-success'
       : sessionInfo?.status === 'connecting' || reconnecting
-        ? 'bg-warning animate-pulse'
+        ? 'arc-status-pulse bg-warning text-warning'
         : 'bg-danger'
 
   const endpointText = sessionInfo
@@ -647,15 +648,15 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
   const quickOpenShortcutText = formatShortcutDisplay(resolvedBindings['workspace.quickOpenFile'])
 
   return (
-    <div className="flex h-7 shrink-0 items-center justify-between gap-2 overflow-hidden border-t border-line-subtle bg-surface-1 px-2 text-sm select-none">
-      {/* 左侧：连接状态与地址、生产微标、延迟、编码、行列、当前目录、广播 */}
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+    <div className="flex h-8 shrink-0 items-center justify-between gap-2 overflow-hidden border-t border-line-subtle bg-surface-1 px-2.5 text-sm select-none">
+      {/* 左侧：精致微胶囊连接态 + 当前目录 + 广播 */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         <button
           type="button"
           disabled={reconnecting || !sessionInfo}
           onClick={() => void handleReconnectClick()}
-          title="点击原地重连当前会话"
-          className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 text-foreground transition-[background-color,color] duration-150 hover:bg-hover disabled:opacity-50 sm:max-w-[310px]"
+          title={`点击原地重连当前会话 · 编码 ${displayEncoding}`}
+          className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md bg-surface-2/75 px-2 text-foreground ring-1 ring-line-subtle transition-[background-color,color,transform] duration-150 active:scale-[0.98] hover:bg-hover disabled:opacity-50 sm:max-w-[310px]"
         >
           {reconnecting ? (
             <RefreshCw className="size-3.5 shrink-0 animate-spin text-warning" />
@@ -673,18 +674,11 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
           <span className="min-w-0 truncate text-sm font-medium sm:hidden">
             {mobileHostLabel}
           </span>
-          <span className="hidden min-w-0 truncate font-mono text-sm sm:inline">
+          <span className="hidden min-w-0 truncate font-mono text-xs sm:inline">
             {endpointText}
           </span>
           {sessionInfo?.hostId && <StatusBarLatency hostId={sessionInfo.hostId} />}
         </button>
-
-        <span
-          title={`终端字符编码：${displayEncoding}`}
-          className="hidden shrink-0 font-mono text-xs text-subtle-foreground md:inline"
-        >
-          {displayEncoding}
-        </span>
 
         <StatusBarDimensions shellId={shellId} />
 

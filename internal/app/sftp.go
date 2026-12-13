@@ -305,7 +305,14 @@ func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir
 	})
 }
 
-func (a *App) GetTransfer(id string) (model.TransferProgress, error) { return a.files.GetTransfer(id) }
+func (a *App) GetTransfer(id string) (model.TransferProgress, error) {
+	if a.folderTransfers != nil {
+		if p, ok := a.folderTransfers.get(id); ok {
+			return p, nil
+		}
+	}
+	return a.files.GetTransfer(id)
+}
 func (a *App) SftpRelayTransfer(srcID, srcPath, dstID, dstPath string) (string, error) {
 	return a.SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath, false)
 }
@@ -375,4 +382,9 @@ func (a *App) SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, 
 		return dst.CleanupTransfer(30*time.Second, remove)
 	})
 }
-func (a *App) SftpCancelTransfer(transferId string) error { return a.files.Cancel(transferId) }
+func (a *App) SftpCancelTransfer(transferId string) error {
+	if a.folderTransfers != nil && a.folderTransfers.cancel(transferId) {
+		return nil
+	}
+	return a.files.Cancel(transferId)
+}

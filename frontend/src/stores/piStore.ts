@@ -6,6 +6,7 @@ import type {
   PiModelInfo,
   PiRunEvent,
   PiRunRequest,
+  PiSkillInfo,
   PiStatus
 } from '@/types/arcssh'
 
@@ -31,17 +32,29 @@ export interface PiChatMessage {
   status: 'streaming' | 'done' | 'aborted' | 'error'
 }
 
+export interface AskAiPayload {
+  text: string
+  sessionId?: string
+  hostId?: string
+  hostName?: string
+  cwd?: string
+  autoSend?: boolean
+}
+
 interface PiState {
   config: PiConfigView | null
   status: PiStatus | null
   models: PiModelInfo[]
   modelsLoading: boolean
+  skills: PiSkillInfo[]
+  skillsLoading: boolean
   messages: PiChatMessage[]
   selectedHostIds: string[]
   selectedModel: string
   selectedThinking: string
   activeRunId: string | null
   running: boolean
+  pendingAskAi: AskAiPayload | null
   initEvents: () => void
   disposeEvents: () => void
   setSelectedHostIds: (ids: string[]) => void
@@ -50,7 +63,15 @@ interface PiState {
   setSelectedThinking: (level: string) => void
   loadStatusAndConfig: () => Promise<void>
   saveConfig: (req: PiConfigSaveRequest) => Promise<PiConfigView>
+  setAllowWrites: (allowWrites: boolean) => Promise<PiConfigView>
   loadModels: () => Promise<PiModelInfo[]>
+  loadSkills: () => Promise<PiSkillInfo[]>
+  setSkillEnabled: (id: string, enabled: boolean) => Promise<PiSkillInfo[]>
+  importSkillDialog: () => Promise<PiSkillInfo[]>
+  deleteCustomSkill: (id: string) => Promise<PiSkillInfo[]>
+  readSkillContent: (id: string) => Promise<string>
+  queueAskAi: (payload: AskAiPayload) => void
+  consumePendingAskAi: () => AskAiPayload | null
   startRun: (prompt: string, activeHostId: string, contextSummary: string) => Promise<void>
   abortRun: () => Promise<void>
   clearMessages: () => void
@@ -117,12 +138,15 @@ export const usePiStore = create<PiState>((set, get) => ({
   status: null,
   models: [],
   modelsLoading: false,
+  skills: [],
+  skillsLoading: false,
   messages: [],
   selectedHostIds: [],
   selectedModel: '',
   selectedThinking: '',
   activeRunId: null,
   running: false,
+  pendingAskAi: null,
 
   initEvents: () => {
     if (unsubEvents.length > 0) return
@@ -193,6 +217,23 @@ export const usePiStore = create<PiState>((set, get) => ({
     return saved
   },
 
+  setAllowWrites: async (allowWrites) => {
+    const current = get().config ?? (await backendApi.getPiConfig())
+    const req: PiConfigSaveRequest = {
+      cliPath: current.cliPath,
+      model: current.model || 'default',
+      thinkingLevel: current.thinkingLevel || 'medium',
+      allowWrites,
+      env: (current.env ?? []).map((item) => ({
+        key: item.key,
+        action: 'keep'
+      }))
+    }
+    const saved = await backendApi.savePiConfig(req)
+    set({ config: saved })
+    return saved
+  },
+
   loadModels: async () => {
     set({ modelsLoading: true })
     try {
@@ -205,9 +246,67 @@ export const usePiStore = create<PiState>((set, get) => ({
     }
   },
 
+  loadSkills: async () => {
+    set({ skillsLoading: true })
+    try {
+      const list = (await backendApi.listPiSkills()) ?? []
+      set({ skills: list, skillsLoading: false })
+      return list
+    } catch (err) {
+      set({ skillsLoading: false })
+      throw err
+    }
+  },
+
+  setSkillEnabled: async (id, enabled) => {
+    const list = (await backendApi.setPiSkillEnabled(id, enabled)) ?? []
+    set({ skills: list })
+    return list
+  },
+
+  importSkillDialog: async () => {
+    const list = (await backendApi.importPiSkillDialog()) ?? []
+    set({ skills: list })
+    return list
+  },
+
+  deleteCustomSkill: async (id) => {
+    const list = (await backendApi.deleteCustomPiSkill(id)) ?? []
+    set({ skills: list })
+    return list
+  },
+
+  readSkillContent: async (id) => {
+    return (await backendApi.readPiSkillContent(id)) ?? ''
+  },
+
+  queueAskAi: (payload) => {
+    set((s) => {
+      const nextHostIds =
+        payload.hostId && !s.selectedHostIds.includes(payload.hostId)
+          ? [...s.selectedHostIds, payload.hostId]
+          : s.selectedHostIds
+      return {
+        pendingAskAi: payload,
+        selectedHostIds: nextHostIds
+      }
+    })
+  },
+
+  consumePendingAskAi: () => {
+    const current = get().pendingAskAi
+    if (current) {
+      set({ pendingAskAi: null })
+    }
+    return current
+  },
+
   startRun: async (prompt, activeHostId, contextSummary) => {
     const trimmed = prompt.trim()
     if (!trimmed || get().running) return
+
+    // Ensure streaming event listener is active even when extensions are disabled.
+    get().initEvents()
 
     const assistantMsgId = `pi-a-${Date.now()}`
     const userMsgId = `pi-u-${Date.now()}`

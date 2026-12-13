@@ -15,7 +15,7 @@ import {
   Star,
   Terminal,
   Trash2
-} from 'lucide-react'
+} from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import {
   APP_TYPE_OPTIONS,

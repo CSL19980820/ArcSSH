@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, RotateCcw, X } from 'lucide-react'
+import { Check, ChevronDown, RotateCcw, X } from '@/components/icons'
 import { MONO_FONT_PRESETS } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'

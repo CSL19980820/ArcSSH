@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { useShallow } from 'zustand/react/shallow'
-import { AlertTriangle, CheckCircle2, Loader2, Pin, Radar, Search } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Loader2, Pin, Radar, Search } from '@/components/icons'
 import { appTypeBadge, fmtMemBytes } from '@/components/services/serviceMeta'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'

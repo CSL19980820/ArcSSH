@@ -106,18 +106,22 @@
   --destructive-foreground: #ffffff;
   --terminal-bg: #171717;
 
-  /* 线与交互底（由前景色按比例推导，自动适配每个主题的色调） */
-  --line-subtle: color-mix(in srgb, var(--foreground) 7%, transparent);
-  --line: color-mix(in srgb, var(--foreground) 10%, transparent);
+  /* 线与交互底（纤细柔和发丝线，消除硬割裂阻塞感） */
+  --line-subtle: color-mix(in srgb, var(--foreground) 5.5%, transparent);
+  --line: color-mix(in srgb, var(--foreground) 9.5%, transparent);
   --line-strong: color-mix(in srgb, var(--foreground) 16%, transparent);
   --hover: color-mix(in srgb, var(--foreground) 5%, transparent);
-  --selected: color-mix(in srgb, var(--foreground) 8%, transparent);
-  --pressed: color-mix(in srgb, var(--foreground) 11%, transparent);
-  --control-bg: color-mix(in srgb, var(--foreground) 4%, transparent);
-  --control-bg-hover: color-mix(in srgb, var(--foreground) 6.5%, transparent);
-  --control-bg-focus: color-mix(in srgb, var(--foreground) 4%, transparent);
+  --selected: color-mix(in srgb, var(--foreground) 8.5%, transparent);
+  --pressed: color-mix(in srgb, var(--foreground) 12%, transparent);
+  --control-bg: color-mix(in srgb, var(--foreground) 4.5%, var(--surface-2));
+  --control-bg-hover: color-mix(in srgb, var(--foreground) 7.5%, var(--surface-2));
+  --control-bg-focus: color-mix(in srgb, var(--foreground) 5.5%, var(--surface-2));
   --control-border: var(--line);
   --control-border-hover: var(--line-strong);
+  --glass-popover: color-mix(in srgb, var(--surface-3) 86%, transparent);
+  --btn-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  --btn-secondary-shadow: 0 1px 2px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --surface-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --checkbox-border: color-mix(in srgb, var(--foreground) 30%, transparent);
   --checkbox-border-hover: color-mix(in srgb, var(--foreground) 45%, transparent);
   --switch-off: color-mix(in srgb, var(--foreground) 16%, transparent);
@@ -150,8 +154,8 @@
 
   --radius: 6px;
   --row-height: 36px;
-  --sftp-row-height: 26px;
-  --table-header-height: 32px;
+  --sftp-row-height: 28px;
+  --table-header-height: 34px;
   --sidebar-item-height: 28px;
   --pane-padding: 8px;
 
@@ -161,11 +165,13 @@
   --safe-area-left: env(safe-area-left, 0px);
   --safe-area-right: env(safe-area-right, 0px);
 
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --shadow-card: none;
-  --shadow-popover: 0 12px 32px -4px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 8%, transparent);
-  --shadow-dialog: 0 24px 64px -8px rgba(0, 0, 0, 0.6), 0 8px 20px -4px rgba(0, 0, 0, 0.36), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 9%, transparent);
-  --overlay: rgba(0, 0, 0, 0.56);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --shadow-card: var(--surface-card-shadow);
+  --shadow-popover: 0 14px 36px -6px rgba(0, 0, 0, 0.56), 0 4px 12px -2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 9%, transparent);
+  --shadow-dialog: 0 28px 72px -12px rgba(0, 0, 0, 0.68), 0 10px 24px -6px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.09), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent);
+  --overlay: rgba(0, 0, 0, 0.52);
 
   /* 语义状态色：清澈通透、克制不躁动 */
   --status-success-fg: #34d399;
@@ -206,15 +212,19 @@
   --destructive-foreground: #ffffff;
   --terminal-bg: #ffffff;
 
-  --line-subtle: color-mix(in srgb, var(--foreground) 8%, transparent);
-  --line: color-mix(in srgb, var(--foreground) 12%, transparent);
-  --line-strong: color-mix(in srgb, var(--foreground) 20%, transparent);
+  --line-subtle: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+  --line: color-mix(in srgb, var(--foreground) 11%, transparent);
+  --line-strong: color-mix(in srgb, var(--foreground) 19%, transparent);
   --hover: color-mix(in srgb, var(--foreground) 4%, transparent);
   --selected: color-mix(in srgb, var(--foreground) 6.5%, transparent);
-  --pressed: color-mix(in srgb, var(--foreground) 9%, transparent);
-  --control-bg: color-mix(in srgb, var(--foreground) 2.5%, var(--surface-3));
+  --pressed: color-mix(in srgb, var(--foreground) 9.5%, transparent);
+  --control-bg: color-mix(in srgb, var(--foreground) 2%, var(--surface-3));
   --control-bg-hover: color-mix(in srgb, var(--foreground) 4.5%, var(--surface-3));
   --control-bg-focus: var(--surface-3);
+  --glass-popover: color-mix(in srgb, var(--surface-3) 90%, transparent);
+  --btn-primary-shadow: 0 1px 3px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --btn-secondary-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --surface-card-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --checkbox-border: color-mix(in srgb, var(--foreground) 32%, transparent);
   --checkbox-border-hover: color-mix(in srgb, var(--foreground) 48%, transparent);
   --switch-off: color-mix(in srgb, var(--foreground) 18%, transparent);
@@ -230,9 +240,10 @@
   --muted: color-mix(in srgb, var(--foreground) 3%, var(--surface-2));
   --accent: color-mix(in srgb, var(--foreground) 6%, var(--surface-3));
 
-  --shadow-popover: 0 8px 24px -4px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent);
-  --shadow-dialog: 0 24px 56px -10px rgba(15, 23, 42, 0.2), 0 8px 20px -4px rgba(15, 23, 42, 0.08), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent);
-  --overlay: rgba(15, 23, 42, 0.32);
+  --shadow-card: var(--surface-card-shadow);
+  --shadow-popover: 0 12px 32px -6px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 9%, transparent);
+  --shadow-dialog: 0 28px 64px -12px rgba(15, 23, 42, 0.22), 0 8px 22px -4px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent);
+  --overlay: rgba(15, 23, 42, 0.28);
 
   --status-success-fg: #15803d;
   --status-success-bg: color-mix(in srgb, #15803d 10%, transparent);
@@ -377,8 +388,8 @@
 /* 密度档（compact 为默认档，行高 36） */
 [data-density='compact'] {
   --row-height: 36px;
-  --sftp-row-height: 26px;
-  --table-header-height: 32px;
+  --sftp-row-height: 28px;
+  --table-header-height: 34px;
   --sidebar-item-height: 28px;
   --pane-padding: 8px;
 }
@@ -721,7 +732,7 @@
 @keyframes arc-dialog-in {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.98);
+    transform: translateY(-6px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -736,34 +747,91 @@
   }
   to {
     opacity: 0;
-    transform: translateY(4px) scale(0.985);
+    transform: translateY(-4px) scale(0.988);
   }
 }
 
 @keyframes arc-popover-in {
   from {
     opacity: 0;
-    transform: scale(0.97);
+    transform: translateY(-4px) scale(0.97);
   }
   to {
     opacity: 1;
-    transform: scale(1);
+    transform: translateY(0) scale(1);
   }
 }
 
 @keyframes arc-popover-out {
   from {
     opacity: 1;
-    transform: scale(1);
+    transform: translateY(0) scale(1);
   }
   to {
     opacity: 0;
-    transform: scale(0.97);
+    transform: translateY(-3px) scale(0.975);
+  }
+}
+
+@keyframes arc-view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes arc-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes arc-slide-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes arc-status-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes arc-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
   }
 }
 
 .arc-overlay-anim[data-state='open'] {
-  animation: arc-fade-in 160ms var(--ease-out) both;
+  animation: arc-fade-in 180ms var(--ease-spring) both;
 }
 
 .arc-overlay-anim[data-state='closed'] {
@@ -771,19 +839,93 @@
 }
 
 .arc-dialog-anim[data-state='open'] {
-  animation: arc-dialog-in 180ms var(--ease-out) both;
+  animation: arc-dialog-in 210ms var(--ease-spring) both;
 }
 
 .arc-dialog-anim[data-state='closed'] {
-  animation: arc-dialog-out 130ms var(--ease-out) both;
+  animation: arc-dialog-out 135ms var(--ease-out) both;
 }
 
 .arc-popover-anim[data-state='open'] {
-  animation: arc-popover-in 130ms var(--ease-out) both;
+  animation: arc-popover-in 150ms var(--ease-spring) both;
 }
 
 .arc-popover-anim[data-state='closed'] {
-  animation: arc-popover-out 100ms var(--ease-out) both;
+  animation: arc-popover-out 105ms var(--ease-out) both;
+}
+
+.arc-view-enter {
+  animation: arc-view-enter 190ms var(--ease-spring) both;
+}
+
+.arc-slide-in-right {
+  animation: arc-slide-in-right 220ms var(--ease-spring) both;
+}
+
+.arc-slide-in-left {
+  animation: arc-slide-in-left 200ms var(--ease-spring) both;
+}
+
+/* 丝滑展开收起容器：不产生跳变阻塞感 */
+.arc-collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms var(--ease-spring),
+    opacity 180ms var(--ease-out);
+}
+
+.arc-collapsible[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.arc-collapsible > div {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* 运行中状态点柔和外扩呼吸环 */
+.arc-status-pulse {
+  position: relative;
+}
+
+.arc-status-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: arc-status-ring 1.8s var(--ease-out) infinite;
+  pointer-events: none;
+}
+
+/* 流光扫描进度条（采集/传输/连接进行中） */
+.arc-shimmer-track {
+  position: relative;
+  overflow: hidden;
+}
+
+.arc-shimmer-track::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--foreground) 18%, transparent),
+    transparent
+  );
+  animation: arc-shimmer 1.5s var(--ease-out) infinite;
+  pointer-events: none;
+}
+
+.arc-glass-popover {
+  background: var(--glass-popover);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
 }
 
 .arc-dialog-instant[data-state='open'],
@@ -797,15 +939,23 @@
   .arc-dialog-anim[data-state='open'],
   .arc-dialog-anim[data-state='closed'],
   .arc-popover-anim[data-state='open'],
-  .arc-popover-anim[data-state='closed'] {
+  .arc-popover-anim[data-state='closed'],
+  .arc-view-enter,
+  .arc-slide-in-right,
+  .arc-slide-in-left,
+  .arc-status-pulse::after,
+  .arc-shimmer-track::after {
     animation: none !important;
+  }
+  .arc-collapsible {
+    transition: none !important;
   }
 }
 
-/* xterm.js 容器 */
+/* xterm.js 容器：留出舒适优雅的四周呼吸内边距 */
 .arc-xterm-host {
   width: 100%;
   height: 100%;
-  padding: 6px 8px;
+  padding: 12px 16px;
   background: var(--terminal-bg);
 }

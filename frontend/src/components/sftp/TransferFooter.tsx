@@ -8,9 +8,10 @@ import {
   ChevronUp,
   Eraser,
   X
-} from 'lucide-react'
+} from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { cn } from '@/lib/utils'
+import { useSessionsStore } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import type { TransferProgress } from '@/types/arcssh'
 import { Button } from '@/components/ui/button'
@@ -49,6 +50,8 @@ function DirectionIcon({ direction }: { direction: TransferProgress['direction']
 
 export interface TransferFooterProps {
   sessionId: string
+  onOpenManager?: () => void
+  onLocateDir?: (dirPath: string) => void
 }
 
 /**
@@ -56,17 +59,28 @@ export interface TransferFooterProps {
  * 确保传输每 100ms 刷新进度时 SftpPane 文件列表零重渲染。
  */
 export const TransferFooter = React.memo(function TransferFooter({
-  sessionId
+  sessionId,
+  onOpenManager,
+  onLocateDir
 }: TransferFooterProps) {
   const transfers = useTelemetryStore((s) => s.transfersBySession[sessionId])
   const [expanded, setExpanded] = useState(false)
   const doneTransferIdsRef = useRef<Set<string>>(new Set())
+  const notifiedDoneIdsRef = useRef<Set<string>>(new Set())
+  const onLocateDirRef = useRef(onLocateDir)
+  onLocateDirRef.current = onLocateDir
 
   useEffect(() => {
     if (!transfers || transfers.length === 0) return
     const dirsToRefresh = new Set<string>()
+    const newlyCompleted: TransferProgress[] = []
     for (const tr of transfers) {
-      if (tr.status !== 'done' || doneTransferIdsRef.current.has(tr.transferId)) continue
+      if (tr.status !== 'done') continue
+      if (!notifiedDoneIdsRef.current.has(tr.transferId)) {
+        notifiedDoneIdsRef.current.add(tr.transferId)
+        newlyCompleted.push(tr)
+      }
+      if (doneTransferIdsRef.current.has(tr.transferId)) continue
       const isRelayDest = tr.direction === 'relay' && tr.dstSessionId === sessionId
       const isUploadDest = tr.direction === 'upload' && tr.sessionId === sessionId
       if (isRelayDest || isUploadDest) {
@@ -74,6 +88,8 @@ export const TransferFooter = React.memo(function TransferFooter({
         dirsToRefresh.add(parentDir(tr.remotePath))
       }
     }
+    const sess = useSessionsStore.getState().sessionById[sessionId]
+    if (!sess || sess.status !== 'connected') return
     if (dirsToRefresh.size > 0) {
       for (const targetDir of dirsToRefresh) {
         window.dispatchEvent(
@@ -82,6 +98,34 @@ export const TransferFooter = React.memo(function TransferFooter({
           })
         )
       }
+    }
+    if (newlyCompleted.length === 1) {
+      const item = newlyCompleted[0]
+      const targetDir = parentDir(item.remotePath)
+      const actionLabel =
+        item.direction === 'upload'
+          ? '上传完成'
+          : item.direction === 'relay'
+            ? '跨机传输完成'
+            : '下载完成'
+      toast.success(`${actionLabel}：${item.fileName}`, {
+        action: onLocateDirRef.current
+          ? {
+              label: '打开所在目录',
+              onClick: () => onLocateDirRef.current?.(targetDir)
+            }
+          : undefined
+      })
+    } else if (newlyCompleted.length > 1) {
+      const targetDir = parentDir(newlyCompleted[0].remotePath)
+      toast.success(`已完成 ${newlyCompleted.length} 项文件传输`, {
+        action: onLocateDirRef.current
+          ? {
+              label: '打开所在目录',
+              onClick: () => onLocateDirRef.current?.(targetDir)
+            }
+          : undefined
+      })
     }
   }, [transfers, sessionId])
 
@@ -125,7 +169,10 @@ export const TransferFooter = React.memo(function TransferFooter({
       <div className="flex h-8 items-center justify-between gap-2 px-2.5 text-sm">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => {
+            if (onOpenManager) onOpenManager()
+            else setExpanded((v) => !v)
+          }}
           className="flex min-w-0 items-center gap-1.5 font-medium text-foreground transition-colors hover:text-foreground"
         >
           {expanded ? (
@@ -154,10 +201,16 @@ export const TransferFooter = React.memo(function TransferFooter({
               <span>清除</span>
             </Button>
           )}
-          {transfers.length > 2 && (
-            <Button variant="ghost" size="xs" onClick={() => setExpanded((v) => !v)}>
-              {expanded ? '收起' : `全部(${transfers.length})`}
+          {onOpenManager ? (
+            <Button variant="ghost" size="xs" onClick={onOpenManager}>
+              管理({transfers.length})
             </Button>
+          ) : (
+            transfers.length > 2 && (
+              <Button variant="ghost" size="xs" onClick={() => setExpanded((v) => !v)}>
+                {expanded ? '收起' : `全部(${transfers.length})`}
+              </Button>
+            )
           )}
         </div>
       </div>
@@ -236,15 +289,17 @@ export const TransferFooter = React.memo(function TransferFooter({
                 </div>
               </div>
 
-              <div className="relative h-1 w-full overflow-hidden rounded-full bg-selected">
-                <div
-                  className={cn(
-                    'h-full w-full origin-left rounded-full transition-transform duration-150',
-                    barColor
-                  )}
-                  style={{ transform: `scaleX(${pct / 100})` }}
-                />
-              </div>
+              {tr.status === 'running' && (
+                <div className="relative h-0.5 w-full overflow-hidden rounded-full bg-selected">
+                  <div
+                    className={cn(
+                      'h-full w-full origin-left rounded-full transition-transform duration-150',
+                      barColor
+                    )}
+                    style={{ transform: `scaleX(${pct / 100})` }}
+                  />
+                </div>
+              )}
             </div>
           )
         })}

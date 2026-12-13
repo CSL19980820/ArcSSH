@@ -61,6 +61,7 @@ func defaultAppPrefs() model.AppPrefs {
 		TerminalInlineGhost:          true,
 		MaxEditFileSizeMB:            5,
 		PrivacyMask:                  false,
+		ShowHostMetrics:              true,
 		FontFamily:                   "Consolas, 'Cascadia Mono', monospace",
 		FontSize:                     14,
 		Scrollback:                   3000,
@@ -90,6 +91,9 @@ func defaultAppPrefs() model.AppPrefs {
 		DefaultHostFollowCwd:         true,
 		DefaultHostOpenFiles:         true,
 		DefaultHostOpenMonitor:       false,
+		Bookmarks:                    []model.GlobalBookmark{},
+		TerminalHighlightEnabled:     true,
+		TerminalHighlightRules:       []model.TerminalHighlightRule{},
 	}
 }
 
@@ -247,6 +251,16 @@ func clonePrefs(p model.AppPrefs) model.AppPrefs {
 	if p.Keybindings != nil {
 		p.Keybindings = maps.Clone(p.Keybindings)
 	}
+	if p.Bookmarks == nil {
+		p.Bookmarks = []model.GlobalBookmark{}
+	} else {
+		p.Bookmarks = slices.Clone(p.Bookmarks)
+	}
+	if p.TerminalHighlightRules == nil {
+		p.TerminalHighlightRules = []model.TerminalHighlightRule{}
+	} else {
+		p.TerminalHighlightRules = slices.Clone(p.TerminalHighlightRules)
+	}
 	return p
 }
 
@@ -366,6 +380,12 @@ func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	}
 	if p.VisibleColumns == nil {
 		p.VisibleColumns = []string{"favorite", "os", "latency", "name", "address", "metrics", "note", "actions"}
+	}
+	if p.Bookmarks == nil {
+		p.Bookmarks = []model.GlobalBookmark{}
+	}
+	if p.TerminalHighlightRules == nil {
+		p.TerminalHighlightRules = []model.TerminalHighlightRule{}
 	}
 	return p
 }

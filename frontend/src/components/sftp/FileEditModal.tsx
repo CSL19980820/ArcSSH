@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { Lock, RefreshCw, Save, Search, WrapText } from 'lucide-react'
+import { Lock, RefreshCw, Save, Search, WrapText } from '@/components/icons'
 import { isMacOS, modKeyLabel } from '@/lib/platform'
 import { focusTerminal } from '@/lib/terminalRegistry'
 import { useHostsStore } from '@/stores/hostsStore'

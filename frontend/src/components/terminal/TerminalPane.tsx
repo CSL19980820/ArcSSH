@@ -1,9 +1,24 @@
 import React, { useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
-import { Columns2, FolderTree, Maximize2, Minimize2, Radio, Rows2, X } from 'lucide-react'
+import {
+  BookMarked,
+  Columns2,
+  Eraser,
+  FolderTree,
+  History,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
+  Radio,
+  Rows2,
+  Search,
+  X
+} from '@/components/icons'
+import { clearTerminal, openTerminalSearch } from '@/lib/terminalRegistry'
 import { useHostsStore } from '@/stores/hostsStore'
 import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
+import { useUiStore } from '@/stores/uiStore'
 import type { ShellInfo } from '@/types/arcssh'
 import {
   MobileKeyBar,
@@ -12,9 +27,17 @@ import {
 import { usePaneSlotMeta } from '@/components/terminal/TerminalPortalHost'
 import {
   getTerminalDimensions,
+  OPEN_SNIPPETS_EVENT,
   TerminalShellInstance
 } from '@/components/terminal/TerminalShellInstance'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { cn } from '@/lib/utils'
 
 function findTabIdByPaneId(paneId: string): string | null {
@@ -79,6 +102,20 @@ export const TerminalPane = React.memo(function TerminalPane({
     useSessionsStore.getState().focusPane(tabId, paneId)
   }, [paneId, slotMeta.focused])
 
+  const handleOpenHistory = useCallback(() => {
+    handleFocusPane()
+    useUiStore.getState().openHistorySearch()
+  }, [handleFocusPane])
+
+  const handleOpenSnippets = useCallback(() => {
+    handleFocusPane()
+    window.dispatchEvent(
+      new CustomEvent(OPEN_SNIPPETS_EVENT, {
+        detail: { sessionId, shellId, forceOpen: true }
+      })
+    )
+  }, [handleFocusPane, sessionId, shellId])
+
   const handleSplit = useCallback(
     async (direction: 'horizontal' | 'vertical') => {
       const tabId = findTabIdByPaneId(paneId)
@@ -138,7 +175,7 @@ export const TerminalPane = React.memo(function TerminalPane({
     sessionMeta?.status === 'connected'
       ? 'bg-success'
       : sessionMeta?.status === 'connecting'
-        ? 'bg-warning animate-pulse'
+        ? 'arc-status-pulse bg-warning text-warning'
         : 'bg-danger'
 
   const paneTitle = sessionMeta
@@ -152,67 +189,100 @@ export const TerminalPane = React.memo(function TerminalPane({
       onMouseDownCapture={handleFocusPane}
       className="relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal"
     >
-      {/* 仅多窗格模式显示 28px 极简窗格条，靠底色与文字明暗区分焦点，无彩色装饰横线 */}
-      {slotMeta.isMultiPane && (
-        <div
-          className={cn(
-            'relative flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-2.5 select-none transition-colors duration-150',
-            slotMeta.focused
-              ? 'bg-surface-2 text-foreground'
-              : 'bg-surface-1 text-muted-foreground'
-          )}
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            {slotMeta.inBroadcast ? (
-              <span
-                className="size-1.5 shrink-0 rounded-full bg-warning animate-pulse"
-                title="已纳入广播输入"
-              />
-            ) : (
-              <span className={cn('size-1.5 shrink-0 rounded-full', statusDotClass)} />
-            )}
-            {isProductionHost && (
-              <span
-                title="生产主机"
-                className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs leading-none font-medium text-danger"
-              >
-                生产
-              </span>
-            )}
+      {/* 统一 36px 极简现代终端顶条：与左右文件栏/监控栏底线一气贯通，常驻图标严格控制在 5 个以内 */}
+      <div
+        className={cn(
+          'relative flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3 select-none transition-colors duration-150',
+          !slotMeta.isMultiPane || slotMeta.focused
+            ? 'bg-surface-1 text-foreground'
+            : 'bg-surface-1/75 text-muted-foreground'
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {slotMeta.inBroadcast ? (
             <span
-              className={cn(
-                'truncate text-sm',
-                slotMeta.focused ? 'font-medium text-foreground' : 'text-muted-foreground'
-              )}
-              title={sessionMeta?.host ? `${paneTitle} (${sessionMeta.host})` : paneTitle}
+              className="arc-status-pulse size-2 shrink-0 rounded-full bg-warning text-warning"
+              title="已纳入广播输入"
+            />
+          ) : (
+            <span className={cn('size-2 shrink-0 rounded-full', statusDotClass)} />
+          )}
+          {isProductionHost && (
+            <span
+              title="生产主机"
+              className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs leading-none font-medium text-danger"
             >
-              {paneTitle}
+              生产
             </span>
-            {slotMeta.inBroadcast && (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
-                <Radio className="size-3" />
-                <span>广播</span>
-              </span>
+          )}
+          <span
+            className={cn(
+              'truncate text-base',
+              !slotMeta.isMultiPane || slotMeta.focused
+                ? 'font-semibold text-foreground'
+                : 'font-medium text-muted-foreground'
             )}
-          </div>
+            title={sessionMeta?.host ? `${paneTitle} (${sessionMeta.host})` : paneTitle}
+          >
+            {paneTitle}
+          </span>
+          {!slotMeta.isMultiPane && sessionMeta?.host && (
+            <span className="hidden truncate font-mono text-xs text-subtle-foreground sm:inline">
+              {sessionMeta.host}
+            </span>
+          )}
+          {slotMeta.inBroadcast && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
+              <Radio className="size-3" />
+              <span>广播</span>
+            </span>
+          )}
+        </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              aria-pressed={paneShowFiles}
-              title={paneShowFiles ? '收起当前栏文件树' : '展开当前栏文件树'}
-              onClick={(e) => {
-                e.stopPropagation()
-                handleTogglePaneFiles()
-              }}
-            >
-              <FolderTree className="size-3.5" />
-            </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            title="搜索终端输出"
+            aria-label="搜索终端输出"
+            onClick={(e) => {
+              e.stopPropagation()
+              handleFocusPane()
+              if (shellId) openTerminalSearch(shellId)
+            }}
+          >
+            <Search className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            title="命令历史"
+            aria-label="命令历史"
+            onClick={(e) => {
+              e.stopPropagation()
+              handleOpenHistory()
+            }}
+          >
+            <History className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            title="快捷命令"
+            aria-label="快捷命令"
+            onClick={(e) => {
+              e.stopPropagation()
+              handleOpenSnippets()
+            }}
+          >
+            <BookMarked className="size-3.5" />
+          </Button>
+          {!slotMeta.isMultiPane && (
             <Button
               variant="ghost"
               size="icon-xs"
               title="向右分屏"
+              aria-label="向右分屏"
               onClick={(e) => {
                 e.stopPropagation()
                 void handleSplit('horizontal')
@@ -220,47 +290,78 @@ export const TerminalPane = React.memo(function TerminalPane({
             >
               <Columns2 className="size-3.5" />
             </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              title="向下分屏"
-              onClick={(e) => {
-                e.stopPropagation()
-                void handleSplit('vertical')
-              }}
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                title="更多窗格操作"
+                aria-label="更多窗格操作"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <MoreHorizontal className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              className="w-44 border border-line bg-surface-3"
+              onClick={(e) => e.stopPropagation()}
             >
-              <Rows2 className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              title={slotMeta.isMaximized ? '还原窗格' : '最大化窗格'}
-              onClick={(e) => {
-                e.stopPropagation()
-                handleToggleMaximize()
-              }}
-            >
-              {slotMeta.isMaximized ? (
-                <Minimize2 className="size-3.5" />
-              ) : (
-                <Maximize2 className="size-3.5" />
+              {slotMeta.isMultiPane && (
+                <DropdownMenuItem onSelect={() => void handleSplit('horizontal')}>
+                  <Columns2 className="size-3.5" />
+                  <span>向右分屏</span>
+                </DropdownMenuItem>
               )}
-            </Button>
+              <DropdownMenuItem onSelect={() => void handleSplit('vertical')}>
+                <Rows2 className="size-3.5" />
+                <span>向下分屏</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => {
+                  if (shellId) clearTerminal(shellId)
+                }}
+              >
+                <Eraser className="size-3.5" />
+                <span>清空屏幕</span>
+              </DropdownMenuItem>
+              {slotMeta.isMultiPane && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={handleTogglePaneFiles}>
+                    <FolderTree className="size-3.5" />
+                    <span>{paneShowFiles ? '收起当前栏文件树' : '展开当前栏文件树'}</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={handleToggleMaximize}>
+                    {slotMeta.isMaximized ? (
+                      <Minimize2 className="size-3.5" />
+                    ) : (
+                      <Maximize2 className="size-3.5" />
+                    )}
+                    <span>{slotMeta.isMaximized ? '还原窗格' : '最大化窗格'}</span>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {slotMeta.isMultiPane && (
             <Button
               variant="ghost"
               size="icon-xs"
               title="关闭窗格"
+              aria-label="关闭窗格"
               className="hover:bg-[var(--status-danger-bg)] hover:text-danger"
               onClick={(e) => {
                 e.stopPropagation()
                 void handleClosePane()
               }}
             >
-              <X className="size-3" />
+              <X className="size-3.5" />
             </Button>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
       <div className="relative min-h-0 flex-1">
         <TerminalShellInstance

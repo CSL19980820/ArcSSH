@@ -17,7 +17,16 @@ import {
   indentUnit,
   syntaxHighlighting
 } from '@codemirror/language'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  redo,
+  redoDepth,
+  undo,
+  undoDepth
+} from '@codemirror/commands'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { Compartment, EditorState, type Extension } from '@codemirror/state'
 import {
@@ -31,6 +40,7 @@ import { tags } from '@lezer/highlight'
 import {
   AlertTriangle,
   CornerLeftUp,
+  Download,
   ExternalLink,
   File,
   FileCode2,
@@ -41,14 +51,18 @@ import {
   LockOpen,
   Maximize2,
   Minimize2,
+  Minus,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Settings,
+  Undo2,
   WrapText,
   X
-} from 'lucide-react'
-import { backendApi } from '@/api/backend'
+} from '@/components/icons'
+import { backendApi, isWailsRuntime } from '@/api/backend'
 import { copyTextCrossPlatform, isMacOS, modKeyLabel } from '@/lib/platform'
 import { focusTerminal } from '@/lib/terminalRegistry'
 import { getThemeDefinition } from '@/lib/themes'
@@ -66,6 +80,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle
 } from '@/components/ui/alert-dialog'
+import { AppModal, ConfirmDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -359,6 +374,22 @@ function detectLineEnding(text: string): LineEnding {
   return text.includes('\r\n') ? 'CRLF' : 'LF'
 }
 
+function applyLineEnding(text: string, ending: LineEnding): string {
+  const normalized = text.replace(/\r\n/g, '\n')
+  return ending === 'CRLF' ? normalized.replace(/\n/g, '\r\n') : normalized
+}
+
+function triggerBrowserFileDownload(sessionId: string, remotePath: string, fileName: string) {
+  const url = `/api/sftp/download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}`
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fileName
+  a.rel = 'noopener'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
 function formatModTimeFull(tsMs: number): string {
   if (!tsMs || tsMs <= 0) return '未知时间'
   const d = new Date(tsMs)
@@ -420,6 +451,8 @@ function detectReadOnlyReason(
 interface DiffLineItem {
   type: 'same' | 'remove' | 'add'
   lineNo: string
+  oldLineNo?: number
+  newLineNo?: number
   text: string
 }
 
@@ -437,18 +470,130 @@ function buildSimpleLineDiff(remoteText: string, localText: string): DiffLineIte
     const l = localLines[i]
     if (r === l) {
       if (r !== undefined) {
-        items.push({ type: 'same', lineNo: String(i + 1), text: r })
+        items.push({ type: 'same', lineNo: String(i + 1), oldLineNo: i + 1, newLineNo: i + 1, text: r })
       }
     } else {
       if (r !== undefined) {
-        items.push({ type: 'remove', lineNo: `远${i + 1}`, text: r })
+        items.push({ type: 'remove', lineNo: `远${i + 1}`, oldLineNo: i + 1, text: r })
       }
       if (l !== undefined) {
-        items.push({ type: 'add', lineNo: `本${i + 1}`, text: l })
+        items.push({ type: 'add', lineNo: `本${i + 1}`, newLineNo: i + 1, text: l })
       }
     }
   }
   return items
+}
+
+/**
+ * 精准行级 LCS Diff（用于「查看未保存改动」浮层，超过 500 行时自动退化避免卡顿）。
+ */
+function buildUnsavedLineDiff(
+  savedText: string,
+  currentText: string
+): { lines: DiffLineItem[]; added: number; removed: number; truncated: boolean } {
+  const oldLines = savedText.replace(/\r\n/g, '\n').split('\n')
+  const newLines = currentText.replace(/\r\n/g, '\n').split('\n')
+
+  if (oldLines.length > 500 || newLines.length > 500) {
+    const fallback = buildSimpleLineDiff(savedText, currentText)
+    let added = 0
+    let removed = 0
+    for (const item of fallback) {
+      if (item.type === 'add') added += 1
+      else if (item.type === 'remove') removed += 1
+    }
+    return {
+      lines: fallback,
+      added,
+      removed,
+      truncated: Math.max(oldLines.length, newLines.length) > 300
+    }
+  }
+
+  const m = oldLines.length
+  const n = newLines.length
+  const stride = n + 1
+  const dp = new Uint16Array((m + 1) * stride)
+
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const rowOff = i * stride
+    const nextRowOff = (i + 1) * stride
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (oldLines[i] === newLines[j]) {
+        dp[rowOff + j] = dp[nextRowOff + j + 1] + 1
+      } else {
+        const down = dp[nextRowOff + j]
+        const right = dp[rowOff + j + 1]
+        dp[rowOff + j] = down >= right ? down : right
+      }
+    }
+  }
+
+  const lines: DiffLineItem[] = []
+  let i = 0
+  let j = 0
+  let added = 0
+  let removed = 0
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      lines.push({
+        type: 'same',
+        lineNo: String(j + 1),
+        oldLineNo: i + 1,
+        newLineNo: j + 1,
+        text: newLines[j]
+      })
+      i += 1
+      j += 1
+    } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+      lines.push({
+        type: 'remove',
+        lineNo: String(i + 1),
+        oldLineNo: i + 1,
+        text: oldLines[i]
+      })
+      removed += 1
+      i += 1
+    } else {
+      lines.push({
+        type: 'add',
+        lineNo: String(j + 1),
+        newLineNo: j + 1,
+        text: newLines[j]
+      })
+      added += 1
+      j += 1
+    }
+  }
+  while (i < m) {
+    lines.push({
+      type: 'remove',
+      lineNo: String(i + 1),
+      oldLineNo: i + 1,
+      text: oldLines[i]
+    })
+    removed += 1
+    i += 1
+  }
+  while (j < n) {
+    lines.push({
+      type: 'add',
+      lineNo: String(j + 1),
+      newLineNo: j + 1,
+      text: newLines[j]
+    })
+    added += 1
+    j += 1
+  }
+
+  return { lines, added, removed, truncated: false }
+}
+
+export interface DocumentDiffSnapshot {
+  savedText: string
+  currentText: string
+  savedLineEnding: LineEnding
+  currentLineEnding: LineEnding
 }
 
 // ============================================================================
@@ -471,6 +616,8 @@ export interface CodeMirrorDocumentStatus {
   cursorLine: number
   cursorCol: number
   isLargeFile: boolean
+  canUndo?: boolean
+  canRedo?: boolean
 }
 
 export interface CodeMirrorDocumentHandle {
@@ -481,6 +628,11 @@ export interface CodeMirrorDocumentHandle {
   changeEncoding: (nextEncoding: FileEncoding) => void
   unlockReadOnly: () => void
   isDirty: () => boolean
+  undo: () => void
+  redo: () => void
+  revert: () => void
+  toggleLineEnding: () => void
+  getDiffData: () => DocumentDiffSnapshot | null
 }
 
 export interface CodeMirrorDocumentProps {
@@ -534,6 +686,8 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
     const [readOnlyUnlocked, setReadOnlyUnlocked] = useState(false)
     const [docVersion, setDocVersion] = useState(0)
     const [editorReady, setEditorReady] = useState(false)
+    const [canUndo, setCanUndo] = useState(false)
+    const [canRedo, setCanRedo] = useState(false)
     const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
     const [conflict, setConflict] = useState<ConflictState | null>(null)
 
@@ -543,6 +697,8 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
     const loadedDocRef = useRef<string>('')
     const savedTextRef = useRef<string>('')
+    const savedLineEndingRef = useRef<LineEnding>('LF')
+    const lineEndingRef = useRef<LineEnding>('LF')
     const dirtyRef = useRef<boolean>(false)
     const forcedBinaryRef = useRef<boolean>(false)
     const explicitEncodingRef = useRef<'' | FileEncoding>('')
@@ -583,7 +739,9 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         editorReady,
         cursorLine: cursorPos.line,
         cursorCol: cursorPos.col,
-        isLargeFile
+        isLargeFile,
+        canUndo,
+        canRedo
       })
     }, [
       onStatusChange,
@@ -601,7 +759,9 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       editorReady,
       cursorPos.line,
       cursorPos.col,
-      isLargeFile
+      isLargeFile,
+      canUndo,
+      canRedo
     ])
 
     const loadRemoteFile = useCallback(
@@ -654,11 +814,16 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           }
 
           const text = file.content ?? ''
-          loadedDocRef.current = text
+          const detectedEol = detectLineEnding(text)
+          loadedDocRef.current = text.replace(/\r\n/g, '\n')
           savedTextRef.current = text
+          savedLineEndingRef.current = detectedEol
+          lineEndingRef.current = detectedEol
           dirtyRef.current = false
           setDirty(false)
-          setLineEnding(detectLineEnding(text))
+          setCanUndo(false)
+          setCanRedo(false)
+          setLineEnding(detectedEol)
           setCursorPos({ line: 1, col: 1 })
           setDocVersion((v) => v + 1)
           return true
@@ -713,13 +878,15 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
             }
           }
 
-          await backendApi.sftpWriteEditableFile(sessionId, remotePath, currentText, encoding)
-          savedTextRef.current = currentText
+          const finalText = applyLineEnding(currentText, lineEndingRef.current)
+          await backendApi.sftpWriteEditableFile(sessionId, remotePath, finalText, encoding)
+          savedTextRef.current = finalText
+          savedLineEndingRef.current = lineEndingRef.current
           dirtyRef.current = false
           setDirty(false)
-          const nextBytes = new TextEncoder().encode(currentText).length
+          const nextBytes = new TextEncoder().encode(finalText).length
           setFileSize(nextBytes)
-          setLineEnding(detectLineEnding(currentText))
+          setLineEnding(lineEndingRef.current)
 
           const freshStat = await backendApi.sftpStat(sessionId, remotePath).catch(() => null)
           if (freshStat) {
@@ -823,6 +990,69 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       void loadRemoteFile(forcedBinaryRef.current, explicitEncodingRef.current)
     }, [loadRemoteFile])
 
+    const handleUndo = useCallback(() => {
+      const view = viewRef.current
+      if (!view || effectiveReadOnly) return
+      undo(view)
+      view.focus()
+    }, [effectiveReadOnly])
+
+    const handleRedo = useCallback(() => {
+      const view = viewRef.current
+      if (!view || effectiveReadOnly) return
+      redo(view)
+      view.focus()
+    }, [effectiveReadOnly])
+
+    const handleRevert = useCallback(() => {
+      const view = viewRef.current
+      if (!view || effectiveReadOnly) return
+      const restoredEol = savedLineEndingRef.current
+      const restoredDoc = savedTextRef.current.replace(/\r\n/g, '\n')
+      lineEndingRef.current = restoredEol
+      setLineEnding(restoredEol)
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: restoredDoc }
+      })
+      dirtyRef.current = false
+      setDirty(false)
+      setFileSize(new TextEncoder().encode(savedTextRef.current).length)
+      view.focus()
+      toast.success('已复原为上次保存的内容')
+    }, [effectiveReadOnly])
+
+    const handleToggleLineEnding = useCallback(() => {
+      const view = viewRef.current
+      if (!view || loading || saving) return
+      if (effectiveReadOnly) {
+        toast.warning('当前文件处于只读状态，请先解锁后再切换换行符')
+        return
+      }
+      const nextEol: LineEnding = lineEndingRef.current === 'LF' ? 'CRLF' : 'LF'
+      lineEndingRef.current = nextEol
+      setLineEnding(nextEol)
+
+      const currentNormalized = applyLineEnding(view.state.doc.toString(), nextEol)
+      const isNowDirty =
+        nextEol !== savedLineEndingRef.current || currentNormalized !== savedTextRef.current
+      dirtyRef.current = isNowDirty
+      setDirty(isNowDirty)
+      setFileSize(new TextEncoder().encode(currentNormalized).length)
+      toast.info(`已切换换行符为 ${nextEol}`)
+    }, [effectiveReadOnly, loading, saving])
+
+    const handleGetDiffData = useCallback((): DocumentDiffSnapshot | null => {
+      const view = viewRef.current
+      if (!view) return null
+      const currentText = applyLineEnding(view.state.doc.toString(), lineEndingRef.current)
+      return {
+        savedText: savedTextRef.current,
+        currentText,
+        savedLineEnding: savedLineEndingRef.current,
+        currentLineEnding: lineEndingRef.current
+      }
+    }, [])
+
     useImperativeHandle(
       ref,
       () => ({
@@ -839,9 +1069,23 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           setReadOnlyUnlocked(true)
           requestAnimationFrame(() => viewRef.current?.focus())
         },
-        isDirty: () => dirtyRef.current
+        isDirty: () => dirtyRef.current,
+        undo: handleUndo,
+        redo: handleRedo,
+        revert: handleRevert,
+        toggleLineEnding: handleToggleLineEnding,
+        getDiffData: handleGetDiffData
       }),
-      [handleSave, handleReload, handleChangeEncoding]
+      [
+        handleSave,
+        handleReload,
+        handleChangeEncoding,
+        handleUndo,
+        handleRedo,
+        handleRevert,
+        handleToggleLineEnding,
+        handleGetDiffData
+      ]
     )
 
     const buildThemeExtension = useCallback((): Extension => {
@@ -973,16 +1217,30 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         themeCompartmentRef.current.of(buildThemeExtension()),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            if (!dirtyRef.current) {
-              dirtyRef.current = true
-              setDirty(true)
-            } else if (
-              update.state.doc.length === savedTextRef.current.length &&
-              update.state.doc.length <= UNDO_CLEAN_CHECK_MAX_CHARS
-            ) {
-              if (update.state.doc.toString() === savedTextRef.current) {
-                dirtyRef.current = false
-                setDirty(false)
+            const nextCanUndo = undoDepth(update.state) > 0
+            const nextCanRedo = redoDepth(update.state) > 0
+            setCanUndo(nextCanUndo)
+            setCanRedo(nextCanRedo)
+            const eolChanged = lineEndingRef.current !== savedLineEndingRef.current
+            if (eolChanged) {
+              if (!dirtyRef.current) {
+                dirtyRef.current = true
+                setDirty(true)
+              }
+            } else {
+              const savedDocLf = savedTextRef.current.replace(/\r\n/g, '\n')
+              if (
+                update.state.doc.length === savedDocLf.length &&
+                update.state.doc.length <= UNDO_CLEAN_CHECK_MAX_CHARS &&
+                update.state.doc.toString() === savedDocLf
+              ) {
+                if (dirtyRef.current) {
+                  dirtyRef.current = false
+                  setDirty(false)
+                }
+              } else if (!dirtyRef.current) {
+                dirtyRef.current = true
+                setDirty(true)
               }
             }
           }
@@ -1292,7 +1550,15 @@ const DEFAULT_DOC_STATUS: CodeMirrorDocumentStatus = {
   editorReady: false,
   cursorLine: 1,
   cursorCol: 1,
-  isLargeFile: false
+  isLargeFile: false,
+  canUndo: false,
+  canRedo: false
+}
+
+interface UnsavedDiffModalState {
+  fileName: string
+  remotePath: string
+  snapshot: DocumentDiffSnapshot
 }
 
 export const InlineFileEditorPane = memo(function InlineFileEditorPane({
@@ -1304,6 +1570,8 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
   const editorState = useUiStore((s) => s.editorBySession[sessionId])
   const editorWordWrap = useHostsStore((s) => s.prefs.editorWordWrap)
   const editorTabSize = useHostsStore((s) => s.prefs.editorTabSize)
+  const editorFontSize = useHostsStore((s) => s.prefs.editorFontSize)
+  const defaultDownloadDir = useHostsStore((s) => s.prefs.defaultDownloadDir)
 
   const tabs = editorState?.tabs ?? EMPTY_EDITOR_TABS
   const activePath = editorState?.activePath ?? null
@@ -1316,11 +1584,16 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
   const [statusByPath, setStatusByPath] = useState<Record<string, CodeMirrorDocumentStatus>>({})
   const [confirmCloseTab, setConfirmCloseTab] = useState<EditorTabItem | null>(null)
   const [closingBusy, setClosingBusy] = useState(false)
+  const [confirmRevertOpen, setConfirmRevertOpen] = useState(false)
+  const [diffModal, setDiffModal] = useState<UnsavedDiffModalState | null>(null)
+  const [diffOnlyChanges, setDiffOnlyChanges] = useState(true)
 
   const modLabel = modKeyLabel()
   const mac = isMacOS()
   const saveShortcutLabel = mac ? `${modLabel}S` : `${modLabel}+S`
   const findShortcutLabel = mac ? `${modLabel}F` : `${modLabel}+F`
+  const undoShortcutLabel = mac ? `${modLabel}Z` : `${modLabel}+Z`
+  const redoShortcutLabel = mac ? `⇧${modLabel}Z` : `${modLabel}+Y`
 
   // 监听 Ctrl+` 切焦点到编辑器事件
   useEffect(() => {
@@ -1374,7 +1647,9 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
           cur.editorReady === status.editorReady &&
           cur.cursorLine === status.cursorLine &&
           cur.cursorCol === status.cursorCol &&
-          cur.isLargeFile === status.isLargeFile
+          cur.isLargeFile === status.isLargeFile &&
+          cur.canUndo === status.canUndo &&
+          cur.canRedo === status.canRedo
         ) {
           return prev
         }
@@ -1446,6 +1721,85 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
   const handleToggleWrap = () => {
     void useHostsStore.getState().updatePrefs({ editorWordWrap: !editorWordWrap })
   }
+
+  const effectiveFontSize =
+    typeof editorFontSize === 'number' && editorFontSize >= 11 && editorFontSize <= 20
+      ? editorFontSize
+      : 13
+
+  const handleStepFontSize = (delta: number) => {
+    const next = Math.max(11, Math.min(20, effectiveFontSize + delta))
+    if (next === effectiveFontSize) return
+    void useHostsStore.getState().updatePrefs({ editorFontSize: next })
+    toast.info(`编辑器字号：${next}px`)
+  }
+
+  const handleDownloadActiveFile = async () => {
+    if (!activeTab) return
+    if (!isWailsRuntime()) {
+      triggerBrowserFileDownload(sessionId, activeTab.remotePath, activeTab.fileName)
+      toast.success(`已开始下载 ${activeTab.fileName}`)
+      return
+    }
+    try {
+      if (!defaultDownloadDir.trim()) {
+        const saved = await backendApi.sftpDownloadDialog(sessionId, activeTab.remotePath)
+        if (saved) toast.success(`已开始下载 ${activeTab.fileName}`)
+      } else {
+        await backendApi.sftpDownloadPaths(sessionId, [activeTab.remotePath], '')
+        toast.success(`已开始下载 ${activeTab.fileName}`)
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleOpenDiffModal = () => {
+    if (!activeTab) return
+    const snapshot = docRefs.current.get(activeTab.remotePath)?.getDiffData()
+    if (!snapshot) return
+    setDiffModal({
+      fileName: activeTab.fileName,
+      remotePath: activeTab.remotePath,
+      snapshot
+    })
+  }
+
+  const computedUnsavedDiff = useMemo(() => {
+    if (!diffModal) return null
+    return buildUnsavedLineDiff(diffModal.snapshot.savedText, diffModal.snapshot.currentText)
+  }, [diffModal])
+
+  const filteredDiffLines = useMemo(() => {
+    if (!computedUnsavedDiff) return []
+    const all = computedUnsavedDiff.lines
+    if (!diffOnlyChanges) return all
+    const keep = new Uint8Array(all.length)
+    for (let i = 0; i < all.length; i += 1) {
+      if (all[i].type !== 'same') {
+        const lo = Math.max(0, i - 2)
+        const hi = Math.min(all.length - 1, i + 2)
+        for (let k = lo; k <= hi; k += 1) keep[k] = 1
+      }
+    }
+    const result: Array<DiffLineItem | { type: 'gap'; hiddenCount: number }> = []
+    let skipped = 0
+    for (let i = 0; i < all.length; i += 1) {
+      if (keep[i]) {
+        if (skipped > 0) {
+          result.push({ type: 'gap', hiddenCount: skipped })
+          skipped = 0
+        }
+        result.push(all[i])
+      } else {
+        skipped += 1
+      }
+    }
+    if (skipped > 0) {
+      result.push({ type: 'gap', hiddenCount: skipped })
+    }
+    return result
+  }, [computedUnsavedDiff, diffOnlyChanges])
 
   if (!activeTab) return null
 
@@ -1546,6 +1900,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="保存"
                 disabled={
                   activeStatus.loading ||
                   activeStatus.saving ||
@@ -1568,6 +1923,75 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="撤销"
+                disabled={!activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canUndo}
+                onClick={() => activeHandle?.undo()}
+              >
+                <Undo2 className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>撤销 ({undoShortcutLabel})</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="重做"
+                disabled={!activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canRedo}
+                onClick={() => activeHandle?.redo()}
+              >
+                <Undo2 className="size-3.5 scale-x-[-1]" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>重做 ({redoShortcutLabel})</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="复原未保存改动"
+                disabled={
+                  !activeStatus.editorReady ||
+                  activeStatus.readOnly ||
+                  !activeStatus.dirty ||
+                  activeStatus.saving
+                }
+                onClick={() => setConfirmRevertOpen(true)}
+              >
+                <RotateCcw className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>复原为上次保存内容</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="查看改动对比"
+                disabled={!activeStatus.editorReady || !activeStatus.dirty}
+                className={activeStatus.dirty ? 'text-foreground' : undefined}
+                onClick={handleOpenDiffModal}
+              >
+                <GitCompareArrows className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>查看未保存改动对比</TooltipContent>
+          </Tooltip>
+
+          <div className="mx-0.5 h-3.5 w-px bg-line-subtle" aria-hidden="true" />
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="查找与替换"
                 disabled={!activeStatus.editorReady}
                 onClick={() => activeHandle?.openSearch()}
               >
@@ -1582,6 +2006,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="自动换行"
                 aria-pressed={editorWordWrap}
                 onClick={handleToggleWrap}
               >
@@ -1596,6 +2021,54 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="缩小字号"
+                disabled={effectiveFontSize <= 11}
+                onClick={() => handleStepFontSize(-1)}
+              >
+                <Minus className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>缩小字号 (当前 {effectiveFontSize}px)</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="放大字号"
+                disabled={effectiveFontSize >= 20}
+                onClick={() => handleStepFontSize(1)}
+              >
+                <Plus className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>放大字号 (当前 {effectiveFontSize}px)</TooltipContent>
+          </Tooltip>
+
+          <div className="mx-0.5 h-3.5 w-px bg-line-subtle" aria-hidden="true" />
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="下载当前文件"
+                disabled={activeStatus.loading}
+                onClick={() => void handleDownloadActiveFile()}
+              >
+                <Download className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>下载当前文件</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="重新加载"
                 disabled={activeStatus.loading || activeStatus.saving}
                 onClick={() => activeHandle?.reload()}
               >
@@ -1610,6 +2083,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="在弹窗中打开"
                 onClick={() => {
                   if (activeStatus.dirty) {
                     toast.info('请先保存当前修改后再在弹窗中打开')
@@ -1631,6 +2105,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label={maximized ? '还原分栏' : '放大铺满会话区'}
                 aria-pressed={maximized}
                 onClick={(e) => {
                   e.currentTarget.blur()
@@ -1652,6 +2127,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
               <Button
                 variant="ghost"
                 size="icon-xs"
+                aria-label="收起编辑器"
                 onClick={() => {
                   useUiStore.getState().setEditorPanelOpen(sessionId, false)
                   if (shellId) requestAnimationFrame(() => focusTerminal(shellId))
@@ -1722,7 +2198,15 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
             </SelectContent>
           </Select>
 
-          <span className="font-mono">{activeStatus.lineEnding}</span>
+          <button
+            type="button"
+            disabled={activeStatus.loading || activeStatus.saving || activeStatus.readOnly}
+            title={`点击切换换行符（当前 ${activeStatus.lineEnding}）`}
+            onClick={() => activeHandle?.toggleLineEnding()}
+            className="rounded-sm px-1 py-0.5 font-mono transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50"
+          >
+            {activeStatus.lineEnding}
+          </button>
 
           <span>{activeStatus.langLabel}</span>
 
@@ -1746,6 +2230,132 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
           </span>
         </div>
       </div>
+
+      {/* 一键复原确认框 */}
+      <ConfirmDialog
+        open={confirmRevertOpen}
+        onOpenChange={setConfirmRevertOpen}
+        tone="warning"
+        title={`复原「${activeTab.fileName}」？`}
+        description="未保存的改动将被撤销，恢复为打开或上次保存时的内容。"
+        confirmText="确认复原"
+        onConfirm={() => {
+          setConfirmRevertOpen(false)
+          activeHandle?.revert()
+        }}
+      />
+
+      {/* 未保存改动行级 Diff 对比弹窗 */}
+      <AppModal
+        open={diffModal !== null}
+        onOpenChange={(open) => {
+          if (!open) setDiffModal(null)
+        }}
+        title={diffModal ? `改动对比 · ${diffModal.fileName}` : '改动对比'}
+        description={
+          diffModal ? (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+              <span className="truncate text-muted-foreground">{diffModal.remotePath}</span>
+              {computedUnsavedDiff && (
+                <>
+                  <span className="rounded-sm bg-[var(--status-success-bg)] px-1.5 py-0.5 font-medium text-success">
+                    +{computedUnsavedDiff.added}
+                  </span>
+                  <span className="rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 font-medium text-danger">
+                    -{computedUnsavedDiff.removed}
+                  </span>
+                </>
+              )}
+              {diffModal.snapshot.savedLineEnding !== diffModal.snapshot.currentLineEnding && (
+                <span className="rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 font-medium text-warning">
+                  换行：{diffModal.snapshot.savedLineEnding} → {diffModal.snapshot.currentLineEnding}
+                </span>
+              )}
+            </div>
+          ) : undefined
+        }
+        icon={<GitCompareArrows className="size-4" />}
+        size="lg"
+        height="lg"
+        bodyScrollable={false}
+        bodyPadding="none"
+        bodyClassName="flex flex-col p-4"
+        footerLeft={
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setDiffOnlyChanges((v) => !v)}
+          >
+            {diffOnlyChanges ? '显示全文对比' : '仅看变更行'}
+          </Button>
+        }
+        footerRight={
+          <>
+            <Button variant="secondary" size="lg" onClick={() => setDiffModal(null)}>
+              关闭
+            </Button>
+            <Button
+              size="lg"
+              disabled={activeStatus.saving || activeStatus.readOnly}
+              onClick={async () => {
+                const ok = await activeHandle?.save()
+                if (ok) setDiffModal(null)
+              }}
+            >
+              <Save className="size-4" />
+              <span>{activeStatus.saving ? '保存中...' : '保存修改'}</span>
+            </Button>
+          </>
+        }
+      >
+        <div className="min-h-0 flex-1 overflow-auto rounded-lg bg-terminal font-mono text-xs leading-5 tabular-nums">
+          {computedUnsavedDiff &&
+          computedUnsavedDiff.added === 0 &&
+          computedUnsavedDiff.removed === 0 ? (
+            <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
+              {diffModal &&
+              diffModal.snapshot.savedLineEnding !== diffModal.snapshot.currentLineEnding
+                ? `文本内容无增删，仅换行符由 ${diffModal.snapshot.savedLineEnding} 切换为 ${diffModal.snapshot.currentLineEnding}`
+                : '当前内容与上次保存一致'}
+            </div>
+          ) : (
+            filteredDiffLines.map((row, idx) => {
+              if (row.type === 'gap') {
+                return (
+                  <div
+                    key={`gap-${idx}`}
+                    className="border-y border-line-subtle bg-surface-1 px-3 py-0.5 text-center text-xs text-subtle-foreground"
+                  >
+                    ⋯ 省略 {row.hiddenCount} 行未改动 ⋯
+                  </div>
+                )
+              }
+              return (
+                <div
+                  key={idx}
+                  className={cn(
+                    'flex gap-2 px-2.5 py-0.5 whitespace-pre',
+                    row.type === 'remove' && 'bg-[var(--status-danger-bg)] text-danger',
+                    row.type === 'add' && 'bg-[var(--status-success-bg)] text-success',
+                    row.type === 'same' && 'text-muted-foreground'
+                  )}
+                >
+                  <span className="w-8 shrink-0 select-none text-right text-subtle-foreground">
+                    {row.oldLineNo ?? ''}
+                  </span>
+                  <span className="w-8 shrink-0 select-none text-right text-subtle-foreground">
+                    {row.newLineNo ?? ''}
+                  </span>
+                  <span className="w-3 shrink-0 select-none font-semibold">
+                    {row.type === 'remove' ? '-' : row.type === 'add' ? '+' : ' '}
+                  </span>
+                  <span className="min-w-0 flex-1">{row.text || ' '}</span>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </AppModal>
 
       {/* 关闭未保存标签三选一确认框 */}
       <AlertDialog
@@ -2077,7 +2687,7 @@ function QuickOpenRemoteFileDialogBody({
         showCloseButton={false}
         instant
         onKeyDown={handleKeyDown}
-        className="top-[14vh] flex max-h-[60vh] w-[min(600px,92vw)] max-w-none translate-y-0 flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
+        className="flex h-[min(520px,70vh)] w-[min(600px,92vw)] max-w-none flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
       >
         <DialogTitle className="sr-only">快速打开远端文件</DialogTitle>
         <DialogDescription className="sr-only">
@@ -2109,9 +2719,9 @@ function QuickOpenRemoteFileDialogBody({
         {/* 候选列表 */}
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
           {loading && candidates.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">正在读取目录...</div>
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">正在读取目录...</div>
           ) : candidates.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
               当前目录没有匹配文件，可直接输入绝对路径打开
             </div>
           ) : (

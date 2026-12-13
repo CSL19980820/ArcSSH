@@ -7,6 +7,7 @@ import type {
   EditorOpenMode,
   EditorSplitLayout,
   EditorTabSize,
+  GlobalBookmark,
   Group,
   HostConfig,
   HostKeyChallenge,
@@ -14,7 +15,8 @@ import type {
   RightClickAction,
   SftpDockMode,
   SshConfigCandidate,
-  TerminalFontWeight
+  TerminalFontWeight,
+  TerminalHighlightRule
 } from '@/types/arcssh'
 
 export type NavKey = 'all' | 'favorites' | 'recent' | 'frequent' | string
@@ -43,8 +45,9 @@ export const DEFAULT_PREFS: AppPrefs = {
   terminalInlineGhost: true,
   maxEditFileSizeMB: 5,
   privacyMask: false,
-  showHostMetrics: false,
+  showHostMetrics: true,
   sidebarCollapsed: false,
+  closeToTray: false,
   fontFamily: "'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace",
   fontSize: 14,
   scrollback: 3000,
@@ -74,7 +77,10 @@ export const DEFAULT_PREFS: AppPrefs = {
   defaultHostFollowCwd: true,
   defaultHostOpenFiles: true,
   defaultHostOpenMonitor: false,
-  keybindings: {}
+  keybindings: {},
+  bookmarks: [],
+  terminalHighlightEnabled: true,
+  terminalHighlightRules: []
 }
 
 const VALID_DENSITIES = new Set<AppPrefs['uiDensity']>(['compact', 'default', 'comfortable'])
@@ -103,11 +109,73 @@ function clampInt(value: unknown, minVal: number, maxVal: number, fallback: numb
   return Math.min(maxVal, Math.max(minVal, Math.round(value)))
 }
 
+function normalizeBookmarks(raw: unknown): GlobalBookmark[] {
+  if (!Array.isArray(raw)) return []
+  const out: GlobalBookmark[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Partial<GlobalBookmark>
+    const path = typeof rec.path === 'string' ? rec.path.trim() : ''
+    if (!path) continue
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : `bm-${out.length + 1}-${path}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const name =
+      typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : path === '/'
+          ? '/'
+          : path.split('/').filter(Boolean).pop() || path
+    const hostId = typeof rec.hostId === 'string' && rec.hostId.trim() ? rec.hostId.trim() : undefined
+    out.push(hostId ? { id, name, path, hostId } : { id, name, path })
+  }
+  return out
+}
+
+function normalizeHighlightRules(raw: unknown): TerminalHighlightRule[] {
+  if (!Array.isArray(raw)) return []
+  const out: TerminalHighlightRule[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Partial<TerminalHighlightRule>
+    const pattern = typeof rec.pattern === 'string' ? rec.pattern.trim() : ''
+    if (!pattern) continue
+    const id =
+      typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `hl-${out.length + 1}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : pattern
+    const color = typeof rec.color === 'string' && rec.color.trim() ? rec.color.trim() : 'cyan'
+    out.push({
+      id,
+      name,
+      pattern,
+      color,
+      enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+      ...(typeof rec.builtin === 'boolean' ? { builtin: rec.builtin } : {})
+    })
+  }
+  return out
+}
+
 /**
  * 合并后端下发的 AppPrefs 与默认值，对旧配置缺省字段及零值做安全补全。
  */
 export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
-  if (!raw) return { ...DEFAULT_PREFS, keybindings: {} }
+  if (!raw) {
+    return {
+      ...DEFAULT_PREFS,
+      visibleColumns: [...DEFAULT_PREFS.visibleColumns],
+      keybindings: {},
+      bookmarks: [],
+      terminalHighlightRules: []
+    }
+  }
   const normWeight = (v: unknown, fallback: TerminalFontWeight): TerminalFontWeight => {
     const s = typeof v === 'string' ? v.trim().toLowerCase() : ''
     return VALID_FONT_WEIGHTS.has(s as TerminalFontWeight) ? (s as TerminalFontWeight) : fallback
@@ -164,6 +232,8 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
       typeof raw.sidebarCollapsed === 'boolean'
         ? raw.sidebarCollapsed
         : DEFAULT_PREFS.sidebarCollapsed,
+    closeToTray:
+      typeof raw.closeToTray === 'boolean' ? raw.closeToTray : DEFAULT_PREFS.closeToTray,
     fontFamily: raw.fontFamily?.trim() || DEFAULT_PREFS.fontFamily,
     fontSize:
       typeof raw.fontSize === 'number' && raw.fontSize >= 10 && raw.fontSize <= 32
@@ -269,7 +339,13 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
         ? raw.defaultHostOpenMonitor
         : DEFAULT_PREFS.defaultHostOpenMonitor,
     keybindings:
-      raw.keybindings && typeof raw.keybindings === 'object' ? { ...raw.keybindings } : {}
+      raw.keybindings && typeof raw.keybindings === 'object' ? { ...raw.keybindings } : {},
+    bookmarks: normalizeBookmarks(raw.bookmarks),
+    terminalHighlightEnabled:
+      typeof raw.terminalHighlightEnabled === 'boolean'
+        ? raw.terminalHighlightEnabled
+        : DEFAULT_PREFS.terminalHighlightEnabled,
+    terminalHighlightRules: normalizeHighlightRules(raw.terminalHighlightRules)
   }
 }
 

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, ShieldAlert, WrapText } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, ShieldAlert, WrapText } from '@/components/icons'
 import { useUiStore } from '@/stores/uiStore'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'

@@ -3,6 +3,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   BookMarked,
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
@@ -21,7 +22,7 @@ import {
   Search,
   SquareCheckBig,
   X
-} from 'lucide-react'
+} from '@/components/icons'
 import { Terminal, type ILink, type ILinkProvider, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
@@ -47,13 +48,19 @@ import {
   quoteShellPath,
   type RemoteDragPayload
 } from '@/lib/remoteDrag'
+import { TerminalSemanticHighlighter } from '@/lib/terminalHighlighter'
 import { registerTerminal, type TerminalHandle } from '@/lib/terminalRegistry'
 import { resolveEffectiveTerminalTheme } from '@/lib/themes'
 import { useHostsStore } from '@/stores/hostsStore'
 import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { SessionStatus, ShellInfo, TerminalFontWeight } from '@/types/arcssh'
+import type {
+  SessionStatus,
+  ShellInfo,
+  TerminalFontWeight,
+  TerminalHighlightRule
+} from '@/types/arcssh'
 import {
   consumeStickyModifiers,
   TERMINAL_PASTE_EVENT
@@ -75,6 +82,10 @@ export const OPEN_SNIPPETS_EVENT = 'arcssh:open-snippets'
 export const EXPORT_TERMINAL_LOG_EVENT = 'arcssh:export-terminal-log'
 export const SFTP_REVEAL_EVENT = 'arcssh:sftp-reveal'
 export const SFTP_CD_TERMINAL_EVENT = 'arcssh:sftp-cd-terminal'
+export const ASK_AI_EVENT = 'arcssh:ask-ai'
+
+const MAX_ASK_AI_LINES = 200
+const EMPTY_HIGHLIGHT_RULES: readonly TerminalHighlightRule[] = []
 
 const DEFAULT_TERMINAL_FONT_FAMILY =
   "'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'Sarasa Mono SC', 'SF Mono', Menlo, Consolas, monospace"
@@ -556,6 +567,8 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       terminalFontWeightBold: s.prefs.terminalFontWeightBold,
       terminalLetterSpacing: s.prefs.terminalLetterSpacing,
       terminalInlineGhost: s.prefs.terminalInlineGhost,
+      terminalHighlightEnabled: s.prefs.terminalHighlightEnabled,
+      terminalHighlightRules: s.prefs.terminalHighlightRules ?? EMPTY_HIGHLIGHT_RULES,
       terminalCursorStyle: s.prefs.terminalCursorStyle,
       terminalCursorBlink: s.prefs.terminalCursorBlink,
       scrollback: s.prefs.scrollback,
@@ -600,6 +613,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   const fitRef = useRef<FitAddon | null>(null)
   const searchRef = useRef<SearchAddon | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const highlighterRef = useRef<TerminalSemanticHighlighter | null>(null)
 
   const lastPixelRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
   const lastRemoteSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 })
@@ -1572,7 +1586,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         touchLongPressTimer = null
         touchTracking = false
         triggerHapticTick()
-        const pos = clampMenuPosition(pressX, pressY, 216, 376)
+        const pos = clampMenuPosition(pressX, pressY, 216, 408)
         setPathMenu(null)
         setContextMenu(pos)
       }, 500)
@@ -1773,6 +1787,9 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     const switchedSession =
       isReattach && prevAttachedSessionIdRef.current !== sessionIdRef.current
 
+    // 切换或重连 WebSocket 时重置流式语义高亮状态机，避免跨连接残留转义状态
+    highlighterRef.current?.reset()
+
     // 游标队列：低频小包 0ms 直写消除单键回显 VSync 等待；高频大流自动转 rAF 256 KiB 合批
     let writeQueue: Uint8Array[] = []
     let queueHead = 0
@@ -1833,7 +1850,25 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       }
 
       const writtenBytes = payload.byteLength
-      term.write(payload, () => onChunkParsed(writtenBytes))
+      let outputPayload = payload
+      if (prefsRef.current.terminalHighlightEnabled !== false) {
+        let highlighter = highlighterRef.current
+        if (!highlighter) {
+          const resolved = resolveEffectiveTerminalTheme({
+            theme: prefsRef.current.theme,
+            accentColor: prefsRef.current.accentColor
+          })
+          highlighter = new TerminalSemanticHighlighter(
+            resolved.mode,
+            prefsRef.current.terminalHighlightRules,
+            resolved.terminal
+          )
+          highlighterRef.current = highlighter
+        }
+        const isNormalBuffer = term.buffer.active.type === 'normal'
+        outputPayload = highlighter.transform(payload, isNormalBuffer)
+      }
+      term.write(outputPayload, () => onChunkParsed(writtenBytes))
     }
 
     const flushWriteQueue = () => {
@@ -2093,15 +2128,33 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     return () => cancelAnimationFrame(id)
   }, [visible, focused])
 
-  // 终端外观与偏好热更新（尊重 terminalCursorBlink、新字体粗细/字距、行内联想开关与临时缩放）
+  // 终端外观与偏好热更新（尊重 terminalCursorBlink、新字体粗细/字距、行内联想开关、语义高亮与临时缩放）
   useEffect(() => {
-    const term = termRef.current
-    if (!term) return
-    const { terminal: effectiveTheme } = resolveEffectiveTerminalTheme({
+    const resolvedTheme = resolveEffectiveTerminalTheme({
       theme: prefs.theme,
       accentColor: prefs.accentColor
     })
-    term.options.theme = withSeamlessRulerTheme(effectiveTheme)
+
+    if (!highlighterRef.current) {
+      highlighterRef.current = new TerminalSemanticHighlighter(
+        resolvedTheme.mode,
+        prefs.terminalHighlightRules,
+        resolvedTheme.terminal
+      )
+    } else {
+      highlighterRef.current.updateConfig(
+        resolvedTheme.mode,
+        prefs.terminalHighlightRules,
+        resolvedTheme.terminal
+      )
+      if (prefs.terminalHighlightEnabled === false) {
+        highlighterRef.current.reset()
+      }
+    }
+
+    const term = termRef.current
+    if (!term) return
+    term.options.theme = withSeamlessRulerTheme(resolvedTheme.terminal)
     term.options.fontSize = zoomFontSizeRef.current ?? (prefs.fontSize || 14)
     term.options.fontFamily = resolveTerminalFontFamily(prefs.fontFamily)
     term.options.fontWeight = resolveTerminalFontWeight(prefs.terminalFontWeight, '400')
@@ -2124,6 +2177,8 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     prefs.terminalFontWeightBold,
     prefs.terminalLetterSpacing,
     prefs.terminalInlineGhost,
+    prefs.terminalHighlightEnabled,
+    prefs.terminalHighlightRules,
     prefs.terminalLineHeight,
     prefs.terminalCursorStyle,
     prefs.terminalCursorBlink,
@@ -2233,7 +2288,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       if (wrapper) {
         const rect = wrapper.getBoundingClientRect()
         const isPath = looksLikeSelectionPath(sel)
-        const pillW = isPath ? 216 : 126
+        const pillW = isPath ? 286 : 196
         const mouseY = e.clientY - rect.top
         const rawX = e.clientX - rect.left - pillW / 2
         const clampedX = Math.max(10, Math.min(rawX, Math.max(10, rect.width - pillW - 10)))
@@ -2272,11 +2327,43 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         return
       }
 
-      const pos = clampMenuPosition(e.clientX, e.clientY, 216, 376)
+      const pos = clampMenuPosition(e.clientX, e.clientY, 216, 408)
       setContextMenu(pos)
     },
     [triggerClipboardPaste, triggerCopySelection]
   )
+
+  // 将选区内容（超 200 行时截断仅保留末尾 200 行）连同主机名与当前目录送往 AI 助手
+  const triggerAskAi = useCallback((rawText: string) => {
+    const cleaned = rawText.replace(/\r\n/g, '\n')
+    if (!cleaned.trim()) return
+    const lines = cleaned.split('\n')
+    const truncated = lines.length > MAX_ASK_AI_LINES
+    const text = truncated ? lines.slice(-MAX_ASK_AI_LINES).join('\n') : cleaned
+    const curSessionId = sessionIdRef.current
+    const curShellId = shellIdRef.current
+    const trackedCwd =
+      curShellId && curSessionId
+        ? useTelemetryStore.getState().cwdByShell[makeShellCwdKey(curSessionId, curShellId)]
+        : undefined
+    const fallbackCwd = curSessionId
+      ? useSessionsStore.getState().sessionById[curSessionId]?.initialCwd
+      : undefined
+    const cwd = trackedCwd || fallbackCwd || ''
+    window.dispatchEvent(
+      new CustomEvent(ASK_AI_EVENT, {
+        detail: {
+          text,
+          sessionId: curSessionId,
+          hostName: hostNameRef.current || '',
+          cwd
+        }
+      })
+    )
+    if (truncated) {
+      toast.info(`已截取选区末尾 ${MAX_ASK_AI_LINES} 行发送给 AI 助手`)
+    }
+  }, [])
 
   // 拖拽远端文件路径到终端
   const handleDragOver = useCallback(
@@ -2657,6 +2744,19 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
             variant="ghost"
             size="xs"
             onClick={() => {
+              const target = selectionBar.text
+              setSelectionBar(null)
+              triggerAskAi(target)
+            }}
+          >
+            <Bot className="size-3.5" />
+            <span>问 AI</span>
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => {
               const q = selectionBar.text.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
               setSelectionBar(null)
               if (q) {
@@ -2713,6 +2813,18 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
               triggerCopySelection(false)
               setContextMenu(null)
               termRef.current?.focus()
+            }}
+          />
+          <MenuAction
+            icon={<Bot className="size-3.5" />}
+            label="问 AI 助手"
+            disabled={!hasSelection}
+            onClick={() => {
+              const sel = termRef.current?.getSelection() ?? ''
+              setContextMenu(null)
+              if (sel.trim()) {
+                triggerAskAi(sel)
+              }
             }}
           />
           <MenuAction

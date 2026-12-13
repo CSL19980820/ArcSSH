@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
-import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react'
+import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { useUiStore } from '@/stores/uiStore'
 import type { AuthPromptChallenge } from '@/types/arcssh'

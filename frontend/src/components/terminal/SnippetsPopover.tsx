@@ -12,7 +12,7 @@ import {
   Send,
   ShieldAlert,
   Trash2
-} from 'lucide-react'
+} from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { modKeyLabel } from '@/lib/platform'
 import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
@@ -952,10 +952,11 @@ export function SnippetsPopover({
           side={side}
           align={align}
           sideOffset={6}
-          className="w-[432px] overflow-hidden rounded-lg border border-line bg-surface-3 p-0 shadow-[var(--shadow-popover)]"
+          collisionPadding={12}
+          className="flex h-[min(480px,68vh)] w-[432px] max-w-[92vw] flex-col overflow-hidden rounded-lg border border-line bg-surface-3 p-0 shadow-[var(--shadow-popover)]"
           onKeyDown={handleListKeyDown}
         >
-          <div className="flex items-center justify-between border-b border-line-subtle px-3 py-2">
+          <div className="flex shrink-0 items-center justify-between border-b border-line-subtle px-3 py-2">
             <div className="flex items-center gap-2">
               <span className="text-base font-semibold text-foreground">快捷命令</span>
               {snippetsShortcutLabel && (
@@ -973,7 +974,7 @@ export function SnippetsPopover({
             </Button>
           </div>
 
-          <div className="space-y-2 p-2.5 pb-2">
+          <div className="shrink-0 space-y-2 p-2.5 pb-2">
             <Input
               ref={searchInputRef}
               value={query}
@@ -1007,9 +1008,9 @@ export function SnippetsPopover({
             )}
           </div>
 
-          <div className="max-h-[348px] space-y-1 overflow-y-auto px-1.5 pb-1.5">
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-1.5 pb-1.5">
             {filtered.length === 0 ? (
-              <div className="py-8 text-center text-sm text-muted-foreground">暂无匹配片段</div>
+              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">暂无匹配片段</div>
             ) : (
               filtered.map((item, idx) => {
                 const isSelected = idx === activeIndex

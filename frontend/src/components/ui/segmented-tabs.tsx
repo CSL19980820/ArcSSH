@@ -59,13 +59,13 @@ export function SegmentedTabs<T extends string>({
             disabled={item.disabled}
             onClick={() => onChange(item.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:shrink-0',
+              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-160 ease-[var(--ease-spring)] outline-none active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:shrink-0',
               ITEM_SIZE[size],
               fullWidth && 'flex-1',
               active
                 ? tone === 'primary'
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-[var(--segment-active)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)]'
+                  ? 'bg-primary text-primary-foreground shadow-[var(--btn-primary-shadow)]'
+                  : 'bg-[var(--segment-active)] text-foreground shadow-[var(--btn-secondary-shadow)]'
                 : 'text-muted-foreground hover:text-foreground'
             )}
           >

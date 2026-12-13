@@ -21,7 +21,7 @@ import {
   Shield,
   Terminal,
   Zap
-} from 'lucide-react'
+} from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { searchHistory } from '@/lib/commandHistory'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
@@ -634,10 +634,10 @@ function CommandPaletteInner() {
       <DialogContent
         instant
         showCloseButton={false}
-        className="top-[16vh] translate-y-0 gap-0 overflow-hidden rounded-xl border-0 bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-xl"
+        className="flex h-[min(540px,72vh)] flex-col gap-0 overflow-hidden rounded-xl border-0 bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-xl"
       >
         <DialogTitle className="sr-only">命令面板</DialogTitle>
-        <div className="flex items-center gap-2.5 border-b border-line-subtle px-3.5 py-2.5">
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-line-subtle px-3.5 py-2.5">
           {mode === 'theme' ? (
             <button
               type="button"
@@ -710,9 +710,9 @@ function CommandPaletteInner() {
           </span>
         </div>
 
-        <div ref={listRef} className="max-h-92 space-y-0.5 overflow-y-auto p-1.5">
+        <div ref={listRef} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-base text-muted-foreground">
+            <div className="flex h-full items-center justify-center text-base text-muted-foreground">
               {mode === 'theme'
                 ? '没有匹配的配色主题'
                 : '无匹配项，可直接输入 root@ip:22 快速连接'}
@@ -766,7 +766,7 @@ function CommandPaletteInner() {
           )}
         </div>
 
-        <div className="flex h-7 items-center justify-between border-t border-line-subtle bg-surface-2 px-3 text-xs text-subtle-foreground">
+        <div className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-2 px-3 text-xs text-subtle-foreground">
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1">
               <span className="font-mono text-muted-foreground">↑↓</span>

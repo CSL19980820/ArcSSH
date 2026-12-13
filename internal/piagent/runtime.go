@@ -30,15 +30,16 @@ type run struct {
 	done   chan struct{}
 }
 type Runtime struct {
-	Config  *Config
-	dir     string
-	bridge  *mcpbridge.Server
-	root    context.Context
-	emit    func(string, any)
-	mu      sync.Mutex
-	runs    map[string]*run
-	history []string
-	binary  string
+	Config           *Config
+	dir              string
+	bridge           *mcpbridge.Server
+	root             context.Context
+	emit             func(string, any)
+	mu               sync.Mutex
+	runs             map[string]*run
+	history          []string
+	binary           string
+	systemSkillRoots []skillRoot
 }
 
 func New(root context.Context, dir string, b *mcpbridge.Server, emit func(string, any)) *Runtime {
@@ -178,30 +179,27 @@ func (r *Runtime) Models(ctx context.Context) ([]model.PiModelInfo, error) {
 	return models, err
 }
 
-func (r *Runtime) session(ctx context.Context, exe string, args []string, env map[string]string, ep mcpbridge.Endpoint, modelName, thinking, prompt, id string, writes bool, models *[]model.PiModelInfo) (err error) {
-	dir, err := os.MkdirTemp("", "arcssh-pi-*")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
-	args = append(slices.Clone(args), "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-builtin-tools", "--no-approve")
-	for _, k := range []string{
-		"SYSTEMROOT", "COMSPEC", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
-		"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR",
-	} {
-		if _, set := env[k]; !set {
-			if v, ok := os.LookupEnv(k); ok {
-				env[k] = v
+func (r *Runtime) buildSessionArgs(baseArgs []string, extPath, modelName, thinking string, skillPaths []string) []string {
+	args := append(
+		slices.Clone(baseArgs),
+		"--mode", "rpc",
+		"--no-session",
+		"--no-extensions",
+		"--no-mcp",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-context-files",
+		"--no-builtin-tools",
+		"--no-approve",
+	)
+	if extPath != "" {
+		args = append(args, "-e", extPath)
+		for _, sp := range skillPaths {
+			if strings.TrimSpace(sp) != "" {
+				args = append(args, "--skill", sp)
 			}
 		}
-	}
-	ready := filepath.Join(dir, "ready")
-	if models == nil {
-		path := filepath.Join(dir, "arcssh-pi-mcp-bridge.mjs")
-		if err = os.WriteFile(path, extension, 0600); err != nil {
-			return err
-		}
-		args = append(args, "-e", path)
 		if modelName != "" && modelName != "default" {
 			provider, m, ok := strings.Cut(modelName, "/")
 			if ok {
@@ -213,6 +211,38 @@ func (r *Runtime) session(ctx context.Context, exe string, args []string, env ma
 		if thinking != "" {
 			args = append(args, "--thinking", thinking)
 		}
+	}
+	return args
+}
+
+func (r *Runtime) session(ctx context.Context, exe string, args []string, env map[string]string, ep mcpbridge.Endpoint, modelName, thinking, prompt, id string, writes bool, models *[]model.PiModelInfo) (err error) {
+	dir, err := os.MkdirTemp("", "arcssh-pi-*")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	for _, k := range []string{
+		"SYSTEMROOT", "COMSPEC", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+		"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR",
+	} {
+		if _, set := env[k]; !set {
+			if v, ok := os.LookupEnv(k); ok {
+				env[k] = v
+			}
+		}
+	}
+	ready := filepath.Join(dir, "ready")
+	extPath := ""
+	var skillPaths []string
+	if models == nil {
+		extPath = filepath.Join(dir, "arcssh-pi-mcp-bridge.mjs")
+		if err = os.WriteFile(extPath, extension, 0600); err != nil {
+			return err
+		}
+		skillPaths, err = r.EnabledSkillPaths()
+		if err != nil {
+			return err
+		}
 		tools, _ := json.Marshal(mcpcore.Tools)
 		env["ARCSSH_PI_ENABLED_TOOLS"] = string(tools)
 		env["ARCSSH_PI_MCP_PROGRAM"] = r.binary
@@ -222,6 +252,7 @@ func (r *Runtime) session(ctx context.Context, exe string, args []string, env ma
 		env["ARCSSH_MCP_BRIDGE_TOKEN"] = ep.Token
 		env["ARCSSH_MCP_ALLOW_WRITES"] = fmt.Sprint(writes)
 	}
+	args = r.buildSessionArgs(args, extPath, modelName, thinking, skillPaths)
 	block := make([]string, 0, len(env))
 	for k, v := range env {
 		block = append(block, k+"="+v)

@@ -20,9 +20,10 @@ import {
   Terminal,
   X,
   Zap
-} from 'lucide-react'
+} from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  backendApi,
   isWailsRuntime,
   quitApp,
   windowIsMaximised,
@@ -88,7 +89,7 @@ const HOST_ENV_LABEL: Record<string, string> = {
 /** 会话圆点只表示连接状态（绿=已连 / 黄闪=连接中 / 红=断开），彻底消除与生产红色环境标的歧义 */
 function statusDotClass(status?: string): string {
   if (status === 'connected') return 'bg-success'
-  if (status === 'connecting') return 'bg-warning animate-pulse'
+  if (status === 'connecting') return 'arc-status-pulse bg-warning text-warning'
   return 'bg-danger'
 }
 
@@ -125,7 +126,7 @@ const ExtensionServicesNav = memo(function ExtensionServicesNav({ active }: { ac
   )
 })
 
-const ExtensionPiButton = memo(function ExtensionPiButton() {
+const AiAssistantButton = memo(function AiAssistantButton() {
   const piDrawerOpen = useUiStore((s) => s.piDrawerOpen)
   return (
     <Tooltip>
@@ -133,14 +134,15 @@ const ExtensionPiButton = memo(function ExtensionPiButton() {
         <Button
           size="icon-md"
           variant="ghost"
-          aria-label="Pi 助手"
+          aria-label="AI 助手"
           aria-pressed={piDrawerOpen}
+          className={cn(piDrawerOpen && 'bg-selected text-foreground')}
           onClick={() => useUiStore.getState().setPiDrawerOpen(!piDrawerOpen)}
         >
-          <Bot className="size-4" />
+          <Bot className={cn('size-4', piDrawerOpen && 'text-brand')} />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>Pi 助手</TooltipContent>
+      <TooltipContent>{piDrawerOpen ? '收起 AI 助手' : 'AI 助手'}</TooltipContent>
     </Tooltip>
   )
 })
@@ -366,12 +368,18 @@ export function TitleBar() {
   }
 
   const handleQuitClick = () => {
+    if (isWailsRuntime() && useHostsStore.getState().prefs.closeToTray) {
+      void backendApi.hideToTray().catch(() => {})
+      return
+    }
     const hasActive = useSessionsStore
       .getState()
       .sessions.some((s) => s.status === 'connected' || s.status === 'connecting')
     const hasDirty = getDirtyEditorFiles().length > 0
     if (hasActive || hasDirty) {
       useUiStore.getState().setQuitConfirmOpen(true)
+    } else if (isWailsRuntime()) {
+      void backendApi.forceQuit().catch(() => quitApp())
     } else {
       quitApp()
     }
@@ -556,7 +564,7 @@ export function TitleBar() {
                       }}
                       title={tabTitle}
                       className={cn(
-                        'group/tab relative inline-flex max-w-50 items-center gap-1.5 overflow-hidden rounded-md pl-2.5 pr-1.5 text-base whitespace-nowrap transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        'group/tab relative inline-flex max-w-50 items-center gap-1.5 overflow-hidden rounded-md pl-2.5 pr-1.5 text-base whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-spring)] active:scale-[0.98] outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
                         isMobile ? 'h-8 px-2.5' : 'h-7',
                         isInlineEditing
                           ? 'cursor-text'
@@ -564,7 +572,7 @@ export function TitleBar() {
                             ? 'cursor-grabbing opacity-45'
                             : 'cursor-grab active:cursor-grabbing',
                         isActive
-                          ? 'bg-selected font-medium text-foreground'
+                          ? 'bg-selected font-medium text-foreground shadow-[var(--btn-secondary-shadow)]'
                           : 'bg-transparent text-muted-foreground hover:bg-hover hover:text-foreground',
                         isDropHere && 'ring-1 ring-brand/60'
                       )}
@@ -781,7 +789,7 @@ export function TitleBar() {
 
             <McpQuickPopover />
 
-            {showExtensions && !isMobile && <ExtensionPiButton />}
+            {!isMobile && <AiAssistantButton />}
 
             <Tooltip>
               <TooltipTrigger asChild>

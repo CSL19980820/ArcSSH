@@ -41,8 +41,10 @@ type Dialogs struct {
 	SelectUploads    func() ([]string, error)
 	SelectDownload   func(string) (string, error)
 	SelectDirectory  func() (string, error)
+	SelectSkill      func() (string, error)
 	SaveTextFile     func(defaultName string) (string, error)
 	ForceQuit        func()
+	HideToTray       func()
 }
 
 type App struct {
@@ -55,9 +57,10 @@ type App struct {
 	store          *store.Store
 	keys           *sshclient.KnownHosts
 	sessions       *sshclient.Manager
-	ws             *ws.Server
-	files          *fileops.Service
-	dialogs        Dialogs
+	ws              *ws.Server
+	files           *fileops.Service
+	folderTransfers *folderTransferRegistry
+	dialogs         Dialogs
 	ctx            context.Context
 	cancel         context.CancelFunc
 	collector      service.Collector
@@ -107,9 +110,10 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 		store:          vault,
 		keys:           keys,
 		sessions:       sessions,
-		ws:             terminal,
-		files:          fileops.New(emit),
-		dialogs:        dialogs,
+		ws:              terminal,
+		files:           fileops.New(emit),
+		folderTransfers: newFolderTransferRegistry(),
+		dialogs:         dialogs,
 		ctx:            ctx,
 		cancel:         cancel,
 		ephemeralHosts: make(map[string]model.HostConfig),
@@ -153,27 +157,57 @@ func Shutdown(ctx context.Context, a *App) error {
 		a.probeMu.Lock()
 		a.cancel()
 		a.probeMu.Unlock()
+		a.StopHostProbing()
+		a.StopServiceProbing()
 		go func() {
 			defer close(a.shutdownDone)
-			a.pi.Wait()
-			bridgeErr := a.bridge.Close()
-			a.sessions.Shutdown()
-			a.StopHostProbing()
-			a.StopServiceProbing()
-			a.probeWork.Wait()
+			var (
+				wg        sync.WaitGroup
+				bridgeErr error
+				wsErr     error
+			)
+			wg.Add(5)
+			go func() {
+				defer wg.Done()
+				wsErr = a.ws.Shutdown(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				a.pi.Wait()
+			}()
+			go func() {
+				defer wg.Done()
+				bridgeErr = a.bridge.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				a.sessions.Shutdown()
+			}()
+			go func() {
+				defer wg.Done()
+				a.probeWork.Wait()
+			}()
+			waitDone := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(waitDone)
+			}()
+			select {
+			case <-waitDone:
+			case <-ctx.Done():
+			}
 			a.ephemeralMu.Lock()
 			clear(a.ephemeralHosts)
 			clear(a.sessionHostIDs)
 			a.ephemeralMu.Unlock()
-			a.shutdownErr = errors.Join(bridgeErr, a.store.Close())
+			a.shutdownErr = errors.Join(wsErr, bridgeErr, a.store.Close())
 		}()
 	})
-	err := a.ws.Shutdown(ctx)
 	select {
 	case <-a.shutdownDone:
-		return errors.Join(err, a.shutdownErr)
+		return a.shutdownErr
 	case <-ctx.Done():
-		return errors.Join(err, ctx.Err())
+		return ctx.Err()
 	}
 }
 
@@ -466,6 +500,35 @@ func (a *App) ForceQuit() error {
 	if a.dialogs.ForceQuit != nil {
 		a.dialogs.ForceQuit()
 	}
+	return nil
+}
+
+func (a *App) HideToTray() error {
+	if a.dialogs.HideToTray != nil {
+		a.dialogs.HideToTray()
+	}
+	return nil
+}
+
+func (a *App) GetAppPrefs() model.AppPrefs {
+	return a.store.AppPrefs()
+}
+
+func (a *App) CloseAllSessions() error {
+	sessions, err := a.ListSessions()
+	if err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		sid := s.SessionID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = a.CloseSession(sid)
+		}()
+	}
+	wg.Wait()
 	return nil
 }
 

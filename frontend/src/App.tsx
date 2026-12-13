@@ -18,7 +18,7 @@ import {
 } from '@/lib/terminalRegistry'
 import { applyAppearancePrefs } from '@/lib/themes'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
-import { useHostsStore } from '@/stores/hostsStore'
+import { normalizeAppPrefs, useHostsStore } from '@/stores/hostsStore'
 import { useMcpStore } from '@/stores/mcpStore'
 import { usePiStore } from '@/stores/piStore'
 import { useServicesStore } from '@/stores/servicesStore'
@@ -162,16 +162,14 @@ const AppearanceSync = memo(function AppearanceSync() {
   return null
 })
 
-/** 扩展事件桥接器：仅控制服务监控与 Pi 助手（MCP 始终独立常驻，不受扩展开关影响） */
+/** 扩展事件桥接器：仅控制服务监控（MCP 与 AI 助手均常驻，不受扩展开关影响） */
 const ExtensionsBridge = memo(function ExtensionsBridge() {
   useEffect(() => {
     useServicesStore.getState().initEvents()
-    usePiStore.getState().initEvents()
     void useServicesStore.getState().refreshServices().catch(() => {})
 
     return () => {
       useServicesStore.getState().disposeEvents()
-      usePiStore.getState().disposeEvents()
     }
   }, [])
 
@@ -603,13 +601,87 @@ export default function App() {
     useTelemetryStore.getState().initEvents()
     useUiStore.getState().initAuthPromptEvents()
     useMcpStore.getState().initEvents()
+    usePiStore.getState().initEvents()
+
+    const onAskAi = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          text?: string
+          sessionId?: string
+          hostId?: string
+          hostName?: string
+          cwd?: string
+          autoSend?: boolean
+        }>
+      ).detail
+      const text = detail?.text?.trim()
+      if (!text) return
+      const sessionsState = useSessionsStore.getState()
+      const targetSessionId = detail?.sessionId || sessionsState.activeSessionId || ''
+      const session = targetSessionId ? sessionsState.sessionById[targetSessionId] : undefined
+      const hostId = detail?.hostId || session?.hostId || ''
+      const hostName = detail?.hostName || session?.hostName || session?.host || ''
+      const activeShellCwd =
+        detail?.cwd ||
+        session?.shells?.find((sh) => sh.cwd)?.cwd ||
+        session?.initialCwd ||
+        ''
+      usePiStore.getState().queueAskAi({
+        text,
+        sessionId: targetSessionId,
+        hostId,
+        hostName,
+        cwd: activeShellCwd,
+        autoSend: detail?.autoSend
+      })
+      useUiStore.getState().setPiDrawerOpen(true)
+    }
+    window.addEventListener('arcssh:ask-ai', onAskAi)
 
     const offQuitReq = onEvent('app:request-quit', () => {
       useUiStore.getState().setQuitConfirmOpen(true)
     })
 
+    const offTrayAction = onEvent<string>('tray:action', (action) => {
+      const ui = useUiStore.getState()
+      switch (action) {
+        case 'quick-connect':
+          ui.setQuickConnectOpen(true)
+          break
+        case 'command-palette':
+          ui.setCommandPaletteOpen(true)
+          break
+        case 'new-host':
+          ui.openNewHostModal('')
+          break
+        case 'settings':
+          ui.setSettingsModalOpen(true)
+          break
+      }
+    })
+
+    const offTrayConnectHost = onEvent<string>('tray:connect-host', (hostId) => {
+      if (!hostId) return
+      void useSessionsStore
+        .getState()
+        .connectHost(hostId, { reuseExisting: true })
+        .catch((err) => {
+          toast.error(err instanceof Error ? err.message : String(err))
+        })
+    })
+
+    const offPrefsUpdated = onEvent<Record<string, unknown>>('app:prefs-updated', (rawPrefs) => {
+      if (!rawPrefs || typeof rawPrefs !== 'object') return
+      useHostsStore.setState({ prefs: normalizeAppPrefs(rawPrefs) })
+    })
+
     return () => {
       offQuitReq()
+      offTrayAction()
+      offTrayConnectHost()
+      offPrefsUpdated()
+      window.removeEventListener('arcssh:ask-ai', onAskAi)
+      usePiStore.getState().disposeEvents()
       useMcpStore.getState().disposeEvents()
       useUiStore.getState().disposeAuthPromptEvents()
       useHostsStore.getState().disposeEvents()
@@ -666,14 +738,16 @@ export default function App() {
 
         <main className="min-h-0 flex flex-1 overflow-hidden">
           <div className="min-w-0 flex-1 overflow-hidden">
-            <div className={activeView === 'hosts' ? 'h-full w-full' : 'hidden'}>
+            <div className={activeView === 'hosts' ? 'h-full w-full arc-view-enter' : 'hidden'}>
               <HostManagerView visible={activeView === 'hosts'} />
             </div>
 
             {showExtensions && activeView === 'services' && (
-              <Suspense fallback={null}>
-                <LazyServiceMonitorView />
-              </Suspense>
+              <div className="h-full w-full arc-view-enter">
+                <Suspense fallback={null}>
+                  <LazyServiceMonitorView />
+                </Suspense>
+              </div>
             )}
 
             {tabs.length > 0 && (
@@ -695,7 +769,7 @@ export default function App() {
             )}
           </div>
 
-          {showExtensions && <LazyPiDrawerSlot />}
+          <LazyPiDrawerSlot />
         </main>
 
         {hasSessions && (

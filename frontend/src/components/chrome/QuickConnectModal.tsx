@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
-import { Check, Eye, EyeOff, FolderOpen, KeyRound, Lock, Zap } from 'lucide-react'
+import { Check, Eye, EyeOff, FolderOpen, KeyRound, Lock, Zap } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { parseQuickConnect } from '@/lib/quickConnect'
 import { cn } from '@/lib/utils'

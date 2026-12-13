@@ -173,7 +173,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		go func() { s.wg.Wait(); close(s.drained) }()
 	}
 	s.mu.Unlock()
-	err := s.http.Shutdown(ctx)
+	// Close the local loopback listener immediately instead of blocking on idle keep-alive sockets.
+	err := s.http.Close()
 	select {
 	case <-s.drained:
 	case <-ctx.Done():

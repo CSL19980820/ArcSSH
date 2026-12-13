@@ -1,5 +1,5 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeft, FileCode2 } from 'lucide-react'
+import { Activity, ArrowLeft, FileCode2 } from '@/components/icons'
 import {
   Group,
   Panel,

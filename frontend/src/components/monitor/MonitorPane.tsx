@@ -1,8 +1,7 @@
-import React, { type CSSProperties, useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useId, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Activity,
-  ChevronDown,
   ChevronRight,
   ClipboardCopy,
   Copy,
@@ -16,14 +15,14 @@ import {
   Server,
   Terminal,
   X
-} from 'lucide-react'
+} from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
-import { Badge } from '@/components/ui/badge'
+import type { MonitorSnapshot } from '@/types/arcssh'
 import { Button } from '@/components/ui/button'
 import {
   Select,
@@ -38,17 +37,49 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 const EMPTY_SERIES: number[] = []
 const PRESET_INTERVALS = [1000, 2000, 5000, 10000] as const
 
-function buildSparkPoints(series: number[], width: number, height: number, maxVal?: number): string {
-  if (series.length === 0) return ''
-  const peak = maxVal ?? Math.max(10, ...series)
+interface ChartPoint {
+  x: number
+  y: number
+  value: number
+}
+
+function buildChartCoords(
+  series: number[],
+  width: number,
+  height: number,
+  maxVal?: number
+): ChartPoint[] {
+  if (series.length === 0) return []
+  const peak = Math.max(1, maxVal ?? Math.max(10, ...series))
+  const padY = 4
+  const usableH = Math.max(1, height - padY * 2)
   const step = series.length > 1 ? width / (series.length - 1) : width
-  return series
-    .map((v, i) => {
-      const x = (i * step).toFixed(1)
-      const y = (height - (Math.min(v, peak) / peak) * (height - 4) - 2).toFixed(1)
-      return `${x},${y}`
-    })
-    .join(' ')
+  return series.map((value, i) => ({
+    x: series.length === 1 ? width : i * step,
+    y: height - padY - (Math.min(Math.max(0, value), peak) / peak) * usableH,
+    value
+  }))
+}
+
+function buildSmoothPath(pts: ChartPoint[]): string {
+  if (pts.length === 0) return ''
+  if (pts.length === 1) return `M 0,${pts[0].y.toFixed(1)} L ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
+  let d = `M ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i]
+    const p1 = pts[i + 1]
+    const cx = ((p0.x + p1.x) / 2).toFixed(1)
+    d += ` C ${cx},${p0.y.toFixed(1)} ${cx},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`
+  }
+  return d
+}
+
+function buildAreaPath(pts: ChartPoint[], height: number): string {
+  if (pts.length === 0) return ''
+  const line = buildSmoothPath(pts)
+  const firstX = pts.length === 1 ? 0 : pts[0].x
+  const lastX = pts[pts.length - 1].x
+  return `${line} L ${lastX.toFixed(1)},${height} L ${firstX.toFixed(1)},${height} Z`
 }
 
 function fmtBytes(bytes: number): string {
@@ -83,9 +114,18 @@ function fmtUptime(sec: number): string {
   const days = Math.floor(sec / 86400)
   const hours = Math.floor((sec % 86400) / 3600)
   const mins = Math.floor((sec % 3600) / 60)
-  if (days > 0) return `${days} 天 ${hours} 小时`
-  if (hours > 0) return `${hours} 小时 ${mins} 分`
-  return `${mins} 分钟`
+  if (days > 0) return `${days}天 ${hours}小时`
+  if (hours > 0) return `${hours}小时 ${mins}分`
+  return `${mins}分钟`
+}
+
+function fmtAgo(stepsFromEnd: number, intervalMs: number): string {
+  if (stepsFromEnd <= 0) return '当前'
+  const sec = Math.round((stepsFromEnd * intervalMs) / 1000)
+  if (sec < 60) return `${sec}秒前`
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return s > 0 ? `${m}分${s}秒前` : `${m}分钟前`
 }
 
 function loadLevelClass(load: number, cores: number): string {
@@ -95,16 +135,24 @@ function loadLevelClass(load: number, cores: number): string {
   return 'text-foreground'
 }
 
-function usageStrokeToken(pct: number, warnAt: number, dangerAt: number): string {
+function usageColorVar(pct: number, warnAt: number, dangerAt: number): string {
   if (pct >= dangerAt) return 'var(--status-danger-fg)'
   if (pct >= warnAt) return 'var(--status-warning-fg)'
-  return 'var(--muted-foreground)'
+  return 'var(--status-info-fg)'
 }
 
 function usageBarBgClass(pct: number, warnAt: number, dangerAt: number): string {
   if (pct >= dangerAt) return 'bg-danger'
   if (pct >= warnAt) return 'bg-warning'
-  return 'bg-muted-foreground'
+  return 'bg-info'
+}
+
+function coreTileStyle(pct: number): string {
+  if (pct >= 85) return 'bg-danger/85 text-white'
+  if (pct >= 65) return 'bg-warning/80 text-white'
+  if (pct >= 30) return 'bg-info/60 text-foreground'
+  if (pct >= 8) return 'bg-info/28 text-foreground'
+  return 'bg-selected text-subtle-foreground'
 }
 
 export interface MonitorPaneProps {
@@ -133,11 +181,14 @@ export const MonitorPane = React.memo(function MonitorPane({
   )
 })
 
+type MemSegmentKey = 'used' | 'cached' | 'free'
+
 function MonitorPaneContent({
   sessionId,
   intervalMs,
   onClose
 }: Omit<MonitorPaneProps, 'visible'>) {
+  const uid = useId().replace(/:/g, '')
   const snap = useTelemetryStore((s) => s.monitorsBySession[sessionId])
   const history = useTelemetryStore((s) => s.historyBySession[sessionId])
   const paused = useTelemetryStore((s) => Boolean(s.monitorPausedBySession[sessionId]))
@@ -155,10 +206,19 @@ function MonitorPaneContent({
       : intervalMs > 0
         ? intervalMs
         : 2000
+
   const [refreshing, setRefreshing] = useState(false)
   const [monitorError, setMonitorError] = useState<string | null>(null)
   const [procsExpanded, setProcsExpanded] = useState(true)
   const [procSortBy, setProcSortBy] = useState<'cpu' | 'mem'>('cpu')
+
+  // 悬停交互状态（滑过图表、核心矩阵、内存分段、磁盘行、进程行即时呈现更丰富详情）
+  const [cpuHoverIdx, setCpuHoverIdx] = useState<number | null>(null)
+  const [coreHoverIdx, setCoreHoverIdx] = useState<number | null>(null)
+  const [memHoverSeg, setMemHoverSeg] = useState<MemSegmentKey | null>(null)
+  const [netHoverIdx, setNetHoverIdx] = useState<number | null>(null)
+  const [diskHoverMount, setDiskHoverMount] = useState<string | null>(null)
+  const [procHover, setProcHover] = useState<NonNullable<MonitorSnapshot['topProcs']>[number] | null>(null)
 
   useEffect(() => {
     if (snap && monitorError) {
@@ -176,48 +236,45 @@ function MonitorPaneContent({
   const netTxHistory = history?.netTx ?? EMPTY_SERIES
   const netRxHistory = history?.netRx ?? EMPTY_SERIES
 
-  const cpuSparkPoints = useMemo(() => buildSparkPoints(cpuHistory, 132, 24, 100), [cpuHistory])
+  const chartW = 240
+  const cpuChartH = 52
+  const netChartH = 46
+
+  const cpuCoords = useMemo(
+    () => buildChartCoords(cpuHistory, chartW, cpuChartH, 100),
+    [cpuHistory]
+  )
+  const cpuLinePath = useMemo(() => buildSmoothPath(cpuCoords), [cpuCoords])
+  const cpuAreaPath = useMemo(() => buildAreaPath(cpuCoords, cpuChartH), [cpuCoords])
+
   const netPeak = useMemo(
     () => Math.max(1024, ...netTxHistory, ...netRxHistory),
     [netTxHistory, netRxHistory]
   )
-  const netTxPoints = useMemo(
-    () => buildSparkPoints(netTxHistory, 132, 24, netPeak),
+  const netTxCoords = useMemo(
+    () => buildChartCoords(netTxHistory, chartW, netChartH, netPeak),
     [netTxHistory, netPeak]
   )
-  const netRxPoints = useMemo(
-    () => buildSparkPoints(netRxHistory, 132, 24, netPeak),
+  const netRxCoords = useMemo(
+    () => buildChartCoords(netRxHistory, chartW, netChartH, netPeak),
     [netRxHistory, netPeak]
   )
+  const netTxLine = useMemo(() => buildSmoothPath(netTxCoords), [netTxCoords])
+  const netTxArea = useMemo(() => buildAreaPath(netTxCoords, netChartH), [netTxCoords])
+  const netRxLine = useMemo(() => buildSmoothPath(netRxCoords), [netRxCoords])
+  const netRxArea = useMemo(() => buildAreaPath(netRxCoords, netChartH), [netRxCoords])
 
   const memStats = useMemo(() => {
-    const r = 24
-    const c = 2 * Math.PI * r
     if (!snap || snap.memTotalBytes <= 0) {
-      return {
-        c,
-        usedLen: 0,
-        cachedLen: 0,
-        freeLen: c,
-        cachedOffset: 0,
-        freeOffset: 0,
-        usedPct: 0
-      }
+      return { usedPct: 0, cachedPct: 0, freePct: 100 }
     }
-    const usedRatio = snap.memUsedBytes / snap.memTotalBytes
-    const cachedRatio = snap.memCachedBytes / snap.memTotalBytes
-    const freeRatio = Math.max(0, 1 - usedRatio - cachedRatio)
-    const usedLen = usedRatio * c
-    const cachedLen = cachedRatio * c
-    return {
-      c,
-      usedLen,
-      cachedLen,
-      freeLen: freeRatio * c,
-      cachedOffset: -usedLen,
-      freeOffset: -(usedLen + cachedLen),
-      usedPct: Math.min(100, Math.max(0, usedRatio * 100))
-    }
+    const usedPct = Math.min(100, Math.max(0, (snap.memUsedBytes / snap.memTotalBytes) * 100))
+    const cachedPct = Math.min(
+      100 - usedPct,
+      Math.max(0, (snap.memCachedBytes / snap.memTotalBytes) * 100)
+    )
+    const freePct = Math.max(0, 100 - usedPct - cachedPct)
+    return { usedPct, cachedPct, freePct }
   }, [snap])
 
   const swapPct = useMemo(() => {
@@ -234,7 +291,7 @@ function MonitorPaneContent({
         ? b.cpuPercent - a.cpuPercent || b.memPercent - a.memPercent
         : b.memPercent - a.memPercent || b.cpuPercent - a.cpuPercent
     )
-    return copy.slice(0, 10)
+    return copy.slice(0, 8)
   }, [snap?.topProcs, procSortBy])
 
   const refreshOnce = async () => {
@@ -321,20 +378,84 @@ function MonitorPaneContent({
 
   const displayIp = snap?.ip || sessionHost
   const cpuCoresCount = snap?.cpuCores?.length ?? 0
+  const cpuPeakCore = useMemo(
+    () => (snap?.cpuCores?.length ? Math.max(...snap.cpuCores) : 0),
+    [snap?.cpuCores]
+  )
   const cpuPct = snap?.cpuTotalPercent ?? 0
   const cpuColorClass =
     cpuPct >= 90 ? 'text-danger' : cpuPct >= 70 ? 'text-warning' : 'text-foreground'
-
   const memAlertClass =
-    memStats.usedPct > 90 ? 'text-danger' : memStats.usedPct >= 80 ? 'text-warning' : 'text-foreground'
+    memStats.usedPct > 90
+      ? 'text-danger'
+      : memStats.usedPct >= 80
+        ? 'text-warning'
+        : 'text-foreground'
+  const osFullLabel = [snap?.osName || 'Linux', snap?.osVersion].filter(Boolean).join(' ')
 
-  const cardCls = 'space-y-2.5 rounded-lg bg-surface-2 p-3'
+  const activeCpuPoint =
+    cpuHoverIdx !== null && cpuCoords[cpuHoverIdx] ? cpuCoords[cpuHoverIdx] : null
+  const activeNetIdx =
+    netHoverIdx !== null && netHoverIdx >= 0 && netHoverIdx < netRxCoords.length
+      ? netHoverIdx
+      : null
+  const activeNetTx = activeNetIdx !== null ? netTxCoords[activeNetIdx] : null
+  const activeNetRx = activeNetIdx !== null ? netRxCoords[activeNetIdx] : null
+
+  const resolveHoverIndex = (e: React.MouseEvent<SVGSVGElement>, len: number): number | null => {
+    if (len <= 0) return null
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (rect.width <= 0) return null
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
+    return len === 1 ? 0 : Math.round(ratio * (len - 1))
+  }
+
+  const loadHealthSummary = useMemo(() => {
+    if (!snap) return ''
+    const cores = Math.max(1, cpuCoresCount)
+    const ratio = (snap.load1 / cores) * 100
+    const status = ratio >= 100 ? '高负荷排队' : ratio >= 70 ? '负载偏高' : '负载充裕'
+    return `${cores} 核 · 1m 利用率 ${ratio.toFixed(0)}% · ${status}`
+  }, [snap, cpuCoresCount])
+
+  const memDetail = useMemo(() => {
+    if (!snap || !memHoverSeg) return null
+    if (memHoverSeg === 'used') {
+      return {
+        label: '活跃已用',
+        value: `${fmtBytes(snap.memUsedBytes)} (${memStats.usedPct.toFixed(1)}%)`,
+        note: '进程与内核常驻占用'
+      }
+    }
+    if (memHoverSeg === 'cached') {
+      return {
+        label: '系统缓存',
+        value: `${fmtBytes(snap.memCachedBytes)} (${memStats.cachedPct.toFixed(1)}%)`,
+        note: '文件页缓存，内存紧张时可快速回收'
+      }
+    }
+    return {
+      label: '完全空闲',
+      value: `${fmtBytes(snap.memFreeBytes)} (${memStats.freePct.toFixed(1)}%)`,
+      note: '可立即分配给新进程'
+    }
+  }, [snap, memHoverSeg, memStats])
 
   return (
-    <div className="@container flex h-full w-full flex-col overflow-hidden bg-surface-1">
-      {/* 顶栏（高 36px，1px 细底线） */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-2.5">
-        <div className="flex items-center gap-1.5">
+    <div className="@container arc-slide-in-right flex h-full w-full flex-col overflow-hidden bg-surface-1">
+      {/* 顶栏 36px：一体连贯、状态呼吸点 + 纯图标操作 */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3">
+        <div className="flex items-center gap-2">
+          <span
+            className={cn(
+              'size-2 shrink-0 rounded-full',
+              paused
+                ? 'bg-warning'
+                : snap
+                  ? 'arc-status-pulse bg-success text-success'
+                  : 'bg-subtle-foreground'
+            )}
+          />
           <span className="text-base font-semibold text-foreground">监控</span>
           {paused && (
             <span className="rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
@@ -392,7 +513,7 @@ function MonitorPaneContent({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="ghost" size="icon-xs" onClick={handleClose}>
-                <X className="size-3" />
+                <X className="size-3.5" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>收起监控栏</TooltipContent>
@@ -400,253 +521,305 @@ function MonitorPaneContent({
         </div>
       </div>
 
-      {/* 卡片内容区 */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-2.5">
+      {/* 连贯指标流（发丝分隔、无硬割裂盒框、滑过呈现深层指标） */}
+      <div className="flex-1 divide-y divide-line-subtle overflow-y-auto">
         {monitorError && (
-          <div className="rounded-lg bg-[var(--status-danger-bg)] px-2.5 py-2 text-xs text-danger break-all">
+          <div className="bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-danger break-all">
             采集异常：{monitorError}
           </div>
         )}
 
-        {/* 1. 系统与平均负载 */}
-        <div className={cardCls}>
+        {/* 1. 精简主机概览（系统 + 运行时长 + 一键复制 IP + 负载评估） */}
+        <section className="space-y-1.5 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-base font-medium text-foreground">
-              <Server className="size-3.5 text-muted-foreground" />
-              <span>系统</span>
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-foreground">
+              <Server className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate" title={osFullLabel}>
+                {osFullLabel}
+              </span>
             </span>
             {displayIp && (
-              <Badge variant="secondary" className="gap-1.5 font-mono font-normal">
-                <span className="tabular-nums">{displayIp}</span>
-                <button
-                  type="button"
-                  title="复制地址"
-                  className="text-muted-foreground transition-colors hover:text-foreground"
-                  onClick={() => {
-                    void copyTextCrossPlatform(displayIp)
-                    toast.success(`已复制 ${displayIp}`)
-                  }}
-                >
-                  <Copy className="size-3" />
-                </button>
-              </Badge>
+              <button
+                type="button"
+                title="点击复制 IP 地址"
+                onClick={() => {
+                  void copyTextCrossPlatform(displayIp)
+                  toast.success(`已复制 ${displayIp}`)
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums transition-[color,background-color,transform] duration-150 active:scale-95 hover:bg-selected hover:text-foreground"
+              >
+                <span>{displayIp}</span>
+                <Copy className="size-2.5 opacity-75" />
+              </button>
             )}
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            <Badge variant="secondary" className="font-normal text-foreground">
-              {snap?.osName || 'Linux'}
-            </Badge>
-            {snap?.osVersion && (
-              <Badge variant="secondary" className="font-normal text-foreground">
-                {snap.osVersion}
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between gap-2 text-sm tabular-nums">
-            <span className="truncate">
-              <span className="mr-1 text-muted-foreground">时区</span>
-              <span className="text-foreground">{snap?.timezone || '--'}</span>
-            </span>
-            <span className="shrink-0">
-              <span className="mr-1 text-muted-foreground">运行</span>
-              <span className="text-foreground">{fmtUptime(snap?.uptimeSeconds ?? 0)}</span>
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between gap-2 text-sm tabular-nums">
+          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
             <span className="text-muted-foreground">
-              负载{cpuCoresCount > 0 ? ` (${cpuCoresCount} 核)` : ''}
+              运行 <span className="text-foreground">{fmtUptime(snap?.uptimeSeconds ?? 0)}</span>
             </span>
-            <div className="flex items-center gap-1.5">
-              <span
-                title="1 分钟平均负载"
-                className={snap ? loadLevelClass(snap.load1, cpuCoresCount) : 'text-subtle-foreground'}
-              >
-                {snap ? snap.load1.toFixed(2) : '--'}
-              </span>
-              <span className="text-subtle-foreground">/</span>
-              <span
-                title="5 分钟平均负载"
-                className={snap ? loadLevelClass(snap.load5, cpuCoresCount) : 'text-subtle-foreground'}
-              >
-                {snap ? snap.load5.toFixed(2) : '--'}
-              </span>
-              <span className="text-subtle-foreground">/</span>
-              <span
-                title="15 分钟平均负载"
-                className={snap ? loadLevelClass(snap.load15, cpuCoresCount) : 'text-subtle-foreground'}
-              >
-                {snap ? snap.load15.toFixed(2) : '--'}
-              </span>
-            </div>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div className="inline-flex cursor-default items-center gap-1 rounded-sm px-1 py-0.5 transition-colors hover:bg-hover">
+                  <span className="text-muted-foreground">负载</span>
+                  <span className={snap ? loadLevelClass(snap.load1, cpuCoresCount) : 'text-subtle-foreground'}>
+                    {snap ? snap.load1.toFixed(2) : '--'}
+                  </span>
+                  <span className="text-subtle-foreground">/</span>
+                  <span className={snap ? loadLevelClass(snap.load5, cpuCoresCount) : 'text-subtle-foreground'}>
+                    {snap ? snap.load5.toFixed(2) : '--'}
+                  </span>
+                  <span className="text-subtle-foreground">/</span>
+                  <span className={snap ? loadLevelClass(snap.load15, cpuCoresCount) : 'text-subtle-foreground'}>
+                    {snap ? snap.load15.toFixed(2) : '--'}
+                  </span>
+                </div>
+              </TooltipTrigger>
+              {loadHealthSummary && <TooltipContent>{loadHealthSummary}</TooltipContent>}
+            </Tooltip>
           </div>
-        </div>
+        </section>
 
-        {/* 2. CPU 卡片 */}
-        <div className={cardCls}>
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-base font-medium text-foreground">
+        {/* 2. CPU：可交互全宽平滑面积曲线 + 紧凑核心热力矩阵 */}
+        <section className="space-y-2 px-3 py-2.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
               <Cpu className="size-3.5 text-muted-foreground" />
               <span>CPU</span>
-              <span className={cn('text-sm tabular-nums', cpuColorClass)}>
-                {snap ? `${cpuPct.toFixed(1)}%` : '--'}
+              <span className={cn('font-mono text-md font-semibold tabular-nums transition-colors duration-200', cpuColorClass)}>
+                {activeCpuPoint
+                  ? `${activeCpuPoint.value.toFixed(1)}%`
+                  : snap
+                    ? `${cpuPct.toFixed(1)}%`
+                    : '--'}
               </span>
             </span>
-            {cpuSparkPoints && (
-              <svg className="h-6 w-20 shrink-0 rounded-md bg-hover" viewBox="0 0 132 24">
-                <polyline
+            <span className="truncate text-xs text-muted-foreground tabular-nums">
+              {activeCpuPoint && cpuHoverIdx !== null
+                ? fmtAgo(cpuCoords.length - 1 - cpuHoverIdx, activeIntervalMs)
+                : coreHoverIdx !== null && snap?.cpuCores[coreHoverIdx] !== undefined
+                  ? `核 #${coreHoverIdx} · ${snap.cpuCores[coreHoverIdx].toFixed(1)}%`
+                  : cpuCoresCount > 0
+                    ? `${cpuCoresCount} 核 · 峰值 ${cpuPeakCore.toFixed(0)}%`
+                    : '采样中'}
+            </span>
+          </div>
+
+          {/* 交互面积波形图：鼠标滑过显示十字准线与历史采样点 */}
+          <div className="relative overflow-hidden rounded-md bg-surface-2/80 ring-1 ring-line-subtle">
+            {cpuCoords.length > 0 ? (
+              <svg
+                className="block h-[52px] w-full cursor-crosshair select-none"
+                viewBox={`0 0 ${chartW} ${cpuChartH}`}
+                preserveAspectRatio="none"
+                onMouseMove={(e) => setCpuHoverIdx(resolveHoverIndex(e, cpuCoords.length))}
+                onMouseLeave={() => setCpuHoverIdx(null)}
+              >
+                <defs>
+                  <linearGradient id={`cpu-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={usageColorVar(cpuPct, 70, 90)} stopOpacity="0.28" />
+                    <stop offset="100%" stopColor={usageColorVar(cpuPct, 70, 90)} stopOpacity="0.01" />
+                  </linearGradient>
+                </defs>
+                <line
+                  x1="0"
+                  y1={cpuChartH / 2}
+                  x2={chartW}
+                  y2={cpuChartH / 2}
+                  stroke="var(--line-subtle)"
+                  strokeDasharray="3 3"
+                  strokeWidth="1"
+                />
+                <path d={cpuAreaPath} fill={`url(#cpu-fill-${uid})`} />
+                <path
+                  d={cpuLinePath}
                   fill="none"
-                  stroke={usageStrokeToken(cpuPct, 70, 90)}
-                  strokeWidth="1.5"
+                  stroke={usageColorVar(cpuPct, 70, 90)}
+                  strokeWidth="1.6"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  points={cpuSparkPoints}
                 />
+                {activeCpuPoint && (
+                  <>
+                    <line
+                      x1={activeCpuPoint.x}
+                      y1={0}
+                      x2={activeCpuPoint.x}
+                      y2={cpuChartH}
+                      stroke="var(--line-strong)"
+                      strokeDasharray="2 2"
+                      strokeWidth="1"
+                    />
+                    <circle
+                      cx={activeCpuPoint.x}
+                      cy={activeCpuPoint.y}
+                      r="3.2"
+                      fill={usageColorVar(activeCpuPoint.value, 70, 90)}
+                      stroke="var(--surface-1)"
+                      strokeWidth="1.5"
+                    />
+                  </>
+                )}
               </svg>
+            ) : (
+              <div className="arc-shimmer-track flex h-[52px] items-center justify-center text-xs text-subtle-foreground">
+                正在采集 CPU 波形...
+              </div>
             )}
           </div>
 
-          {snap && snap.cpuCores.length > 0 ? (
-            <div className="arc-list-contain max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+          {/* 紧凑核心热力带：多核不再刷屏，滑过单核即显精确使用率 */}
+          {snap && snap.cpuCores.length > 0 && (
+            <div
+              className="grid gap-1"
+              style={{
+                gridTemplateColumns: `repeat(${Math.min(snap.cpuCores.length, 8)}, minmax(0, 1fr))`
+              }}
+              onMouseLeave={() => setCoreHoverIdx(null)}
+            >
               {snap.cpuCores.map((pct, idx) => {
-                const level = pct >= 90 ? 'high' : pct >= 70 ? 'mid' : 'low'
-                const ratio = Math.min(1, Math.max(0, pct / 100))
+                const isHovered = coreHoverIdx === idx
                 return (
-                  <div key={idx} className="flex items-center gap-1.5 text-xs tabular-nums">
-                    <span className="w-5 shrink-0 text-right font-mono text-subtle-foreground">
-                      {idx}
-                    </span>
-                    <div
-                      className="cpu-led-bar flex-1"
-                      data-level={level}
-                      style={{ '--cpu-pct': ratio } as CSSProperties}
-                    />
-                    <span className="w-10 shrink-0 text-right text-foreground">
-                      {pct.toFixed(1)}%
+                  <div
+                    key={idx}
+                    onMouseEnter={() => setCoreHoverIdx(idx)}
+                    className={cn(
+                      'relative h-4 cursor-default overflow-hidden rounded-[3px] transition-[transform,box-shadow,opacity] duration-150 ease-[var(--ease-spring)]',
+                      coreTileStyle(pct),
+                      isHovered
+                        ? 'z-10 scale-[1.08] ring-1 ring-foreground/50'
+                        : coreHoverIdx !== null
+                          ? 'opacity-55'
+                          : 'opacity-95'
+                    )}
+                  >
+                    <span className="flex h-full items-center justify-center font-mono text-[10px] font-medium leading-none tabular-nums">
+                      {snap.cpuCores.length <= 8 ? `${Math.round(pct)}` : idx}
                     </span>
                   </div>
                 )
               })}
             </div>
-          ) : (
-            <div className="text-sm text-muted-foreground">等待 CPU 采样...</div>
           )}
-        </div>
+        </section>
 
-        {/* 3. 内存与 Swap 卡片 */}
-        <div className={cardCls}>
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-base font-medium text-foreground">
+        {/* 3. 内存：丝滑三段堆叠占比条 + 悬停任意段实时呈现精确字节说明（未启用 Swap 不占位） */}
+        <section className="space-y-2 px-3 py-2.5">
+          <div className="flex items-baseline justify-between gap-2 tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
               <MemoryStick className="size-3.5 text-muted-foreground" />
               <span>内存</span>
               {snap && snap.memTotalBytes > 0 && (
-                <span className={cn('text-sm tabular-nums', memAlertClass)}>
+                <span className={cn('font-mono text-md font-semibold transition-colors duration-200', memAlertClass)}>
                   {memStats.usedPct.toFixed(1)}%
                 </span>
               )}
             </span>
-            <Badge variant="secondary" className="font-normal tabular-nums">
-              {snap ? fmtBytesCompact(snap.memTotalBytes) : '--'}
-            </Badge>
+            <span className="font-mono text-xs text-muted-foreground">
+              {snap
+                ? `${fmtBytesCompact(snap.memUsedBytes)} / ${fmtBytesCompact(snap.memTotalBytes)}`
+                : '--'}
+            </span>
           </div>
 
-          <div className="flex items-center gap-3">
-            <svg className="size-14 shrink-0" viewBox="0 0 64 64">
-              <circle cx="32" cy="32" r="24" fill="none" stroke="var(--selected)" strokeWidth="7" />
-              <circle
-                cx="32"
-                cy="32"
-                r="24"
-                fill="none"
-                stroke="var(--status-success-fg)"
-                strokeWidth="7"
-                strokeDasharray={`${memStats.freeLen} ${memStats.c}`}
-                strokeDashoffset={memStats.freeOffset}
-                transform="rotate(-90 32 32)"
-              />
-              <circle
-                cx="32"
-                cy="32"
-                r="24"
-                fill="none"
-                stroke="var(--status-info-fg)"
-                strokeWidth="7"
-                strokeDasharray={`${memStats.cachedLen} ${memStats.c}`}
-                strokeDashoffset={memStats.cachedOffset}
-                transform="rotate(-90 32 32)"
-              />
-              <circle
-                cx="32"
-                cy="32"
-                r="24"
-                fill="none"
-                stroke={
-                  memStats.usedPct > 90
-                    ? 'var(--status-danger-fg)'
-                    : memStats.usedPct >= 80
-                      ? 'var(--status-warning-fg)'
-                      : 'var(--muted-foreground)'
-                }
-                strokeWidth="7"
-                strokeDasharray={`${memStats.usedLen} ${memStats.c}`}
-                strokeDashoffset="0"
-                transform="rotate(-90 32 32)"
-              />
-            </svg>
+          {/* 交互三段占比条 */}
+          <div
+            className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-surface-2 p-0.5 ring-1 ring-line-subtle"
+            onMouseLeave={() => setMemHoverSeg(null)}
+          >
+            <div
+              onMouseEnter={() => setMemHoverSeg('used')}
+              style={{ width: `${memStats.usedPct}%` }}
+              className={cn(
+                'h-full rounded-full transition-[width,opacity,filter] duration-300 ease-[var(--ease-spring)]',
+                usageBarBgClass(memStats.usedPct, 80, 90),
+                memHoverSeg && memHoverSeg !== 'used' ? 'opacity-35' : 'opacity-100'
+              )}
+            />
+            <div
+              onMouseEnter={() => setMemHoverSeg('cached')}
+              style={{ width: `${memStats.cachedPct}%` }}
+              className={cn(
+                'h-full rounded-full bg-info/45 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
+                memHoverSeg && memHoverSeg !== 'cached' ? 'opacity-35' : 'opacity-100'
+              )}
+            />
+            <div
+              onMouseEnter={() => setMemHoverSeg('free')}
+              style={{ width: `${memStats.freePct}%` }}
+              className={cn(
+                'h-full rounded-full bg-success/40 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
+                memHoverSeg && memHoverSeg !== 'free' ? 'opacity-35' : 'opacity-100'
+              )}
+            />
+          </div>
 
-            <div className="min-w-0 flex-1 space-y-1.5 text-xs tabular-nums">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                  <span
-                    className={cn(
-                      'size-1.5 shrink-0 rounded-full',
-                      memStats.usedPct > 90
-                        ? 'bg-danger'
-                        : memStats.usedPct >= 80
-                          ? 'bg-warning'
-                          : 'bg-muted-foreground'
-                    )}
-                  />
-                  <span>已用</span>
+          {/* 紧凑图例行（同样可滑过联动高亮） */}
+          <div
+            className="grid grid-cols-3 gap-1 text-xs tabular-nums"
+            onMouseLeave={() => setMemHoverSeg(null)}
+          >
+            {(
+              [
+                {
+                  key: 'used' as const,
+                  label: '已用',
+                  dotCls: usageBarBgClass(memStats.usedPct, 80, 90),
+                  val: snap ? fmtBytesCompact(snap.memUsedBytes) : '--'
+                },
+                {
+                  key: 'cached' as const,
+                  label: '缓存',
+                  dotCls: 'bg-info/60',
+                  val: snap ? fmtBytesCompact(snap.memCachedBytes) : '--'
+                },
+                {
+                  key: 'free' as const,
+                  label: '空闲',
+                  dotCls: 'bg-success/70',
+                  val: snap ? fmtBytesCompact(snap.memFreeBytes) : '--'
+                }
+              ] as const
+            ).map((seg) => (
+              <div
+                key={seg.key}
+                onMouseEnter={() => setMemHoverSeg(seg.key)}
+                className={cn(
+                  'flex cursor-default items-center justify-between rounded-sm px-1.5 py-0.5 transition-colors duration-150',
+                  memHoverSeg === seg.key ? 'bg-selected text-foreground' : 'hover:bg-hover'
+                )}
+              >
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <span className={cn('size-1.5 rounded-full', seg.dotCls)} />
+                  <span>{seg.label}</span>
                 </span>
-                <span
-                  className={cn(
-                    'shrink-0 whitespace-nowrap text-sm font-medium',
-                    memStats.usedPct > 90 ? 'text-danger' : 'text-foreground'
-                  )}
-                >
-                  {snap ? fmtBytesCompact(snap.memUsedBytes) : '--'}
-                </span>
+                <span className="font-mono font-medium text-foreground">{seg.val}</span>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                  <span className="size-1.5 shrink-0 rounded-full bg-info" />
-                  <span>缓存</span>
-                </span>
-                <span className="shrink-0 whitespace-nowrap text-sm font-medium text-foreground">
-                  {snap ? fmtBytesCompact(snap.memCachedBytes) : '--'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                  <span className="size-1.5 shrink-0 rounded-full bg-success" />
-                  <span>空闲</span>
-                </span>
-                <span className="shrink-0 whitespace-nowrap text-sm font-medium text-foreground">
-                  {snap ? fmtBytesCompact(snap.memFreeBytes) : '--'}
-                </span>
-              </div>
+            ))}
+          </div>
+
+          {/* 滑过内存分段时平滑展开精确明细 */}
+          <div className="arc-collapsible" data-open={memDetail ? 'true' : 'false'}>
+            <div>
+              {memDetail && (
+                <div className="flex items-center justify-between gap-2 rounded-md bg-surface-2 px-2 py-1 text-xs">
+                  <span className="truncate text-muted-foreground">{memDetail.note}</span>
+                  <span className="shrink-0 font-mono font-medium text-foreground tabular-nums">
+                    {memDetail.value}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="space-y-1.5 pt-0.5 tabular-nums">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground">Swap</span>
-              {snap && snap.swapTotalBytes > 0 ? (
+          {/* 仅当系统真正启用 Swap 时展示，不显示“未启用”占高 */}
+          {snap && snap.swapTotalBytes > 0 && (
+            <div className="space-y-1 pt-0.5 tabular-nums">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">Swap</span>
                 <span
                   className={cn(
+                    'font-mono',
                     swapPct >= 90
                       ? 'font-semibold text-danger'
                       : swapPct >= 75
@@ -657,99 +830,229 @@ function MonitorPaneContent({
                   {fmtBytesCompact(snap.swapUsedBytes)} / {fmtBytesCompact(snap.swapTotalBytes)} (
                   {swapPct.toFixed(0)}%)
                 </span>
-              ) : (
-                <span className="text-subtle-foreground">未启用</span>
-              )}
-            </div>
-            {snap && snap.swapTotalBytes > 0 && (
-              <div className="h-1 w-full overflow-hidden rounded-full bg-selected">
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-surface-2">
                 <div
                   className={cn(
-                    'h-full w-full origin-left rounded-full transition-transform duration-150',
+                    'h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
                     usageBarBgClass(swapPct, 75, 90)
                   )}
-                  style={{ transform: `scaleX(${swapPct / 100})` }}
+                  style={{ width: `${swapPct}%` }}
                 />
               </div>
-            )}
-          </div>
-        </div>
+            </div>
+          )}
+        </section>
 
-        {/* 4. 网络卡片 */}
-        <div className={cardCls}>
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-base font-medium text-foreground">
+        {/* 4. 网络：实时双速 + 全宽可交互双轨面积图（滑过即查瞬时速率） */}
+        <section className="space-y-2 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2 tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
               <Globe className="size-3.5 text-muted-foreground" />
               <span>网络</span>
             </span>
-            {netRxPoints && (
-              <svg className="h-6 w-20 shrink-0 rounded-md bg-hover" viewBox="0 0 132 24">
-                <polyline
-                  fill="none"
-                  stroke="var(--status-success-fg)"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  points={netTxPoints}
-                />
-                <polyline
+            <span className="text-xs text-muted-foreground">
+              {activeNetIdx !== null
+                ? fmtAgo(netRxCoords.length - 1 - activeNetIdx, activeIntervalMs)
+                : `峰值 ${fmtSpeed(netPeak)}`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 tabular-nums">
+            <div className="flex items-center justify-between rounded-md bg-surface-2/80 px-2 py-1 ring-1 ring-line-subtle">
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                <span className="size-1.5 rounded-full bg-success" />
+                <span>上传</span>
+              </span>
+              <span className="font-mono text-xs font-semibold text-foreground">
+                {activeNetTx
+                  ? fmtSpeed(activeNetTx.value)
+                  : snap
+                    ? fmtSpeed(snap.netTxBytesPerSec)
+                    : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-md bg-surface-2/80 px-2 py-1 ring-1 ring-line-subtle">
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                <span className="size-1.5 rounded-full bg-info" />
+                <span>下载</span>
+              </span>
+              <span className="font-mono text-xs font-semibold text-foreground">
+                {activeNetRx
+                  ? fmtSpeed(activeNetRx.value)
+                  : snap
+                    ? fmtSpeed(snap.netRxBytesPerSec)
+                    : '--'}
+              </span>
+            </div>
+          </div>
+
+          <div className="relative overflow-hidden rounded-md bg-surface-2/80 ring-1 ring-line-subtle">
+            {netRxCoords.length > 0 ? (
+              <svg
+                className="block h-[46px] w-full cursor-crosshair select-none"
+                viewBox={`0 0 ${chartW} ${netChartH}`}
+                preserveAspectRatio="none"
+                onMouseMove={(e) => setNetHoverIdx(resolveHoverIndex(e, netRxCoords.length))}
+                onMouseLeave={() => setNetHoverIdx(null)}
+              >
+                <defs>
+                  <linearGradient id={`net-tx-${uid}`} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--status-success-fg)" stopOpacity="0.22" />
+                    <stop offset="100%" stopColor="var(--status-success-fg)" stopOpacity="0.01" />
+                  </linearGradient>
+                  <linearGradient id={`net-rx-${uid}`} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--status-info-fg)" stopOpacity="0.22" />
+                    <stop offset="100%" stopColor="var(--status-info-fg)" stopOpacity="0.01" />
+                  </linearGradient>
+                </defs>
+                <path d={netRxArea} fill={`url(#net-rx-${uid})`} />
+                <path d={netTxArea} fill={`url(#net-tx-${uid})`} />
+                <path
+                  d={netRxLine}
                   fill="none"
                   stroke="var(--status-info-fg)"
                   strokeWidth="1.5"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  points={netRxPoints}
                 />
+                <path
+                  d={netTxLine}
+                  fill="none"
+                  stroke="var(--status-success-fg)"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                {activeNetRx && activeNetTx && (
+                  <>
+                    <line
+                      x1={activeNetRx.x}
+                      y1={0}
+                      x2={activeNetRx.x}
+                      y2={netChartH}
+                      stroke="var(--line-strong)"
+                      strokeDasharray="2 2"
+                      strokeWidth="1"
+                    />
+                    <circle
+                      cx={activeNetRx.x}
+                      cy={activeNetRx.y}
+                      r="3"
+                      fill="var(--status-info-fg)"
+                      stroke="var(--surface-1)"
+                      strokeWidth="1.4"
+                    />
+                    <circle
+                      cx={activeNetTx.x}
+                      cy={activeNetTx.y}
+                      r="3"
+                      fill="var(--status-success-fg)"
+                      stroke="var(--surface-1)"
+                      strokeWidth="1.4"
+                    />
+                  </>
+                )}
               </svg>
+            ) : (
+              <div className="arc-shimmer-track flex h-[46px] items-center justify-center text-xs text-subtle-foreground">
+                正在采集网络流量...
+              </div>
             )}
           </div>
 
-          <div className="space-y-1 text-sm tabular-nums">
-            <div className="grid grid-cols-[54px_minmax(0,1fr)_minmax(0,1fr)] text-xs text-subtle-foreground">
-              <span />
-              <span className="text-right whitespace-nowrap">速度</span>
-              <span className="text-right whitespace-nowrap">累计</span>
+          {snap && (
+            <div className="flex items-center justify-between text-xs text-subtle-foreground tabular-nums">
+              <span>累计 ↑ {fmtBytes(snap.netTxTotalBytes)}</span>
+              <span>↓ {fmtBytes(snap.netRxTotalBytes)}</span>
             </div>
-            <div className="grid grid-cols-[54px_minmax(0,1fr)_minmax(0,1fr)] items-center">
-              <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                <span className="size-1.5 shrink-0 rounded-full bg-success" />
-                上传
-              </span>
-              <span className="truncate text-right text-foreground">
-                {snap ? fmtSpeed(snap.netTxBytesPerSec) : '--'}
-              </span>
-              <span className="truncate text-right text-muted-foreground">
-                {snap ? fmtBytes(snap.netTxTotalBytes) : '--'}
-              </span>
-            </div>
-            <div className="grid grid-cols-[54px_minmax(0,1fr)_minmax(0,1fr)] items-center">
-              <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                <span className="size-1.5 shrink-0 rounded-full bg-info" />
-                下载
-              </span>
-              <span className="truncate text-right text-foreground">
-                {snap ? fmtSpeed(snap.netRxBytesPerSec) : '--'}
-              </span>
-              <span className="truncate text-right text-muted-foreground">
-                {snap ? fmtBytes(snap.netRxTotalBytes) : '--'}
-              </span>
-            </div>
-          </div>
-        </div>
+          )}
+        </section>
 
-        {/* 5. 热门进程 TOP 10（容器查询自适应：默认 280px 窄栏隐藏 PID 列给进程名留足空间，>=320px 展开 5 列） */}
-        <div className={cardCls}>
+        {/* 5. 磁盘：精简高密度条 + 滑过平滑展开可用/已用/总容量精确详情 */}
+        <section className="space-y-2 px-3 py-2.5">
+          <div className="flex items-baseline justify-between gap-2 tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <HardDrive className="size-3.5 text-muted-foreground" />
+              <span>磁盘</span>
+            </span>
+            <span className="font-mono text-xs text-muted-foreground">
+              {snap
+                ? `${fmtBytesCompact(snap.diskUsedBytes)} / ${fmtBytesCompact(snap.diskTotalBytes)}`
+                : '--'}
+            </span>
+          </div>
+
+          {snap && snap.disks.length > 0 ? (
+            <div className="space-y-1.5" onMouseLeave={() => setDiskHoverMount(null)}>
+              {snap.disks.map((d) => {
+                const pct = Math.min(100, Math.max(0, d.percent))
+                const freeBytes = Math.max(0, d.totalBytes - d.usedBytes)
+                const hovered = diskHoverMount === d.mountPoint
+                const pctTextClass =
+                  pct >= 90
+                    ? 'font-semibold text-danger'
+                    : pct >= 70
+                      ? 'font-medium text-warning'
+                      : 'text-muted-foreground'
+                return (
+                  <div
+                    key={d.mountPoint}
+                    onMouseEnter={() => setDiskHoverMount(d.mountPoint)}
+                    className={cn(
+                      'space-y-1 rounded-md px-1.5 py-1 tabular-nums transition-colors duration-150',
+                      hovered ? 'bg-hover' : ''
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-mono text-foreground" title={d.mountPoint}>
+                        {d.mountPoint}
+                      </span>
+                      <span className={cn('shrink-0 font-mono', pctTextClass)}>
+                        {pct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                      <div
+                        className={cn(
+                          'h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
+                          usageBarBgClass(pct, 70, 90)
+                        )}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="arc-collapsible" data-open={hovered ? 'true' : 'false'}>
+                      <div>
+                        <div className="flex items-center justify-between pt-0.5 font-mono text-[11px] text-muted-foreground">
+                          <span>已用 {fmtBytes(d.usedBytes)}</span>
+                          <span>可用 {fmtBytes(freeBytes)}</span>
+                          <span>共 {fmtBytes(d.totalBytes)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="text-xs text-subtle-foreground">等待磁盘采样...</div>
+          )}
+        </section>
+
+        {/* 6. 热门进程：丝滑折叠 + 背景热力占比条 + 滑过底部呈现完整命令/PID/快捷操作 */}
+        <section className="space-y-2 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setProcsExpanded((v) => !v)}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-base font-medium text-foreground"
+              className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-foreground transition-colors hover:text-foreground/85"
             >
-              {procsExpanded ? (
-                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-              ) : (
-                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-              )}
+              <ChevronRight
+                className={cn(
+                  'size-3.5 shrink-0 text-muted-foreground transition-transform duration-180 ease-[var(--ease-spring)]',
+                  procsExpanded && 'rotate-90'
+                )}
+              />
               <Activity className="size-3.5 shrink-0 text-muted-foreground" />
               <span>热门进程</span>
             </button>
@@ -768,134 +1071,119 @@ function MonitorPaneContent({
             )}
           </div>
 
-          {procsExpanded &&
-            (sortedProcs.length > 0 ? (
-              <div className="space-y-0.5 text-xs tabular-nums">
-                <div className="grid grid-cols-[minmax(0,1fr)_38px_38px_46px] items-center gap-1 pb-1 text-xs font-medium text-muted-foreground @[320px]:grid-cols-[44px_minmax(0,1fr)_38px_38px_46px]">
-                  <span className="hidden text-center whitespace-nowrap @[320px]:inline">PID</span>
-                  <span className="text-center whitespace-nowrap">进程</span>
-                  <span className="text-center whitespace-nowrap">CPU</span>
-                  <span className="text-center whitespace-nowrap">内存</span>
-                  <span className="text-center whitespace-nowrap">操作</span>
-                </div>
-                {sortedProcs.map((proc) => (
-                  <div
-                    key={`${proc.pid}-${proc.command}`}
-                    className="group grid grid-cols-[minmax(0,1fr)_38px_38px_46px] items-center gap-1 rounded-md px-1 py-1 transition-colors duration-150 hover:bg-hover @[320px]:grid-cols-[44px_minmax(0,1fr)_38px_38px_46px]"
-                  >
-                    <span className="hidden truncate text-center font-mono text-subtle-foreground @[320px]:inline">
-                      {proc.pid}
-                    </span>
-                    <span
-                      className="truncate font-mono text-foreground"
-                      title={`PID ${proc.pid} · ${proc.command} (${proc.user})`}
-                    >
-                      {proc.command}
-                    </span>
-                    <span
-                      className={cn(
-                        'text-center',
-                        proc.cpuPercent >= 80
-                          ? 'font-semibold text-danger'
-                          : proc.cpuPercent >= 40
-                            ? 'text-warning'
-                            : 'text-foreground'
-                      )}
-                    >
-                      {proc.cpuPercent.toFixed(1)}
-                    </span>
-                    <span
-                      className={cn(
-                        'text-center',
-                        proc.memPercent >= 50 ? 'text-warning' : 'text-foreground'
-                      )}
-                    >
-                      {proc.memPercent.toFixed(1)}
-                    </span>
-                    <div className="flex items-center justify-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
-                      <button
-                        type="button"
-                        title={`复制 PID (${proc.pid})`}
-                        className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-selected hover:text-foreground"
-                        onClick={() => {
-                          void copyTextCrossPlatform(String(proc.pid))
-                          toast.success(`已复制 PID ${proc.pid}`)
-                        }}
-                      >
-                        <Copy className="size-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title={`在终端执行 ps -fp ${proc.pid}`}
-                        className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-selected hover:text-foreground"
-                        onClick={() => inspectProcessInTerminal(proc.pid)}
-                      >
-                        <Terminal className="size-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-sm text-muted-foreground">等待进程采样...</div>
-            ))}
-        </div>
-
-        {/* 6. 磁盘卡片 */}
-        <div className={cardCls}>
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-base font-medium text-foreground">
-              <HardDrive className="size-3.5 text-muted-foreground" />
-              <span>磁盘</span>
-            </span>
-            <Badge variant="secondary" className="font-normal tabular-nums">
-              {snap
-                ? `${fmtBytesCompact(snap.diskUsedBytes)} / ${fmtBytesCompact(snap.diskTotalBytes)}`
-                : '--'}
-            </Badge>
-          </div>
-
-          {snap && snap.disks.length > 0 ? (
-            <div className="space-y-2.5">
-              {snap.disks.map((d) => {
-                const pct = Math.min(100, Math.max(0, d.percent))
-                const pctTextClass =
-                  pct >= 90
-                    ? 'font-semibold text-danger'
-                    : pct >= 70
-                      ? 'font-medium text-warning'
-                      : 'text-muted-foreground'
-                return (
-                  <div key={d.mountPoint} className="space-y-1.5 tabular-nums">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span
-                        className="truncate font-mono text-sm text-foreground"
-                        title={d.mountPoint}
-                      >
-                        {d.mountPoint}
-                      </span>
-                      <span className={cn('shrink-0', pctTextClass)}>
-                        {fmtBytesCompact(d.usedBytes)} / {fmtBytesCompact(d.totalBytes)} (
-                        {pct.toFixed(1)}%)
-                      </span>
-                    </div>
-                    <div className="h-1 w-full overflow-hidden rounded-full bg-selected">
+          <div className="arc-collapsible" data-open={procsExpanded ? 'true' : 'false'}>
+            <div>
+              {sortedProcs.length > 0 ? (
+                <div className="space-y-0.5 text-xs tabular-nums" onMouseLeave={() => setProcHover(null)}>
+                  {sortedProcs.map((proc) => {
+                    const metricVal = procSortBy === 'cpu' ? proc.cpuPercent : proc.memPercent
+                    const barWidth = Math.min(100, Math.max(0, metricVal))
+                    const isHovered = procHover?.pid === proc.pid
+                    return (
                       <div
-                        className={cn(
-                          'h-full w-full origin-left rounded-full transition-transform duration-150',
-                          usageBarBgClass(pct, 70, 90)
-                        )}
-                        style={{ transform: `scaleX(${pct / 100})` }}
-                      />
+                        key={`${proc.pid}-${proc.command}`}
+                        onMouseEnter={() => setProcHover(proc)}
+                        className="group relative flex items-center gap-2 overflow-hidden rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-hover"
+                      >
+                        {/* 柔和占比热力底条 */}
+                        <div
+                          aria-hidden="true"
+                          style={{ width: `${barWidth}%` }}
+                          className={cn(
+                            'pointer-events-none absolute inset-y-0 left-0 rounded-md transition-[width] duration-300 ease-[var(--ease-spring)]',
+                            metricVal >= 75
+                              ? 'bg-danger/14'
+                              : metricVal >= 35
+                                ? 'bg-warning/12'
+                                : 'bg-info/10'
+                          )}
+                        />
+                        <span className="relative min-w-0 flex-1 truncate font-mono text-foreground">
+                          {proc.command}
+                        </span>
+                        <span
+                          className={cn(
+                            'relative shrink-0 font-mono transition-opacity duration-120',
+                            isHovered ? 'opacity-0 pointer-events-none' : 'opacity-100',
+                            proc.cpuPercent >= 80
+                              ? 'font-semibold text-danger'
+                              : proc.cpuPercent >= 40
+                                ? 'text-warning'
+                                : 'text-muted-foreground'
+                          )}
+                        >
+                          {proc.cpuPercent.toFixed(1)}%
+                        </span>
+                        <span
+                          className={cn(
+                            'relative w-10 shrink-0 text-right font-mono transition-opacity duration-120',
+                            isHovered ? 'opacity-0 pointer-events-none' : 'opacity-100',
+                            proc.memPercent >= 50 ? 'text-warning' : 'text-subtle-foreground'
+                          )}
+                        >
+                          {proc.memPercent.toFixed(1)}%
+                        </span>
+
+                        {/* 悬停时无抖动浮现的快捷操作 */}
+                        <div
+                          className={cn(
+                            'absolute right-1 flex items-center gap-0.5 transition-[opacity,transform] duration-140 ease-[var(--ease-spring)]',
+                            isHovered
+                              ? 'translate-x-0 opacity-100'
+                              : 'pointer-events-none translate-x-1 opacity-0'
+                          )}
+                        >
+                          <button
+                            type="button"
+                            title={`复制 PID (${proc.pid})`}
+                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 active:scale-90 hover:text-foreground"
+                            onClick={() => {
+                              void copyTextCrossPlatform(String(proc.pid))
+                              toast.success(`已复制 PID ${proc.pid}`)
+                            }}
+                          >
+                            <Copy className="size-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`在终端执行 ps -fp ${proc.pid}`}
+                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 active:scale-90 hover:text-foreground"
+                            onClick={() => inspectProcessInTerminal(proc.pid)}
+                          >
+                            <Terminal className="size-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+
+                  {/* 悬停进程明细卡片：完整展示被截断的命令、PID 与用户 */}
+                  <div className="arc-collapsible" data-open={procHover ? 'true' : 'false'}>
+                    <div>
+                      {procHover && (
+                        <div className="mt-1.5 space-y-1 rounded-md bg-surface-2 px-2 py-1.5 ring-1 ring-line-subtle">
+                          <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground">
+                            <span>PID {procHover.pid}</span>
+                            <span>{procHover.user || 'root'}</span>
+                            <span>
+                              CPU {procHover.cpuPercent.toFixed(1)}% · 内存{' '}
+                              {procHover.memPercent.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="break-all font-mono text-xs text-foreground">
+                            {procHover.command}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
-                )
-              })}
+                </div>
+              ) : (
+                <div className="text-xs text-subtle-foreground">等待进程采样...</div>
+              )}
             </div>
-          ) : (
-            <div className="text-sm text-muted-foreground">等待磁盘采样...</div>
-          )}
-        </div>
+          </div>
+        </section>
       </div>
     </div>
   )

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { ShieldAlert, ShieldCheck } from 'lucide-react'
+import { ShieldAlert, ShieldCheck } from '@/components/icons'
 import { useHostsStore } from '@/stores/hostsStore'
 import type { HostKeyChallenge } from '@/types/arcssh'
 import { ConfirmDialog } from '@/components/ui/app-dialog'
