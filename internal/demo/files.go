@@ -2,10 +2,12 @@ package demo
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,14 +15,15 @@ import (
 	"github.com/pkg/sftp"
 )
 
-const Home = "/home/qizhi/workdir"
+const Home = "/home/ops/workspace"
 const Bin = Home + "/bin"
 
 type filesystem struct {
-	root   *os.Root
-	mu     sync.Mutex
-	hasBin bool
-	modes  map[string]os.FileMode
+	root          *os.Root
+	mu            sync.Mutex
+	symlinks      map[string]string
+	symlinksByDir map[string][]string
+	modes         map[string]os.FileMode
 }
 
 func newFilesystem(dir string) (*filesystem, error) {
@@ -28,7 +31,12 @@ func newFilesystem(dir string) (*filesystem, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &filesystem{root: root, hasBin: true, modes: make(map[string]os.FileMode)}
+	f := &filesystem{
+		root:          root,
+		symlinks:      make(map[string]string),
+		symlinksByDir: make(map[string][]string),
+		modes:         make(map[string]os.FileMode),
+	}
 	if err := f.seed(); err != nil {
 		root.Close()
 		return nil, err
@@ -36,23 +44,83 @@ func newFilesystem(dir string) (*filesystem, error) {
 	return f, nil
 }
 
+func (f *filesystem) addSymlinkLocked(linkPath, target string) {
+	linkPath = path.Clean(linkPath)
+	if _, exists := f.symlinks[linkPath]; !exists {
+		dir := path.Dir(linkPath)
+		f.symlinksByDir[dir] = append(f.symlinksByDir[dir], linkPath)
+	}
+	f.symlinks[linkPath] = target
+}
+
+func (f *filesystem) removeSymlinkLocked(linkPath string) bool {
+	linkPath = path.Clean(linkPath)
+	if _, ok := f.symlinks[linkPath]; !ok {
+		return false
+	}
+	delete(f.symlinks, linkPath)
+	dir := path.Dir(linkPath)
+	list := f.symlinksByDir[dir]
+	if idx := slices.Index(list, linkPath); idx >= 0 {
+		list = slices.Delete(list, idx, idx+1)
+		if len(list) == 0 {
+			delete(f.symlinksByDir, dir)
+		} else {
+			f.symlinksByDir[dir] = list
+		}
+	}
+	return true
+}
+
 func (f *filesystem) seed() error {
-	for _, dir := range []string{"apps", "logs", "nacos", "platform", "qiz_server", "usr/bin"} {
+	for _, dir := range []string{"apps", "logs", "config", "scripts", "deploy", "usr/bin"} {
 		if err := f.root.MkdirAll(f.native(path.Join(Home, dir)), 0755); err != nil {
 			return err
 		}
 	}
 	for name, content := range map[string]string{
-		"README.md":         "# ArcSSH demo\nThis directory is shared by the SSH shell and SFTP.\n",
-		".env.example":      "PORT=8080\n",
-		"logs/platform.log": "[INFO] Platform started on port 8080\n",
-		"apps/app.yml":      "app:\n  name: qiz-platform\n  port: 8080\n",
+		"README.md":            "# ArcSSH Demo Workspace\nThis directory is shared by the SSH shell and SFTP.\n",
+		".env.example":         "PORT=8080\nENV=production\n",
+		"logs/app.log":         "[INFO] API gateway started on port 8080\n",
+		"apps/app.yml":         "app:\n  name: api-gateway\n  port: 8080\n",
+		"config/nginx.conf":    "worker_processes auto;\nevents { worker_connections 1024; }\n",
+		"scripts/health.sh":    "#!/usr/bin/env bash\ncurl -sf http://127.0.0.1:8080/health\n",
 	} {
 		if err := f.root.WriteFile(f.native(path.Join(Home, name)), []byte(content), 0644); err != nil {
 			return err
 		}
 	}
+	f.addSymlinkLocked(Bin, "usr/bin")
 	return nil
+}
+
+// makeBigDir creates count entries in targetDir (15% virtual symlinks, 85% regular files)
+// for high-density SFTP listing and virtualization stress testing.
+func (f *filesystem) makeBigDir(targetDir string, count int) (filesCreated, linksCreated int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cleanDir := f.resolveLocked(path.Clean(targetDir))
+	if err := f.root.MkdirAll(f.native(cleanDir), 0755); err != nil {
+		return 0, 0, err
+	}
+	if count >= 10 {
+		linksCreated = count * 15 / 100
+	}
+	filesCreated = count - linksCreated
+	for i := 0; i < filesCreated; i++ {
+		name := fmt.Sprintf("item-%05d.log", i)
+		full := path.Join(cleanDir, name)
+		body := fmt.Sprintf("2026-12-13T12:00:00Z INFO worker-%02d seq=%d status=ok\n", i%16, i)
+		if err := f.root.WriteFile(f.native(full), []byte(body), 0644); err != nil {
+			return i, 0, err
+		}
+	}
+	firstFile := "item-00000.log"
+	for i := 0; i < linksCreated; i++ {
+		name := fmt.Sprintf("link-%05d", i)
+		f.addSymlinkLocked(path.Join(cleanDir, name), firstFile)
+	}
+	return filesCreated, linksCreated, nil
 }
 
 func (f *filesystem) native(remote string) string {
@@ -63,11 +131,34 @@ func (f *filesystem) native(remote string) string {
 	return filepath.FromSlash(local)
 }
 
-func (f *filesystem) resolve(remote string) string {
-	if f.hasBin && (remote == Bin || strings.HasPrefix(remote, Bin+"/")) {
-		return Home + "/usr/bin" + strings.TrimPrefix(remote, Bin)
+func (f *filesystem) resolveLocked(remote string) string {
+	cur := path.Clean(remote)
+	for range 8 {
+		if target, ok := f.symlinks[cur]; ok {
+			if path.IsAbs(target) {
+				cur = path.Clean(target)
+			} else {
+				cur = path.Join(path.Dir(cur), target)
+			}
+			continue
+		}
+		matchedPrefix := false
+		for linkPath, target := range f.symlinks {
+			if strings.HasPrefix(cur, linkPath+"/") {
+				base := target
+				if !path.IsAbs(base) {
+					base = path.Join(path.Dir(linkPath), target)
+				}
+				cur = path.Clean(base + strings.TrimPrefix(cur, linkPath))
+				matchedPrefix = true
+				break
+			}
+		}
+		if !matchedPrefix {
+			break
+		}
 	}
-	return remote
+	return cur
 }
 
 func (f *filesystem) RealPath(remote string) (string, error) {
@@ -76,13 +167,13 @@ func (f *filesystem) RealPath(remote string) (string, error) {
 	if !path.IsAbs(remote) {
 		remote = path.Join(Home, remote)
 	}
-	return f.resolve(path.Clean(remote)), nil
+	return f.resolveLocked(path.Clean(remote)), nil
 }
 
 func (f *filesystem) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.root.Open(f.native(f.resolve(r.Filepath)))
+	return f.root.Open(f.native(f.resolveLocked(r.Filepath)))
 }
 
 func (f *filesystem) Filewrite(r *sftp.Request) (io.WriterAt, error) { return f.OpenFile(r) }
@@ -104,22 +195,23 @@ func (f *filesystem) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 	if bits.Excl {
 		flags |= os.O_EXCL
 	}
-	return f.root.OpenFile(f.native(f.resolve(r.Filepath)), flags, 0644)
+	return f.root.OpenFile(f.native(f.resolveLocked(r.Filepath)), flags, 0644)
 }
 
 func (f *filesystem) Filecmd(r *sftp.Request) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	name := f.native(f.resolve(r.Filepath))
+	cleaned := path.Clean(r.Filepath)
+	name := f.native(f.resolveLocked(cleaned))
 	switch r.Method {
 	case "Mkdir":
 		return f.root.Mkdir(name, 0755)
 	case "Rmdir", "Remove":
-		if r.Filepath == Bin && f.hasBin {
+		if _, isLink := f.symlinks[cleaned]; isLink {
 			if r.Method == "Rmdir" {
 				return os.ErrInvalid
 			}
-			f.hasBin = false
+			f.removeSymlinkLocked(cleaned)
 			return nil
 		}
 		err := f.root.Remove(name)
@@ -156,10 +248,14 @@ func (f *filesystem) PosixRename(r *sftp.Request) error {
 }
 
 func (f *filesystem) rename(r *sftp.Request, replace bool) error {
-	if f.hasBin && (r.Filepath == Bin || r.Target == Bin) {
+	oldClean, newClean := path.Clean(r.Filepath), path.Clean(r.Target)
+	if _, ok := f.symlinks[oldClean]; ok {
 		return os.ErrPermission
 	}
-	oldName, newName := f.native(f.resolve(r.Filepath)), f.native(f.resolve(r.Target))
+	if _, ok := f.symlinks[newClean]; ok {
+		return os.ErrPermission
+	}
+	oldName, newName := f.native(f.resolveLocked(oldClean)), f.native(f.resolveLocked(newClean))
 	if !replace {
 		_, err := f.root.Lstat(newName)
 		if err == nil {
@@ -197,28 +293,40 @@ func (items listItems) ListAt(dest []os.FileInfo, offset int64) (int, error) {
 
 type demoInfo struct {
 	os.FileInfo
-	mode os.FileMode
-	name string
+	mode    os.FileMode
+	name    string
+	size    int64
+	modTime time.Time
 }
 
 func (i demoInfo) Mode() os.FileMode { return i.mode }
 func (i demoInfo) Name() string      { return i.name }
 func (i demoInfo) Size() int64 {
 	if i.FileInfo == nil {
-		return int64(len("usr/bin"))
+		return i.size
 	}
 	return i.FileInfo.Size()
 }
 func (i demoInfo) IsDir() bool { return i.mode.IsDir() }
 func (i demoInfo) ModTime() time.Time {
 	if i.FileInfo == nil {
-		return time.Now()
+		if i.modTime.IsZero() {
+			return time.Now()
+		}
+		return i.modTime
 	}
 	return i.FileInfo.ModTime()
 }
 func (i demoInfo) Sys() any { return nil }
 
-var linkInfo = os.FileInfo(demoInfo{name: "bin", mode: os.ModeSymlink | 0777})
+func makeLinkInfo(linkPath, target string) os.FileInfo {
+	return demoInfo{
+		name:    path.Base(linkPath),
+		mode:    os.ModeSymlink | 0777,
+		size:    int64(len(target)),
+		modTime: time.Now(),
+	}
+}
 
 func (f *filesystem) info(name string, info os.FileInfo) os.FileInfo {
 	mode, found := f.modes[name]
@@ -238,10 +346,13 @@ func (f *filesystem) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
 func (f *filesystem) stat(remote string, noFollow bool) (sftp.ListerAt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.hasBin && remote == Bin && noFollow {
-		return listItems{linkInfo}, nil
+	cleaned := path.Clean(remote)
+	if noFollow {
+		if target, ok := f.symlinks[cleaned]; ok {
+			return listItems{makeLinkInfo(cleaned, target)}, nil
+		}
 	}
-	name := f.native(f.resolve(remote))
+	name := f.native(f.resolveLocked(cleaned))
 	info, err := f.root.Stat(name)
 	if err != nil {
 		return nil, err
@@ -252,8 +363,8 @@ func (f *filesystem) stat(remote string, noFollow bool) (sftp.ListerAt, error) {
 func (f *filesystem) Readlink(p string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.hasBin && p == Bin {
-		return "usr/bin", nil
+	if target, ok := f.symlinks[path.Clean(p)]; ok {
+		return target, nil
 	}
 	return "", os.ErrInvalid
 }
@@ -268,7 +379,8 @@ func (f *filesystem) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 func (f *filesystem) list(remote string) (listItems, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	name := f.native(f.resolve(remote))
+	resolved := f.resolveLocked(path.Clean(remote))
+	name := f.native(resolved)
 	entries, err := f.root.Open(name)
 	if err != nil {
 		return nil, err
@@ -277,12 +389,15 @@ func (f *filesystem) list(remote string) (listItems, error) {
 	if err := errors.Join(err, entries.Close()); err != nil {
 		return nil, err
 	}
-	result := make(listItems, 0, len(rows)+1)
+	links := f.symlinksByDir[resolved]
+	result := make(listItems, 0, len(rows)+len(links))
 	for _, info := range rows {
 		result = append(result, f.info(filepath.Join(name, info.Name()), info))
 	}
-	if f.hasBin && remote == Home {
-		result = append(result, linkInfo)
+	for _, linkPath := range links {
+		if target, ok := f.symlinks[linkPath]; ok {
+			result = append(result, makeLinkInfo(linkPath, target))
+		}
 	}
 	return result, nil
 }
@@ -290,5 +405,5 @@ func (f *filesystem) list(remote string) (listItems, error) {
 func (f *filesystem) read(remote string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.root.ReadFile(f.native(f.resolve(remote)))
+	return f.root.ReadFile(f.native(f.resolveLocked(remote)))
 }

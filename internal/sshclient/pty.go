@@ -2,14 +2,14 @@ package sshclient
 
 import (
 	"arcssh/internal/model"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
+	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,42 +18,343 @@ import (
 	"golang.org/x/text/transform"
 )
 
+const (
+	// DefaultPTYBufferSize bounds in-flight PTY output per shell at 512 KiB so
+	// fast remote streams backpressure SSH instead of growing memory unboundedly.
+	DefaultPTYBufferSize = 512 * 1024
+
+	defaultPTYCols = 80
+	defaultPTYRows = 24
+	cwdDebounce    = 120 * time.Millisecond
+)
+
 var ErrInputEncoding = errors.New("terminal input cannot be represented in GBK")
 
-type gbkInput struct{ io.Writer }
+type gbkInput struct {
+	mu     sync.Mutex
+	writer io.Writer
+	enc    transform.Transformer
+	buf    []byte
+}
 
-func (w gbkInput) Write(input []byte) (int, error) {
-	data, err := simplifiedchinese.GBK.NewEncoder().Bytes(input)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInputEncoding, err)
+func newGBKInput(w io.Writer) *gbkInput {
+	return &gbkInput{
+		writer: w,
+		enc:    simplifiedchinese.GBK.NewEncoder(),
+		buf:    make([]byte, 256),
 	}
-	if n, err := w.Writer.Write(data); err != nil {
+}
+
+func (w *gbkInput) Write(input []byte) (int, error) {
+	if len(input) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cap(w.buf) < len(input) {
+		w.buf = make([]byte, len(input))
+	} else {
+		w.buf = w.buf[:cap(w.buf)]
+	}
+	var nDst int
+	for {
+		w.enc.Reset()
+		var err error
+		nDst, _, err = w.enc.Transform(w.buf, input, true)
+		if errors.Is(err, transform.ErrShortDst) {
+			w.buf = make([]byte, len(w.buf)*2)
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInputEncoding, err)
+		}
+		break
+	}
+	if n, err := w.writer.Write(w.buf[:nDst]); err != nil {
 		return 0, err
-	} else if n != len(data) {
+	} else if n != nDst {
 		return 0, io.ErrShortWrite
 	}
 	return len(input), nil
+}
+
+// OutputBuffer is a fixed-capacity ring buffer decoupling SSH PTY reads from
+// WebSocket writes with clean cancellation and zero leaked goroutines.
+type OutputBuffer struct {
+	mu          sync.Mutex
+	buf         []byte
+	head        int
+	size        int
+	writeClosed bool
+	writeErr    error
+	readClosed  bool
+	readReady   chan struct{}
+	writeReady  chan struct{}
+	writeDoneCh chan struct{}
+	closedCh    chan struct{}
+}
+
+func NewOutputBuffer(capacity int) *OutputBuffer {
+	if capacity <= 0 {
+		capacity = DefaultPTYBufferSize
+	}
+	return &OutputBuffer{
+		buf:         make([]byte, capacity),
+		readReady:   make(chan struct{}, 1),
+		writeReady:  make(chan struct{}, 1),
+		writeDoneCh: make(chan struct{}),
+		closedCh:    make(chan struct{}),
+	}
+}
+
+func signalChan(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (b *OutputBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for written < len(p) {
+		b.mu.Lock()
+		if b.readClosed || b.writeClosed {
+			b.mu.Unlock()
+			return written, io.ErrClosedPipe
+		}
+		space := len(b.buf) - b.size
+		if space > 0 {
+			n := min(len(p)-written, space)
+			tail := (b.head + b.size) % len(b.buf)
+			first := min(n, len(b.buf)-tail)
+			copy(b.buf[tail:tail+first], p[written:written+first])
+			if first < n {
+				copy(b.buf[0:n-first], p[written+first:written+n])
+			}
+			b.size += n
+			written += n
+			signalChan(b.readReady)
+			b.mu.Unlock()
+			continue
+		}
+		b.mu.Unlock()
+		select {
+		case <-b.writeReady:
+		case <-b.closedCh:
+			return written, io.ErrClosedPipe
+		case <-b.writeDoneCh:
+			return written, io.ErrClosedPipe
+		}
+	}
+	return written, nil
+}
+
+func (b *OutputBuffer) drainLocked(dst []byte) int {
+	n := min(len(dst), b.size)
+	first := min(n, len(b.buf)-b.head)
+	copy(dst[:first], b.buf[b.head:b.head+first])
+	if first < n {
+		copy(dst[first:n], b.buf[0:n-first])
+	}
+	b.size -= n
+	if b.size == 0 {
+		b.head = 0
+	} else {
+		b.head = (b.head + n) % len(b.buf)
+	}
+	signalChan(b.writeReady)
+	return n
+}
+
+func (b *OutputBuffer) closedErrLocked() error {
+	if b.readClosed {
+		return io.ErrClosedPipe
+	}
+	if b.writeClosed {
+		if b.writeErr != nil {
+			return b.writeErr
+		}
+		return io.EOF
+	}
+	return nil
+}
+
+// Read blocks until at least one byte is available or the buffer is closed.
+func (b *OutputBuffer) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for {
+		b.mu.Lock()
+		if b.size > 0 {
+			n := b.drainLocked(dst)
+			b.mu.Unlock()
+			return n, nil
+		}
+		if err := b.closedErrLocked(); err != nil {
+			b.mu.Unlock()
+			return 0, err
+		}
+		b.mu.Unlock()
+		select {
+		case <-b.readReady:
+		case <-b.writeDoneCh:
+		case <-b.closedCh:
+		}
+	}
+}
+
+// TryRead copies immediately available bytes without blocking.
+func (b *OutputBuffer) TryRead(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.size > 0 {
+		return b.drainLocked(dst), nil
+	}
+	return 0, b.closedErrLocked()
+}
+
+// ReadWait waits for buffered bytes, buffer closure, or deadline expiration.
+// Returning (0, nil) signals that wait expired without new data.
+func (b *OutputBuffer) ReadWait(dst []byte, wait <-chan time.Time) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for {
+		b.mu.Lock()
+		if b.size > 0 {
+			n := b.drainLocked(dst)
+			b.mu.Unlock()
+			return n, nil
+		}
+		if err := b.closedErrLocked(); err != nil {
+			b.mu.Unlock()
+			return 0, err
+		}
+		b.mu.Unlock()
+		select {
+		case <-b.readReady:
+		case <-b.writeDoneCh:
+		case <-b.closedCh:
+		case <-wait:
+			return 0, nil
+		}
+	}
+}
+
+// CloseWrite marks the producer finished while letting consumers drain unread bytes.
+func (b *OutputBuffer) CloseWrite(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.writeClosed {
+		return
+	}
+	b.writeClosed = true
+	b.writeErr = err
+	close(b.writeDoneCh)
+}
+
+// Close immediately unblocks all waiting readers and writers.
+func (b *OutputBuffer) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.readClosed {
+		return nil
+	}
+	b.readClosed = true
+	close(b.closedCh)
+	return nil
 }
 
 type Shell struct {
 	Info       model.ShellInfo
 	remote     *ssh.Session
 	Input      io.Writer
-	Output     *io.PipeReader
-	writer     *io.PipeWriter
+	Output     *OutputBuffer
+	outPipe    *ptyOutput
 	ctx        context.Context
 	cancel     context.CancelFunc
 	once       sync.Once
 	done       chan struct{}
 	ready      chan struct{}
+	readyDone  atomic.Bool
 	exitCode   int
 	exitReason string
 	mu         sync.Mutex
 	attached   bool
 	cwd        string
+	prevCwd    string
+	homeDir    string
+}
+
+func (s *Shell) setCwd(next string) bool {
+	next = path.Clean(strings.TrimSpace(next))
+	if next == "" || !strings.HasPrefix(next, "/") {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cwd == next {
+		return false
+	}
+	if s.cwd != "" {
+		s.prevCwd = s.cwd
+	}
+	s.cwd = next
+	s.Info.Cwd = next
+	return true
+}
+
+func (s *Shell) setHomeDir(home string) bool {
+	home = path.Clean(strings.TrimSpace(home))
+	if home == "" || !strings.HasPrefix(home, "/") {
+		return false
+	}
+	s.mu.Lock()
+	s.homeDir = home
+	assignedInitial := false
+	if s.cwd == "" {
+		s.cwd = home
+		s.Info.Cwd = home
+		assignedInitial = true
+	}
+	out := s.outPipe
+	s.mu.Unlock()
+	if out != nil {
+		out.tracker.onHomeDirReady(home)
+	}
+	return assignedInitial
+}
+
+func (s *Shell) cwdState() (cwd, prevCwd, homeDir string) {
+	s.mu.Lock()
+	cwd, prevCwd, homeDir = s.cwd, s.prevCwd, s.homeDir
+	s.mu.Unlock()
+	return cwd, prevCwd, homeDir
+}
+
+func normalizePTYSize(cols, rows int) (int, int) {
+	if cols < 1 || cols > 65535 {
+		cols = defaultPTYCols
+	}
+	if rows < 1 || rows > 65535 {
+		rows = defaultPTYRows
+	}
+	return cols, rows
 }
 
 func (s *Session) OpenShell() (model.ShellInfo, error) {
+	return s.OpenShellWithSize(defaultPTYCols, defaultPTYRows)
+}
+
+func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
+	cols, rows = normalizePTYSize(cols, rows)
 	ctx, done, err := s.Work()
 	if err != nil {
 		return model.ShellInfo{}, err
@@ -70,22 +371,46 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 		remote.Close()
 		return model.ShellInfo{}, err
 	}
-	reader, writer := io.Pipe()
+	outBuf := NewOutputBuffer(DefaultPTYBufferSize)
 	shellCtx, cancel := context.WithCancel(context.Background())
-	shell := &Shell{remote: remote, Input: stdin, Output: reader, writer: writer, ctx: shellCtx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{})}
-	out := &ptyOutput{shell: shell}
+	shellID := uuid.NewString()
+	shellInfo := s.shellInfo(s.info.SessionID, shellID, time.Now().UnixMilli())
+	shell := &Shell{
+		Info:   shellInfo,
+		remote: remote,
+		Input:  stdin,
+		Output: outBuf,
+		ctx:    shellCtx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		ready:  make(chan struct{}),
+	}
+	out := &ptyOutput{
+		shell:     shell,
+		sessionID: s.info.SessionID,
+		shellID:   shellID,
+		cwdDelay:  cwdDebounce,
+		onCwd: func(sessionID, shellID, cwd string) {
+			s.emitCwd(shellID, cwd)
+		},
+	}
+	out.tracker.shell = shell
+	out.tracker.verifyDir = s.verifyRemoteDir
+	shell.outPipe = out
 	remote.Stdout, remote.Stderr = out, out
 	var textOutputs []*transform.Writer
+	var baseInput io.Writer = stdin
 	if s.prefs.Encoding == "gbk" {
-		shell.Input = gbkInput{stdin}
+		baseInput = newGBKInput(stdin)
 		stdOut := transform.NewWriter(out, simplifiedchinese.GBK.NewDecoder())
 		stdErr := transform.NewWriter(out, simplifiedchinese.GBK.NewDecoder())
 		remote.Stdout, remote.Stderr = stdOut, stdErr
 		textOutputs = []*transform.Writer{stdOut, stdErr}
 	}
+	shell.Input = newTrackedInput(baseInput, &out.tracker)
 	// Servers may decline environment requests while allowing PTY allocation.
 	_ = remote.Setenv("COLORTERM", "truecolor")
-	if err := remote.RequestPty(s.prefs.TermType, 24, 80, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
+	if err := remote.RequestPty(s.prefs.TermType, rows, cols, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
 		shell.Close()
 		return model.ShellInfo{}, fmt.Errorf("request PTY: %w", err)
 	}
@@ -99,15 +424,28 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 		shell.Close()
 		return model.ShellInfo{}, err
 	}
-	shell.Info = s.shellInfo(s.info.SessionID, uuid.NewString(), time.Now().UnixMilli())
-	shell.mu.Lock()
-	if shell.cwd == "" {
-		shell.cwd = s.info.InitialCwd
+	initHome := s.homeDir
+	if initHome == "" {
+		initHome = s.info.InitialCwd
 	}
+	shell.mu.Lock()
+	if initHome != "" {
+		if shell.homeDir == "" {
+			shell.homeDir = initHome
+		}
+		if shell.cwd == "" {
+			shell.cwd = initHome
+			shell.Info.Cwd = initHome
+		}
+	}
+	shellInfoSnap := shell.Info
 	shell.mu.Unlock()
 	s.shells[shell.Info.ShellID] = shell
 	s.wg.Add(2)
 	s.mu.Unlock()
+	if shellInfoSnap.Cwd != "" {
+		out.emitInitialCwd(shellInfoSnap.Cwd)
+	}
 	go func() {
 		defer s.wg.Done()
 		shell.wait(textOutputs)
@@ -115,17 +453,21 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 		delete(s.shells, shell.Info.ShellID)
 		s.mu.Unlock()
 		close(shell.done)
-		shell.writer.Close()
+		shell.Output.CloseWrite(nil)
+		out.close()
 	}()
 	go func() {
 		defer s.wg.Done()
-		defer close(shell.ready)
+		defer func() {
+			shell.readyDone.Store(true)
+			close(shell.ready)
+		}()
 		if err := shell.initialize(s.prefs); err != nil && shell.ctx.Err() == nil {
-			shell.writer.CloseWithError(fmt.Errorf("initialize shell: %w", err))
+			shell.Output.CloseWrite(fmt.Errorf("initialize shell: %w", err))
 			shell.remote.Close()
 		}
 	}()
-	return shell.Info, nil
+	return shellInfoSnap, nil
 }
 
 func (s *Shell) initialize(prefs model.HostPrefs) error {
@@ -161,13 +503,18 @@ func (s *Shell) wait(textOutputs []*transform.Writer) {
 func (s *Shell) Close() {
 	s.once.Do(func() {
 		s.cancel()
+		if s.outPipe != nil {
+			s.outPipe.close()
+		}
 		s.Output.Close()
-		s.writer.Close()
 		s.remote.Close()
 	})
 }
 
 func (s *Shell) AwaitReady() error {
+	if s.readyDone.Load() {
+		return s.ctx.Err()
+	}
 	select {
 	case <-s.ctx.Done():
 		return s.ctx.Err()
@@ -175,6 +522,7 @@ func (s *Shell) AwaitReady() error {
 		return nil
 	}
 }
+
 func (s *Shell) Context() context.Context { return s.ctx }
 
 func (s *Shell) Resize(cols, rows int) error { return s.remote.WindowChange(rows, cols) }
@@ -257,54 +605,149 @@ func (s *Session) ShellCwd(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return files.Getwd()
+	wd, err := files.Getwd()
+	if err == nil && strings.HasPrefix(wd, "/") {
+		s.applyHomeDir(wd)
+	}
+	return wd, err
 }
 
-// OSC 7 is produced by shells that report the current directory to terminals.
+func (s *Session) verifyRemoteDir(ctx context.Context, candidate string) bool {
+	if candidate == "" || !strings.HasPrefix(candidate, "/") {
+		return false
+	}
+	sessCtx, done, err := s.Work()
+	if err != nil {
+		return false
+	}
+	defer done()
+	checkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(sessCtx, cancel)
+	defer stop()
+	if checkCtx.Err() != nil {
+		return false
+	}
+	files, err := s.SFTP()
+	if err != nil || checkCtx.Err() != nil {
+		return false
+	}
+	info, err := files.Stat(candidate)
+	return err == nil && info.IsDir()
+}
+
+// ptyOutput intercepts raw PTY output to track working directory changes
+// (OSC 7, OSC 0/2, prompt analysis + cd cross-verification) without holding
+// locks across OutputBuffer writes.
 type ptyOutput struct {
-	shell   *Shell
-	mu      sync.Mutex
-	pending []byte
+	shell       *Shell
+	mu          sync.Mutex
+	tracker     cwdTracker
+	sessionID   string
+	shellID     string
+	onCwd       func(sessionID, shellID, cwd string)
+	cwdDelay    time.Duration
+	cwdMu       sync.Mutex
+	emitMu      sync.Mutex
+	lastEmitted string
+	pendingCwd  string
+	hasPending  bool
+	cwdTimer    *time.Timer
+	closed      bool
 }
 
 func (p *ptyOutput) Write(data []byte) (int, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.observe(data)
-	return p.shell.writer.Write(data)
+	p.mu.Unlock()
+	return p.shell.Output.Write(data)
 }
 
 func (p *ptyOutput) observe(data []byte) {
-	const marker = "\x1b]7;"
-	if len(p.pending) > 0 {
-		data = append(p.pending, data...)
-		p.pending = nil
+	if p.tracker.shell == nil {
+		p.tracker.shell = p.shell
 	}
-	for {
-		start := bytes.Index(data, []byte(marker))
-		if start < 0 {
-			for n := min(len(data), len(marker)-1); n > 0; n-- {
-				if bytes.HasSuffix(data, []byte(marker[:n])) {
-					p.pending = []byte(marker[:n])
-					break
-				}
-			}
-			return
-		}
-		value := data[start+len(marker):]
-		end := bytes.IndexAny(value, "\a\x1b")
-		if end < 0 {
-			if len(value) <= 4096 {
-				p.pending = bytes.Clone(data[start:])
-			}
-			return
-		}
-		u, err := url.Parse(string(value[:end]))
-		if err == nil && u.Scheme == "file" && strings.HasPrefix(u.Path, "/") {
-			p.shell.mu.Lock()
-			p.shell.cwd = u.Path
-			p.shell.mu.Unlock()
-		}
-		data = value[end+1:]
+	p.tracker.observe(p, data)
+}
+
+func (p *ptyOutput) emitInitialCwd(cwd string) {
+	if p.onCwd == nil || cwd == "" {
+		return
 	}
+	p.emitMu.Lock()
+	defer p.emitMu.Unlock()
+	p.cwdMu.Lock()
+	if p.closed || p.lastEmitted != "" {
+		p.cwdMu.Unlock()
+		return
+	}
+	p.lastEmitted = cwd
+	p.cwdMu.Unlock()
+	p.onCwd(p.sessionID, p.shellID, cwd)
+}
+
+func (p *ptyOutput) scheduleCwd(cwd string) {
+	if p.onCwd == nil {
+		return
+	}
+	delay := p.cwdDelay
+	if delay <= 0 {
+		delay = cwdDebounce
+	}
+	p.cwdMu.Lock()
+	defer p.cwdMu.Unlock()
+	if p.closed {
+		return
+	}
+	if cwd == p.lastEmitted {
+		if p.hasPending {
+			p.hasPending = false
+			if p.cwdTimer != nil {
+				p.cwdTimer.Stop()
+			}
+		}
+		return
+	}
+	if p.hasPending && p.pendingCwd == cwd {
+		return
+	}
+	p.pendingCwd = cwd
+	p.hasPending = true
+	if p.cwdTimer != nil {
+		p.cwdTimer.Reset(delay)
+		return
+	}
+	p.cwdTimer = time.AfterFunc(delay, p.flushCwd)
+}
+
+func (p *ptyOutput) flushCwd() {
+	p.emitMu.Lock()
+	defer p.emitMu.Unlock()
+	p.cwdMu.Lock()
+	if p.closed || !p.hasPending {
+		p.cwdMu.Unlock()
+		return
+	}
+	cwd := p.pendingCwd
+	p.hasPending = false
+	if cwd == p.lastEmitted {
+		p.cwdMu.Unlock()
+		return
+	}
+	p.lastEmitted = cwd
+	p.cwdMu.Unlock()
+	p.onCwd(p.sessionID, p.shellID, cwd)
+}
+
+func (p *ptyOutput) close() {
+	p.tracker.close()
+	p.cwdMu.Lock()
+	p.closed = true
+	p.hasPending = false
+	if p.cwdTimer != nil {
+		p.cwdTimer.Stop()
+	}
+	p.cwdMu.Unlock()
+	p.emitMu.Lock()
+	p.emitMu.Unlock()
 }

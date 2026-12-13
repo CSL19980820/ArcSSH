@@ -185,7 +185,10 @@ func (r *Runtime) session(ctx context.Context, exe string, args []string, env ma
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	args = append(slices.Clone(args), "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-builtin-tools", "--no-approve")
-	for _, k := range []string{"SYSTEMROOT", "COMSPEC", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH"} {
+	for _, k := range []string{
+		"SYSTEMROOT", "COMSPEC", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+		"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR",
+	} {
 		if _, set := env[k]; !set {
 			if v, ok := os.LookupEnv(k); ok {
 				env[k] = v

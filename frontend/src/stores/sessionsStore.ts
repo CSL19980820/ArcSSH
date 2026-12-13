@@ -1,16 +1,73 @@
 import { create } from 'zustand'
 import { backendApi, onEvent } from '@/api/backend'
+import {
+  broadcastInputToTerminals,
+  focusTerminal,
+  sendInputToTerminal,
+  unregisterTerminal,
+  writeLocalToTerminal
+} from '@/lib/terminalRegistry'
+import { useHostsStore } from '@/stores/hostsStore'
+import { useTelemetryStore } from '@/stores/telemetryStore'
+import { useUiStore } from '@/stores/uiStore'
 import type {
-  MonitorSnapshot,
+  QuickConnectRequest,
   SessionInfo,
   SessionStatusEvent,
-  TransferProgress
+  ShellInfo
 } from '@/types/arcssh'
+
+/** 单个工作区标签允许的最大分屏窗格数 */
+export const MAX_PANES_PER_TAB = 6
+
+/**
+ * 分屏方向：
+ * - horizontal: 左右并排切分（沿水平轴排列子窗格）
+ * - vertical: 上下堆叠切分（沿垂直轴排列子窗格）
+ */
+export type SplitDirection = 'horizontal' | 'vertical'
+export type FocusDirection = 'up' | 'down' | 'left' | 'right'
+export type ActiveView = 'hosts' | 'session' | 'services'
+export type BroadcastMode = 'tab' | 'custom'
+export type BroadcastInputMode = 'realtime' | 'line'
+
+export interface SplitLeafNode {
+  type: 'leaf'
+  paneId: string
+  sessionId: string
+  shellId: string
+}
+
+export interface SplitBranchNode {
+  type: 'split'
+  splitId: string
+  direction: SplitDirection
+  children: SplitNode[]
+  sizes?: number[]
+}
+
+export type SplitNode = SplitLeafNode | SplitBranchNode
+
+export interface WorkspaceTab {
+  tabId: string
+  primarySessionId: string
+  title?: string
+  pinned?: boolean
+  root: SplitNode
+  focusedPaneId: string
+  maximizedPaneId: string | null
+}
 
 export interface SessionPaneState {
   showFiles: boolean
   showMonitor: boolean
-  layoutTick: number
+}
+
+export interface BroadcastState {
+  enabled: boolean
+  mode: BroadcastMode
+  targetPaneIds: string[]
+  inputMode: BroadcastInputMode
 }
 
 export interface TargetDirNav {
@@ -18,387 +75,1576 @@ export interface TargetDirNav {
   nonce: number
 }
 
-interface SessionsState {
-  sessions: SessionInfo[]
-  activeView: 'hosts' | 'services' | 'session' | 'dual'
-  activeSessionId: string | null
-  leftSessionId: string | null
-  rightSessionId: string | null
-  syncInput: boolean
-  activeShellBySession: Record<string, string>
-  panesBySession: Record<string, SessionPaneState>
-  monitorsBySession: Record<string, MonitorSnapshot>
-  monitorPausedBySession: Record<string, boolean>
-  transfersBySession: Record<string, TransferProgress[]>
-  targetDirBySession: Record<string, TargetDirNav>
-  pendingCmdByShell: Record<string, string>
-  initEvents: () => void
-  disposeEvents: () => void
-  connectHost: (hostId: string, openFiles?: boolean, openMonitor?: boolean) => Promise<SessionInfo>
-  openInRightSplit: (hostId: string) => Promise<SessionInfo>
-  openSessionAtPath: (hostId: string, workDir?: string, autoCommand?: string) => Promise<void>
-  consumePendingShellCommand: (shellId: string) => string | null
-  openExtraShell: (sessionId: string) => Promise<void>
-  closeShell: (sessionId: string, shellId: string) => Promise<void>
-  setActiveShell: (sessionId: string, shellId: string) => void
-  closeSession: (sessionId: string) => Promise<void>
-  switchToSession: (sessionId: string) => void
-  switchToHosts: () => void
-  switchToServices: () => void
-  switchToDual: () => void
-  setDualSession: (side: 'left' | 'right', sessionId: string | null) => void
-  setSyncInput: (sync: boolean) => void
-  broadcastDualInput: (sourceShellId: string, data: string) => void
-  togglePane: (sessionId: string, pane: 'showFiles' | 'showMonitor') => void
-  bumpLayout: (sessionId: string) => void
-  setMonitorSnapshot: (sessionId: string, snap: MonitorSnapshot) => void
-  setMonitorPaused: (sessionId: string, paused: boolean) => void
+export interface ConnectHostOptions {
+  openFiles?: boolean
+  openMonitor?: boolean
+  cols?: number
+  rows?: number
+  /** 为 true 时若该主机已有活跃会话（connected/connecting），直接切换聚焦而不重复建连 */
+  reuseExisting?: boolean
 }
 
-const terminalWriters = new Map<string, (cmd: string) => void>()
-let unsubEvents: Array<() => void> = []
+export interface SplitPaneTarget {
+  sessionId?: string
+  shellId?: string
+  hostId?: string
+  cols?: number
+  rows?: number
+}
+
+let idSeq = 1
 let dirNavNonce = 1
+let unsubEvents: Array<() => void> = []
 
-export function registerTerminalWriter(shellId: string, writer: (text: string) => void) {
-  terminalWriters.set(shellId, writer)
+function nextId(prefix: string): string {
+  idSeq += 1
+  return `${prefix}-${Date.now().toString(36)}-${idSeq}`
 }
 
-export function unregisterTerminalWriter(shellId: string) {
-  terminalWriters.delete(shellId)
+// ============================================================================
+// 自由递归二叉窗格树纯函数集合（导出供分屏渲染层复用）
+// ============================================================================
+
+export function collectLeafPanes(node: SplitNode): SplitLeafNode[] {
+  if (node.type === 'leaf') return [node]
+  const out: SplitLeafNode[] = []
+  for (const child of node.children) {
+    out.push(...collectLeafPanes(child))
+  }
+  return out
+}
+
+export function countLeafPanes(node: SplitNode): number {
+  if (node.type === 'leaf') return 1
+  let total = 0
+  for (const child of node.children) total += countLeafPanes(child)
+  return total
+}
+
+export function findLeafPane(node: SplitNode, paneId: string): SplitLeafNode | null {
+  if (node.type === 'leaf') {
+    return node.paneId === paneId ? node : null
+  }
+  for (const child of node.children) {
+    const hit = findLeafPane(child, paneId)
+    if (hit) return hit
+  }
+  return null
+}
+
+function splitLeafInTree(
+  node: SplitNode,
+  targetPaneId: string,
+  direction: SplitDirection,
+  newLeaf: SplitLeafNode
+): SplitNode {
+  if (node.type === 'leaf') {
+    if (node.paneId !== targetPaneId) return node
+    return {
+      type: 'split',
+      splitId: nextId('split'),
+      direction,
+      children: [node, newLeaf],
+      sizes: [50, 50]
+    }
+  }
+  let changed = false
+  const nextChildren = node.children.map((child) => {
+    const updated = splitLeafInTree(child, targetPaneId, direction, newLeaf)
+    if (updated !== child) changed = true
+    return updated
+  })
+  return changed ? { ...node, children: nextChildren } : node
+}
+
+function normalizeSizes(sizes: number[] | undefined, count: number): number[] {
+  if (!sizes || sizes.length !== count) {
+    const even = 100 / Math.max(1, count)
+    return Array.from({ length: count }, () => even)
+  }
+  const sum = sizes.reduce((acc, v) => acc + (Number.isFinite(v) && v > 0 ? v : 0), 0)
+  if (sum <= 0) {
+    const even = 100 / Math.max(1, count)
+    return Array.from({ length: count }, () => even)
+  }
+  return sizes.map((v) => ((Number.isFinite(v) && v > 0 ? v : 0) / sum) * 100)
+}
+
+function removeLeafFromTree(node: SplitNode, targetPaneId: string): SplitNode | null {
+  if (node.type === 'leaf') {
+    return node.paneId === targetPaneId ? null : node
+  }
+
+  const nextChildren: SplitNode[] = []
+  const nextSizes: number[] = []
+  let changed = false
+
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]
+    const updated = removeLeafFromTree(child, targetPaneId)
+    if (updated !== child) changed = true
+    if (updated !== null) {
+      nextChildren.push(updated)
+      if (node.sizes && typeof node.sizes[i] === 'number') {
+        nextSizes.push(node.sizes[i])
+      }
+    }
+  }
+
+  if (!changed) return node
+  if (nextChildren.length === 0) return null
+  if (nextChildren.length === 1) return nextChildren[0]
+
+  return {
+    ...node,
+    children: nextChildren,
+    sizes: nextSizes.length === nextChildren.length ? normalizeSizes(nextSizes, nextChildren.length) : undefined
+  }
+}
+
+function removeLeavesByPredicate(
+  node: SplitNode,
+  shouldRemove: (leaf: SplitLeafNode) => boolean
+): SplitNode | null {
+  if (node.type === 'leaf') {
+    return shouldRemove(node) ? null : node
+  }
+  const nextChildren: SplitNode[] = []
+  const nextSizes: number[] = []
+  let changed = false
+
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]
+    const updated = removeLeavesByPredicate(child, shouldRemove)
+    if (updated !== child) changed = true
+    if (updated !== null) {
+      nextChildren.push(updated)
+      if (node.sizes && typeof node.sizes[i] === 'number') {
+        nextSizes.push(node.sizes[i])
+      }
+    }
+  }
+
+  if (!changed) return node
+  if (nextChildren.length === 0) return null
+  if (nextChildren.length === 1) return nextChildren[0]
+  return {
+    ...node,
+    children: nextChildren,
+    sizes: nextSizes.length === nextChildren.length ? normalizeSizes(nextSizes, nextChildren.length) : undefined
+  }
+}
+
+function mapLeavesInTree(
+  node: SplitNode,
+  mapper: (leaf: SplitLeafNode) => SplitLeafNode
+): SplitNode {
+  if (node.type === 'leaf') return mapper(node)
+  let changed = false
+  const nextChildren = node.children.map((child) => {
+    const updated = mapLeavesInTree(child, mapper)
+    if (updated !== child) changed = true
+    return updated
+  })
+  return changed ? { ...node, children: nextChildren } : node
+}
+
+function updateSplitSizesInTree(
+  node: SplitNode,
+  splitId: string,
+  sizes: number[]
+): SplitNode {
+  if (node.type === 'leaf') return node
+  if (node.splitId === splitId) {
+    if (sizes.length !== node.children.length) return node
+    return { ...node, sizes: normalizeSizes(sizes, node.children.length) }
+  }
+  let changed = false
+  const nextChildren = node.children.map((child) => {
+    const updated = updateSplitSizesInTree(child, splitId, sizes)
+    if (updated !== child) changed = true
+    return updated
+  })
+  return changed ? { ...node, children: nextChildren } : node
+}
+
+interface PaneRect {
+  leaf: SplitLeafNode
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+function computePaneRects(
+  node: SplitNode,
+  x0 = 0,
+  y0 = 0,
+  x1 = 100,
+  y1 = 100,
+  out: PaneRect[] = []
+): PaneRect[] {
+  if (node.type === 'leaf') {
+    out.push({ leaf: node, x0, y0, x1, y1 })
+    return out
+  }
+  const weights = normalizeSizes(node.sizes, node.children.length)
+  let cursor = node.direction === 'horizontal' ? x0 : y0
+  const span = node.direction === 'horizontal' ? x1 - x0 : y1 - y0
+
+  for (let i = 0; i < node.children.length; i += 1) {
+    const delta = (weights[i] / 100) * span
+    if (node.direction === 'horizontal') {
+      computePaneRects(node.children[i], cursor, y0, cursor + delta, y1, out)
+    } else {
+      computePaneRects(node.children[i], x0, cursor, x1, cursor + delta, out)
+    }
+    cursor += delta
+  }
+  return out
+}
+
+/**
+ * 基于几何空间邻接关系查找指定方向上最近的窗格。
+ */
+export function findAdjacentPane(
+  root: SplitNode,
+  focusedPaneId: string,
+  dir: FocusDirection
+): SplitLeafNode | null {
+  const rects = computePaneRects(root)
+  const cur = rects.find((r) => r.leaf.paneId === focusedPaneId)
+  if (!cur) return rects[0]?.leaf ?? null
+
+  const curCx = (cur.x0 + cur.x1) / 2
+  const curCy = (cur.y0 + cur.y1) / 2
+  const eps = 0.5
+
+  let best: { leaf: SplitLeafNode; score: number } | null = null
+
+  for (const cand of rects) {
+    if (cand.leaf.paneId === focusedPaneId) continue
+    const candCx = (cand.x0 + cand.x1) / 2
+    const candCy = (cand.y0 + cand.y1) / 2
+
+    let primaryGap = 0
+    let overlap = 0
+    let secondaryDist = 0
+
+    if (dir === 'left') {
+      if (cand.x1 > cur.x0 + eps) continue
+      primaryGap = Math.max(0, cur.x0 - cand.x1)
+      overlap = Math.min(cur.y1, cand.y1) - Math.max(cur.y0, cand.y0)
+      secondaryDist = Math.abs(curCy - candCy)
+    } else if (dir === 'right') {
+      if (cand.x0 < cur.x1 - eps) continue
+      primaryGap = Math.max(0, cand.x0 - cur.x1)
+      overlap = Math.min(cur.y1, cand.y1) - Math.max(cur.y0, cand.y0)
+      secondaryDist = Math.abs(curCy - candCy)
+    } else if (dir === 'up') {
+      if (cand.y1 > cur.y0 + eps) continue
+      primaryGap = Math.max(0, cur.y0 - cand.y1)
+      overlap = Math.min(cur.x1, cand.x1) - Math.max(cur.x0, cand.x0)
+      secondaryDist = Math.abs(curCx - candCx)
+    } else {
+      if (cand.y0 < cur.y1 - eps) continue
+      primaryGap = Math.max(0, cand.y0 - cur.y1)
+      overlap = Math.min(cur.x1, cand.x1) - Math.max(cur.x0, cand.x0)
+      secondaryDist = Math.abs(curCx - candCx)
+    }
+
+    // 优先选择有轴向投影重叠且紧邻边界的窗格
+    const overlapPenalty = overlap > eps ? 0 : 1000
+    const score = overlapPenalty + primaryGap * 10 + secondaryDist
+    if (!best || score < best.score) {
+      best = { leaf: cand.leaf, score }
+    }
+  }
+
+  return best?.leaf ?? null
+}
+
+function buildSessionIndex(sessions: SessionInfo[]): Record<string, SessionInfo> {
+  const map: Record<string, SessionInfo> = {}
+  for (const item of sessions) map[item.sessionId] = item
+  return map
+}
+
+function deriveActiveSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
+  if (!activeTabId) return null
+  const tab = tabs.find((t) => t.tabId === activeTabId)
+  if (!tab) return null
+  const focused = findLeafPane(tab.root, tab.focusedPaneId)
+  return focused?.sessionId ?? tab.primarySessionId ?? null
+}
+
+function collectReferencedSessionIds(tabs: WorkspaceTab[]): Set<string> {
+  const used = new Set<string>()
+  for (const tab of tabs) {
+    for (const leaf of collectLeafPanes(tab.root)) {
+      used.add(leaf.sessionId)
+    }
+  }
+  return used
+}
+
+function diffOrphanSessions(
+  candidateTabs: WorkspaceTab[],
+  remainingTabs: WorkspaceTab[]
+): string[] {
+  const stillUsed = collectReferencedSessionIds(remainingTabs)
+  const orphans = new Set<string>()
+  for (const tab of candidateTabs) {
+    for (const leaf of collectLeafPanes(tab.root)) {
+      if (leaf.sessionId && !stillUsed.has(leaf.sessionId)) {
+        orphans.add(leaf.sessionId)
+      }
+    }
+  }
+  return Array.from(orphans)
+}
+
+/** 计算关闭单个标签后将被彻底销毁的孤儿会话 ID 列表 */
+export function getSessionsClosedByTab(
+  tabs: WorkspaceTab[],
+  tabId: string,
+  force = false
+): string[] {
+  const target = tabs.find((t) => t.tabId === tabId)
+  if (!target || (target.pinned && !force)) return []
+  return diffOrphanSessions([target], tabs.filter((t) => t.tabId !== tabId))
+}
+
+/** 计算「关闭其他标签」后将被彻底销毁的孤儿会话 ID 列表 */
+export function getSessionsClosedByOtherTabs(tabs: WorkspaceTab[], keepTabId: string): string[] {
+  if (!tabs.some((t) => t.tabId === keepTabId)) return []
+  const removed = tabs.filter((t) => t.tabId !== keepTabId && !t.pinned)
+  if (removed.length === 0) return []
+  const remaining = tabs.filter((t) => t.tabId === keepTabId || t.pinned)
+  return diffOrphanSessions(removed, remaining)
+}
+
+/** 计算「关闭右侧标签」后将被彻底销毁的孤儿会话 ID 列表 */
+export function getSessionsClosedByTabsToRight(tabs: WorkspaceTab[], fromTabId: string): string[] {
+  const idx = tabs.findIndex((t) => t.tabId === fromTabId)
+  if (idx < 0 || idx >= tabs.length - 1) return []
+  const removed = tabs.slice(idx + 1).filter((t) => !t.pinned)
+  if (removed.length === 0) return []
+  const removedIds = new Set(removed.map((t) => t.tabId))
+  const remaining = tabs.filter((t) => !removedIds.has(t.tabId))
+  return diffOrphanSessions(removed, remaining)
+}
+
+/** 计算关闭单个窗格后将被彻底销毁的孤儿会话 ID 列表 */
+export function getSessionsClosedByPane(
+  tabs: WorkspaceTab[],
+  tabId: string,
+  paneId: string
+): string[] {
+  const tab = tabs.find((t) => t.tabId === tabId)
+  if (!tab) return []
+  const leaves = collectLeafPanes(tab.root)
+  if (leaves.length <= 1) {
+    return getSessionsClosedByTab(tabs, tabId)
+  }
+  const closingLeaf = leaves.find((l) => l.paneId === paneId)
+  if (!closingLeaf) return []
+  const stillUsed = new Set<string>()
+  for (const t of tabs) {
+    for (const l of collectLeafPanes(t.root)) {
+      if (t.tabId === tabId && l.paneId === paneId) continue
+      stillUsed.add(l.sessionId)
+    }
+  }
+  return stillUsed.has(closingLeaf.sessionId) ? [] : [closingLeaf.sessionId]
+}
+
+function collectReferencedShellIds(tabs: WorkspaceTab[]): Set<string> {
+  const used = new Set<string>()
+  for (const tab of tabs) {
+    for (const leaf of collectLeafPanes(tab.root)) {
+      used.add(leaf.shellId)
+    }
+  }
+  return used
+}
+
+function collectAllPaneIds(tabs: WorkspaceTab[]): Set<string> {
+  const ids = new Set<string>()
+  for (const tab of tabs) {
+    for (const leaf of collectLeafPanes(tab.root)) {
+      ids.add(leaf.paneId)
+    }
+  }
+  return ids
+}
+
+function createSingleLeafTab(sessionId: string, shellId: string, title?: string): WorkspaceTab {
+  const paneId = nextId('pane')
+  return {
+    tabId: nextId('tab'),
+    primarySessionId: sessionId,
+    title,
+    pinned: false,
+    root: {
+      type: 'leaf',
+      paneId,
+      sessionId,
+      shellId
+    },
+    focusedPaneId: paneId,
+    maximizedPaneId: null
+  }
 }
 
 export function sendCommandToShell(shellId: string, command: string): boolean {
-  const writer = terminalWriters.get(shellId)
-  if (!writer) return false
-  writer(command)
-  return true
+  return sendInputToTerminal(shellId, command)
 }
 
-function appendTransfer(
-  prevMap: Record<string, TransferProgress[]>,
-  sessionId: string,
-  prog: TransferProgress
-): Record<string, TransferProgress[]> {
-  if (!sessionId) return prevMap
-  const prev = prevMap[sessionId] ?? []
-  const idx = prev.findIndex((t) => t.transferId === prog.transferId)
-  const next = idx >= 0 ? prev.map((t, i) => (i === idx ? prog : t)) : [prog, ...prev]
-  return { ...prevMap, [sessionId]: next.slice(0, 20) }
+export interface SessionsState {
+  sessions: SessionInfo[]
+  sessionById: Record<string, SessionInfo>
+  tabs: WorkspaceTab[]
+  activeTabId: string | null
+  activeView: ActiveView
+  activeSessionId: string | null
+  activeShellBySession: Record<string, string>
+  panesBySession: Record<string, SessionPaneState>
+  broadcast: BroadcastState
+  targetDirBySession: Record<string, TargetDirNav>
+  pendingCmdByShell: Record<string, string>
+
+  initEvents: () => void
+  disposeEvents: () => void
+
+  connectHost: (
+    hostId: string,
+    openFilesOrOptions?: boolean | ConnectHostOptions,
+    openMonitor?: boolean
+  ) => Promise<SessionInfo>
+  connectQuickHost: (
+    req: QuickConnectRequest,
+    options?: { openFiles?: boolean; openMonitor?: boolean }
+  ) => Promise<SessionInfo>
+  duplicateSession: (sessionId: string, cols?: number, rows?: number) => Promise<SessionInfo>
+  reconnectSession: (sessionId: string, cols?: number, rows?: number) => Promise<SessionInfo>
+  openSessionAtPath: (hostId: string, workDir?: string, autoCommand?: string) => Promise<void>
+  consumePendingShellCommand: (shellId: string) => string | null
+
+  openExtraShell: (sessionId: string, cols?: number, rows?: number) => Promise<ShellInfo>
+  closeShell: (sessionId: string, shellId: string) => Promise<void>
+  setActiveShell: (sessionId: string, shellId: string) => void
+  closeSession: (sessionId: string) => Promise<void>
+
+  switchToTab: (tabId: string) => void
+  switchToSession: (sessionId: string) => void
+  switchToHosts: () => void
+  switchToServices: () => void
+
+  reorderTabs: (fromIdx: number, toIdx: number) => void
+  togglePinTab: (tabId: string) => void
+  renameTab: (tabId: string, title: string) => void
+  closeTab: (tabId: string, options?: { force?: boolean }) => Promise<boolean>
+  closeOtherTabs: (tabId: string) => Promise<void>
+  closeTabsToRight: (tabId: string) => Promise<void>
+
+  splitPane: (
+    tabId: string,
+    paneId: string,
+    direction: SplitDirection,
+    target?: SplitPaneTarget
+  ) => Promise<string>
+  closePane: (tabId: string, paneId: string) => Promise<void>
+  focusPane: (tabId: string, paneId: string) => void
+  focusPaneDirection: (tabId: string, dir: FocusDirection) => string | null
+  toggleMaximizePane: (tabId: string, paneId: string) => void
+  replacePaneSession: (tabId: string, paneId: string, sessionId: string, shellId: string) => void
+  updateSplitSizes: (tabId: string, splitId: string, sizes: number[]) => void
+
+  toggleBroadcast: () => void
+  setBroadcastEnabled: (enabled: boolean) => void
+  setBroadcastMode: (mode: BroadcastMode) => void
+  toggleBroadcastTarget: (paneId: string) => void
+  setBroadcastTargets: (paneIds: string[]) => void
+  setBroadcastInputMode: (inputMode: BroadcastInputMode) => void
+  sendBroadcastInput: (data: string, sourceShellId?: string) => number
+
+  togglePane: (sessionId: string, pane: 'showFiles' | 'showMonitor') => void
+  setPaneVisibility: (sessionId: string, pane: 'showFiles' | 'showMonitor', visible: boolean) => void
 }
 
-export const useSessionsStore = create<SessionsState>((set, get) => ({
-  sessions: [],
-  activeView: 'hosts',
-  activeSessionId: null,
-  leftSessionId: null,
-  rightSessionId: null,
-  syncInput: false,
-  activeShellBySession: {},
-  panesBySession: {},
-  monitorsBySession: {},
-  monitorPausedBySession: {},
-  transfersBySession: {},
-  targetDirBySession: {},
-  pendingCmdByShell: {},
+export const useSessionsStore = create<SessionsState>((set, get) => {
+  const cleanupOrphanSessions = async (candidateSessionIds: Iterable<string>) => {
+    const referenced = collectReferencedSessionIds(get().tabs)
+    const orphans: string[] = []
+    const seen = new Set<string>()
+    for (const sid of candidateSessionIds) {
+      if (!sid || seen.has(sid) || referenced.has(sid)) continue
+      seen.add(sid)
+      orphans.push(sid)
+    }
+    await Promise.all(orphans.map((sid) => get().closeSession(sid).catch(() => {})))
+  }
 
-  initEvents: () => {
-    if (unsubEvents.length > 0) return
-    unsubEvents.push(
-      onEvent<SessionStatusEvent>('session:status', (ev) => {
-        set((s) => ({
-          sessions: s.sessions.map((item) =>
-            item.sessionId === ev.sessionId
-              ? { ...item, status: ev.status, error: ev.error }
-              : item
-          )
-        }))
-      }),
-      onEvent<MonitorSnapshot>('monitor:update', (snap) => {
-        set((s) => ({
-          monitorsBySession: { ...s.monitorsBySession, [snap.sessionId]: snap }
-        }))
-      }),
-      onEvent<TransferProgress>('sftp:progress', (prog) => {
-        set((s) => {
-          let next = appendTransfer(s.transfersBySession, prog.sessionId, prog)
-          if (prog.srcSessionId && prog.srcSessionId !== prog.sessionId) {
-            next = appendTransfer(next, prog.srcSessionId, prog)
-          }
-          if (prog.dstSessionId && prog.dstSessionId !== prog.sessionId) {
-            next = appendTransfer(next, prog.dstSessionId, prog)
-          }
-          return { transfersBySession: next }
+  return {
+    sessions: [],
+    sessionById: {},
+    tabs: [],
+    activeTabId: null,
+    activeView: 'hosts',
+    activeSessionId: null,
+    activeShellBySession: {},
+    panesBySession: {},
+    broadcast: {
+      enabled: false,
+      mode: 'tab',
+      targetPaneIds: [],
+      inputMode: 'realtime'
+    },
+    targetDirBySession: {},
+    pendingCmdByShell: {},
+
+    initEvents: () => {
+      if (unsubEvents.length > 0) return
+      unsubEvents.push(
+        onEvent<SessionStatusEvent>('session:status', (ev) => {
+          if (!ev?.sessionId) return
+          set((s) => {
+            const existing = s.sessionById[ev.sessionId]
+            if (!existing) return s
+            if (existing.status === ev.status && existing.error === ev.error) return s
+            const updated: SessionInfo = { ...existing, status: ev.status, error: ev.error }
+            return {
+              sessions: s.sessions.map((item) =>
+                item.sessionId === ev.sessionId ? updated : item
+              ),
+              sessionById: { ...s.sessionById, [ev.sessionId]: updated }
+            }
+          })
         })
+      )
+    },
+
+    disposeEvents: () => {
+      for (const off of unsubEvents) off()
+      unsubEvents = []
+    },
+
+    connectHost: async (hostId, openFilesOrOptions, openMonitorArg) => {
+      const hostSummary = useHostsStore.getState().hosts.find((h) => h.id === hostId)
+      const opts: ConnectHostOptions =
+        typeof openFilesOrOptions === 'object' && openFilesOrOptions !== null
+          ? openFilesOrOptions
+          : {
+              openFiles: typeof openFilesOrOptions === 'boolean' ? openFilesOrOptions : undefined,
+              openMonitor: openMonitorArg
+            }
+
+      if (opts.reuseExisting) {
+        const curState = get()
+        for (const tab of curState.tabs) {
+          for (const leaf of collectLeafPanes(tab.root)) {
+            const sess = curState.sessionById[leaf.sessionId]
+            if (
+              sess &&
+              sess.hostId === hostId &&
+              (sess.status === 'connected' || sess.status === 'connecting')
+            ) {
+              curState.switchToTab(tab.tabId)
+              if (tab.focusedPaneId !== leaf.paneId) {
+                curState.focusPane(tab.tabId, leaf.paneId)
+              }
+              if (leaf.shellId) {
+                requestAnimationFrame(() => focusTerminal(leaf.shellId))
+              }
+              return sess
+            }
+          }
+        }
+      }
+
+      const showFiles = opts.openFiles ?? hostSummary?.openFilesByDefault ?? true
+      const showMonitor = opts.openMonitor ?? hostSummary?.openMonitorByDefault ?? false
+
+      const info =
+        opts.cols && opts.rows && opts.cols > 0 && opts.rows > 0
+          ? await backendApi.connectHostWithSize(hostId, opts.cols, opts.rows)
+          : await backendApi.connectHost(hostId)
+
+      const primaryShellId = info.shells[0]?.shellId ?? ''
+      const tab = createSingleLeafTab(info.sessionId, primaryShellId)
+
+      useHostsStore.getState().markHostConnected(hostId)
+      if (primaryShellId && info.initialCwd) {
+        useTelemetryStore.getState().setShellCwd(info.sessionId, primaryShellId, info.initialCwd)
+      }
+
+      set((s) => {
+        const nextSessions = [...s.sessions, info]
+        const nextTabs = [...s.tabs, tab]
+        return {
+          sessions: nextSessions,
+          sessionById: { ...s.sessionById, [info.sessionId]: info },
+          tabs: nextTabs,
+          activeTabId: tab.tabId,
+          activeSessionId: info.sessionId,
+          activeView: 'session',
+          activeShellBySession: {
+            ...s.activeShellBySession,
+            [info.sessionId]: primaryShellId
+          },
+          panesBySession: {
+            ...s.panesBySession,
+            [info.sessionId]: { showFiles, showMonitor }
+          }
+        }
       })
-    )
-  },
 
-  disposeEvents: () => {
-    for (const off of unsubEvents) off()
-    unsubEvents = []
-  },
+      return info
+    },
 
-  connectHost: async (hostId, openFiles = true, openMonitor = true) => {
-    const info = await backendApi.connectHost(hostId)
-    set((s) => ({
-      sessions: [...s.sessions, info],
-      panesBySession: {
-        ...s.panesBySession,
-        [info.sessionId]: { showFiles: openFiles, showMonitor: openMonitor, layoutTick: 0 }
-      },
-      activeShellBySession: {
-        ...s.activeShellBySession,
-        [info.sessionId]: info.shells[0]?.shellId ?? ''
-      },
-      leftSessionId: s.leftSessionId ?? info.sessionId,
-      rightSessionId:
-        s.leftSessionId && !s.rightSessionId ? info.sessionId : s.rightSessionId,
-      activeSessionId: info.sessionId,
-      activeView: 'session'
-    }))
-    return info
-  },
+    connectQuickHost: async (req, options) => {
+      const info = await backendApi.quickConnect(req)
+      const primaryShellId = info.shells[0]?.shellId ?? ''
+      const tab = createSingleLeafTab(info.sessionId, primaryShellId)
 
-  openInRightSplit: async (hostId) => {
-    const info = await backendApi.connectHost(hostId)
-    set((s) => {
-      const left = s.leftSessionId ?? s.activeSessionId ?? s.sessions[0]?.sessionId ?? null
-      return {
+      if (req.saveHost) {
+        void useHostsStore.getState().refreshList().catch(() => {})
+      }
+      if (primaryShellId && info.initialCwd) {
+        useTelemetryStore.getState().setShellCwd(info.sessionId, primaryShellId, info.initialCwd)
+      }
+
+      const showFiles = options?.openFiles ?? true
+      const showMonitor = options?.openMonitor ?? false
+
+      set((s) => ({
         sessions: [...s.sessions, info],
-        panesBySession: {
-          ...s.panesBySession,
-          [info.sessionId]: { showFiles: true, showMonitor: false, layoutTick: 0 }
-        },
+        sessionById: { ...s.sessionById, [info.sessionId]: info },
+        tabs: [...s.tabs, tab],
+        activeTabId: tab.tabId,
+        activeSessionId: info.sessionId,
+        activeView: 'session',
         activeShellBySession: {
           ...s.activeShellBySession,
-          [info.sessionId]: info.shells[0]?.shellId ?? ''
+          [info.sessionId]: primaryShellId
         },
-        leftSessionId: left,
-        rightSessionId: info.sessionId,
-        activeSessionId: info.sessionId,
-        activeView: 'dual'
-      }
-    })
-    return info
-  },
-
-  openSessionAtPath: async (hostId, workDir, autoCommand) => {
-    const existing = get().sessions.find((s) => s.hostId === hostId && s.status === 'connected')
-    let targetSession = existing
-    if (!existing) {
-      targetSession = await get().connectHost(hostId, true, true)
-    } else {
-      set({ activeSessionId: existing.sessionId, activeView: 'session' })
-    }
-    if (!targetSession) return
-
-    const sid = targetSession.sessionId
-    if (workDir) {
-      set((s) => ({
         panesBySession: {
           ...s.panesBySession,
-          [sid]: {
-            ...(s.panesBySession[sid] ?? { showMonitor: true, layoutTick: 0 }),
-            showFiles: true
-          }
-        },
-        targetDirBySession: {
-          ...s.targetDirBySession,
-          [sid]: { path: workDir, nonce: ++dirNavNonce }
+          [info.sessionId]: { showFiles, showMonitor }
         }
       }))
-    }
-    if (autoCommand) {
-      const shellId =
-        get().activeShellBySession[sid] || targetSession.shells[0]?.shellId || ''
-      if (shellId) {
-        if (!sendCommandToShell(shellId, autoCommand)) {
-          set((s) => ({
-            pendingCmdByShell: { ...s.pendingCmdByShell, [shellId]: autoCommand }
-          }))
-        }
+
+      return info
+    },
+
+    duplicateSession: async (sessionId, cols, rows) => {
+      const source = get().sessionById[sessionId]
+      if (!source) throw new Error('源会话不存在')
+      if (!source.hostId) {
+        throw new Error('临时快速连接未保存主机配置，无法直接复制会话')
       }
-    }
-  },
+      const prevPane = get().panesBySession[sessionId]
+      return get().connectHost(source.hostId, {
+        openFiles: prevPane?.showFiles,
+        openMonitor: prevPane?.showMonitor,
+        cols,
+        rows
+      })
+    },
 
-  consumePendingShellCommand: (shellId) => {
-    const cmd = get().pendingCmdByShell[shellId]
-    if (!cmd) return null
-    set((s) => {
-      const next = { ...s.pendingCmdByShell }
-      delete next[shellId]
-      return { pendingCmdByShell: next }
-    })
-    return cmd
-  },
+    reconnectSession: async (sessionId, cols, rows) => {
+      const prevSession = get().sessionById[sessionId]
+      if (!prevSession) throw new Error('会话不存在')
 
-  openExtraShell: async (sessionId) => {
-    const shell = await backendApi.openShell(sessionId)
-    set((s) => ({
-      sessions: s.sessions.map((item) =>
-        item.sessionId === sessionId ? { ...item, shells: [...item.shells, shell] } : item
-      ),
-      activeShellBySession: { ...s.activeShellBySession, [sessionId]: shell.shellId }
-    }))
-  },
-
-  closeShell: async (sessionId, shellId) => {
-    await backendApi.closeShell(sessionId, shellId)
-    terminalWriters.delete(shellId)
-    set((s) => {
-      const updated = s.sessions.map((item) =>
-        item.sessionId === sessionId
-          ? { ...item, shells: item.shells.filter((sh) => sh.shellId !== shellId) }
-          : item
-      )
-      const target = updated.find((item) => item.sessionId === sessionId)
-      const curActive = s.activeShellBySession[sessionId]
-      const nextActive =
-        curActive === shellId ? (target?.shells[0]?.shellId ?? '') : curActive
-      return {
-        sessions: updated,
-        activeShellBySession: { ...s.activeShellBySession, [sessionId]: nextActive }
+      const safeCols = cols && cols > 0 ? cols : 80
+      const safeRows = rows && rows > 0 ? rows : 24
+      const oldShellIds = prevSession.shells.map((sh) => sh.shellId)
+      const oldActiveShellId = get().activeShellBySession[sessionId] || oldShellIds[0] || ''
+      const prevCwd = oldActiveShellId
+        ? useTelemetryStore.getState().cwdByShell[oldActiveShellId] || ''
+        : ''
+      for (const oldShellId of oldShellIds) {
+        writeLocalToTerminal(
+          oldShellId,
+          '\r\n\x1b[90m──────── 正在重新连接... ────────\x1b[0m\r\n'
+        )
       }
-    })
-  },
 
-  setActiveShell: (sessionId, shellId) =>
-    set((s) => ({
-      activeShellBySession: { ...s.activeShellBySession, [sessionId]: shellId }
-    })),
-
-  closeSession: async (sessionId) => {
-    const target = get().sessions.find((s) => s.sessionId === sessionId)
-    try {
-      await backendApi.closeSession(sessionId)
-    } finally {
-      if (target) {
-        for (const sh of target.shells) terminalWriters.delete(sh.shellId)
-      }
+      // 标记为重连中
       set((s) => {
-        const remaining = s.sessions.filter((item) => item.sessionId !== sessionId)
-        const nextActiveShells = { ...s.activeShellBySession }
-        const nextPanes = { ...s.panesBySession }
-        const nextMonitors = { ...s.monitorsBySession }
-        const nextPaused = { ...s.monitorPausedBySession }
-        const nextTransfers = { ...s.transfersBySession }
-        const nextDirs = { ...s.targetDirBySession }
-        delete nextActiveShells[sessionId]
-        delete nextPanes[sessionId]
-        delete nextMonitors[sessionId]
-        delete nextPaused[sessionId]
-        delete nextTransfers[sessionId]
-        delete nextDirs[sessionId]
-
-        let nextSessionId = s.activeSessionId
-        let nextView = s.activeView
-        if (s.activeSessionId === sessionId) {
-          const last = remaining[remaining.length - 1]
-          nextSessionId = last ? last.sessionId : null
-          if (!last && s.activeView === 'session') nextView = 'hosts'
-        }
-        const leftSessionId =
-          s.leftSessionId === sessionId ? (remaining[0]?.sessionId ?? null) : s.leftSessionId
-        const rightSessionId =
-          s.rightSessionId === sessionId
-            ? (remaining.find((r) => r.sessionId !== leftSessionId)?.sessionId ?? null)
-            : s.rightSessionId
-
+        const cur = s.sessionById[sessionId]
+        if (!cur) return s
+        const connecting: SessionInfo = { ...cur, status: 'connecting', error: '' }
         return {
-          sessions: remaining,
-          activeShellBySession: nextActiveShells,
-          panesBySession: nextPanes,
-          monitorsBySession: nextMonitors,
-          monitorPausedBySession: nextPaused,
-          transfersBySession: nextTransfers,
-          targetDirBySession: nextDirs,
-          activeSessionId: nextSessionId,
-          leftSessionId,
-          rightSessionId,
-          activeView: nextView
+          sessions: s.sessions.map((item) => (item.sessionId === sessionId ? connecting : item)),
+          sessionById: { ...s.sessionById, [sessionId]: connecting }
         }
       })
-    }
-  },
 
-  switchToSession: (sessionId) => set({ activeSessionId: sessionId, activeView: 'session' }),
-  switchToHosts: () => set({ activeView: 'hosts' }),
-  switchToServices: () => set({ activeView: 'services' }),
+      try {
+        const renewed = await backendApi.reconnectSession(sessionId, safeCols, safeRows)
+        const newPrimaryShellId = renewed.shells[0]?.shellId ?? ''
 
-  switchToDual: () =>
-    set((s) => {
-      const left = s.leftSessionId && s.sessions.some((x) => x.sessionId === s.leftSessionId)
-        ? s.leftSessionId
-        : (s.activeSessionId ?? s.sessions[0]?.sessionId ?? null)
-      const right =
-        s.rightSessionId &&
-        s.sessions.some((x) => x.sessionId === s.rightSessionId) &&
-        s.rightSessionId !== left
-          ? s.rightSessionId
-          : (s.sessions.find((x) => x.sessionId !== left)?.sessionId ?? s.rightSessionId ?? null)
-      return { activeView: 'dual', leftSessionId: left, rightSessionId: right }
-    }),
-
-  setDualSession: (side, sessionId) =>
-    set((s) => {
-      if (side === 'left') {
-        if (sessionId && s.rightSessionId === sessionId) {
-          return { leftSessionId: sessionId, rightSessionId: s.leftSessionId }
+        // 收集所有标签中绑定该 sessionId 的全部叶子窗格，保持各 paneId 稳定不变
+        const boundLeaves: SplitLeafNode[] = []
+        for (const tab of get().tabs) {
+          for (const leaf of collectLeafPanes(tab.root)) {
+            if (leaf.sessionId === sessionId) {
+              boundLeaves.push(leaf)
+            }
+          }
         }
-        return { leftSessionId: sessionId }
+
+        const mergedShells: ShellInfo[] = [...renewed.shells]
+        const paneToShellId = new Map<string, string>()
+
+        if (boundLeaves.length >= 1) {
+          paneToShellId.set(boundLeaves[0].paneId, newPrimaryShellId)
+        }
+
+        // 第 2..N 个绑定同会话的辅助分屏叶子并发创建独立子 shell，彻底避免共享同一 shellId 互抢 DOM
+        if (boundLeaves.length > 1) {
+          const extraLeaves = boundLeaves.slice(1)
+          const extraResults = await Promise.allSettled(
+            extraLeaves.map(() => backendApi.openShellWithSize(sessionId, safeCols, safeRows))
+          )
+          extraResults.forEach((res, idx) => {
+            const leaf = extraLeaves[idx]
+            if (res.status === 'fulfilled' && res.value?.shellId) {
+              const extraShell = res.value
+              if (!mergedShells.some((sh) => sh.shellId === extraShell.shellId)) {
+                mergedShells.push(extraShell)
+              }
+              paneToShellId.set(leaf.paneId, extraShell.shellId)
+            } else {
+              // 辅助子终端重建失败时优雅降级：保留该窗格（paneId 不变）并置空 shellId，不抢主窗格 DOM
+              paneToShellId.set(leaf.paneId, '')
+              const reason =
+                res.status === 'rejected'
+                  ? res.reason instanceof Error
+                    ? res.reason.message
+                    : String(res.reason)
+                  : '未能分配子终端通道'
+              if (leaf.shellId) {
+                writeLocalToTerminal(
+                  leaf.shellId,
+                  `\r\n\x1b[33m──────── 辅助分屏子终端重建失败：${reason}（可手动重新打开） ────────\x1b[0m\r\n`
+                )
+              }
+            }
+          })
+        }
+
+        const finalSession: SessionInfo = { ...renewed, shells: mergedShells }
+        const liveNewShellIds = new Set(mergedShells.map((sh) => sh.shellId))
+
+        // 清理旧 shell 句柄映射与目录记录（新 shellId 由终端组件按需注册）
+        for (const oldShellId of oldShellIds) {
+          if (!liveNewShellIds.has(oldShellId)) {
+            unregisterTerminal(oldShellId)
+            useTelemetryStore.getState().removeShellCwd(sessionId, oldShellId)
+          }
+        }
+        if (finalSession.initialCwd) {
+          const telemetry = useTelemetryStore.getState()
+          for (const sh of mergedShells) {
+            if (sh.shellId) {
+              telemetry.setShellCwd(sessionId, sh.shellId, finalSession.initialCwd)
+            }
+          }
+        }
+
+        const shouldRestoreDir = Boolean(prevCwd && prevCwd !== finalSession.initialCwd)
+
+        // 原地保留全部标签与分屏窗格 paneId，将各叶子重绑到各自独立的新 shellId
+        set((s) => {
+          if (!s.sessionById[sessionId]) return s
+
+          const nextTabs = s.tabs.map((tab) => {
+            const nextRoot = mapLeavesInTree(tab.root, (leaf) => {
+              if (leaf.sessionId !== sessionId) return leaf
+              const assignedShellId = paneToShellId.has(leaf.paneId)
+                ? paneToShellId.get(leaf.paneId)!
+                : ''
+              return { ...leaf, shellId: assignedShellId }
+            })
+            return nextRoot === tab.root ? tab : { ...tab, root: nextRoot }
+          })
+
+          const activeTab = nextTabs.find((t) => t.tabId === s.activeTabId)
+          const activeLeaf = activeTab ? findLeafPane(activeTab.root, activeTab.focusedPaneId) : null
+          const nextActiveShellId =
+            activeLeaf && activeLeaf.sessionId === sessionId && activeLeaf.shellId
+              ? activeLeaf.shellId
+              : newPrimaryShellId
+
+          return {
+            sessions: s.sessions.map((item) => (item.sessionId === sessionId ? finalSession : item)),
+            sessionById: { ...s.sessionById, [sessionId]: finalSession },
+            tabs: nextTabs,
+            activeShellBySession: {
+              ...s.activeShellBySession,
+              [sessionId]: nextActiveShellId
+            },
+            targetDirBySession: shouldRestoreDir
+              ? {
+                  ...s.targetDirBySession,
+                  [sessionId]: { path: prevCwd, nonce: ++dirNavNonce }
+                }
+              : s.targetDirBySession
+          }
+        })
+
+        if (shouldRestoreDir && newPrimaryShellId) {
+          window.setTimeout(() => {
+            writeLocalToTerminal(
+              newPrimaryShellId,
+              `\r\n\x1b[90m──────── 已重新连接（断线前目录：${prevCwd}，文件栏已恢复定位） ────────\x1b[0m\r\n`
+            )
+          }, 260)
+        }
+
+        return finalSession
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        for (const oldShellId of oldShellIds) {
+          writeLocalToTerminal(
+            oldShellId,
+            `\r\n\x1b[31m──────── 重连失败：${msg} ────────\x1b[0m\r\n`
+          )
+        }
+        set((s) => {
+          const cur = s.sessionById[sessionId]
+          if (!cur) return s
+          const failed: SessionInfo = { ...cur, status: 'error', error: msg }
+          return {
+            sessions: s.sessions.map((item) => (item.sessionId === sessionId ? failed : item)),
+            sessionById: { ...s.sessionById, [sessionId]: failed }
+          }
+        })
+        throw err
       }
-      if (sessionId && s.leftSessionId === sessionId) {
-        return { rightSessionId: sessionId, leftSessionId: s.rightSessionId }
+    },
+
+    openSessionAtPath: async (hostId, workDir, autoCommand) => {
+      const existing = get().sessions.find((s) => s.hostId === hostId && s.status === 'connected')
+      let targetSession = existing
+      if (!existing) {
+        targetSession = await get().connectHost(hostId, { openFiles: true, openMonitor: false })
+      } else {
+        get().switchToSession(existing.sessionId)
       }
-      return { rightSessionId: sessionId }
-    }),
+      if (!targetSession) return
 
-  setSyncInput: (syncInput) => set({ syncInput }),
-
-  broadcastDualInput: (sourceShellId, data) => {
-    const state = get()
-    if (!state.syncInput || state.activeView !== 'dual') return
-    const leftShellId = state.leftSessionId ? state.activeShellBySession[state.leftSessionId] : ''
-    const rightShellId = state.rightSessionId ? state.activeShellBySession[state.rightSessionId] : ''
-    if (leftShellId && leftShellId !== sourceShellId) {
-      sendCommandToShell(leftShellId, data)
-    }
-    if (rightShellId && rightShellId !== sourceShellId) {
-      sendCommandToShell(rightShellId, data)
-    }
-  },
-
-  togglePane: (sessionId, pane) =>
-    set((s) => {
-      const cur = s.panesBySession[sessionId]
-      if (!cur) return s
-      return {
-        panesBySession: {
-          ...s.panesBySession,
-          [sessionId]: { ...cur, [pane]: !cur[pane], layoutTick: cur.layoutTick + 1 }
+      const sid = targetSession.sessionId
+      if (workDir) {
+        set((s) => ({
+          panesBySession: {
+            ...s.panesBySession,
+            [sid]: {
+              ...(s.panesBySession[sid] ?? { showMonitor: false }),
+              showFiles: true
+            }
+          },
+          targetDirBySession: {
+            ...s.targetDirBySession,
+            [sid]: { path: workDir, nonce: ++dirNavNonce }
+          }
+        }))
+      }
+      if (autoCommand) {
+        const shellId =
+          get().activeShellBySession[sid] || targetSession.shells[0]?.shellId || ''
+        if (shellId) {
+          if (!sendInputToTerminal(shellId, autoCommand)) {
+            set((s) => ({
+              pendingCmdByShell: { ...s.pendingCmdByShell, [shellId]: autoCommand }
+            }))
+          }
         }
       }
-    }),
+    },
 
-  bumpLayout: (sessionId) =>
-    set((s) => {
-      const cur = s.panesBySession[sessionId]
-      if (!cur) return s
-      return {
-        panesBySession: {
-          ...s.panesBySession,
-          [sessionId]: { ...cur, layoutTick: cur.layoutTick + 1 }
+    consumePendingShellCommand: (shellId) => {
+      const cmd = get().pendingCmdByShell[shellId]
+      if (!cmd) return null
+      set((s) => {
+        const next = { ...s.pendingCmdByShell }
+        delete next[shellId]
+        return { pendingCmdByShell: next }
+      })
+      return cmd
+    },
+
+    openExtraShell: async (sessionId, cols, rows) => {
+      const shell =
+        cols && rows && cols > 0 && rows > 0
+          ? await backendApi.openShellWithSize(sessionId, cols, rows)
+          : await backendApi.openShell(sessionId)
+
+      set((s) => {
+        const existing = s.sessionById[sessionId]
+        if (!existing) return s
+        const updated: SessionInfo = { ...existing, shells: [...existing.shells, shell] }
+        return {
+          sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
+          sessionById: { ...s.sessionById, [sessionId]: updated },
+          activeShellBySession: { ...s.activeShellBySession, [sessionId]: shell.shellId }
+        }
+      })
+      return shell
+    },
+
+    closeShell: async (sessionId, shellId) => {
+      await backendApi.closeShell(sessionId, shellId)
+      unregisterTerminal(shellId)
+      useTelemetryStore.getState().removeShellCwd(sessionId, shellId)
+
+      set((s) => {
+        const existing = s.sessionById[sessionId]
+        if (!existing) return s
+        const remainingShells = existing.shells.filter((sh) => sh.shellId !== shellId)
+        const updated: SessionInfo = { ...existing, shells: remainingShells }
+        const fallbackShellId = remainingShells[0]?.shellId ?? ''
+        const curActive = s.activeShellBySession[sessionId]
+        const nextActive = curActive === shellId ? fallbackShellId : curActive
+
+        const nextTabs = s.tabs.map((tab) => {
+          const nextRoot = mapLeavesInTree(tab.root, (leaf) => {
+            if (leaf.sessionId === sessionId && leaf.shellId === shellId) {
+              return { ...leaf, shellId: fallbackShellId }
+            }
+            return leaf
+          })
+          return nextRoot === tab.root ? tab : { ...tab, root: nextRoot }
+        })
+
+        return {
+          sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
+          sessionById: { ...s.sessionById, [sessionId]: updated },
+          tabs: nextTabs,
+          activeShellBySession: { ...s.activeShellBySession, [sessionId]: nextActive }
+        }
+      })
+    },
+
+    setActiveShell: (sessionId, shellId) =>
+      set((s) => ({
+        activeShellBySession: { ...s.activeShellBySession, [sessionId]: shellId }
+      })),
+
+    closeSession: async (sessionId) => {
+      const target = get().sessionById[sessionId]
+      try {
+        await backendApi.closeSession(sessionId)
+      } finally {
+        if (target) {
+          for (const sh of target.shells) unregisterTerminal(sh.shellId)
+        }
+        useTelemetryStore.getState().clearSessionTelemetry(sessionId)
+        useUiStore.getState().clearSessionEditors(sessionId)
+
+        set((s) => {
+          const remainingSessions = s.sessions.filter((item) => item.sessionId !== sessionId)
+          const nextSessionById = buildSessionIndex(remainingSessions)
+          const nextActiveShells = { ...s.activeShellBySession }
+          const nextPanes = { ...s.panesBySession }
+          const nextDirs = { ...s.targetDirBySession }
+          delete nextActiveShells[sessionId]
+          delete nextPanes[sessionId]
+          delete nextDirs[sessionId]
+
+          const nextTabs: WorkspaceTab[] = []
+          for (const tab of s.tabs) {
+            const prunedRoot = removeLeavesByPredicate(
+              tab.root,
+              (leaf) => leaf.sessionId === sessionId
+            )
+            if (!prunedRoot) continue
+            const leaves = collectLeafPanes(prunedRoot)
+            const focusedStillValid = leaves.some((l) => l.paneId === tab.focusedPaneId)
+            const nextFocused = focusedStillValid ? tab.focusedPaneId : leaves[0].paneId
+            const nextPrimary = leaves.some((l) => l.sessionId === tab.primarySessionId)
+              ? tab.primarySessionId
+              : leaves[0].sessionId
+            const nextMax =
+              tab.maximizedPaneId && leaves.some((l) => l.paneId === tab.maximizedPaneId)
+                ? tab.maximizedPaneId
+                : null
+            nextTabs.push({
+              ...tab,
+              root: prunedRoot,
+              primarySessionId: nextPrimary,
+              focusedPaneId: nextFocused,
+              maximizedPaneId: nextMax
+            })
+          }
+
+          let nextActiveTabId = s.activeTabId
+          let nextView = s.activeView
+          if (nextActiveTabId && !nextTabs.some((t) => t.tabId === nextActiveTabId)) {
+            nextActiveTabId = nextTabs[nextTabs.length - 1]?.tabId ?? null
+            if (!nextActiveTabId && nextView === 'session') {
+              nextView = 'hosts'
+            }
+          }
+
+          const validPaneIds = collectAllPaneIds(nextTabs)
+          const nextTargets = s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
+
+          return {
+            sessions: remainingSessions,
+            sessionById: nextSessionById,
+            tabs: nextTabs,
+            activeTabId: nextActiveTabId,
+            activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
+            activeView: nextView,
+            activeShellBySession: nextActiveShells,
+            panesBySession: nextPanes,
+            targetDirBySession: nextDirs,
+            broadcast: { ...s.broadcast, targetPaneIds: nextTargets }
+          }
+        })
+      }
+    },
+
+    switchToTab: (tabId) =>
+      set((s) => {
+        const tab = s.tabs.find((t) => t.tabId === tabId)
+        if (!tab) return s
+        const activeSessionId = deriveActiveSessionId(s.tabs, tabId)
+        return {
+          activeTabId: tabId,
+          activeSessionId,
+          activeView: 'session'
+        }
+      }),
+
+    switchToSession: (sessionId) =>
+      set((s) => {
+        const existingTab = s.tabs.find((tab) =>
+          collectLeafPanes(tab.root).some((leaf) => leaf.sessionId === sessionId)
+        )
+        if (existingTab) {
+          const hitLeaf = collectLeafPanes(existingTab.root).find(
+            (leaf) => leaf.sessionId === sessionId
+          )
+          const nextTabs =
+            hitLeaf && hitLeaf.paneId !== existingTab.focusedPaneId
+              ? s.tabs.map((t) =>
+                  t.tabId === existingTab.tabId ? { ...t, focusedPaneId: hitLeaf.paneId } : t
+                )
+              : s.tabs
+          return {
+            tabs: nextTabs,
+            activeTabId: existingTab.tabId,
+            activeSessionId: sessionId,
+            activeView: 'session'
+          }
+        }
+
+        const session = s.sessionById[sessionId]
+        if (!session) return s
+        const shellId = s.activeShellBySession[sessionId] || session.shells[0]?.shellId || ''
+        const createdTab = createSingleLeafTab(sessionId, shellId)
+        return {
+          tabs: [...s.tabs, createdTab],
+          activeTabId: createdTab.tabId,
+          activeSessionId: sessionId,
+          activeView: 'session'
+        }
+      }),
+
+    switchToHosts: () => set({ activeView: 'hosts' }),
+    switchToServices: () => set({ activeView: 'services' }),
+
+    reorderTabs: (fromIdx, toIdx) =>
+      set((s) => {
+        if (
+          fromIdx === toIdx ||
+          fromIdx < 0 ||
+          toIdx < 0 ||
+          fromIdx >= s.tabs.length ||
+          toIdx >= s.tabs.length
+        ) {
+          return s
+        }
+        const next = [...s.tabs]
+        const [moved] = next.splice(fromIdx, 1)
+        next.splice(toIdx, 0, moved)
+        return { tabs: next }
+      }),
+
+    togglePinTab: (tabId) =>
+      set((s) => ({
+        tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, pinned: !t.pinned } : t))
+      })),
+
+    renameTab: (tabId, title) =>
+      set((s) => {
+        const trimmed = title.trim()
+        return {
+          tabs: s.tabs.map((t) =>
+            t.tabId === tabId ? { ...t, title: trimmed ? trimmed : undefined } : t
+          )
+        }
+      }),
+
+    closeTab: async (tabId, options) => {
+      const state = get()
+      const idx = state.tabs.findIndex((t) => t.tabId === tabId)
+      if (idx < 0) return false
+      const targetTab = state.tabs[idx]
+      if (targetTab.pinned && !options?.force) return false
+
+      const candidateSessions = collectLeafPanes(targetTab.root).map((l) => l.sessionId)
+
+      set((s) => {
+        const nextTabs = s.tabs.filter((t) => t.tabId !== tabId)
+        let nextActiveTabId = s.activeTabId
+        let nextView = s.activeView
+        if (s.activeTabId === tabId) {
+          const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null
+          nextActiveTabId = fallback?.tabId ?? null
+          if (!nextActiveTabId && nextView === 'session') {
+            nextView = 'hosts'
+          }
+        }
+        const validPaneIds = collectAllPaneIds(nextTabs)
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
+          activeView: nextView,
+          broadcast: {
+            ...s.broadcast,
+            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
+          }
+        }
+      })
+
+      await cleanupOrphanSessions(candidateSessions)
+      return true
+    },
+
+    closeOtherTabs: async (tabId) => {
+      const state = get()
+      if (!state.tabs.some((t) => t.tabId === tabId)) return
+      const removedTabs = state.tabs.filter((t) => t.tabId !== tabId && !t.pinned)
+      if (removedTabs.length === 0) return
+
+      const candidateSessions: string[] = []
+      for (const tab of removedTabs) {
+        for (const leaf of collectLeafPanes(tab.root)) {
+          candidateSessions.push(leaf.sessionId)
         }
       }
-    }),
 
-  setMonitorSnapshot: (sessionId, snap) =>
-    set((s) => ({
-      monitorsBySession: { ...s.monitorsBySession, [sessionId]: snap }
-    })),
+      set((s) => {
+        const nextTabs = s.tabs.filter((t) => t.tabId === tabId || t.pinned)
+        const nextActiveTabId = nextTabs.some((t) => t.tabId === s.activeTabId)
+          ? s.activeTabId
+          : tabId
+        const validPaneIds = collectAllPaneIds(nextTabs)
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
+          broadcast: {
+            ...s.broadcast,
+            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
+          }
+        }
+      })
 
-  setMonitorPaused: (sessionId, paused) =>
-    set((s) => ({
-      monitorPausedBySession: { ...s.monitorPausedBySession, [sessionId]: paused }
-    }))
-}))
+      await cleanupOrphanSessions(candidateSessions)
+    },
+
+    closeTabsToRight: async (tabId) => {
+      const state = get()
+      const idx = state.tabs.findIndex((t) => t.tabId === tabId)
+      if (idx < 0 || idx >= state.tabs.length - 1) return
+
+      const removedTabs = state.tabs.slice(idx + 1).filter((t) => !t.pinned)
+      if (removedTabs.length === 0) return
+
+      const removedIds = new Set(removedTabs.map((t) => t.tabId))
+      const candidateSessions: string[] = []
+      for (const tab of removedTabs) {
+        for (const leaf of collectLeafPanes(tab.root)) {
+          candidateSessions.push(leaf.sessionId)
+        }
+      }
+
+      set((s) => {
+        const nextTabs = s.tabs.filter((t) => !removedIds.has(t.tabId))
+        const nextActiveTabId =
+          s.activeTabId && !removedIds.has(s.activeTabId) ? s.activeTabId : tabId
+        const validPaneIds = collectAllPaneIds(nextTabs)
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
+          broadcast: {
+            ...s.broadcast,
+            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
+          }
+        }
+      })
+
+      await cleanupOrphanSessions(candidateSessions)
+    },
+
+    splitPane: async (tabId, paneId, direction, target) => {
+      const state = get()
+      const tab = state.tabs.find((t) => t.tabId === tabId)
+      if (!tab) throw new Error('工作区标签不存在')
+
+      if (countLeafPanes(tab.root) >= MAX_PANES_PER_TAB) {
+        throw new Error(`单个工作区最多支持 ${MAX_PANES_PER_TAB} 个分屏窗格`)
+      }
+
+      const sourceLeaf = findLeafPane(tab.root, paneId)
+      if (!sourceLeaf) throw new Error('目标窗格不存在')
+
+      let newSessionId = sourceLeaf.sessionId
+      let newShellId = ''
+      let createdSession: SessionInfo | null = null
+      let createdShell: ShellInfo | null = null
+
+      if (target?.hostId) {
+        const hostSummary = useHostsStore.getState().hosts.find((h) => h.id === target.hostId)
+        createdSession =
+          target.cols && target.rows && target.cols > 0 && target.rows > 0
+            ? await backendApi.connectHostWithSize(target.hostId, target.cols, target.rows)
+            : await backendApi.connectHost(target.hostId)
+        newSessionId = createdSession.sessionId
+        newShellId = createdSession.shells[0]?.shellId ?? ''
+        useHostsStore.getState().markHostConnected(target.hostId)
+        if (newShellId && createdSession.initialCwd) {
+          useTelemetryStore
+            .getState()
+            .setShellCwd(createdSession.sessionId, newShellId, createdSession.initialCwd)
+        }
+        // 记录默认面板状态（避免新分屏的另一台主机缺少面板开关条目）
+        const showFiles = hostSummary?.openFilesByDefault ?? true
+        const showMonitor = hostSummary?.openMonitorByDefault ?? false
+        set((s) => ({
+          sessions: [...s.sessions, createdSession!],
+          sessionById: { ...s.sessionById, [createdSession!.sessionId]: createdSession! },
+          activeShellBySession: {
+            ...s.activeShellBySession,
+            [createdSession!.sessionId]: newShellId
+          },
+          panesBySession: {
+            ...s.panesBySession,
+            [createdSession!.sessionId]: { showFiles, showMonitor }
+          }
+        }))
+      } else if (target?.sessionId) {
+        newSessionId = target.sessionId
+        if (target.shellId) {
+          newShellId = target.shellId
+        } else {
+          createdShell = await get().openExtraShell(newSessionId, target.cols, target.rows)
+          newShellId = createdShell.shellId
+        }
+      } else {
+        // 默认在当前窗格同一主机上开启新子终端进行分屏
+        createdShell = await get().openExtraShell(sourceLeaf.sessionId, target?.cols, target?.rows)
+        newShellId = createdShell.shellId
+      }
+
+      const newPaneId = nextId('pane')
+      const newLeaf: SplitLeafNode = {
+        type: 'leaf',
+        paneId: newPaneId,
+        sessionId: newSessionId,
+        shellId: newShellId
+      }
+
+      set((s) => {
+        const nextTabs = s.tabs.map((item) => {
+          if (item.tabId !== tabId) return item
+          if (countLeafPanes(item.root) >= MAX_PANES_PER_TAB) return item
+          const nextRoot = splitLeafInTree(item.root, paneId, direction, newLeaf)
+          if (nextRoot === item.root) return item
+          return {
+            ...item,
+            root: nextRoot,
+            focusedPaneId: newPaneId,
+            maximizedPaneId: null
+          }
+        })
+        return {
+          tabs: nextTabs,
+          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId)
+        }
+      })
+
+      return newPaneId
+    },
+
+    closePane: async (tabId, paneId) => {
+      const state = get()
+      const tab = state.tabs.find((t) => t.tabId === tabId)
+      if (!tab) return
+
+      const leaves = collectLeafPanes(tab.root)
+      if (leaves.length <= 1) {
+        await get().closeTab(tabId)
+        return
+      }
+
+      const closingLeaf = leaves.find((l) => l.paneId === paneId)
+      if (!closingLeaf) return
+      const closingIdx = leaves.findIndex((l) => l.paneId === paneId)
+
+      set((s) => {
+        const nextTabs = s.tabs.map((item) => {
+          if (item.tabId !== tabId) return item
+          const nextRoot = removeLeafFromTree(item.root, paneId)
+          if (!nextRoot) return item
+          const nextLeaves = collectLeafPanes(nextRoot)
+          const nextFocused =
+            item.focusedPaneId === paneId
+              ? (nextLeaves[Math.min(closingIdx, nextLeaves.length - 1)]?.paneId ??
+                nextLeaves[0].paneId)
+              : item.focusedPaneId
+          const nextPrimary = nextLeaves.some((l) => l.sessionId === item.primarySessionId)
+            ? item.primarySessionId
+            : nextLeaves[0].sessionId
+          const nextMax = item.maximizedPaneId === paneId ? null : item.maximizedPaneId
+          return {
+            ...item,
+            root: nextRoot,
+            primarySessionId: nextPrimary,
+            focusedPaneId: nextFocused,
+            maximizedPaneId: nextMax
+          }
+        })
+
+        return {
+          tabs: nextTabs,
+          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId),
+          broadcast: {
+            ...s.broadcast,
+            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => id !== paneId)
+          }
+        }
+      })
+
+      // 若原会话不再被任何窗格引用，则关闭该会话；否则若该子终端不再被引用且会话有多个子终端，则关闭孤儿子终端
+      const postState = get()
+      const referencedSessions = collectReferencedSessionIds(postState.tabs)
+      if (!referencedSessions.has(closingLeaf.sessionId)) {
+        await get().closeSession(closingLeaf.sessionId).catch(() => {})
+        return
+      }
+
+      const referencedShells = collectReferencedShellIds(postState.tabs)
+      const ownerSession = postState.sessionById[closingLeaf.sessionId]
+      if (
+        closingLeaf.shellId &&
+        ownerSession &&
+        ownerSession.shells.length > 1 &&
+        !referencedShells.has(closingLeaf.shellId)
+      ) {
+        await get().closeShell(closingLeaf.sessionId, closingLeaf.shellId).catch(() => {})
+      }
+    },
+
+    focusPane: (tabId, paneId) =>
+      set((s) => {
+        const tab = s.tabs.find((t) => t.tabId === tabId)
+        if (!tab) return s
+        const targetLeaf = findLeafPane(tab.root, paneId)
+        if (!targetLeaf) return s
+        if (tab.focusedPaneId === paneId && s.activeSessionId === targetLeaf.sessionId) {
+          return s
+        }
+        const nextTabs = s.tabs.map((item) =>
+          item.tabId === tabId ? { ...item, focusedPaneId: paneId } : item
+        )
+        return {
+          tabs: nextTabs,
+          activeSessionId:
+            s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId,
+          activeShellBySession: targetLeaf.shellId
+            ? {
+                ...s.activeShellBySession,
+                [targetLeaf.sessionId]: targetLeaf.shellId
+              }
+            : s.activeShellBySession
+        }
+      }),
+
+    focusPaneDirection: (tabId, dir) => {
+      const tab = get().tabs.find((t) => t.tabId === tabId)
+      if (!tab) return null
+      if (tab.maximizedPaneId) return null
+      const nextLeaf = findAdjacentPane(tab.root, tab.focusedPaneId, dir)
+      if (!nextLeaf) return null
+      get().focusPane(tabId, nextLeaf.paneId)
+      focusTerminal(nextLeaf.shellId)
+      return nextLeaf.paneId
+    },
+
+    toggleMaximizePane: (tabId, paneId) =>
+      set((s) => {
+        const tab = s.tabs.find((t) => t.tabId === tabId)
+        if (!tab) return s
+        const targetLeaf = findLeafPane(tab.root, paneId)
+        if (!targetLeaf) return s
+        const nextMax = tab.maximizedPaneId === paneId ? null : paneId
+        const nextTabs = s.tabs.map((item) =>
+          item.tabId === tabId
+            ? { ...item, maximizedPaneId: nextMax, focusedPaneId: paneId }
+            : item
+        )
+        return {
+          tabs: nextTabs,
+          activeSessionId:
+            s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId
+        }
+      }),
+
+    replacePaneSession: (tabId, paneId, sessionId, shellId) =>
+      set((s) => {
+        const tab = s.tabs.find((t) => t.tabId === tabId)
+        if (!tab) return s
+        const nextRoot = mapLeavesInTree(tab.root, (leaf) =>
+          leaf.paneId === paneId ? { ...leaf, sessionId, shellId } : leaf
+        )
+        if (nextRoot === tab.root) return s
+        const nextTabs = s.tabs.map((item) =>
+          item.tabId === tabId ? { ...item, root: nextRoot } : item
+        )
+        return {
+          tabs: nextTabs,
+          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId),
+          activeShellBySession: {
+            ...s.activeShellBySession,
+            [sessionId]: shellId
+          }
+        }
+      }),
+
+    updateSplitSizes: (tabId, splitId, sizes) =>
+      set((s) => {
+        const tab = s.tabs.find((t) => t.tabId === tabId)
+        if (!tab) return s
+        const nextRoot = updateSplitSizesInTree(tab.root, splitId, sizes)
+        if (nextRoot === tab.root) return s
+        return {
+          tabs: s.tabs.map((item) => (item.tabId === tabId ? { ...item, root: nextRoot } : item))
+        }
+      }),
+
+    toggleBroadcast: () =>
+      set((s) => {
+        const nextEnabled = !s.broadcast.enabled
+        let nextTargets = s.broadcast.targetPaneIds
+        if (nextEnabled && s.broadcast.mode === 'custom' && nextTargets.length === 0) {
+          const activeTab = s.tabs.find((t) => t.tabId === s.activeTabId)
+          if (activeTab) {
+            nextTargets = collectLeafPanes(activeTab.root).map((l) => l.paneId)
+          }
+        }
+        return {
+          broadcast: { ...s.broadcast, enabled: nextEnabled, targetPaneIds: nextTargets }
+        }
+      }),
+
+    setBroadcastEnabled: (enabled) =>
+      set((s) => ({
+        broadcast: { ...s.broadcast, enabled }
+      })),
+
+    setBroadcastMode: (mode) =>
+      set((s) => {
+        let nextTargets = s.broadcast.targetPaneIds
+        if (mode === 'custom' && nextTargets.length === 0) {
+          const activeTab = s.tabs.find((t) => t.tabId === s.activeTabId)
+          if (activeTab) {
+            nextTargets = collectLeafPanes(activeTab.root).map((l) => l.paneId)
+          }
+        }
+        return {
+          broadcast: { ...s.broadcast, mode, targetPaneIds: nextTargets }
+        }
+      }),
+
+    toggleBroadcastTarget: (paneId) =>
+      set((s) => {
+        const exists = s.broadcast.targetPaneIds.includes(paneId)
+        const nextTargets = exists
+          ? s.broadcast.targetPaneIds.filter((id) => id !== paneId)
+          : [...s.broadcast.targetPaneIds, paneId]
+        return {
+          broadcast: { ...s.broadcast, targetPaneIds: nextTargets }
+        }
+      }),
+
+    setBroadcastTargets: (paneIds) =>
+      set((s) => ({
+        broadcast: { ...s.broadcast, targetPaneIds: Array.from(new Set(paneIds)) }
+      })),
+
+    setBroadcastInputMode: (inputMode) =>
+      set((s) => ({
+        broadcast: { ...s.broadcast, inputMode }
+      })),
+
+    sendBroadcastInput: (data, sourceShellId) => {
+      if (!data) return 0
+      const state = get()
+      if (!state.broadcast.enabled) return 0
+
+      const targetShellIds: string[] = []
+      if (state.broadcast.mode === 'tab') {
+        const activeTab = state.tabs.find((t) => t.tabId === state.activeTabId)
+        if (!activeTab) return 0
+        for (const leaf of collectLeafPanes(activeTab.root)) {
+          targetShellIds.push(leaf.shellId)
+        }
+      } else {
+        const allowed = new Set(state.broadcast.targetPaneIds)
+        if (allowed.size === 0) return 0
+        for (const tab of state.tabs) {
+          for (const leaf of collectLeafPanes(tab.root)) {
+            if (allowed.has(leaf.paneId)) {
+              targetShellIds.push(leaf.shellId)
+            }
+          }
+        }
+      }
+
+      return broadcastInputToTerminals(targetShellIds, data, sourceShellId)
+    },
+
+    togglePane: (sessionId, pane) =>
+      set((s) => {
+        const cur = s.panesBySession[sessionId] ?? { showFiles: true, showMonitor: false }
+        return {
+          panesBySession: {
+            ...s.panesBySession,
+            [sessionId]: { ...cur, [pane]: !cur[pane] }
+          }
+        }
+      }),
+
+    setPaneVisibility: (sessionId, pane, visible) =>
+      set((s) => {
+        const cur = s.panesBySession[sessionId] ?? { showFiles: true, showMonitor: false }
+        if (cur[pane] === visible) return s
+        return {
+          panesBySession: {
+            ...s.panesBySession,
+            [sessionId]: { ...cur, [pane]: visible }
+          }
+        }
+      })
+  }
+})

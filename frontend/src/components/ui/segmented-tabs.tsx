@@ -13,14 +13,21 @@ interface SegmentedTabsProps<T extends string> {
   items: SegmentedTabItem<T>[]
   value: T
   onChange: (value: T) => void
+  /** 外框高度：xs 24 / sm 28（默认）/ md 32 */
   size?: 'xs' | 'sm' | 'md'
   tone?: 'neutral' | 'primary'
   fullWidth?: boolean
   className?: string
 }
 
+const ITEM_SIZE = {
+  xs: 'h-5 px-2 text-xs [&_svg]:size-3',
+  sm: 'h-6 px-2.5 text-sm [&_svg]:size-3.5',
+  md: 'h-7 px-3 text-base [&_svg]:size-4'
+} as const
+
 /**
- * 统一分段切换栏：用于标题栏主导航、MCP 子页签、外观密度等轻量同级切换
+ * 分段切换：同级视图切换（如 MCP 子页、编辑器/监控）。浅灰槽 + 选中项抬起。
  */
 export function SegmentedTabs<T extends string>({
   items,
@@ -31,15 +38,12 @@ export function SegmentedTabs<T extends string>({
   fullWidth = false,
   className
 }: SegmentedTabsProps<T>) {
-  const heightClass =
-    size === 'xs' ? 'h-6 px-2 text-[11px]' : size === 'md' ? 'h-7.5 px-3 text-xs' : 'h-7 px-2.5 text-xs'
-
   return (
     <div
       role="tablist"
       className={cn(
-        'inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/75 p-0.5',
-        fullWidth && 'w-full',
+        'inline-flex items-center gap-0.5 rounded-md bg-hover p-0.5',
+        fullWidth && 'flex w-full',
         className
       )}
     >
@@ -55,25 +59,25 @@ export function SegmentedTabs<T extends string>({
             disabled={item.disabled}
             onClick={() => onChange(item.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-md whitespace-nowrap transition-[color,background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50',
-              heightClass,
+              'inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:shrink-0',
+              ITEM_SIZE[size],
               fullWidth && 'flex-1',
               active
                 ? tone === 'primary'
-                  ? 'bg-primary text-primary-foreground font-medium shadow-xs'
-                  : 'bg-popover text-foreground font-medium shadow-xs ring-1 ring-border/70'
-                : 'text-muted-foreground hover:text-foreground hover:bg-accent/55'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'bg-[var(--segment-active)] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)]'
+                : 'text-muted-foreground hover:text-foreground'
             )}
           >
-            {Icon && <Icon className="size-3.5 shrink-0" />}
+            {Icon && <Icon />}
             <span>{item.label}</span>
             {item.count !== undefined && item.count > 0 && (
               <span
                 className={cn(
-                  'inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium tabular-nums',
+                  'inline-flex h-4 min-w-4 items-center justify-center rounded-sm px-1 text-xs tabular-nums',
                   active && tone === 'primary'
                     ? 'bg-primary-foreground/20 text-primary-foreground'
-                    : 'bg-background/80 text-muted-foreground border border-border/60'
+                    : 'bg-hover text-muted-foreground'
                 )}
               >
                 {item.count}

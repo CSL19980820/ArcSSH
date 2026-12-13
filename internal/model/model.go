@@ -1,8 +1,14 @@
 package model
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 type Group struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
+	ParentID  string `json:"parentId,omitempty"`
 	SortOrder int    `json:"sortOrder"`
 	CreatedAt int64  `json:"createdAt"`
 }
@@ -54,6 +60,11 @@ type HostConfig struct {
 	Note            string      `json:"note"`
 	Favorite        bool        `json:"favorite"`
 	OSHint          string      `json:"osHint"`
+	Color           string      `json:"color,omitempty"`
+	Tags            []string    `json:"tags,omitempty"`
+	Bookmarks       []string    `json:"bookmarks,omitempty"`
+	ReadOnly        bool        `json:"readOnly,omitempty"`
+	IsProduction    bool        `json:"isProduction,omitempty"`
 	Auth            AuthConfig  `json:"auth"`
 	Jump            JumpConfig  `json:"jump"`
 	Proxy           ProxyConfig `json:"proxy"`
@@ -65,42 +76,83 @@ type HostConfig struct {
 }
 
 type HostSummary struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	GroupID         string `json:"groupId"`
-	Host            string `json:"host"`
-	Port            int    `json:"port"`
-	Username        string `json:"username"`
-	AuthMethod      string `json:"authMethod"`
-	Note            string `json:"note"`
-	Favorite        bool   `json:"favorite"`
-	OSHint          string `json:"osHint"`
-	JumpEnabled     bool   `json:"jumpEnabled"`
-	ProxyType       string `json:"proxyType"`
-	HasPassword     bool   `json:"hasPassword"`
-	HasPrivateKey   bool   `json:"hasPrivateKey"`
-	UseCount        int    `json:"useCount"`
-	LastConnectedAt int64  `json:"lastConnectedAt"`
-	CreatedAt       int64  `json:"createdAt"`
-	UpdatedAt       int64  `json:"updatedAt"`
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	GroupID              string   `json:"groupId"`
+	Host                 string   `json:"host"`
+	Port                 int      `json:"port"`
+	Username             string   `json:"username"`
+	AuthMethod           string   `json:"authMethod"`
+	Note                 string   `json:"note"`
+	Favorite             bool     `json:"favorite"`
+	OSHint               string   `json:"osHint"`
+	Color                string   `json:"color,omitempty"`
+	Tags                 []string `json:"tags,omitempty"`
+	Bookmarks            []string `json:"bookmarks,omitempty"`
+	ReadOnly             bool     `json:"readOnly,omitempty"`
+	IsProduction         bool     `json:"isProduction,omitempty"`
+	OpenFilesByDefault   bool     `json:"openFilesByDefault"`
+	OpenMonitorByDefault bool     `json:"openMonitorByDefault"`
+	FollowCwd            bool     `json:"followCwd"`
+	MonitorIntervalMs    int      `json:"monitorIntervalMs"`
+	Encoding             string   `json:"encoding,omitempty"`
+	JumpEnabled          bool     `json:"jumpEnabled"`
+	ProxyType            string   `json:"proxyType"`
+	HasPassword          bool     `json:"hasPassword"`
+	HasPrivateKey        bool     `json:"hasPrivateKey"`
+	UseCount             int      `json:"useCount"`
+	LastConnectedAt      int64    `json:"lastConnectedAt"`
+	CreatedAt            int64    `json:"createdAt"`
+	UpdatedAt            int64    `json:"updatedAt"`
 }
 
 type AppPrefs struct {
-	Theme               string   `json:"theme"`
-	AccentColor         string   `json:"accentColor"`
-	UIFontFamily        string   `json:"uiFontFamily"`
-	UIFontSize          int      `json:"uiFontSize"`
-	UIDensity           string   `json:"uiDensity"`
-	TerminalLineHeight  float64  `json:"terminalLineHeight"`
-	TerminalCursorStyle string   `json:"terminalCursorStyle"`
-	MaxEditFileSizeMB   int      `json:"maxEditFileSizeMB"`
-	PrivacyMask         bool     `json:"privacyMask"`
-	ShowHostMetrics     bool     `json:"showHostMetrics"`
-	SidebarCollapsed    bool     `json:"sidebarCollapsed"`
-	FontFamily          string   `json:"fontFamily"`
-	FontSize            int      `json:"fontSize"`
-	Scrollback          int      `json:"scrollback"`
-	VisibleColumns      []string `json:"visibleColumns"`
+	Theme                        string            `json:"theme"`
+	AccentColor                  string            `json:"accentColor"`
+	UIFontFamily                 string            `json:"uiFontFamily"`
+	UIFontSize                   int               `json:"uiFontSize"`
+	UIDensity                    string            `json:"uiDensity"`
+	TerminalLineHeight           float64           `json:"terminalLineHeight"`
+	TerminalCursorStyle          string            `json:"terminalCursorStyle"`
+	TerminalCursorBlink          bool              `json:"terminalCursorBlink"`
+	TerminalFontWeight           string            `json:"terminalFontWeight"`
+	TerminalFontWeightBold       string            `json:"terminalFontWeightBold"`
+	TerminalLetterSpacing        int               `json:"terminalLetterSpacing"`
+	TerminalInlineGhost          bool              `json:"terminalInlineGhost"`
+	MaxEditFileSizeMB            int               `json:"maxEditFileSizeMB"`
+	PrivacyMask                  bool              `json:"privacyMask"`
+	ShowHostMetrics              bool              `json:"showHostMetrics"`
+	SidebarCollapsed             bool              `json:"sidebarCollapsed"`
+	FontFamily                   string            `json:"fontFamily"`
+	FontSize                     int               `json:"fontSize"`
+	Scrollback                   int               `json:"scrollback"`
+	VisibleColumns               []string          `json:"visibleColumns"`
+	CopyOnSelect                 bool              `json:"copyOnSelect"`
+	RightClickAction             string            `json:"rightClickAction"`
+	ConfirmMultiLinePaste        bool              `json:"confirmMultiLinePaste"`
+	AutoReconnect                bool              `json:"autoReconnect"`
+	SftpDockMode                 string            `json:"sftpDockMode"`
+	SftpSidebarWidth             int               `json:"sftpSidebarWidth"`
+	DefaultDownloadDir           string            `json:"defaultDownloadDir"`
+	ShowExtensions               bool              `json:"showExtensions"`
+	ShowSnippetBar               bool              `json:"showSnippetBar"`
+	SftpShowHidden               bool              `json:"sftpShowHidden"`
+	EditorOpenMode               string            `json:"editorOpenMode"`
+	EditorSplitLayout            string            `json:"editorSplitLayout"`
+	EditorWordWrap               bool              `json:"editorWordWrap"`
+	EditorTabSize                int               `json:"editorTabSize"`
+	EditorFontSize               int               `json:"editorFontSize"`
+	EditorBackupBeforeSave       bool              `json:"editorBackupBeforeSave"`
+	DefaultHostTimeoutMs         int               `json:"defaultHostTimeoutMs"`
+	DefaultHostKeepaliveMs       int               `json:"defaultHostKeepaliveMs"`
+	DefaultHostKeepaliveMaxCount int               `json:"defaultHostKeepaliveMaxCount"`
+	DefaultHostTermType          string            `json:"defaultHostTermType"`
+	DefaultHostEncoding          string            `json:"defaultHostEncoding"`
+	DefaultHostCompression       bool              `json:"defaultHostCompression"`
+	DefaultHostFollowCwd         bool              `json:"defaultHostFollowCwd"`
+	DefaultHostOpenFiles         bool              `json:"defaultHostOpenFiles"`
+	DefaultHostOpenMonitor       bool              `json:"defaultHostOpenMonitor"`
+	Keybindings                  map[string]string `json:"keybindings,omitempty"`
 }
 
 type HostListPayload struct {
@@ -139,6 +191,21 @@ type HostKeyChallenge struct {
 	PreviousFingerprint string `json:"previousFingerprint"`
 }
 
+type AuthPromptQuestion struct {
+	Prompt string `json:"prompt"`
+	Echo   bool   `json:"echo"`
+}
+
+type AuthPromptChallenge struct {
+	ChallengeID string               `json:"challengeId"`
+	Host        string               `json:"host"`
+	Port        int                  `json:"port"`
+	Username    string               `json:"username"`
+	Title       string               `json:"title"`
+	Instruction string               `json:"instruction"`
+	Questions   []AuthPromptQuestion `json:"questions"`
+}
+
 type TestConnectResult struct {
 	OK             bool              `json:"ok"`
 	LatencyMs      int64             `json:"latencyMs"`
@@ -153,6 +220,7 @@ type ShellInfo struct {
 	SessionID string `json:"sessionId"`
 	Title     string `json:"title"`
 	WSUrl     string `json:"wsUrl"`
+	Cwd       string `json:"cwd,omitempty"`
 	CreatedAt int64  `json:"createdAt"`
 }
 
@@ -168,6 +236,7 @@ type SessionInfo struct {
 	OSName     string      `json:"osName"`
 	OSVersion  string      `json:"osVersion"`
 	InitialCwd string      `json:"initialCwd"`
+	Encoding   string      `json:"encoding,omitempty"`
 	Shells     []ShellInfo `json:"shells"`
 	WSBaseURL  string      `json:"wsBaseUrl"`
 	WSToken    string      `json:"wsToken"`
@@ -264,6 +333,8 @@ type Snippet struct {
 	Body      string   `json:"body"`
 	Shell     string   `json:"shell"`
 	Tags      []string `json:"tags"`
+	Pinned    bool     `json:"pinned,omitempty"`
+	Dangerous bool     `json:"dangerous,omitempty"`
 	CreatedAt int64    `json:"createdAt"`
 	UpdatedAt int64    `json:"updatedAt"`
 }
@@ -307,6 +378,14 @@ type DiskMount struct {
 	Percent    float64 `json:"percent"`
 }
 
+type ProcInfo struct {
+	PID        int     `json:"pid"`
+	User       string  `json:"user"`
+	CPUPercent float64 `json:"cpuPercent"`
+	MemPercent float64 `json:"memPercent"`
+	Command    string  `json:"command"`
+}
+
 type MonitorSnapshot struct {
 	SessionID        string      `json:"sessionId"`
 	Timestamp        int64       `json:"timestamp"`
@@ -317,6 +396,10 @@ type MonitorSnapshot struct {
 	UptimeSeconds    float64     `json:"uptimeSeconds"`
 	CPUTotalPercent  float64     `json:"cpuTotalPercent"`
 	CPUCores         []float64   `json:"cpuCores"`
+	Load1            float64     `json:"load1"`
+	Load5            float64     `json:"load5"`
+	Load15           float64     `json:"load15"`
+	TopProcs         []ProcInfo  `json:"topProcs,omitempty"`
 	MemTotalBytes    uint64      `json:"memTotalBytes"`
 	MemUsedBytes     uint64      `json:"memUsedBytes"`
 	MemCachedBytes   uint64      `json:"memCachedBytes"`
@@ -332,6 +415,38 @@ type MonitorSnapshot struct {
 	Disks            []DiskMount `json:"disks"`
 }
 
+type QuickConnectRequest struct {
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	Username       string `json:"username"`
+	AuthMethod     string `json:"authMethod"`
+	Password       string `json:"password,omitempty"`
+	PrivateKeyPath string `json:"privateKeyPath,omitempty"`
+	Passphrase     string `json:"passphrase,omitempty"`
+	SaveHost       bool   `json:"saveHost"`
+	Name           string `json:"name,omitempty"`
+	GroupID        string `json:"groupId,omitempty"`
+	Color          string `json:"color,omitempty"`
+	Cols           int    `json:"cols,omitempty"`
+	Rows           int    `json:"rows,omitempty"`
+}
+
+type SshConfigCandidate struct {
+	Alias         string `json:"alias"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Username      string `json:"username"`
+	IdentityFile  string `json:"identityFile,omitempty"`
+	ProxyJump     string `json:"proxyJump,omitempty"`
+	AlreadyExists bool   `json:"alreadyExists"`
+}
+
+type ShellCwdEvent struct {
+	SessionID string `json:"sessionId"`
+	ShellID   string `json:"shellId"`
+	Cwd       string `json:"cwd"`
+}
+
 type McpAccessLevel string
 type McpConfirmPolicy string
 
@@ -344,26 +459,85 @@ type McpCustomRule struct {
 	Enabled bool   `json:"enabled"`
 }
 
+type McpHostRule struct {
+	Access       McpAccessLevel `json:"access"`
+	PathScope    string         `json:"pathScope,omitempty"`
+	AllowedPaths []string       `json:"allowedPaths,omitempty"`
+}
+
+// UnmarshalJSON accepts both v3 object rules and v2 string access levels ("read"|"write"|"full"|"none").
+func (r *McpHostRule) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var level McpAccessLevel
+		if err := json.Unmarshal(trimmed, &level); err != nil {
+			return err
+		}
+		*r = McpHostRule{Access: level, PathScope: "all"}
+		return nil
+	}
+	type alias McpHostRule
+	var decoded alias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	*r = McpHostRule(decoded)
+	return nil
+}
+
+type McpHTTPConfig struct {
+	Enabled        bool     `json:"enabled"`
+	Host           string   `json:"host"`
+	Port           int      `json:"port"`
+	Path           string   `json:"path,omitempty"`
+	AllowRemote    bool     `json:"allowRemote,omitempty"`
+	AllowedHosts   []string `json:"allowedHosts,omitempty"`
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+}
+
 type McpPolicy struct {
-	Version            int                       `json:"version"`
-	DefaultAccess      McpAccessLevel            `json:"defaultAccess"`
-	ConfirmPolicy      McpConfirmPolicy          `json:"confirmPolicy"`
-	ApprovalTimeoutSec int                       `json:"approvalTimeoutSec"`
-	GroupRules         map[string]McpAccessLevel `json:"groupRules"`
-	HostRules          map[string]McpAccessLevel `json:"hostRules"`
-	EnabledTools       map[string]bool           `json:"enabledTools"`
-	CustomRules        []McpCustomRule           `json:"customRules"`
-	HTTPEnabled        bool                      `json:"httpEnabled"`
-	HTTPHost           string                    `json:"httpHost"`
-	HTTPPort           int                       `json:"httpPort"`
+	Version               int                       `json:"version"`
+	Visibility            string                    `json:"visibility"`
+	AllowedGroupIDs       []string                  `json:"allowedGroupIds,omitempty"`
+	AllowedHostIDs        []string                  `json:"allowedHostIds,omitempty"`
+	DefaultAccess         McpAccessLevel            `json:"defaultAccess"`
+	CallConfirmation      string                    `json:"callConfirmation"`
+	ConfirmPolicy         McpConfirmPolicy          `json:"confirmPolicy,omitempty"`
+	ApprovalTimeoutSec    int                       `json:"approvalTimeoutSec"`
+	DefaultExecTimeoutSec int                       `json:"defaultExecTimeoutSec"`
+	GroupRules            map[string]McpAccessLevel `json:"groupRules,omitempty"`
+	HostRules             map[string]McpHostRule    `json:"hostRules,omitempty"`
+	EnabledTools          map[string]bool           `json:"enabledTools,omitempty"`
+	CustomRules           []McpCustomRule           `json:"customRules,omitempty"`
+	HTTP                  McpHTTPConfig             `json:"http"`
+	HTTPEnabled           bool                      `json:"httpEnabled,omitempty"`
+	HTTPHost              string                    `json:"httpHost,omitempty"`
+	HTTPPort              int                       `json:"httpPort,omitempty"`
+	EmergencyReadOnly     bool                      `json:"emergencyReadOnly,omitempty"`
+	AuditRetentionDays    int                       `json:"auditRetentionDays,omitempty"`
+	AuditMaxEntries       int                       `json:"auditMaxEntries,omitempty"`
+	Generation            int64                     `json:"generation,omitempty"`
+}
+
+type McpEffectiveHostAccess struct {
+	HostID        string         `json:"hostId"`
+	Visible       bool           `json:"visible"`
+	Effective     McpAccessLevel `json:"effective"`
+	Source        string         `json:"source"`
+	ReadOnlyGuard bool           `json:"readOnlyGuard"`
+	IsProduction  bool           `json:"isProduction"`
+	PathScope     string         `json:"pathScope"`
+	AllowedPaths  []string       `json:"allowedPaths,omitempty"`
 }
 
 type McpApprovalRequest struct {
 	RequestID     string   `json:"requestId"`
 	Tool          string   `json:"tool"`
 	CallerSource  string   `json:"callerSource"`
+	ClientName    string   `json:"clientName,omitempty"`
 	HostID        string   `json:"hostId"`
 	HostName      string   `json:"hostName"`
+	IsProduction  bool     `json:"isProduction,omitempty"`
 	Command       string   `json:"command"`
 	ArgumentsJSON string   `json:"argumentsJson"`
 	Risk          string   `json:"risk"`
@@ -374,30 +548,104 @@ type McpApprovalRequest struct {
 }
 
 type McpAuditEntry struct {
-	ID           string `json:"id"`
-	RequestID    string `json:"requestId"`
-	Timestamp    int64  `json:"timestamp"`
-	CallerSource string `json:"callerSource"`
-	HostID       string `json:"hostId"`
-	HostName     string `json:"hostName"`
-	Tool         string `json:"tool"`
-	Summary      string `json:"summary"`
-	Command      string `json:"command"`
-	Risk         string `json:"risk"`
-	Decision     string `json:"decision"`
-	DurationMs   int64  `json:"durationMs"`
-	Error        string `json:"error"`
+	ID               string `json:"id"`
+	RequestID        string `json:"requestId"`
+	Timestamp        int64  `json:"timestamp"`
+	CallerSource     string `json:"callerSource"`
+	Transport        string `json:"transport,omitempty"`
+	ClientName       string `json:"clientName,omitempty"`
+	ClientVersion    string `json:"clientVersion,omitempty"`
+	ApprovalDecision string `json:"approvalDecision,omitempty"`
+	HostID           string `json:"hostId"`
+	HostName         string `json:"hostName"`
+	Tool             string `json:"tool"`
+	Summary          string `json:"summary"`
+	Command          string `json:"command"`
+	Risk             string `json:"risk"`
+	Decision         string `json:"decision"`
+	DurationMs       int64  `json:"durationMs"`
+	Error            string `json:"error"`
 }
 
 type McpStatus struct {
-	BridgeRunning bool   `json:"bridgeRunning"`
-	McpBinaryPath string `json:"mcpBinaryPath"`
-	DataDir       string `json:"dataDir"`
-	HTTPEnabled   bool   `json:"httpEnabled"`
-	HTTPRunning   bool   `json:"httpRunning"`
-	HTTPEndpoint  string `json:"httpEndpoint"`
-	HTTPToken     string `json:"httpToken"`
-	HTTPError     string `json:"httpError"`
+	BridgeRunning         bool   `json:"bridgeRunning"`
+	McpBinaryPath         string `json:"mcpBinaryPath"`
+	StableBinaryPath      string `json:"stableBinaryPath,omitempty"`
+	StableBinaryInstalled bool   `json:"stableBinaryInstalled,omitempty"`
+	DataDir               string `json:"dataDir"`
+	DataDirMode           string `json:"dataDirMode,omitempty"`
+	EmergencyReadOnly     bool   `json:"emergencyReadOnly,omitempty"`
+	HTTPEnabled           bool   `json:"httpEnabled"`
+	HTTPRunning           bool   `json:"httpRunning"`
+	HTTPEndpoint          string `json:"httpEndpoint"`
+	HTTPPath              string `json:"httpPath,omitempty"`
+	HTTPToken             string `json:"httpToken"`
+	HTTPError             string `json:"httpError"`
+}
+
+type McpBinaryInstallResult struct {
+	SourcePath  string `json:"sourcePath"`
+	TargetPath  string `json:"targetPath"`
+	Version     string `json:"version"`
+	PathUpdated bool   `json:"pathUpdated"`
+	Message     string `json:"message,omitempty"`
+}
+
+type McpClientTarget struct {
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	Format             string   `json:"format"`
+	ConfigPath         string   `json:"configPath"`
+	Detected           bool     `json:"detected"`
+	Configured         bool     `json:"configured"`
+	SupportedTransport []string `json:"supportedTransport"`
+}
+
+type McpClientWritePreview struct {
+	ClientID   string `json:"clientId"`
+	ClientName string `json:"clientName"`
+	Transport  string `json:"transport"`
+	ConfigPath string `json:"configPath"`
+	Exists     bool   `json:"exists"`
+	Format     string `json:"format"`
+	Before     string `json:"before"`
+	After      string `json:"after"`
+	Snippet    string `json:"snippet"`
+}
+
+type McpClientWriteResult struct {
+	ClientID   string `json:"clientId"`
+	ConfigPath string `json:"configPath"`
+	BackupPath string `json:"backupPath,omitempty"`
+	Updated    bool   `json:"updated"`
+	Message    string `json:"message,omitempty"`
+}
+
+type McpOpenTerminalEvent struct {
+	HostID    string `json:"hostId"`
+	RemoteDir string `json:"remoteDir,omitempty"`
+}
+
+type BuildInfo struct {
+	Version     string `json:"version"`
+	Commit      string `json:"commit"`
+	BuildDate   string `json:"buildDate"`
+	OS          string `json:"os"`
+	Arch        string `json:"arch"`
+	DataDir     string `json:"dataDir"`
+	DataDirMode string `json:"dataDirMode"`
+}
+
+type UpdateCheckResult struct {
+	CurrentVersion string `json:"currentVersion"`
+	LatestVersion  string `json:"latestVersion"`
+	HasUpdate      bool   `json:"hasUpdate"`
+	ReleaseURL     string `json:"releaseUrl,omitempty"`
+	DownloadURL    string `json:"downloadUrl,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	Notes          string `json:"notes,omitempty"`
+	PublishedAt    string `json:"publishedAt,omitempty"`
+	CheckedAt      int64  `json:"checkedAt"`
 }
 
 type PiEnvItemView struct {

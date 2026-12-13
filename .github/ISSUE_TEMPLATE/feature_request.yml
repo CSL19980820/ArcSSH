@@ -1,0 +1,33 @@
+name: Feature Request
+description: Propose a new feature or UX improvement for ArcSSH
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - SSH Terminal / Split Panes
+        - SFTP / File Editor
+        - Host Management / Sync
+        - SSH MCP & Permissions
+        - Cross-Platform / Installer
+        - Android Mobile App
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow is missing or painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision it working.
+    validations:
+      required: true

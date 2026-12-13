@@ -15,15 +15,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/proxy"
 )
 
+const authPromptTimeout = 120 * time.Second
+
+var errAuthCancelled = errors.New("SSH authentication cancelled")
+
+// AuthPromptFunc asks the user for interactive SSH credentials (login password,
+// private key passphrase, or keyboard-interactive / OTP challenges).
+type AuthPromptFunc func(ctx context.Context, ch model.AuthPromptChallenge) ([]string, bool, error)
+
 type Dialer struct {
-	Store *store.Store
-	Keys  *KnownHosts
+	Store      *store.Store
+	Keys       *KnownHosts
+	PromptAuth AuthPromptFunc
 }
 
 type Connection struct {
@@ -76,6 +87,7 @@ func (d *Dialer) chain(h model.HostConfig) ([]model.HostConfig, error) {
 func (d *Dialer) Connect(ctx context.Context, h model.HostConfig, prompt, wait bool) (*Connection, error) {
 	return d.connectBound(ctx, h, prompt, wait, "")
 }
+
 func (d *Dialer) connectBound(ctx context.Context, h model.HostConfig, prompt, wait bool, expected string) (*Connection, error) {
 	mode := trustExisting
 	if prompt {
@@ -141,14 +153,151 @@ func (h *handshakeHostKey) callback(host string, remote net.Addr, key ssh.Public
 	return nil
 }
 
+// deadlineGuard pauses the short transport timeout while waiting for interactive
+// user approval (host key TOFU or auth prompts) and restores it immediately after.
+type deadlineGuard struct {
+	mu        sync.Mutex
+	closeConn func()
+	cancel    context.CancelFunc
+	stop      func() bool
+	fired     bool
+}
+
+func newDeadlineGuard(parent context.Context, timeout time.Duration, closeConn func()) *deadlineGuard {
+	g := &deadlineGuard{closeConn: closeConn}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	g.cancel = cancel
+	g.stop = context.AfterFunc(ctx, closeConn)
+	return g
+}
+
+func (g *deadlineGuard) runInteractive(parent context.Context, interactTimeout, resumeTimeout time.Duration, fn func(context.Context) error) error {
+	g.mu.Lock()
+	if g.fired || (g.stop != nil && !g.stop()) {
+		g.fired = true
+		g.mu.Unlock()
+		return errors.New("SSH handshake deadline expired")
+	}
+	if g.cancel != nil {
+		g.cancel()
+	}
+	interactCtx, cancelInteract := context.WithTimeout(parent, interactTimeout)
+	g.cancel = cancelInteract
+	g.stop = context.AfterFunc(interactCtx, g.closeConn)
+	g.mu.Unlock()
+
+	err := fn(interactCtx)
+	if err != nil {
+		return err
+	}
+
+	g.mu.Lock()
+	if g.stop != nil && !g.stop() {
+		g.fired = true
+		g.mu.Unlock()
+		if interactCtx.Err() != nil {
+			return interactCtx.Err()
+		}
+		return errors.New("SSH interactive deadline expired")
+	}
+	cancelInteract()
+	resumeCtx, cancelResume := context.WithTimeout(parent, resumeTimeout)
+	g.cancel = cancelResume
+	g.stop = context.AfterFunc(resumeCtx, g.closeConn)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *deadlineGuard) finish() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	stopped := !g.fired
+	if g.stop != nil {
+		if !g.stop() {
+			stopped = false
+			g.fired = true
+		}
+		g.stop = nil
+	}
+	if g.cancel != nil {
+		g.cancel()
+		g.cancel = nil
+	}
+	return stopped
+}
+
+func (g *deadlineGuard) cleanup() {
+	g.finish()
+}
+
 func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, mode trustMode, result *Connection) (*ssh.Client, time.Duration, error) {
-	methods, keyErr := authMethods(h.Auth)
+	var cancelled atomic.Bool
+	var promptErrMu sync.Mutex
+	var promptErr error
+	recordPromptErr := func(err error) {
+		if err == nil {
+			return
+		}
+		promptErrMu.Lock()
+		if promptErr == nil {
+			promptErr = err
+		}
+		promptErrMu.Unlock()
+	}
+
+	// Pre-handshake passphrase prompt runs under parent ctx + 120s timeout before TCP dial.
+	var prePrompt AuthPromptFunc
+	if mode == trustWait && d.PromptAuth != nil {
+		prePrompt = func(callCtx context.Context, ch model.AuthPromptChallenge) ([]string, bool, error) {
+			pctx, cancel := context.WithTimeout(callCtx, authPromptTimeout)
+			defer cancel()
+			return d.PromptAuth(pctx, ch)
+		}
+	}
+
+	var guardPtr atomic.Pointer[deadlineGuard]
+	timeout := time.Duration(h.Prefs.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	var handshakePrompt AuthPromptFunc
+	if mode == trustWait && d.PromptAuth != nil {
+		handshakePrompt = func(_ context.Context, ch model.AuthPromptChallenge) ([]string, bool, error) {
+			g := guardPtr.Load()
+			if g == nil {
+				pctx, cancel := context.WithTimeout(ctx, authPromptTimeout)
+				defer cancel()
+				return d.PromptAuth(pctx, ch)
+			}
+			var (
+				answers  []string
+				accepted bool
+			)
+			err := g.runInteractive(ctx, authPromptTimeout, timeout, func(interactCtx context.Context) error {
+				var perr error
+				answers, accepted, perr = d.PromptAuth(interactCtx, ch)
+				return perr
+			})
+			if err != nil {
+				recordPromptErr(err)
+			}
+			return answers, accepted, err
+		}
+	}
+
+	methods, keyErr := authMethods(ctx, h, prePrompt, handshakePrompt, &cancelled)
+	if cancelled.Load() {
+		return nil, 0, errAuthCancelled
+	}
+	if errors.Is(keyErr, context.Canceled) || errors.Is(keyErr, context.DeadlineExceeded) {
+		return nil, 0, keyErr
+	}
 	if len(methods) == 0 && keyErr != nil {
 		return nil, 0, keyErr
 	}
 	addr := Address(h)
 	start := time.Now()
-	timeout := time.Duration(h.Prefs.TimeoutMs) * time.Millisecond
 	netCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	root := result.rootConn
@@ -174,28 +323,17 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 	}
 	latency := time.Since(start)
 	closeOnTimeout := rawClose(root, raw)
-	stop := context.AfterFunc(netCtx, closeOnTimeout)
+	guard := newDeadlineGuard(ctx, timeout, closeOnTimeout)
+	guardPtr.Store(guard)
+	defer guard.cleanup()
+
 	// User approval has its own deadline. The transport deadline is paused during approval.
 	pin := &handshakeHostKey{verify: d.Keys.callback(netCtx, h, mode)}
-	var approvalCancel context.CancelFunc
 	if mode == trustWait {
 		pin.verify = func(host string, remote net.Addr, key ssh.PublicKey) error {
-			if !stop() {
-				return netCtx.Err()
-			}
-			approvalCtx, cancelApproval := context.WithTimeout(ctx, 2*time.Minute)
-			approvalCancel = cancelApproval
-			stop = context.AfterFunc(approvalCtx, closeOnTimeout)
-			if err := d.Keys.callback(approvalCtx, h, mode)(host, remote, key); err != nil {
-				return err
-			}
-			if !stop() {
-				return approvalCtx.Err()
-			}
-			authCtx, cancelAuth := context.WithTimeout(ctx, timeout)
-			approvalCancel = func() { cancelAuth(); cancelApproval() }
-			stop = context.AfterFunc(authCtx, closeOnTimeout)
-			return nil
+			return guard.runInteractive(ctx, authPromptTimeout, timeout, func(approvalCtx context.Context) error {
+				return d.Keys.callback(approvalCtx, h, mode)(host, remote, key)
+			})
 		}
 	}
 	conn, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{
@@ -203,15 +341,21 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 		User:   h.Auth.Username, Auth: methods, HostKeyCallback: pin.callback,
 	})
 	pin.mu.Lock()
-	stopped := stop()
+	stopped := guard.finish()
 	pin.handshakeDone = err == nil
 	pin.verify = nil
 	pin.mu.Unlock()
-	if approvalCancel != nil {
-		approvalCancel()
-	}
 	if err != nil {
 		closeOnTimeout()
+		if cancelled.Load() {
+			return nil, 0, errAuthCancelled
+		}
+		promptErrMu.Lock()
+		pErr := promptErr
+		promptErrMu.Unlock()
+		if pErr != nil {
+			return nil, 0, pErr
+		}
 		if keyErr != nil && strings.Contains(err.Error(), "ssh: unable to authenticate") {
 			err = errors.Join(err, keyErr)
 		}
@@ -233,42 +377,146 @@ func rawClose(root, conn net.Conn) func() {
 	}
 }
 
-func authMethods(cfg model.AuthConfig) ([]ssh.AuthMethod, error) {
+func isStaticPasswordPrompt(question string) bool {
+	q := strings.ToLower(strings.TrimSpace(question))
+	for _, marker := range []string{
+		"otp", "token", "code", "verif", "2fa", "mfa", "duo",
+		"authenticator", "dynamic", "challenge", "pin", "sms",
+		"passcode", "one-time", "验证码", "动态", "令牌",
+	} {
+		if strings.Contains(q, marker) {
+			return false
+		}
+	}
+	return strings.Contains(q, "password") || strings.Contains(q, "密码")
+}
+
+func authMethods(
+	ctx context.Context,
+	h model.HostConfig,
+	prePrompt AuthPromptFunc,
+	handshakePrompt AuthPromptFunc,
+	cancelled *atomic.Bool,
+) ([]ssh.AuthMethod, error) {
+	cfg := h.Auth
 	order := cfg.AuthOrder
 	if len(order) == 0 {
 		order = []string{cfg.Method}
 	}
 	var methods []ssh.AuthMethod
 	var keyErr error
+	var staticPasswordUsed atomic.Bool
 	for _, method := range order {
 		switch method {
 		case "password":
 			if cfg.Password != "" {
 				methods = append(methods, ssh.Password(cfg.Password))
+			} else if handshakePrompt != nil {
+				methods = append(methods, ssh.PasswordCallback(func() (string, error) {
+					if cancelled.Load() {
+						return "", errAuthCancelled
+					}
+					answers, accepted, err := handshakePrompt(ctx, model.AuthPromptChallenge{
+						ChallengeID: uuid.NewString(),
+						Host:        h.Host,
+						Port:        h.Port,
+						Username:    cfg.Username,
+						Title:       "password",
+						Questions: []model.AuthPromptQuestion{
+							{Prompt: "登录密码", Echo: false},
+						},
+					})
+					if err != nil {
+						return "", err
+					}
+					if !accepted {
+						cancelled.Store(true)
+						return "", errAuthCancelled
+					}
+					if len(answers) == 0 {
+						return "", nil
+					}
+					return answers[0], nil
+				}))
 			}
 		case "keyboard-interactive":
-			if cfg.Password != "" {
-				methods = append(methods, ssh.KeyboardInteractive(func(_, _ string, questions []string, echo []bool) ([]string, error) {
-					answers := make([]string, len(questions))
-					for i := range questions {
-						if echo[i] {
-							answers[i] = cfg.Username
-							continue
-						}
-						if len(questions) != 1 && !strings.Contains(strings.ToLower(questions[i]), "password") {
-							return nil, errors.New("keyboard-interactive prompt needs an additional credential")
-						}
-						answers[i] = cfg.Password
+			if cfg.Password != "" || handshakePrompt != nil {
+				methods = append(methods, ssh.KeyboardInteractive(func(_, instruction string, questions []string, echo []bool) ([]string, error) {
+					if len(questions) == 0 {
+						return []string{}, nil
 					}
-					return answers, nil
+					if cancelled.Load() {
+						return nil, errAuthCancelled
+					}
+					// Use stored password silently only when a single non-OTP password prompt is presented once.
+					if cfg.Password != "" && !staticPasswordUsed.Load() {
+						nonEchoIdx := -1
+						canReuseStatic := true
+						for i := range questions {
+							if i < len(echo) && echo[i] {
+								continue
+							}
+							if nonEchoIdx >= 0 {
+								canReuseStatic = false
+								break
+							}
+							if !isStaticPasswordPrompt(questions[i]) {
+								canReuseStatic = false
+								break
+							}
+							nonEchoIdx = i
+						}
+						if canReuseStatic && nonEchoIdx >= 0 {
+							staticPasswordUsed.Store(true)
+							answers := make([]string, len(questions))
+							for i := range questions {
+								if i < len(echo) && echo[i] {
+									answers[i] = cfg.Username
+								} else {
+									answers[i] = cfg.Password
+								}
+							}
+							return answers, nil
+						}
+					}
+					if handshakePrompt == nil {
+						return nil, errors.New("keyboard-interactive prompt needs an additional credential")
+					}
+					qs := make([]model.AuthPromptQuestion, len(questions))
+					for i, q := range questions {
+						isEcho := i < len(echo) && echo[i]
+						qs[i] = model.AuthPromptQuestion{Prompt: q, Echo: isEcho}
+					}
+					answers, accepted, err := handshakePrompt(ctx, model.AuthPromptChallenge{
+						ChallengeID: uuid.NewString(),
+						Host:        h.Host,
+						Port:        h.Port,
+						Username:    cfg.Username,
+						Title:       "keyboard-interactive",
+						Instruction: instruction,
+						Questions:   qs,
+					})
+					if err != nil {
+						return nil, err
+					}
+					if !accepted {
+						cancelled.Store(true)
+						return nil, errAuthCancelled
+					}
+					result := make([]string, len(questions))
+					copy(result, answers)
+					return result, nil
 				}))
 			}
 		case "key":
 			if cfg.PrivateKeyPem == "" && cfg.PrivateKeyPath == "" {
 				continue
 			}
-			signer, err := keySigner(cfg)
+			signer, err := keySigner(ctx, h, prePrompt, cancelled)
 			if err != nil {
+				if cancelled.Load() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				keyErr = fmt.Errorf("load SSH private key: %w", err)
 				continue
 			}
@@ -278,7 +526,8 @@ func authMethods(cfg model.AuthConfig) ([]ssh.AuthMethod, error) {
 	return methods, keyErr
 }
 
-func keySigner(cfg model.AuthConfig) (ssh.Signer, error) {
+func keySigner(ctx context.Context, h model.HostConfig, prompt AuthPromptFunc, cancelled *atomic.Bool) (ssh.Signer, error) {
+	cfg := h.Auth
 	pem := []byte(cfg.PrivateKeyPem)
 	if cfg.PrivateKeyPem == "" {
 		var err error
@@ -288,10 +537,40 @@ func keySigner(cfg model.AuthConfig) (ssh.Signer, error) {
 		}
 	}
 	defer clear(pem)
-	if cfg.Passphrase == "" {
-		return ssh.ParsePrivateKey(pem)
+	if cfg.Passphrase != "" {
+		passphrase := []byte(cfg.Passphrase)
+		defer clear(passphrase)
+		return ssh.ParsePrivateKeyWithPassphrase(pem, passphrase)
 	}
-	passphrase := []byte(cfg.Passphrase)
+	signer, err := ssh.ParsePrivateKey(pem)
+	if err == nil {
+		return signer, nil
+	}
+	var missing *ssh.PassphraseMissingError
+	if !errors.As(err, &missing) || prompt == nil {
+		return nil, err
+	}
+	answers, accepted, promptErr := prompt(ctx, model.AuthPromptChallenge{
+		ChallengeID: uuid.NewString(),
+		Host:        h.Host,
+		Port:        h.Port,
+		Username:    cfg.Username,
+		Title:       "passphrase",
+		Questions: []model.AuthPromptQuestion{
+			{Prompt: "私钥口令", Echo: false},
+		},
+	})
+	if promptErr != nil {
+		return nil, promptErr
+	}
+	if !accepted {
+		cancelled.Store(true)
+		return nil, errAuthCancelled
+	}
+	if len(answers) == 0 {
+		return nil, errors.New("SSH private key passphrase is required")
+	}
+	passphrase := []byte(answers[0])
 	defer clear(passphrase)
 	return ssh.ParsePrivateKeyWithPassphrase(pem, passphrase)
 }

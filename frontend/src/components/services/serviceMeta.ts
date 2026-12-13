@@ -1,3 +1,4 @@
+import type { StatusTone } from '@/components/ui/status-badge'
 import type { MountedService, ServiceProbeResult } from '@/types/arcssh'
 
 export const APP_TYPE_OPTIONS = [
@@ -17,49 +18,57 @@ export const APP_TYPE_OPTIONS = [
   { value: 'other', label: '其他服务' }
 ] as const
 
-export function appTypeBadge(appType: string): { label: string; cls: string } {
+/**
+ * 克制中性应用微标 + 极简分类圆点（不再使用高饱和彩虹徽章）
+ */
+export function appTypeBadge(appType: string): {
+  label: string
+  dotCls: string
+  cls: string
+} {
   const t = (appType || 'other').toLowerCase()
+  const baseCls = 'bg-hover text-muted-foreground'
   switch (t) {
     case 'java':
-      return { label: 'Java', cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/30' }
+      return { label: 'Java', dotCls: 'bg-env-orange', cls: baseCls }
     case 'nacos':
-      return { label: 'Nacos', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/30' }
+      return { label: 'Nacos', dotCls: 'bg-env-blue', cls: baseCls }
     case 'dameng':
-      return { label: 'DM8', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/30' }
+      return { label: 'DM8', dotCls: 'bg-env-purple', cls: baseCls }
     case 'redis':
-      return { label: 'Redis', cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/30' }
+      return { label: 'Redis', dotCls: 'bg-env-red', cls: baseCls }
     case 'nginx':
-      return { label: 'Nginx', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30' }
+      return { label: 'Nginx', dotCls: 'bg-env-green', cls: baseCls }
     case 'mysql':
-      return { label: 'MySQL', cls: 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/30' }
+      return { label: 'MySQL', dotCls: 'bg-env-blue', cls: baseCls }
     case 'postgres':
-      return { label: 'PG', cls: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/30' }
+      return { label: 'PG', dotCls: 'bg-env-blue', cls: baseCls }
     case 'meilisearch':
-      return { label: 'Meili', cls: 'bg-fuchsia-500/12 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/30' }
+      return { label: 'Meili', dotCls: 'bg-env-purple', cls: baseCls }
     case 'kkfileview':
-      return { label: 'kkFile', cls: 'bg-teal-500/12 text-teal-700 dark:text-teal-300 border-teal-500/30' }
+      return { label: 'kkFile', dotCls: 'bg-env-green', cls: baseCls }
     case 'docker':
-      return { label: 'Docker', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/30' }
+      return { label: 'Docker', dotCls: 'bg-env-blue', cls: baseCls }
     case 'node':
-      return { label: 'Node', cls: 'bg-lime-500/12 text-lime-700 dark:text-lime-300 border-lime-500/30' }
+      return { label: 'Node', dotCls: 'bg-env-green', cls: baseCls }
     case 'python':
-      return { label: 'Python', cls: 'bg-yellow-500/12 text-yellow-700 dark:text-yellow-300 border-yellow-500/30' }
+      return { label: 'Python', dotCls: 'bg-env-orange', cls: baseCls }
     case 'go':
-      return { label: 'Go', cls: 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/30' }
+      return { label: 'Go', dotCls: 'bg-env-blue', cls: baseCls }
     default:
-      return { label: appType || '其他', cls: 'bg-secondary text-secondary-foreground border-border' }
+      return { label: appType || '其他', dotCls: 'bg-subtle-foreground', cls: baseCls }
   }
 }
 
 export function fmtMemBytes(bytes: number | null | undefined): string {
-  if (bytes == null || bytes <= 0) return '--'
+  if (bytes == null || bytes <= 0) return '—'
   const mb = bytes / (1024 * 1024)
   if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`
   return `${Math.round(mb)} MB`
 }
 
 export function fmtUptime(sec: number | null | undefined): string {
-  if (sec == null || sec <= 0) return '--'
+  if (sec == null || sec <= 0) return '—'
   const d = Math.floor(sec / 86400)
   const h = Math.floor((sec % 86400) / 3600)
   const m = Math.floor((sec % 3600) / 60)
@@ -74,63 +83,34 @@ export function processStatusMeta(probe?: ServiceProbeResult): {
   textCls: string
 } {
   if (!probe) {
-    return { label: '未探测', dotCls: 'bg-muted-foreground/50', textCls: 'text-muted-foreground' }
+    return { label: '未探测', dotCls: 'bg-subtle-foreground', textCls: 'text-muted-foreground' }
   }
   switch (probe.processStatus) {
     case 'running':
-      return {
-        label: '运行中',
-        dotCls: 'bg-[var(--status-success-fg)]',
-        textCls: 'text-[var(--status-success-fg)]'
-      }
+      return { label: '运行中', dotCls: 'bg-success', textCls: 'text-success' }
     case 'stopped':
-      return {
-        label: '已停止',
-        dotCls: 'bg-[var(--status-danger-fg)]',
-        textCls: 'text-[var(--status-danger-fg)]'
-      }
+      return { label: '已停止', dotCls: 'bg-danger', textCls: 'text-danger' }
     case 'ambiguous':
-      return {
-        label: '多进程匹配',
-        dotCls: 'bg-[var(--status-warning-fg)]',
-        textCls: 'text-[var(--status-warning-fg)]'
-      }
+      return { label: '多进程匹配', dotCls: 'bg-warning', textCls: 'text-warning' }
     case 'unreachable':
-      return {
-        label: '主机离线',
-        dotCls: 'bg-[var(--status-danger-fg)]',
-        textCls: 'text-[var(--status-danger-fg)]'
-      }
+      return { label: '主机离线', dotCls: 'bg-danger', textCls: 'text-danger' }
     default:
-      return {
-        label: '状态未知',
-        dotCls: 'bg-[var(--status-warning-fg)]',
-        textCls: 'text-[var(--status-warning-fg)]'
-      }
+      return { label: '状态未知', dotCls: 'bg-warning', textCls: 'text-warning' }
   }
 }
 
 export function healthStatusMeta(probe?: ServiceProbeResult): {
   label: string
-  cls: string
+  tone: StatusTone
 } | null {
   if (!probe || probe.healthStatus === 'none') return null
   if (probe.healthStatus === 'healthy') {
-    return {
-      label: '健康 200',
-      cls: 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]'
-    }
+    return { label: '健康 200', tone: 'success' }
   }
   if (probe.healthStatus === 'unhealthy') {
-    return {
-      label: '健康异常',
-      cls: 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]'
-    }
+    return { label: '健康异常', tone: 'danger' }
   }
-  return {
-    label: '健康未知',
-    cls: 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
-  }
+  return { label: '健康未知', tone: 'warning' }
 }
 
 export function resolveFrontendUrl(svc: MountedService, hostIp?: string): string {

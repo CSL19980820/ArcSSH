@@ -36,7 +36,7 @@ function AlertDialogOverlay({
     <AlertDialogPrimitive.Overlay
       data-slot="alert-dialog-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] arc-overlay-anim",
+        "fixed inset-0 z-50 bg-[var(--overlay)] arc-overlay-anim",
         className
       )}
       {...props}
@@ -58,7 +58,7 @@ function AlertDialogContent({
         data-slot="alert-dialog-content"
         data-size={size}
         className={cn(
-          "group/alert-dialog-content fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-xl border border-border/90 bg-popover p-5 text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
+          "group/alert-dialog-content fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-xl bg-popover p-5 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
           className
         )}
         {...props}
@@ -107,7 +107,7 @@ function AlertDialogTitle({
     <AlertDialogPrimitive.Title
       data-slot="alert-dialog-title"
       className={cn(
-        "text-sm font-semibold tracking-tight",
+        "text-md font-semibold text-foreground",
         className
       )}
       {...props}
@@ -122,7 +122,7 @@ function AlertDialogDescription({
   return (
     <AlertDialogPrimitive.Description
       data-slot="alert-dialog-description"
-      className={cn("text-xs text-muted-foreground leading-relaxed", className)}
+      className={cn("text-base text-muted-foreground", className)}
       {...props}
     />
   )
@@ -136,7 +136,7 @@ function AlertDialogMedia({
     <div
       data-slot="alert-dialog-media"
       className={cn(
-        "mb-2 inline-flex size-12 items-center justify-center rounded-lg bg-muted *:[svg:not([class*='size-'])]:size-6",
+        "mb-2 inline-flex size-10 items-center justify-center rounded-lg bg-hover *:[svg:not([class*='size-'])]:size-5",
         className
       )}
       {...props}
@@ -147,7 +147,7 @@ function AlertDialogMedia({
 function AlertDialogAction({
   className,
   variant = "default",
-  size = "default",
+  size = "lg",
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Action> &
   Pick<React.ComponentProps<typeof Button>, "variant" | "size">) {
@@ -165,7 +165,7 @@ function AlertDialogAction({
 function AlertDialogCancel({
   className,
   variant = "outline",
-  size = "default",
+  size = "lg",
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Cancel> &
   Pick<React.ComponentProps<typeof Button>, "variant" | "size">) {

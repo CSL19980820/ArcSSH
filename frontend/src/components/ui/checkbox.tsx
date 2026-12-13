@@ -2,9 +2,10 @@
 
 import * as React from "react"
 import { cn } from "@/lib/utils"
-import { CheckIcon } from "lucide-react"
+import { CheckIcon, MinusIcon } from "lucide-react"
 import { Checkbox as CheckboxPrimitive } from "radix-ui"
 
+/** 复选框：14px、1.5px 清晰边框，选中走品牌色 */
 function Checkbox({
   className,
   ...props
@@ -13,7 +14,7 @@ function Checkbox({
     <CheckboxPrimitive.Root
       data-slot="checkbox"
       className={cn(
-        "peer size-4 shrink-0 cursor-pointer rounded-[4px] border border-[var(--control-border)] bg-[var(--control-bg)] shadow-xs transition-[background-color,border-color,box-shadow] duration-150 outline-none hover:border-[var(--control-border-hover)] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground",
+        "peer inline-flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-[1.5px] border-[var(--checkbox-border)] bg-transparent transition-[background-color,border-color,box-shadow] duration-150 outline-none hover:border-[var(--checkbox-border-hover)] focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 aria-invalid:border-danger data-[state=checked]:border-brand data-[state=checked]:bg-brand data-[state=checked]:text-brand-foreground data-[state=indeterminate]:border-brand data-[state=indeterminate]:bg-brand data-[state=indeterminate]:text-brand-foreground",
         className
       )}
       {...props}
@@ -22,7 +23,11 @@ function Checkbox({
         data-slot="checkbox-indicator"
         className="grid place-content-center text-current transition-none"
       >
-        <CheckIcon className="size-3" />
+        {props.checked === "indeterminate" ? (
+          <MinusIcon className="size-2.5" strokeWidth={3} />
+        ) : (
+          <CheckIcon className="size-2.5" strokeWidth={3} />
+        )}
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
   )

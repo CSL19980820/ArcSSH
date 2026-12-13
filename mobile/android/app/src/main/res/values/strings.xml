@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ArcSSH</string>
+
+    <!-- Foreground SSH keep-alive notification -->
+    <string name="notif_channel_session_name">Active SSH Sessions</string>
+    <string name="notif_channel_session_desc">Keeps active SSH connections alive while ArcSSH runs in the background.</string>
+    <string name="notif_session_title">ArcSSH is running</string>
+    <string name="notif_session_content_single">Keeping 1 active SSH session alive</string>
+    <string name="notif_session_content_plural">Keeping %1$d active SSH sessions alive</string>
+    <string name="notif_session_action_disconnect_all">Disconnect all</string>
+
+    <!-- SFTP download notifications -->
+    <string name="notif_channel_download_name">File Downloads</string>
+    <string name="notif_channel_download_desc">Shows progress and completion status for SFTP file downloads.</string>
+    <string name="download_started">Downloading %1$s…</string>
+    <string name="download_completed_title">Download complete</string>
+    <string name="download_completed_body">Saved %1$s to Downloads/ArcSSH</string>
+    <string name="download_failed_title">Download failed</string>
+    <string name="download_failed_body">Could not download %1$s: %2$s</string>
+
+    <!-- Startup, error and navigation messages -->
+    <string name="startup_loading">Starting ArcSSH engine…</string>
+    <string name="startup_error_title">Failed to start ArcSSH engine</string>
+    <string name="startup_retry">Retry</string>
+    <string name="back_press_exit_hint">Press back again to exit ArcSSH</string>
+    <string name="back_press_background_hint">Moved to background (%1$d active SSH sessions kept alive)</string>
+</resources>

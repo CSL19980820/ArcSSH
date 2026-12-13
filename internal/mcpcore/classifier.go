@@ -32,6 +32,7 @@ var readOnlyBinaries = map[string]bool{
 }
 
 var destructive = regexp.MustCompile(`(?i)\b(rm|rmdir|mkfs(?:\.\w+)?|dd|fdisk|parted|wipefs|reboot|shutdown|poweroff|halt|kill|pkill|killall|chmod|chown|chgrp|iptables|nft|ufw|firewall-cmd|curl|wget|sudo|su|passwd|useradd|userdel|usermod|flushall|flushdb|drop|truncate|alter|grant|slaveof|replicaof)\b|\bsystemctl\s+(stop|restart|disable|mask|enable)\b|\bdocker\s+(system\s+)?(rm|rmi|stop|kill|prune)\b|\bcrontab\s+-[re]|\bconfig\s+set\b|\bredis-cli\b.*\bkeys\b`)
+var codeExecBypass = regexp.MustCompile(`(?i)\b(eval|exec|source|xargs|nc|ncat|netcat|socat|mkfifo)\b|\b(?:ba|z|da|a|k)?sh\s+-[a-z]*c\b|\|\s*(?:env\s+)?(?:ba|z|da|a|k)?sh\b|\bpython[23]?\s+-[a-z]*c\b|\b(?:perl|ruby|node)\s+-[a-z]*e\b|\bphp\s+-[a-z]*r\b|\bawk\b[^;\n]*\bsystem\s*\(|/dev/(?:tcp|udp)/|\$\(|` + "`")
 var irreversible = regexp.MustCompile(`(?i)\b(rm|mkfs|dd|reboot|shutdown|poweroff|halt|kill|flushall|flushdb|drop|truncate)\b`)
 
 func sensitive(p string) bool {
@@ -45,10 +46,28 @@ func sensitive(p string) bool {
 }
 
 func sensitiveCredentialArg(p string) bool {
-	cleaned := path.Clean(p)
+	unquoted := strings.NewReplacer("'", "", "\"", "").Replace(strings.TrimSpace(p))
+	if unquoted == "" {
+		return false
+	}
+	cleaned := path.Clean(unquoted)
 	base := path.Base(cleaned)
-	return strings.Contains("/"+cleaned+"/", "/.ssh/") ||
-		base == "shadow" || base == "gshadow" || base == "sudoers" || base == "authorized_keys"
+	if strings.Contains("/"+cleaned+"/", "/.ssh/") ||
+		base == "shadow" || base == "gshadow" || base == "sudoers" || base == "authorized_keys" {
+		return true
+	}
+	// Block wildcard/glob attempts targeting credential files (e.g. /etc/shad*, /root/.ssh/*).
+	if strings.ContainsAny(cleaned, "*?[") {
+		lower := strings.ToLower(cleaned)
+		if strings.Contains(lower, "/.ssh") ||
+			strings.HasPrefix(lower, "/etc/shad") ||
+			strings.HasPrefix(lower, "/etc/gshad") ||
+			strings.HasPrefix(lower, "/etc/sudoer") ||
+			strings.Contains(lower, "authorized_key") {
+			return true
+		}
+	}
+	return false
 }
 
 func isSafeReadCommand(command string) bool {
@@ -56,7 +75,7 @@ func isSafeReadCommand(command string) bool {
 	if _, ok := Diagnostics[trimmed]; ok {
 		return true
 	}
-	if trimmed == "" || strings.ContainsAny(trimmed, ";|&><`\n\r") || strings.Contains(trimmed, "$(") {
+	if trimmed == "" || strings.ContainsAny(trimmed, ";|&><`\n\r\"'$*?[{}\\~") {
 		return false
 	}
 	if destructive.MatchString(trimmed) || irreversible.MatchString(trimmed) {
@@ -69,7 +88,11 @@ func isSafeReadCommand(command string) bool {
 	switch fields[0] {
 	case "find":
 		for _, arg := range fields[1:] {
-			if arg == "-delete" || strings.HasPrefix(arg, "-exec") || strings.HasPrefix(arg, "-ok") || strings.HasPrefix(arg, "-fprint") {
+			if arg == "-delete" ||
+				strings.HasPrefix(arg, "-exec") ||
+				strings.HasPrefix(arg, "-ok") ||
+				strings.HasPrefix(arg, "-fprint") ||
+				strings.HasPrefix(arg, "-fls") {
 				return false
 			}
 		}
@@ -96,7 +119,8 @@ func sensitiveWriteTarget(command string) bool {
 	for _, tok := range strings.FieldsFunc(command, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == '>' || r == ';' || r == '|'
 	}) {
-		if strings.HasPrefix(tok, "/") && sensitive(tok) {
+		unquoted := strings.NewReplacer("'", "", "\"", "").Replace(tok)
+		if strings.HasPrefix(unquoted, "/") && sensitive(unquoted) {
 			return true
 		}
 	}
@@ -107,10 +131,15 @@ func sensitiveWriteTarget(command string) bool {
 func Classify(tool, command, target, arguments string, rules []model.McpCustomRule) Classification {
 	c := Classification{Required: "read", Risk: "read", Reasons: []string{}}
 	switch tool {
-	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read":
-		if tool == "arcssh_sftp_read" && sensitiveCredentialArg(target) {
+	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal":
+		if (tool == "arcssh_sftp_read" || tool == "arcssh_sftp_tail") && sensitiveCredentialArg(target) {
 			c.Required, c.Risk = "full", "high_risk"
 			c.Reasons = append(c.Reasons, "目标为系统敏感凭据路径")
+		}
+	case "arcssh_exec_readonly":
+		if !isSafeReadCommand(command) {
+			c.Deny = "arcssh_exec_readonly 仅允许安全的只读诊断命令"
+			return c
 		}
 	case "arcssh_sftp_write", "arcssh_sftp_relay":
 		c.Required, c.Risk = "write", "write"
@@ -130,10 +159,10 @@ func Classify(tool, command, target, arguments string, rules []model.McpCustomRu
 				break
 			}
 		}
-		if destructive.MatchString(command) || sensitiveWriteTarget(command) ||
+		if destructive.MatchString(command) || codeExecBypass.MatchString(command) || sensitiveWriteTarget(command) ||
 			(strings.Contains(strings.ToUpper(command), "DELETE ") && !strings.Contains(strings.ToUpper(command), " WHERE ")) {
 			c.Required, c.Risk = "full", "high_risk"
-			c.Reasons = append(c.Reasons, "命令包含破坏性或特权操作")
+			c.Reasons = append(c.Reasons, "命令包含破坏性、间接执行或特权操作")
 		}
 		c.Irreversible = irreversible.MatchString(command)
 	default:

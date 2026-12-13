@@ -1,26 +1,37 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Eye,
   EyeOff,
   FolderOpen,
   GitBranch,
   Globe,
+  KeyRound,
   Link2,
   ListChecks,
   Network,
   Play,
   Settings,
   Sliders,
-  TerminalSquare
+  TerminalSquare,
+  X
 } from 'lucide-react'
-import { backendApi } from '@/api/backend'
+import { backendApi, isWailsRuntime } from '@/api/backend'
 import { cn } from '@/lib/utils'
-import { useHostsStore } from '@/stores/hostsStore'
+import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { AuthMethod, HostConfig, ProxyType, TestConnectResult } from '@/types/arcssh'
+import type {
+  AppPrefs,
+  AuthMethod,
+  HostColor,
+  HostConfig,
+  ProxyType,
+  TestConnectResult
+} from '@/types/arcssh'
 import { TabbedModal, type TabbedModalTab } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -32,7 +43,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { SectionCard, SettingRow } from '@/components/ui/surface'
+import { SectionCard, SETTING_CONTROL_WIDTH, SettingRow } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
@@ -45,9 +56,11 @@ const HOST_TABS: TabbedModalTab<SectionKey>[] = [
   { id: 'connection', label: '连接设置', icon: Network },
   { id: 'jump', label: '跳板机', icon: GitBranch },
   { id: 'proxy', label: '代理设置', icon: Globe },
-  { id: 'other', label: '其他设置', icon: Sliders },
+  { id: 'other', label: '工作区偏好', icon: Sliders },
   { id: 'init', label: '初始化', icon: TerminalSquare }
 ]
+
+const DEFAULT_AUTH_ORDER = ['key', 'password', 'keyboard-interactive'] as const
 
 const AUTH_METHOD_LABELS: Record<string, string> = {
   key: '私钥认证',
@@ -55,7 +68,65 @@ const AUTH_METHOD_LABELS: Record<string, string> = {
   'keyboard-interactive': '键盘交互'
 }
 
-function createEmptyConfig(defaultGroupId = ''): HostConfig {
+function normalizeAuthOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [...DEFAULT_AUTH_ORDER]
+  }
+  const valid = raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  return valid.length > 0 ? valid : [...DEFAULT_AUTH_ORDER]
+}
+
+function basenamePath(fullPath: string): string {
+  const normalized = fullPath.replace(/\\/g, '/')
+  const idx = normalized.lastIndexOf('/')
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized
+}
+
+const HOST_COLOR_OPTIONS: Array<{
+  value: HostColor
+  label: string
+  dotClass: string
+}> = [
+  { value: '', label: '无', dotClass: 'bg-subtle-foreground/45' },
+  { value: 'red', label: '生产', dotClass: 'bg-env-red' },
+  { value: 'orange', label: '预发', dotClass: 'bg-env-orange' },
+  { value: 'blue', label: '测试', dotClass: 'bg-env-blue' },
+  { value: 'green', label: '开发', dotClass: 'bg-env-green' },
+  { value: 'purple', label: '核心', dotClass: 'bg-env-purple' }
+]
+
+interface FlatGroupOption {
+  id: string
+  name: string
+  pathLabel: string
+  depth: number
+}
+
+function flattenGroupOptions(nodes: GroupTreeNode[], parentPath = ''): FlatGroupOption[] {
+  const result: FlatGroupOption[] = []
+  for (const node of nodes) {
+    const pathLabel = parentPath ? `${parentPath} / ${node.group.name}` : node.group.name
+    result.push({
+      id: node.group.id,
+      name: node.group.name,
+      pathLabel,
+      depth: node.depth
+    })
+    if (node.children.length > 0) {
+      result.push(...flattenGroupOptions(node.children, pathLabel))
+    }
+  }
+  return result
+}
+
+function parseTagTokens(raw: string): string[] {
+  return raw
+    .split(/[,，\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+}
+
+function createEmptyConfig(defaultGroupId = '', appPrefs?: AppPrefs): HostConfig {
   return {
     id: '',
     name: '',
@@ -65,6 +136,11 @@ function createEmptyConfig(defaultGroupId = ''): HostConfig {
     note: '',
     favorite: false,
     osHint: '',
+    color: '',
+    tags: [],
+    bookmarks: [],
+    readOnly: false,
+    isProduction: false,
     auth: {
       method: 'password',
       username: 'root',
@@ -72,22 +148,22 @@ function createEmptyConfig(defaultGroupId = ''): HostConfig {
       privateKeyPath: '',
       privateKeyPem: '',
       passphrase: '',
-      authOrder: ['key', 'password', 'keyboard-interactive']
+      authOrder: [...DEFAULT_AUTH_ORDER]
     },
     jump: { enabled: false, hostId: '' },
     proxy: { type: 'none', host: '', port: 1080, username: '', password: '' },
     prefs: {
-      timeoutMs: 10000,
-      keepaliveMs: 5000,
-      keepaliveMaxCount: 3,
-      termType: 'xterm-256color',
-      encoding: 'utf-8',
-      compression: false,
+      timeoutMs: appPrefs?.defaultHostTimeoutMs ?? 10000,
+      keepaliveMs: appPrefs?.defaultHostKeepaliveMs ?? 5000,
+      keepaliveMaxCount: appPrefs?.defaultHostKeepaliveMaxCount ?? 3,
+      termType: appPrefs?.defaultHostTermType || 'xterm-256color',
+      encoding: appPrefs?.defaultHostEncoding || 'utf-8',
+      compression: appPrefs?.defaultHostCompression ?? false,
       defaultRemoteDir: '',
-      followCwd: false,
+      followCwd: appPrefs?.defaultHostFollowCwd ?? true,
       monitorIntervalMs: 2000,
-      openFilesByDefault: true,
-      openMonitorByDefault: true,
+      openFilesByDefault: appPrefs?.defaultHostOpenFiles ?? true,
+      openMonitorByDefault: appPrefs?.defaultHostOpenMonitor ?? false,
       initCommands: []
     },
     useCount: 0,
@@ -98,21 +174,51 @@ function createEmptyConfig(defaultGroupId = ''): HostConfig {
 }
 
 /**
- * SSH 主机连接新建与编辑弹窗（多分组固定高度，零切页跳动）
+ * SSH 主机连接新建与编辑弹窗（外层极轻门卫，关闭时零订阅与零渲染）
  */
 export function HostEditModal() {
-  const { groups, hosts, saveHost, enqueueChallenge } = useHostsStore()
-  const { editModalOpen, editingHostId, editingDefaultGroupId, closeEditHostModal } = useUiStore()
+  const editModalOpen = useUiStore((s) => s.editModalOpen)
+  if (!editModalOpen) return null
+  return <HostEditModalContent />
+}
+
+function HostEditModalContent() {
+  const { groups, hosts, appPrefs, saveHost, enqueueChallenge } = useHostsStore(
+    useShallow((s) => ({
+      groups: s.groups,
+      hosts: s.hosts,
+      appPrefs: s.prefs,
+      saveHost: s.saveHost,
+      enqueueChallenge: s.enqueueChallenge
+    }))
+  )
+  const { editingHostId, editingDefaultGroupId, closeEditHostModal } = useUiStore(
+    useShallow((s) => ({
+      editingHostId: s.editingHostId,
+      editingDefaultGroupId: s.editingDefaultGroupId,
+      closeEditHostModal: s.closeEditHostModal
+    }))
+  )
 
   const [section, setSection] = useState<SectionKey>('basic')
-  const [form, setForm] = useState<HostConfig>(() => createEmptyConfig())
+  const [form, setForm] = useState<HostConfig>(() =>
+    createEmptyConfig(editingDefaultGroupId, appPrefs)
+  )
   const [initCmdsText, setInitCmdsText] = useState('')
+  const [tagDraft, setTagDraft] = useState('')
   const [showPwd, setShowPwd] = useState(false)
   const [showInlineKey, setShowInlineKey] = useState(false)
-  const [loadingHost, setLoadingHost] = useState(false)
+  const [loadingHost, setLoadingHost] = useState(Boolean(editingHostId))
+  const [localKeys, setLocalKeys] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<TestConnectResult | null>(null)
+  const keyFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const groupOptions = useMemo(() => {
+    const tree = buildGroupTree(groups, hosts)
+    return flattenGroupOptions(tree)
+  }, [groups, hosts])
 
   const jumpHostOptions = useMemo(
     () => hosts.filter((h) => h.id !== form.id),
@@ -120,41 +226,128 @@ export function HostEditModal() {
   )
 
   useEffect(() => {
-    if (!editModalOpen) return
+    let active = true
     setSection('basic')
     setTestResult(null)
     setShowPwd(false)
     setShowInlineKey(false)
+    setTagDraft('')
 
     if (editingHostId) {
       setLoadingHost(true)
       void backendApi
         .getHostForEdit(editingHostId)
         .then((cfg) => {
-          setForm(cfg)
-          setInitCmdsText((cfg.prefs.initCommands ?? []).join('\n'))
+          if (!active) return
+          const empty = createEmptyConfig('', useHostsStore.getState().prefs)
+          setForm({
+            ...empty,
+            ...cfg,
+            color: cfg.color ?? '',
+            tags: Array.isArray(cfg.tags) ? cfg.tags : [],
+            bookmarks: Array.isArray(cfg.bookmarks) ? cfg.bookmarks : [],
+            readOnly: Boolean(cfg.readOnly),
+            isProduction: Boolean(cfg.isProduction),
+            auth: {
+              ...empty.auth,
+              ...(cfg.auth ?? {}),
+              authOrder: normalizeAuthOrder(cfg.auth?.authOrder)
+            },
+            jump: { ...empty.jump, ...(cfg.jump ?? {}) },
+            proxy: { ...empty.proxy, ...(cfg.proxy ?? {}) },
+            prefs: {
+              ...empty.prefs,
+              ...(cfg.prefs ?? {}),
+              initCommands: Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []
+            }
+          })
+          setShowInlineKey(Boolean(cfg.auth?.privateKeyPem && !cfg.auth?.privateKeyPath))
+          setInitCmdsText(
+            (Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []).join('\n')
+          )
         })
         .catch((err) => {
+          if (!active) return
           toast.error(err instanceof Error ? err.message : String(err))
           closeEditHostModal()
         })
-        .finally(() => setLoadingHost(false))
+        .finally(() => {
+          if (active) setLoadingHost(false)
+        })
     } else {
-      setForm(createEmptyConfig(editingDefaultGroupId))
+      setForm(createEmptyConfig(editingDefaultGroupId, useHostsStore.getState().prefs))
       setInitCmdsText('')
+      setLoadingHost(false)
     }
-  }, [editModalOpen, editingHostId, editingDefaultGroupId])
+
+    return () => {
+      active = false
+    }
+  }, [editingHostId, editingDefaultGroupId, closeEditHostModal])
+
+  // 打开编辑弹窗时预扫一次本机 ~/.ssh/ 可用私钥
+  useEffect(() => {
+    let active = true
+    void backendApi
+      .listLocalSSHKeys()
+      .then((keys) => {
+        if (active && Array.isArray(keys)) {
+          setLocalKeys(keys)
+        }
+      })
+      .catch(() => {
+        // 本机无 ~/.ssh 目录或扫描不可用时静默忽略
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const commitTagsFromDraft = (raw: string) => {
+    const incoming = parseTagTokens(raw)
+    if (incoming.length === 0) {
+      setTagDraft('')
+      return
+    }
+    setForm((f) => {
+      const next = Array.from(new Set([...(f.tags ?? []), ...incoming])).slice(0, 12)
+      return { ...f, tags: next }
+    })
+    setTagDraft('')
+  }
+
+  const removeTag = (tag: string) => {
+    setForm((f) => ({
+      ...f,
+      tags: (f.tags ?? []).filter((t) => t !== tag)
+    }))
+  }
+
+  const authOrder = useMemo(
+    () => normalizeAuthOrder(form.auth?.authOrder),
+    [form.auth?.authOrder]
+  )
 
   const buildPayload = (): HostConfig => {
     const cmds = initCmdsText
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean)
+    const pendingTags = parseTagTokens(tagDraft)
+    const mergedTags = Array.from(new Set([...(form.tags ?? []), ...pendingTags])).slice(0, 12)
     return {
       ...form,
-      name: form.name.trim() || `${form.host}:${form.port}`,
+      name: form.name.trim() || `${form.host.trim()}:${Number(form.port) || 22}`,
       host: form.host.trim(),
       port: Number(form.port) || 22,
+      color: (form.color ?? '') as HostColor,
+      tags: mergedTags,
+      readOnly: Boolean(form.readOnly),
+      isProduction: Boolean(form.isProduction),
+      auth: {
+        ...form.auth,
+        authOrder: normalizeAuthOrder(form.auth?.authOrder)
+      },
       prefs: {
         ...form.prefs,
         initCommands: cmds
@@ -163,7 +356,7 @@ export function HostEditModal() {
   }
 
   const moveAuthOrder = (idx: number, delta: number) => {
-    const arr = [...form.auth.authOrder]
+    const arr = [...normalizeAuthOrder(form.auth?.authOrder)]
     const target = idx + delta
     if (target < 0 || target >= arr.length) return
     ;[arr[idx], arr[target]] = [arr[target], arr[idx]]
@@ -171,6 +364,10 @@ export function HostEditModal() {
   }
 
   const pickPrivateKey = async () => {
+    if (!isWailsRuntime()) {
+      keyFileInputRef.current?.click()
+      return
+    }
     try {
       const path = await backendApi.selectPrivateKeyFile()
       if (path) {
@@ -179,6 +376,38 @@ export function HostEditModal() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  const handleLocalKeyFilePicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (file.size > 256 * 1024) {
+      toast.warning('私钥文件过大（超过 256 KB），请确认是否选择了正确的密钥文件')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const pem = typeof reader.result === 'string' ? reader.result : ''
+      if (!pem.trim()) {
+        toast.warning('所选私钥文件内容为空')
+        return
+      }
+      setForm((f) => ({
+        ...f,
+        auth: {
+          ...f.auth,
+          privateKeyPath: '',
+          privateKeyPem: pem
+        }
+      }))
+      setShowInlineKey(true)
+      toast.success(`已读取私钥「${file.name}」`)
+    }
+    reader.onerror = () => {
+      toast.error('读取本地私钥文件失败')
+    }
+    reader.readAsText(file, 'utf-8')
   }
 
   const handleTestConnection = async () => {
@@ -211,6 +440,7 @@ export function HostEditModal() {
   }
 
   const handleSave = async () => {
+    if (saving || loadingHost) return
     if (!form.host.trim()) {
       setSection('basic')
       toast.warning('请填写 SSH 主机地址')
@@ -225,7 +455,7 @@ export function HostEditModal() {
     try {
       await saveHost(buildPayload())
       closeEditHostModal()
-      toast.success(editingHostId ? '连接配置已更新' : '已添加 SSH 连接')
+      toast.success(editingHostId ? '主机配置已更新' : '已添加 SSH 主机')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -233,35 +463,59 @@ export function HostEditModal() {
     }
   }
 
+  const handleFormKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (
+      e.key !== 'Enter' ||
+      e.nativeEvent.isComposing ||
+      e.shiftKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey
+    ) {
+      return
+    }
+    const target = e.target as HTMLElement | null
+    if (!target) return
+    const tag = target.tagName.toLowerCase()
+    if (tag === 'textarea' || tag === 'button') return
+    if (target.getAttribute('role') === 'combobox') return
+    e.preventDefault()
+    void handleSave()
+  }
+
+  const tags = form.tags ?? []
+
   return (
     <TabbedModal
-      open={editModalOpen}
+      open
       onOpenChange={(open) => {
         if (!open) closeEditHostModal()
       }}
-      title={editingHostId ? '编辑 SSH 连接' : '新建 SSH 连接'}
+      title={editingHostId ? '编辑 SSH 主机' : '新建 SSH 主机'}
       size="md"
-      navWidthClass="w-40"
       tabs={HOST_TABS}
       activeTab={section}
       onTabChange={setSection}
       footerLeft={
-        <div className="flex items-center gap-2.5 min-w-0">
-          <Button variant="outline" size="sm" disabled={testing} onClick={handleTestConnection}>
-            <Play className="size-3.5" />
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Button
+            variant="secondary"
+            size="lg"
+            disabled={testing || loadingHost}
+            onClick={handleTestConnection}
+          >
+            <Play className="size-4" />
             <span>{testing ? '测试中...' : '测试连接'}</span>
           </Button>
           {testResult && (
             <span
               className={cn(
-                'text-xs truncate max-w-80 tabular-nums',
-                testResult.ok
-                  ? 'text-[var(--status-success-fg)]'
-                  : 'text-[var(--status-danger-fg)]'
+                'max-w-72 truncate text-sm tabular-nums',
+                testResult.ok ? 'text-success' : 'text-danger'
               )}
             >
               {testResult.ok
-                ? `连接成功 · ${testResult.latencyMs} ms${testResult.osName ? ` · ${testResult.osName} ${testResult.osVersion}` : ''}`
+                ? `连接成功 ${testResult.latencyMs} ms${testResult.osName ? `（${testResult.osName} ${testResult.osVersion}）` : ''}`
                 : testResult.hostKeyPending
                   ? '需要确认主机指纹'
                   : testResult.error}
@@ -271,33 +525,35 @@ export function HostEditModal() {
       }
       footerRight={
         <>
-          <Button variant="outline" size="sm" onClick={closeEditHostModal}>
+          <Button variant="secondary" size="lg" onClick={closeEditHostModal}>
             取消
           </Button>
-          <Button size="sm" disabled={saving || loadingHost} onClick={handleSave}>
-            {saving ? '保存中...' : '保存'}
+          <Button size="lg" disabled={saving || loadingHost} onClick={handleSave}>
+            {saving ? '保存中...' : editingHostId ? '保存修改' : '创建主机'}
           </Button>
         </>
       }
     >
       {loadingHost ? (
-        <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-          正在读取连接配置...
+        <div className="flex h-48 items-center justify-center text-base text-muted-foreground">
+          正在读取主机配置...
         </div>
       ) : (
-        <div className="space-y-3.5">
+        <div className="space-y-5" onKeyDown={handleFormKeyDown}>
           {section === 'basic' && (
             <>
-              <SectionCard divided>
-                <SettingRow label="名称" labelWidth="sm">
+              <SectionCard title="基础信息">
+                <SettingRow label="名称">
                   <Input
                     value={form.name}
                     onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                    placeholder="例如：平台服务2"
+                    placeholder="生产-网关-01"
+                    autoFocus={!editingHostId}
+                    className={SETTING_CONTROL_WIDTH.text}
                   />
                 </SettingRow>
 
-                <SettingRow label="分组" labelWidth="sm">
+                <SettingRow label="分组">
                   <Select
                     value={form.groupId || NONE_SENTINEL}
                     onValueChange={(v) =>
@@ -307,31 +563,38 @@ export function HostEditModal() {
                       }))
                     }
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={NONE_SENTINEL}>不分组</SelectItem>
-                      {groups.map((g) => (
+                      {groupOptions.map((g) => (
                         <SelectItem key={g.id} value={g.id}>
-                          {g.name}
+                          <span
+                            style={{ paddingLeft: `${g.depth * 12}px` }}
+                            className="inline-flex items-center gap-1"
+                          >
+                            {g.depth > 0 && <span className="text-subtle-foreground">└</span>}
+                            <span>{g.name}</span>
+                            {g.depth > 0 && (
+                              <span className="text-xs text-subtle-foreground">
+                                ({g.pathLabel})
+                              </span>
+                            )}
+                          </span>
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </SettingRow>
 
-                <SettingRow
-                  label="地址"
-                  description="目标 SSH 主机与端口"
-                  labelWidth="sm"
-                >
-                  <div className="flex w-full items-center gap-2">
+                <SettingRow label="地址与端口">
+                  <div className={cn('flex items-center gap-2', SETTING_CONTROL_WIDTH.text)}>
                     <Input
                       value={form.host}
                       onChange={(e) => setForm((f) => ({ ...f, host: e.target.value }))}
-                      placeholder="192.168.2.215"
-                      className="flex-1 font-mono"
+                      placeholder="10.0.0.12"
+                      className="min-w-0 flex-1 font-mono"
                     />
                     <Input
                       type="number"
@@ -341,19 +604,58 @@ export function HostEditModal() {
                       onChange={(e) =>
                         setForm((f) => ({ ...f, port: Number(e.target.value) || 22 }))
                       }
-                      className="w-22 font-mono tabular-nums"
+                      className="w-18 shrink-0 font-mono tabular-nums"
                     />
+                  </div>
+                </SettingRow>
+
+                <SettingRow label="环境色标">
+                  <div className="flex flex-nowrap items-center gap-1.5">
+                    {HOST_COLOR_OPTIONS.map((opt) => {
+                      const active = (form.color ?? '') === opt.value
+                      if (!opt.value) {
+                        return (
+                          <button
+                            key="none"
+                            type="button"
+                            title="无环境色标"
+                            onClick={() => setForm((f) => ({ ...f, color: '' }))}
+                            className={cn(
+                              'inline-flex h-6 shrink-0 items-center rounded-md px-2 text-sm transition-colors duration-150',
+                              active
+                                ? 'bg-selected font-medium text-foreground'
+                                : 'bg-hover text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            无
+                          </button>
+                        )
+                      }
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          title={opt.label}
+                          aria-label={`环境色标：${opt.label}`}
+                          aria-pressed={active}
+                          onClick={() => setForm((f) => ({ ...f, color: opt.value }))}
+                          className={cn(
+                            'inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-105',
+                            opt.dotClass,
+                            active && 'ring-2 ring-foreground/70 ring-offset-2 ring-offset-popover'
+                          )}
+                        >
+                          {active && <Check className="size-3 text-white" />}
+                        </button>
+                      )
+                    })}
                   </div>
                 </SettingRow>
               </SectionCard>
 
-              <SectionCard divided>
-                <SettingRow
-                  label="验证方式"
-                  description="密码、私钥或键盘交互"
-                  labelWidth="sm"
-                >
-                  <div className="flex w-full items-center gap-2">
+              <SectionCard title="认证凭据">
+                <SettingRow label="验证方式">
+                  <div className="flex items-center gap-2">
                     <Select
                       value={form.auth.method}
                       onValueChange={(v) =>
@@ -363,32 +665,32 @@ export function HostEditModal() {
                         }))
                       }
                     >
-                      <SelectTrigger className="flex-1">
+                      <SelectTrigger className="w-40">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="password">密码</SelectItem>
-                        <SelectItem value="key">私钥</SelectItem>
+                        <SelectItem value="password">密码认证</SelectItem>
+                        <SelectItem value="key">私钥认证</SelectItem>
                         <SelectItem value="keyboard-interactive">键盘交互</SelectItem>
                       </SelectContent>
                     </Select>
 
                     <Popover>
                       <PopoverTrigger asChild>
-                        <Button variant="outline" size="default">
-                          <Settings className="size-3.5" />
-                          <span>认证顺序</span>
+                        <Button variant="secondary" size="md">
+                          <Settings className="size-4" />
+                          <span>顺序</span>
                         </Button>
                       </PopoverTrigger>
-                      <PopoverContent align="end" className="w-56 p-3 space-y-2">
-                        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                      <PopoverContent align="end" className="w-56 space-y-1.5 p-3">
+                        <div className="flex items-center gap-1.5 pb-1 text-sm font-medium text-muted-foreground">
                           <ListChecks className="size-3.5" />
                           <span>认证尝试顺序</span>
                         </div>
-                        {form.auth.authOrder.map((m, idx) => (
+                        {authOrder.map((m, idx) => (
                           <div
                             key={m}
-                            className="flex items-center justify-between rounded-md border border-border/60 bg-secondary/60 px-2 py-1 text-xs"
+                            className="flex items-center justify-between rounded-md bg-hover px-2.5 py-1.5 text-sm"
                           >
                             <span>
                               {idx + 1}. {AUTH_METHOD_LABELS[m] ?? m}
@@ -396,16 +698,18 @@ export function HostEditModal() {
                             <div className="flex gap-0.5">
                               <Button
                                 variant="ghost"
-                                size="icon-xs"
+                                size="icon-sm"
                                 disabled={idx === 0}
+                                aria-label="上移"
                                 onClick={() => moveAuthOrder(idx, -1)}
                               >
                                 <ArrowUp className="size-3" />
                               </Button>
                               <Button
                                 variant="ghost"
-                                size="icon-xs"
-                                disabled={idx === form.auth.authOrder.length - 1}
+                                size="icon-sm"
+                                disabled={idx === authOrder.length - 1}
+                                aria-label="下移"
                                 onClick={() => moveAuthOrder(idx, 1)}
                               >
                                 <ArrowDown className="size-3" />
@@ -418,76 +722,110 @@ export function HostEditModal() {
                   </div>
                 </SettingRow>
 
-                <SettingRow
-                  label={form.auth.method === 'key' ? '登录用户 / 私钥路径' : '登录用户 / 密码'}
-                  align="start"
-                  labelWidth="sm"
-                >
-                  {form.auth.method !== 'key' ? (
-                    <div className="flex w-full items-center gap-2">
+                <SettingRow label="登录用户名">
+                  <Input
+                    value={form.auth.username}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        auth: { ...f.auth, username: e.target.value }
+                      }))
+                    }
+                    placeholder="root"
+                    className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+                  />
+                </SettingRow>
+
+                {form.auth.method !== 'key' ? (
+                  <SettingRow label="登录密码">
+                    <div className={cn('relative', SETTING_CONTROL_WIDTH.text)}>
                       <Input
-                        value={form.auth.username}
+                        type={showPwd ? 'text' : 'password'}
+                        value={form.auth.password}
                         onChange={(e) =>
                           setForm((f) => ({
                             ...f,
-                            auth: { ...f.auth, username: e.target.value }
+                            auth: { ...f.auth, password: e.target.value }
                           }))
                         }
-                        placeholder="root"
-                        className="w-32 font-mono"
+                        placeholder="留空则连接时询问"
+                        className="pr-8 font-mono"
                       />
-                      <div className="relative flex-1">
-                        <Input
-                          type={showPwd ? 'text' : 'password'}
-                          value={form.auth.password}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              auth: { ...f.auth, password: e.target.value }
-                            }))
-                          }
-                          placeholder="登录密码"
-                          className="pr-8"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPwd((v) => !v)}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                        >
-                          {showPwd ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={showPwd ? '隐藏密码' : '显示密码'}
+                        onClick={() => setShowPwd((v) => !v)}
+                        className="absolute right-1 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+                      >
+                        {showPwd ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                      </button>
                     </div>
-                  ) : (
-                    <div className="w-full space-y-2">
-                      <div className="flex items-center gap-2">
-                        <Input
-                          value={form.auth.username}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              auth: { ...f.auth, username: e.target.value }
-                            }))
-                          }
-                          placeholder="root"
-                          className="w-28 font-mono"
-                        />
-                        <Input
-                          value={form.auth.privateKeyPath}
-                          onChange={(e) =>
-                            setForm((f) => ({
-                              ...f,
-                              auth: { ...f.auth, privateKeyPath: e.target.value }
-                            }))
-                          }
-                          placeholder="C:\Users\...\.ssh\id_ed25519"
-                          className="flex-1 font-mono"
-                        />
-                        <Button variant="outline" onClick={pickPrivateKey}>
-                          <FolderOpen className="size-3.5" />
-                          <span>浏览</span>
-                        </Button>
+                  </SettingRow>
+                ) : (
+                  <>
+                    <SettingRow label="私钥文件" wide>
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2">
+                          <Input
+                            value={form.auth.privateKeyPath}
+                            onChange={(e) =>
+                              setForm((f) => ({
+                                ...f,
+                                auth: { ...f.auth, privateKeyPath: e.target.value }
+                              }))
+                            }
+                            placeholder="~/.ssh/id_ed25519"
+                            className="min-w-0 flex-1 font-mono"
+                          />
+                          <input
+                            ref={keyFileInputRef}
+                            type="file"
+                            className="hidden"
+                            onChange={handleLocalKeyFilePicked}
+                          />
+                          <Button variant="secondary" size="md" onClick={pickPrivateKey}>
+                            <FolderOpen className="size-4" />
+                            <span>{isWailsRuntime() ? '浏览' : '导入文件'}</span>
+                          </Button>
+                        </div>
+
+                        {localKeys.length > 0 && (
+                          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-subtle-foreground">
+                              <KeyRound className="size-3" />
+                              <span>本机私钥</span>
+                            </span>
+                            {localKeys.map((keyPath) => {
+                              const active = form.auth.privateKeyPath === keyPath
+                              return (
+                                <button
+                                  key={keyPath}
+                                  type="button"
+                                  title={keyPath}
+                                  onClick={() =>
+                                    setForm((f) => ({
+                                      ...f,
+                                      auth: { ...f.auth, privateKeyPath: keyPath }
+                                    }))
+                                  }
+                                  className={cn(
+                                    'inline-flex h-6 shrink-0 items-center rounded-md px-2 font-mono text-xs transition-colors duration-150',
+                                    active
+                                      ? 'bg-selected font-medium text-foreground'
+                                      : 'bg-hover text-muted-foreground hover:bg-selected hover:text-foreground'
+                                  )}
+                                >
+                                  {basenamePath(keyPath)}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
                       </div>
+                    </SettingRow>
+
+                    <SettingRow label="私钥口令">
                       <div className="flex items-center gap-2">
                         <Input
                           type="password"
@@ -498,20 +836,23 @@ export function HostEditModal() {
                               auth: { ...f.auth, passphrase: e.target.value }
                             }))
                           }
-                          placeholder="私钥密码（无则留空）"
-                          className="flex-1"
+                          placeholder="无口令可留空"
+                          className="w-44 font-mono"
                         />
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="md"
                           onClick={() => setShowInlineKey((v) => !v)}
                         >
-                          {showInlineKey ? '收起文本私钥' : '粘贴私钥内容'}
+                          {showInlineKey ? '收起文本' : '粘贴私钥'}
                         </Button>
                       </div>
-                      {showInlineKey && (
+                    </SettingRow>
+
+                    {showInlineKey && (
+                      <SettingRow label="私钥 PEM 内容" wide>
                         <Textarea
-                          rows={3}
+                          rows={4}
                           value={form.auth.privateKeyPem}
                           onChange={(e) =>
                             setForm((f) => ({
@@ -520,52 +861,82 @@ export function HostEditModal() {
                             }))
                           }
                           placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                          className="font-mono"
+                          className="font-mono text-sm"
                         />
-                      )}
-                    </div>
-                  )}
-                </SettingRow>
+                      </SettingRow>
+                    )}
+                  </>
+                )}
               </SectionCard>
 
-              <SectionCard divided>
-                <SettingRow label="主机备注" align="start" labelWidth="sm">
+              <SectionCard title="标签与备注">
+                <SettingRow label="标签" wide>
+                  <div className="space-y-2">
+                    {tags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="inline-flex items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 text-xs font-medium text-foreground"
+                          >
+                            <span>{tag}</span>
+                            <button
+                              type="button"
+                              onClick={() => removeTag(tag)}
+                              className="inline-flex size-3.5 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                              aria-label={`移除标签 ${tag}`}
+                            >
+                              <X className="size-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <Input
+                      value={tagDraft}
+                      onChange={(e) => setTagDraft(e.target.value)}
+                      onBlur={() => {
+                        if (tagDraft.trim()) commitTagsFromDraft(tagDraft)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return
+                        if (
+                          (e.key === 'Enter' || e.key === ',' || e.key === '，') &&
+                          tagDraft.trim()
+                        ) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          commitTagsFromDraft(tagDraft)
+                        } else if (e.key === 'Backspace' && !tagDraft && tags.length > 0) {
+                          removeTag(tags[tags.length - 1])
+                        }
+                      }}
+                      placeholder="输入标签后按回车或逗号添加，如：网关、核心库"
+                    />
+                  </div>
+                </SettingRow>
+
+                <SettingRow label="备注" wide>
                   <Textarea
                     rows={2}
                     value={form.note}
                     onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
-                    placeholder="备注信息（可选）"
+                    placeholder="业务用途或值班说明（可选）"
                   />
                 </SettingRow>
-                <SettingRow label="超时时间（毫秒）" labelWidth="sm">
-                  <Input
-                    type="number"
-                    min={1000}
-                    step={1000}
-                    value={form.prefs.timeoutMs}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        prefs: { ...f.prefs, timeoutMs: Number(e.target.value) || 10000 }
-                      }))
-                    }
-                    className="tabular-nums"
+              </SectionCard>
+
+              <SectionCard title="安全保护">
+                <SettingRow label="只读保护（禁止 MCP 写入）">
+                  <Switch
+                    checked={Boolean(form.readOnly)}
+                    onCheckedChange={(v) => setForm((f) => ({ ...f, readOnly: v }))}
                   />
                 </SettingRow>
-                <SettingRow label="心跳时间（毫秒）" labelWidth="sm">
-                  <Input
-                    type="number"
-                    min={0}
-                    step={1000}
-                    value={form.prefs.keepaliveMs}
-                    onChange={(e) =>
-                      setForm((f) => ({
-                        ...f,
-                        prefs: { ...f.prefs, keepaliveMs: Number(e.target.value) || 0 }
-                      }))
-                    }
-                    placeholder="5000"
-                    className="tabular-nums"
+                <SettingRow label="生产保护（高危强制人工审核）">
+                  <Switch
+                    checked={Boolean(form.isProduction)}
+                    onCheckedChange={(v) => setForm((f) => ({ ...f, isProduction: v }))}
                   />
                 </SettingRow>
               </SectionCard>
@@ -573,11 +944,39 @@ export function HostEditModal() {
           )}
 
           {section === 'connection' && (
-            <SectionCard divided>
-              <SettingRow
-                label="心跳最大失联次数"
-                description="连续无响应达到次数后自动断开"
-              >
+            <SectionCard>
+              <SettingRow label="连接超时（毫秒）">
+                <Input
+                  type="number"
+                  min={1000}
+                  step={1000}
+                  value={form.prefs.timeoutMs}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      prefs: { ...f.prefs, timeoutMs: Number(e.target.value) || 10000 }
+                    }))
+                  }
+                  className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
+                />
+              </SettingRow>
+              <SettingRow label="心跳间隔（毫秒）">
+                <Input
+                  type="number"
+                  min={0}
+                  step={1000}
+                  value={form.prefs.keepaliveMs}
+                  onChange={(e) =>
+                    setForm((f) => ({
+                      ...f,
+                      prefs: { ...f.prefs, keepaliveMs: Number(e.target.value) || 0 }
+                    }))
+                  }
+                  placeholder="5000"
+                  className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
+                />
+              </SettingRow>
+              <SettingRow label="心跳失联断开次数">
                 <Input
                   type="number"
                   min={1}
@@ -589,7 +988,7 @@ export function HostEditModal() {
                       prefs: { ...f.prefs, keepaliveMaxCount: Number(e.target.value) || 3 }
                     }))
                   }
-                  className="tabular-nums"
+                  className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
               <SettingRow label="终端类型（TERM）">
@@ -599,7 +998,7 @@ export function HostEditModal() {
                     setForm((f) => ({ ...f, prefs: { ...f.prefs, termType: v } }))
                   }
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -616,7 +1015,7 @@ export function HostEditModal() {
                     setForm((f) => ({ ...f, prefs: { ...f.prefs, encoding: v } }))
                   }
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -625,15 +1024,20 @@ export function HostEditModal() {
                   </SelectContent>
                 </Select>
               </SettingRow>
+              <SettingRow label="SSH 传输压缩">
+                <Switch
+                  checked={Boolean(form.prefs.compression)}
+                  onCheckedChange={(v) =>
+                    setForm((f) => ({ ...f, prefs: { ...f.prefs, compression: v } }))
+                  }
+                />
+              </SettingRow>
             </SectionCard>
           )}
 
           {section === 'jump' && (
-            <SectionCard divided>
-              <SettingRow
-                label="通过跳板机连接"
-                description="支持多跳链式代理并自动检测成环"
-              >
+            <SectionCard>
+              <SettingRow label="通过跳板机连接">
                 <Switch
                   checked={form.jump.enabled}
                   onCheckedChange={(v) =>
@@ -652,7 +1056,7 @@ export function HostEditModal() {
                     }))
                   }
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
                     <SelectValue placeholder="请选择跳板机" />
                   </SelectTrigger>
                   <SelectContent>
@@ -669,7 +1073,7 @@ export function HostEditModal() {
           )}
 
           {section === 'proxy' && (
-            <SectionCard divided>
+            <SectionCard>
               <SettingRow label="代理协议">
                 <Select
                   value={form.proxy.type}
@@ -680,7 +1084,7 @@ export function HostEditModal() {
                     }))
                   }
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -693,7 +1097,7 @@ export function HostEditModal() {
               {form.proxy.type !== 'none' && (
                 <>
                   <SettingRow label="代理地址与端口">
-                    <div className="flex w-full items-center gap-2">
+                    <div className={cn('flex items-center gap-2', SETTING_CONTROL_WIDTH.text)}>
                       <Input
                         value={form.proxy.host}
                         onChange={(e) =>
@@ -703,7 +1107,7 @@ export function HostEditModal() {
                           }))
                         }
                         placeholder="127.0.0.1"
-                        className="flex-1 font-mono"
+                        className="min-w-0 flex-1 font-mono"
                       />
                       <Input
                         type="number"
@@ -716,34 +1120,36 @@ export function HostEditModal() {
                             proxy: { ...f.proxy, port: Number(e.target.value) || 1080 }
                           }))
                         }
-                        className="w-24 font-mono tabular-nums"
+                        className="w-18 shrink-0 font-mono tabular-nums"
                       />
                     </div>
                   </SettingRow>
-                  <SettingRow label="代理认证（可选）">
-                    <div className="flex w-full items-center gap-2">
-                      <Input
-                        value={form.proxy.username}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            proxy: { ...f.proxy, username: e.target.value }
-                          }))
-                        }
-                        placeholder="用户名"
-                      />
-                      <Input
-                        type="password"
-                        value={form.proxy.password}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            proxy: { ...f.proxy, password: e.target.value }
-                          }))
-                        }
-                        placeholder="密码"
-                      />
-                    </div>
+                  <SettingRow label="代理用户名（可选）">
+                    <Input
+                      value={form.proxy.username}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          proxy: { ...f.proxy, username: e.target.value }
+                        }))
+                      }
+                      placeholder="用户名"
+                      className={SETTING_CONTROL_WIDTH.text}
+                    />
+                  </SettingRow>
+                  <SettingRow label="代理密码（可选）">
+                    <Input
+                      type="password"
+                      value={form.proxy.password}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          proxy: { ...f.proxy, password: e.target.value }
+                        }))
+                      }
+                      placeholder="密码"
+                      className={SETTING_CONTROL_WIDTH.text}
+                    />
                   </SettingRow>
                 </>
               )}
@@ -751,8 +1157,8 @@ export function HostEditModal() {
           )}
 
           {section === 'other' && (
-            <SectionCard divided>
-              <SettingRow label="默认 SFTP 目录" description="留空时使用登录后家目录">
+            <SectionCard>
+              <SettingRow label="默认 SFTP 目录">
                 <Input
                   value={form.prefs.defaultRemoteDir}
                   onChange={(e) =>
@@ -761,8 +1167,8 @@ export function HostEditModal() {
                       prefs: { ...f.prefs, defaultRemoteDir: e.target.value }
                     }))
                   }
-                  placeholder="/home/qizhi/workdir"
-                  className="font-mono"
+                  placeholder="/etc/nginx（留空为家目录）"
+                  className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
                 />
               </SettingRow>
               <SettingRow label="文件栏跟随终端目录">
@@ -789,55 +1195,43 @@ export function HostEditModal() {
                       }
                     }))
                   }
-                  className="tabular-nums"
+                  className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
-              <SettingRow label="默认展开工作区面板">
-                <div className="flex items-center gap-6 text-xs text-muted-foreground">
-                  <label className="inline-flex cursor-pointer items-center gap-2">
-                    <span>文件栏</span>
-                    <Switch
-                      size="sm"
-                      checked={form.prefs.openFilesByDefault}
-                      onCheckedChange={(v) =>
-                        setForm((f) => ({
-                          ...f,
-                          prefs: { ...f.prefs, openFilesByDefault: v }
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-2">
-                    <span>监控栏</span>
-                    <Switch
-                      size="sm"
-                      checked={form.prefs.openMonitorByDefault}
-                      onCheckedChange={(v) =>
-                        setForm((f) => ({
-                          ...f,
-                          prefs: { ...f.prefs, openMonitorByDefault: v }
-                        }))
-                      }
-                    />
-                  </label>
-                </div>
+              <SettingRow label="建连后默认展开文件栏">
+                <Switch
+                  checked={form.prefs.openFilesByDefault}
+                  onCheckedChange={(v) =>
+                    setForm((f) => ({
+                      ...f,
+                      prefs: { ...f.prefs, openFilesByDefault: v }
+                    }))
+                  }
+                />
+              </SettingRow>
+              <SettingRow label="建连后默认展开监控栏">
+                <Switch
+                  checked={form.prefs.openMonitorByDefault}
+                  onCheckedChange={(v) =>
+                    setForm((f) => ({
+                      ...f,
+                      prefs: { ...f.prefs, openMonitorByDefault: v }
+                    }))
+                  }
+                />
               </SettingRow>
             </SectionCard>
           )}
 
           {section === 'init' && (
-            <SectionCard divided>
-              <SettingRow
-                label="登录后自动执行"
-                description="每行一条命令，在首个交互式终端启动后自动发送"
-                align="start"
-              >
+            <SectionCard>
+              <SettingRow label="登录后自动执行" wide>
                 <Textarea
                   rows={8}
                   value={initCmdsText}
                   onChange={(e) => setInitCmdsText(e.target.value)}
-                  placeholder="cd /home/qizhi/workdir"
-                  className="font-mono"
+                  placeholder={'每行一条命令，如：\ncd /var/log/nginx'}
+                  className="font-mono text-sm"
                 />
               </SettingRow>
             </SectionCard>
@@ -847,3 +1241,5 @@ export function HostEditModal() {
     </TabbedModal>
   )
 }
+
+export default HostEditModal

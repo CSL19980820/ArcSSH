@@ -13,15 +13,40 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const IdentityCommand = "printf '@@os\\n'; if [ -r /etc/os-release ]; then cat /etc/os-release; fi; printf '@@uname\\n'; uname -sm; printf '@@cwd\\n'; pwd"
+const (
+	IdentityCommand = "printf '@@os\\n'; if [ -r /etc/os-release ]; then cat /etc/os-release; fi; printf '@@uname\\n'; uname -sm; printf '@@cwd\\n'; pwd"
 
-const Command = IdentityCommand +
-	"; printf '@@tz\\n'; date '+%z %Z'" +
-	"; printf '@@uptime\\n'; cat /proc/uptime" +
-	"; printf '@@cpu\\n'; cat /proc/stat" +
-	"; printf '@@mem\\n'; cat /proc/meminfo" +
-	"; printf '@@net\\n'; cat /proc/net/dev" +
-	"; printf '@@disk\\n'; LC_ALL=C df -P -B1 2>/dev/null || LC_ALL=C df -P -k || :"
+	StaticCommand = "printf '@@os\\n'; if [ -r /etc/os-release ]; then cat /etc/os-release; fi; printf '@@uname\\n'; uname -sm; printf '@@tz\\n'; date '+%z %Z'"
+
+	FastCommand = "printf '@@uptime\\n'; cat /proc/uptime" +
+		"; printf '@@cpu\\n'; cat /proc/stat" +
+		"; printf '@@mem\\n'; cat /proc/meminfo" +
+		"; printf '@@load\\n'; cat /proc/loadavg 2>/dev/null || :" +
+		"; printf '@@net\\n'; cat /proc/net/dev"
+
+	DiskCommand = "printf '@@disk\\n'; LC_ALL=C df -P -l -B1 2>/dev/null || LC_ALL=C df -P -l -k 2>/dev/null || LC_ALL=C df -P -k || :"
+
+	ProcsCommand = "printf '@@procs\\n'; ps -eo pid=,user=,pcpu=,pmem=,comm= --sort=-%cpu 2>/dev/null | head -n 10 || ps -eo pid=,user=,pcpu=,pmem=,comm= 2>/dev/null | head -n 10 || :"
+
+	Command = IdentityCommand +
+		"; printf '@@tz\\n'; date '+%z %Z'" +
+		"; " + FastCommand +
+		"; " + DiskCommand
+
+	ProbeMetricsCommand = "printf '@@cpu1\\n'; cat /proc/stat" +
+		"; printf '@@net1\\n'; cat /proc/net/dev" +
+		"; sleep 0.2 2>/dev/null || sleep 1" +
+		"; " + StaticCommand +
+		"; " + FastCommand +
+		"; " + DiskCommand
+
+	diskCacheTTL = 30 * time.Second
+)
+
+type CollectOptions struct {
+	IncludeProcs bool
+	ForceDisk    bool
+}
 
 func run(ctx context.Context, client *ssh.Client, command string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -49,7 +74,7 @@ func Identity(ctx context.Context, client *ssh.Client) (name, version, cwd strin
 	if err != nil {
 		return "", "", "", err
 	}
-	parts := sections(string(data))
+	parts := parseSections(string(data))
 	name, version = osIdentity(parts)
 	cwd = strings.TrimSpace(parts["cwd"])
 	return
@@ -58,187 +83,546 @@ func Identity(ctx context.Context, client *ssh.Client) (name, version, cwd strin
 type counters struct {
 	total uint64
 	idle  uint64
+	valid bool
 }
 
 type sample struct {
-	at      time.Time
-	cpu     map[string]counters
-	network bool
-	rx      uint64
-	tx      uint64
+	at        time.Time
+	hasTotal  bool
+	cpuTotal  counters
+	cpuCores  []counters
+	cpuExtras map[string]counters
+	network   bool
+	rx        uint64
+	tx        uint64
 }
 
 type Collector struct {
-	mu       sync.Mutex
-	previous sample
+	mu           sync.Mutex
+	previous     sample
+	staticLoaded bool
+	osName       string
+	osVersion    string
+	timezone     string
+	diskAt       time.Time
+	diskTotal    uint64
+	diskUsed     uint64
+	disks        []model.DiskMount
 }
 
 func (c *Collector) Collect(ctx context.Context, client *ssh.Client, sessionID, ip string) (model.MonitorSnapshot, error) {
+	return c.CollectWithOptions(ctx, client, sessionID, ip, CollectOptions{})
+}
+
+func (c *Collector) CollectWithOptions(ctx context.Context, client *ssh.Client, sessionID, ip string, opts CollectOptions) (model.MonitorSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	data, err := run(ctx, client, Command)
+
+	now := time.Now()
+	needStatic := !c.staticLoaded
+	needDisk := opts.ForceDisk || c.diskAt.IsZero() || now.Sub(c.diskAt) >= diskCacheTTL
+
+	cmd := buildCollectCommand(needStatic, needDisk, opts.IncludeProcs)
+	data, err := run(ctx, client, cmd)
 	if err != nil {
 		return model.MonitorSnapshot{}, err
 	}
-	snapshot, next, err := parse(string(data), time.Now(), c.previous)
+
+	collectedAt := time.Now()
+	snapshot, next, hasStatic, hasDisk, err := parseDetailed(string(data), collectedAt, c.previous)
 	if err != nil {
 		return model.MonitorSnapshot{}, err
 	}
 	c.previous = next
+
+	if hasStatic {
+		if snapshot.OSName != "" {
+			c.osName = snapshot.OSName
+		}
+		if snapshot.OSVersion != "" {
+			c.osVersion = snapshot.OSVersion
+		}
+		if snapshot.Timezone != "" {
+			c.timezone = snapshot.Timezone
+		}
+		c.staticLoaded = true
+	} else {
+		snapshot.OSName = c.osName
+		snapshot.OSVersion = c.osVersion
+		snapshot.Timezone = c.timezone
+	}
+
+	if hasDisk {
+		c.diskAt = collectedAt
+		c.diskTotal = snapshot.DiskTotalBytes
+		c.diskUsed = snapshot.DiskUsedBytes
+		c.disks = snapshot.Disks
+	} else if !c.diskAt.IsZero() {
+		snapshot.DiskTotalBytes = c.diskTotal
+		snapshot.DiskUsedBytes = c.diskUsed
+		snapshot.Disks = c.disks
+	}
+
 	snapshot.SessionID, snapshot.IP = sessionID, ip
 	return snapshot, nil
 }
 
-func sections(input string) map[string]string {
-	result := make(map[string]string)
-	for _, part := range strings.Split(input, "@@")[1:] {
-		key, value, found := strings.Cut(part, "\n")
-		if found {
-			result[key] = strings.TrimSpace(value)
+// CollectProbeMetrics performs a single-session two-point sample (200ms delta)
+// for host list metric probing without opening a second SSH session.
+func CollectProbeMetrics(ctx context.Context, client *ssh.Client, ip string) (model.MonitorSnapshot, error) {
+	data, err := run(ctx, client, ProbeMetricsCommand)
+	if err != nil {
+		return model.MonitorSnapshot{}, err
+	}
+	snapshot, err := parseProbePair(string(data), time.Now())
+	if err != nil {
+		return model.MonitorSnapshot{}, err
+	}
+	snapshot.IP = ip
+	return snapshot, nil
+}
+
+func buildCollectCommand(needStatic, needDisk, includeProcs bool) string {
+	var b strings.Builder
+	b.Grow(len(StaticCommand) + len(FastCommand) + len(DiskCommand) + len(ProcsCommand) + 8)
+	if needStatic {
+		b.WriteString(StaticCommand)
+		b.WriteString("; ")
+	}
+	b.WriteString(FastCommand)
+	if needDisk {
+		b.WriteString("; ")
+		b.WriteString(DiskCommand)
+	}
+	if includeProcs {
+		b.WriteString("; ")
+		b.WriteString(ProcsCommand)
+	}
+	return b.String()
+}
+
+func parseProbePair(input string, now time.Time) (model.MonitorSnapshot, error) {
+	parts := parseSections(input)
+	var base sample
+	if cpu1, ok := parts["cpu1"]; ok {
+		base.at = now.Add(-200 * time.Millisecond)
+		var dummy model.MonitorSnapshot
+		parseCPU(cpu1, &dummy, &base, sample{})
+	}
+	if net1, ok := parts["net1"]; ok {
+		if base.at.IsZero() {
+			base.at = now.Add(-200 * time.Millisecond)
 		}
+		var dummy model.MonitorSnapshot
+		parseNetwork(net1, &dummy, &base, sample{})
+	}
+	snapshot, _, _, _, err := parseFromParts(parts, now, base)
+	return snapshot, err
+}
+
+func parseSections(input string) map[string]string {
+	result := make(map[string]string, 10)
+	s := input
+	for {
+		idx := strings.Index(s, "@@")
+		if idx < 0 {
+			break
+		}
+		s = s[idx+2:]
+		nl := strings.IndexByte(s, '\n')
+		if nl < 0 {
+			break
+		}
+		key := strings.TrimSpace(s[:nl])
+		s = s[nl+1:]
+		next := strings.Index(s, "@@")
+		var val string
+		if next < 0 {
+			val = s
+			s = ""
+		} else {
+			val = s[:next]
+			s = s[next:]
+		}
+		result[key] = strings.TrimSpace(val)
 	}
 	return result
 }
 
 func osIdentity(parts map[string]string) (string, string) {
-	values := make(map[string]string)
-	for _, line := range strings.Split(parts["os"], "\n") {
+	var name, version, versionID string
+	osText := parts["os"]
+	for len(osText) > 0 {
+		var line string
+		if nl := strings.IndexByte(osText, '\n'); nl >= 0 {
+			line = osText[:nl]
+			osText = osText[nl+1:]
+		} else {
+			line = osText
+			osText = ""
+		}
 		k, v, found := strings.Cut(line, "=")
-		if found {
-			if decoded, err := strconv.Unquote(v); err == nil {
-				v = decoded
+		if !found {
+			continue
+		}
+		switch k {
+		case "NAME", "VERSION", "VERSION_ID":
+			v = strings.TrimSpace(v)
+			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+				if decoded, err := strconv.Unquote(v); err == nil {
+					v = decoded
+				}
 			} else {
 				v = strings.Trim(v, "'")
 			}
-			values[k] = v
+			switch k {
+			case "NAME":
+				name = v
+			case "VERSION":
+				version = v
+			case "VERSION_ID":
+				versionID = v
+			}
 		}
 	}
-	name := values["NAME"]
 	if name == "" {
 		name = parts["uname"]
 	}
-	version := values["VERSION"]
 	if version == "" {
-		version = values["VERSION_ID"]
+		version = versionID
 	}
 	return name, version
 }
 
 func parse(input string, now time.Time, previous sample) (model.MonitorSnapshot, sample, error) {
-	parts := sections(input)
-	next := sample{at: now, cpu: make(map[string]counters)}
-	result := model.MonitorSnapshot{Timestamp: now.UnixMilli(), Timezone: parts["tz"], CPUCores: []float64{}, Disks: []model.DiskMount{}}
-	result.OSName, result.OSVersion = osIdentity(parts)
-	uptime := strings.Fields(parts["uptime"])
+	result, next, _, _, err := parseDetailed(input, now, previous)
+	return result, next, err
+}
+
+func parseDetailed(input string, now time.Time, previous sample) (model.MonitorSnapshot, sample, bool, bool, error) {
+	parts := parseSections(input)
+	return parseFromParts(parts, now, previous)
+}
+
+func parseFromParts(parts map[string]string, now time.Time, previous sample) (model.MonitorSnapshot, sample, bool, bool, error) {
+	coreCap := len(previous.cpuCores)
+	if coreCap < 4 {
+		coreCap = 4
+	}
+	next := sample{at: now, cpuCores: make([]counters, 0, coreCap)}
+	result := model.MonitorSnapshot{
+		Timestamp: now.UnixMilli(),
+		Timezone:  parts["tz"],
+		CPUCores:  make([]float64, 0, coreCap),
+		Disks:     []model.DiskMount{},
+	}
+	_, hasOS := parts["os"]
+	_, hasUname := parts["uname"]
+	_, hasTZ := parts["tz"]
+	hasStatic := hasOS || hasUname || hasTZ
+	if hasStatic {
+		result.OSName, result.OSVersion = osIdentity(parts)
+	}
+
 	valid := false
-	if len(uptime) > 0 {
-		if n, err := strconv.ParseFloat(uptime[0], 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
-			result.UptimeSeconds = n
-			valid = true
+	if upText := parts["uptime"]; upText != "" {
+		tok, _ := nextField(upText)
+		if tok != "" {
+			if n, err := strconv.ParseFloat(tok, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
+				result.UptimeSeconds = n
+				valid = true
+			}
 		}
 	}
+
 	parseCPU(parts["cpu"], &result, &next, previous)
 	parseMemory(parts["mem"], &result)
+	parseLoad(parts["load"], &result)
 	parseNetwork(parts["net"], &result, &next, previous)
-	parseDisks(parts["disk"], &result)
-	if !valid && len(next.cpu) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && !next.network {
-		return result, next, fmt.Errorf("no usable monitor counters")
+	diskText, hasDisk := parts["disk"]
+	if hasDisk {
+		parseDisks(diskText, &result)
 	}
-	return result, next, nil
+	if procsText, ok := parts["procs"]; ok && procsText != "" {
+		parseProcs(procsText, &result)
+	}
+
+	if !valid && !next.hasTotal && len(next.cpuCores) == 0 && len(next.cpuExtras) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && !next.network {
+		return result, next, hasStatic, hasDisk, fmt.Errorf("no usable monitor counters")
+	}
+	return result, next, hasStatic, hasDisk, nil
+}
+
+func nextField(s string) (field, rest string) {
+	i := 0
+	n := len(s)
+	for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+		i++
+	}
+	if i >= n {
+		return "", ""
+	}
+	j := i
+	for j < n && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' {
+		j++
+	}
+	return s[i:j], s[j:]
+}
+
+func parseUintASCII(s string) (uint64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
 }
 
 func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
-rows:
-	for _, line := range strings.Split(input, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || !strings.HasPrefix(fields[0], "cpu") {
-			continue
+	s := input
+	for len(s) > 0 {
+		var line string
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			line = s[:nl]
+			s = s[nl+1:]
+		} else {
+			line = s
+			s = ""
 		}
-		if len(fields) < 5 {
+		key, rest := nextField(line)
+		if len(key) < 3 || key[0] != 'c' || key[1] != 'p' || key[2] != 'u' {
 			continue
 		}
 		var current counters
-		// Guest and guest_nice are already included in user and nice.
-		for i, field := range fields[1:min(len(fields), 9)] {
-			value, err := strconv.ParseUint(field, 10, 64)
-			if err != nil {
-				continue rows
+		count := 0
+		ok := true
+		for count < 8 {
+			var tok string
+			tok, rest = nextField(rest)
+			if tok == "" {
+				break
 			}
-			current.total += value
-			if i == 3 || i == 4 {
-				current.idle += value
+			val, validNum := parseUintASCII(tok)
+			if !validNum {
+				ok = false
+				break
 			}
+			current.total += val
+			if count == 3 || count == 4 {
+				current.idle += val
+			}
+			count++
 		}
-		key := fields[0]
-		next.cpu[key] = current
-		var percent float64
-		if prev, ok := previous.cpu[key]; ok && current.total > prev.total && current.idle >= prev.idle {
-			total := current.total - prev.total
-			idle := min(total, current.idle-prev.idle)
-			percent = 100 * float64(total-idle) / float64(total)
+		if !ok || count < 4 {
+			continue
 		}
-		if key == "cpu" {
-			result.CPUTotalPercent = percent
-		} else {
-			result.CPUCores = append(result.CPUCores, percent)
-		}
-	}
+		current.valid = true
 
+		if key == "cpu" {
+			next.hasTotal = true
+			next.cpuTotal = current
+			result.CPUTotalPercent = cpuDeltaPercent(current, previous.cpuTotal, previous.hasTotal)
+			continue
+		}
+
+		if idx, validIdx := parseUintASCII(key[3:]); validIdx && idx < 4096 {
+			coreIdx := int(idx)
+			for len(next.cpuCores) <= coreIdx {
+				next.cpuCores = append(next.cpuCores, counters{})
+			}
+			next.cpuCores[coreIdx] = current
+			var prev counters
+			hasPrev := coreIdx < len(previous.cpuCores) && previous.cpuCores[coreIdx].valid
+			if hasPrev {
+				prev = previous.cpuCores[coreIdx]
+			}
+			result.CPUCores = append(result.CPUCores, cpuDeltaPercent(current, prev, hasPrev))
+			continue
+		}
+
+		if next.cpuExtras == nil {
+			next.cpuExtras = make(map[string]counters)
+		}
+		next.cpuExtras[key] = current
+		prev, hasPrev := previous.cpuExtras[key]
+		result.CPUCores = append(result.CPUCores, cpuDeltaPercent(current, prev, hasPrev))
+	}
+}
+
+func cpuDeltaPercent(current, prev counters, hasPrev bool) float64 {
+	if hasPrev && current.total > prev.total && current.idle >= prev.idle {
+		total := current.total - prev.total
+		idle := min(total, current.idle-prev.idle)
+		return 100 * float64(total-idle) / float64(total)
+	}
+	return 0
 }
 
 func parseMemory(input string, result *model.MonitorSnapshot) {
-	values := make(map[string]uint64)
-	for _, line := range strings.Split(input, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	var (
+		hasTotal, hasAvail bool
+		memTotal           uint64
+		memAvailable       uint64
+		memFree            uint64
+		buffers            uint64
+		cached             uint64
+		sReclaimable       uint64
+		shmem              uint64
+		swapTotal          uint64
+		swapFree           uint64
+	)
+	s := input
+	for len(s) > 0 {
+		var line string
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			line = s[:nl]
+			s = s[nl+1:]
+		} else {
+			line = s
+			s = ""
+		}
+		key, rest := nextField(line)
+		if key == "" {
 			continue
 		}
-		switch fields[0] {
+		switch key {
 		case "MemTotal:", "MemAvailable:", "MemFree:", "Buffers:", "Cached:", "SReclaimable:", "Shmem:", "SwapTotal:", "SwapFree:":
-			n, err := strconv.ParseUint(fields[1], 10, 64)
-			if err != nil {
+			valTok, _ := nextField(rest)
+			n, ok := parseUintASCII(valTok)
+			if !ok {
 				continue
 			}
-			values[fields[0]] = n * 1024
+			bytesVal := n * 1024
+			switch key {
+			case "MemTotal:":
+				memTotal = bytesVal
+				hasTotal = true
+			case "MemAvailable:":
+				memAvailable = bytesVal
+				hasAvail = true
+			case "MemFree:":
+				memFree = bytesVal
+			case "Buffers:":
+				buffers = bytesVal
+			case "Cached:":
+				cached = bytesVal
+			case "SReclaimable:":
+				sReclaimable = bytesVal
+			case "Shmem:":
+				shmem = bytesVal
+			case "SwapTotal:":
+				swapTotal = bytesVal
+			case "SwapFree:":
+				swapFree = bytesVal
+			}
 		}
 	}
-	total, ok := values["MemTotal:"]
-	if !ok {
+	if !hasTotal {
 		return
 	}
-	cache := values["Cached:"] + values["SReclaimable:"]
-	cache -= min(cache, values["Shmem:"])
-	result.MemTotalBytes = total
+	cache := cached + sReclaimable
+	cache -= min(cache, shmem)
+	result.MemTotalBytes = memTotal
 	result.MemCachedBytes = cache
-	result.MemFreeBytes = values["MemFree:"]
-	available, ok := values["MemAvailable:"]
-	if !ok {
-		available = result.MemFreeBytes + values["Buffers:"] + cache
+	result.MemFreeBytes = memFree
+	available := memAvailable
+	if !hasAvail {
+		available = memFree + buffers + cache
 	}
-	result.MemUsedBytes = total - min(total, available)
-	result.SwapTotalBytes = values["SwapTotal:"]
-	result.SwapUsedBytes = result.SwapTotalBytes - min(result.SwapTotalBytes, values["SwapFree:"])
+	result.MemUsedBytes = memTotal - min(memTotal, available)
+	result.SwapTotalBytes = swapTotal
+	result.SwapUsedBytes = swapTotal - min(swapTotal, swapFree)
+}
+
+func parseLoad(input string, result *model.MonitorSnapshot) {
+	if input == "" {
+		return
+	}
+	f1, rest := nextField(input)
+	f5, rest := nextField(rest)
+	f15, _ := nextField(rest)
+	if v, err := strconv.ParseFloat(f1, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+		result.Load1 = v
+	}
+	if v, err := strconv.ParseFloat(f5, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+		result.Load5 = v
+	}
+	if v, err := strconv.ParseFloat(f15, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+		result.Load15 = v
+	}
+}
+
+func isVirtualInterface(name string) bool {
+	if name == "lo" {
+		return true
+	}
+	return strings.HasPrefix(name, "docker") ||
+		strings.HasPrefix(name, "br-") ||
+		strings.HasPrefix(name, "veth") ||
+		strings.HasPrefix(name, "virbr") ||
+		strings.HasPrefix(name, "cali") ||
+		strings.HasPrefix(name, "flannel") ||
+		strings.HasPrefix(name, "cni") ||
+		strings.HasPrefix(name, "kube-")
 }
 
 func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
-	if !strings.Contains(input, "|") {
+	if strings.IndexByte(input, '|') < 0 {
 		return
 	}
-	for _, line := range strings.Split(input, "\n") {
-		iface, data, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(iface) == "lo" {
+	s := input
+	for len(s) > 0 {
+		var line string
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			line = s[:nl]
+			s = s[nl+1:]
+		} else {
+			line = s
+			s = ""
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
 			continue
 		}
-		fields := strings.Fields(data)
-		if len(fields) < 16 {
+		iface := strings.TrimSpace(line[:colon])
+		if iface == "" || isVirtualInterface(iface) {
 			continue
 		}
-		rx, err := strconv.ParseUint(fields[0], 10, 64)
-		if err != nil {
-			continue
+		rest := line[colon+1:]
+		var rx, tx uint64
+		count := 0
+		ok := true
+		for count < 16 {
+			var tok string
+			tok, rest = nextField(rest)
+			if tok == "" {
+				ok = false
+				break
+			}
+			if count == 0 {
+				var valid bool
+				rx, valid = parseUintASCII(tok)
+				if !valid {
+					ok = false
+					break
+				}
+			} else if count == 8 {
+				var valid bool
+				tx, valid = parseUintASCII(tok)
+				if !valid {
+					ok = false
+					break
+				}
+			}
+			count++
 		}
-		tx, err := strconv.ParseUint(fields[8], 10, 64)
-		if err != nil {
+		if !ok {
 			continue
 		}
 		next.network = true
@@ -260,25 +644,38 @@ func parseDisks(input string, result *model.MonitorSnapshot) {
 	if input == "" {
 		return
 	}
-	rows := strings.Split(input, "\n")
-	unit := uint64(1)
-	for _, field := range strings.Fields(strings.ToLower(rows[0])) {
-		if field == "1024-blocks" || field == "1k-blocks" {
-			unit = 1024
-		}
+	nl := strings.IndexByte(input, '\n')
+	if nl < 0 {
+		return
 	}
-	seen := make(map[string]bool)
-	for _, line := range rows[1:] {
-		fields := strings.Fields(line)
-		if len(fields) < 6 {
+	header := strings.ToLower(input[:nl])
+	unit := uint64(1)
+	if strings.Contains(header, "1024-blocks") || strings.Contains(header, "1k-blocks") {
+		unit = 1024
+	}
+	seen := make(map[string]bool, 8)
+	s := input[nl+1:]
+	for len(s) > 0 {
+		var line string
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			line = s[:idx]
+			s = s[idx+1:]
+		} else {
+			line = s
+			s = ""
+		}
+		fs, rest := nextField(line)
+		t1, rest := nextField(rest)
+		t2, rest := nextField(rest)
+		_, rest = nextField(rest) // available
+		_, rest = nextField(rest) // capacity
+		mount := strings.TrimSpace(rest)
+		if fs == "" || mount == "" {
 			continue
 		}
-		total, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		used, err := strconv.ParseUint(fields[2], 10, 64)
-		if err != nil {
+		total, ok1 := parseUintASCII(t1)
+		used, ok2 := parseUintASCII(t2)
+		if !ok1 || !ok2 {
 			continue
 		}
 		total *= unit
@@ -286,12 +683,60 @@ func parseDisks(input string, result *model.MonitorSnapshot) {
 		if total == 0 {
 			continue
 		}
-		result.Disks = append(result.Disks, model.DiskMount{Filesystem: fields[0], MountPoint: strings.Join(fields[5:], " "), TotalBytes: total, UsedBytes: used, Percent: percentage(used, total)})
-		if !seen[fields[0]] {
-			seen[fields[0]] = true
+		result.Disks = append(result.Disks, model.DiskMount{
+			Filesystem: fs,
+			MountPoint: mount,
+			TotalBytes: total,
+			UsedBytes:  used,
+			Percent:    percentage(used, total),
+		})
+		if !seen[fs] {
+			seen[fs] = true
 			result.DiskTotalBytes += total
 			result.DiskUsedBytes += used
 		}
+	}
+}
+
+func parseProcs(input string, result *model.MonitorSnapshot) {
+	procs := make([]model.ProcInfo, 0, 10)
+	s := input
+	for len(s) > 0 && len(procs) < 10 {
+		var line string
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			line = s[:nl]
+			s = s[nl+1:]
+		} else {
+			line = s
+			s = ""
+		}
+		pidTok, rest := nextField(line)
+		pid, err := strconv.Atoi(pidTok)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		user, rest := nextField(rest)
+		cpuTok, rest := nextField(rest)
+		memTok, rest := nextField(rest)
+		cmd := strings.TrimSpace(rest)
+		if user == "" || cmd == "" {
+			continue
+		}
+		cpuPct, err1 := strconv.ParseFloat(cpuTok, 64)
+		memPct, err2 := strconv.ParseFloat(memTok, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		procs = append(procs, model.ProcInfo{
+			PID:        pid,
+			User:       user,
+			CPUPercent: cpuPct,
+			MemPercent: memPct,
+			Command:    cmd,
+		})
+	}
+	if len(procs) > 0 {
+		result.TopProcs = procs
 	}
 }
 

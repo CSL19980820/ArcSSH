@@ -29,7 +29,7 @@ function PopoverContent({
         align={align}
         sideOffset={sideOffset}
         className={cn(
-          "z-50 w-72 origin-(--radix-popover-content-transform-origin) rounded-lg border border-border/90 bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-popover)] outline-hidden arc-popover-anim",
+          "z-50 w-72 origin-(--radix-popover-content-transform-origin) rounded-lg bg-popover p-3 text-base text-popover-foreground shadow-[var(--shadow-popover)] outline-hidden arc-popover-anim",
           className
         )}
         {...props}
@@ -48,7 +48,7 @@ function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="popover-header"
-      className={cn("flex flex-col gap-1 text-xs", className)}
+      className={cn("flex flex-col gap-1 text-base", className)}
       {...props}
     />
   )
@@ -71,7 +71,7 @@ function PopoverDescription({
   return (
     <p
       data-slot="popover-description"
-      className={cn("text-muted-foreground", className)}
+      className={cn("text-sm text-muted-foreground", className)}
       {...props}
     />
   )

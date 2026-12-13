@@ -1,0 +1,46 @@
+name: "arcssh"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "ArcSSH Contributors <security@arcssh.dev>"
+description: |
+  ArcSSH — Cross-platform lightweight SSH, SFTP & MCP workbench.
+  Includes both the ArcSSH desktop client (/usr/bin/arcssh) and the
+  arcssh-mcp stdio bridge binary (/usr/bin/arcssh-mcp).
+vendor: "ArcSSH"
+homepage: "https://github.com/CSL19980820/ArcSSH"
+license: "Apache-2.0"
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0
+      - libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
+  rpm:
+    depends:
+      - gtk3
+      - webkit2gtk4.1
+
+contents:
+  - src: "${BIN_APP}"
+    dst: "/usr/bin/arcssh"
+    file_info:
+      mode: 0755
+  - src: "${BIN_MCP}"
+    dst: "/usr/bin/arcssh-mcp"
+    file_info:
+      mode: 0755
+  - src: "build/linux/arcssh.desktop"
+    dst: "/usr/share/applications/arcssh.desktop"
+    file_info:
+      mode: 0644
+  - src: "build/appicon.png"
+    dst: "/usr/share/icons/hicolor/512x512/apps/arcssh.png"
+    file_info:
+      mode: 0644
+  - src: "LICENSE"
+    dst: "/usr/share/doc/arcssh/LICENSE"
+    file_info:
+      mode: 0644

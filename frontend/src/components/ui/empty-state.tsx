@@ -11,7 +11,7 @@ interface EmptyStateProps {
 }
 
 /**
- * 统一空状态容器：统一图标底座、层级文案和引导操作位置
+ * 空状态：弱色图标 + 一句标题 + 可选一句说明 + 操作。不加图标底座和卡片。
  */
 export function EmptyState({
   icon: Icon,
@@ -25,27 +25,16 @@ export function EmptyState({
     <div
       className={cn(
         'flex flex-col items-center justify-center text-center',
-        compact ? 'gap-2 py-8 px-4' : 'gap-2.5 py-12 px-6',
+        compact ? 'gap-2 px-4 py-8' : 'gap-3 px-6 py-12',
         className
       )}
     >
-      {Icon && (
-        <div
-          className={cn(
-            'inline-flex items-center justify-center rounded-xl border border-border/80 bg-card/85 text-muted-foreground shadow-[var(--shadow-card)]',
-            compact ? 'size-8 rounded-lg' : 'size-10'
-          )}
-        >
-          <Icon className={compact ? 'size-4' : 'size-5'} />
-        </div>
-      )}
-      <div className="space-y-1 max-w-sm">
-        <div className={cn('font-medium text-foreground', compact ? 'text-xs' : 'text-sm')}>
+      {Icon && <Icon className={cn('text-subtle-foreground', compact ? 'size-5' : 'size-6')} />}
+      <div className="max-w-sm space-y-1">
+        <div className={cn('font-medium text-foreground', compact ? 'text-base' : 'text-md')}>
           {title}
         </div>
-        {description && (
-          <p className="text-xs leading-relaxed text-muted-foreground">{description}</p>
-        )}
+        {description && <p className="text-sm text-muted-foreground">{description}</p>}
       </div>
       {action && <div className="mt-1 flex items-center gap-2">{action}</div>}
     </div>

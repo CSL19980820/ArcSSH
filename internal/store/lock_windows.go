@@ -2,10 +2,11 @@ package store
 
 import (
 	"errors"
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func lockDir(dir string) (*os.File, error) {
@@ -18,15 +19,28 @@ func lockDir(dir string) (*os.File, error) {
 	}
 	return f, nil
 }
+
 func (s *Store) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.lock == nil {
+		s.mu.Unlock()
 		return nil
+	}
+	s.closed = true
+	s.cancelFlushTimerLocked()
+	var flushErr error
+	if s.dirtyVault {
+		flushErr = writeJSON(filepath.Join(s.dir, "vault.json"), s.vault)
+		if flushErr == nil {
+			s.dirtyVault = false
+		}
 	}
 	f := s.lock
 	s.lock = nil
-	return errors.Join(windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{}), f.Close())
+	s.mu.Unlock()
+
+	s.flushWg.Wait()
+	return errors.Join(flushErr, windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{}), f.Close())
 }
 
 var replaceFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReplaceFileW")

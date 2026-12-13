@@ -5,13 +5,16 @@ import (
 	"arcssh/internal/monitor"
 	"arcssh/internal/sshclient"
 	"context"
-	"golang.org/x/crypto/ssh"
 	"net"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
+
+const hostProbeBatchInterval = 150 * time.Millisecond
 
 func (a *App) backgroundWork() (context.Context, func(), error) {
 	a.probeMu.Lock()
@@ -33,15 +36,10 @@ func (a *App) StartHostProbing(hostIds []string, includeMetrics bool) error {
 		a.probeCancel()
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	previous := a.probeDone
-	done := make(chan struct{})
-	a.probeCancel, a.probeDone = cancel, done
+	a.probeCancel = cancel
 	ids := slices.Clone(hostIds)
-	go func() {
-		defer close(done)
-		if previous != nil {
-			<-previous
-		}
+	a.probeWork.Go(func() {
+		defer cancel()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
@@ -52,24 +50,17 @@ func (a *App) StartHostProbing(hostIds []string, includeMetrics bool) error {
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 	return nil
 }
 
+// StopHostProbing cancels active probing without blocking callers on stalled network timeouts.
+// Shutdown still drains all background probe goroutines via probeWork.Wait().
 func (a *App) StopHostProbing() error {
 	a.probeMu.Lock()
-	done := a.probeDone
 	if a.probeCancel != nil {
 		a.probeCancel()
-	}
-	a.probeMu.Unlock()
-	if done == nil {
-		return nil
-	}
-	<-done
-	a.probeMu.Lock()
-	if a.probeDone == done {
-		a.probeDone, a.probeCancel = nil, nil
+		a.probeCancel = nil
 	}
 	a.probeMu.Unlock()
 	return nil
@@ -87,10 +78,51 @@ func (a *App) ProbeHostsOnce(hostIds []string, includeMetrics bool) ([]model.Hos
 
 func (a *App) probe(ctx context.Context, ids []string, metrics bool) []model.HostProbeResult {
 	results := make([]model.HostProbeResult, len(ids))
+	if len(ids) == 0 {
+		return results
+	}
 	hosts := make(map[string]model.HostSummary)
 	for _, host := range a.store.ListHosts().Hosts {
 		hosts[host.ID] = host
 	}
+
+	batchCh := make(chan model.HostProbeResult, min(len(ids), 64))
+	var batchWg sync.WaitGroup
+	batchWg.Go(func() {
+		ticker := time.NewTicker(hostProbeBatchInterval)
+		defer ticker.Stop()
+		pending := make([]model.HostProbeResult, 0, 16)
+		flush := func() {
+			if len(pending) == 0 {
+				return
+			}
+			if ctx.Err() == nil {
+				a.emit("host:probe:batch", slices.Clone(pending))
+			}
+			pending = pending[:0]
+		}
+		for {
+			select {
+			case item, ok := <-batchCh:
+				if !ok {
+					flush()
+					return
+				}
+				pending = append(pending, item)
+				if len(pending) >= 16 {
+					flush()
+				}
+			case <-ticker.C:
+				flush()
+			case <-ctx.Done():
+				// Drain remaining items without emitting stale updates.
+				for range batchCh {
+				}
+				return
+			}
+		}
+	})
+
 	var workers sync.WaitGroup
 	next := make(chan int)
 	for range min(8, len(ids)) {
@@ -104,7 +136,10 @@ func (a *App) probe(ctx context.Context, ids []string, metrics bool) []model.Hos
 					results[i] = a.probeHost(ctx, host, metrics)
 				}
 				if ctx.Err() == nil {
-					a.emit("host:probe", results[i])
+					select {
+					case batchCh <- results[i]:
+					case <-ctx.Done():
+					}
 				}
 			}
 		})
@@ -119,6 +154,8 @@ loop:
 	}
 	close(next)
 	workers.Wait()
+	close(batchCh)
+	batchWg.Wait()
 	return results
 }
 
@@ -176,27 +213,14 @@ func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) 
 	}
 	return result
 }
+
 func collectHostMetrics(probeCtx context.Context, client *ssh.Client, result model.HostProbeResult, host string) model.HostProbeResult {
-	var collector monitor.Collector
-	snapshot, err := collector.Collect(probeCtx, client, "", host)
+	snapshot, err := monitor.CollectProbeMetrics(probeCtx, client, host)
 	if err != nil {
 		result.Error = err.Error()
 		return result
 	}
 	result.OSName = snapshot.OSName
-	timer := time.NewTimer(200 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-probeCtx.Done():
-		result.Error = probeCtx.Err().Error()
-		return result
-	case <-timer.C:
-	}
-	snapshot, err = collector.Collect(probeCtx, client, "", host)
-	if err != nil {
-		result.Error = err.Error()
-		return result
-	}
 	summary := monitor.Summary(snapshot)
 	result.Metrics = &summary
 	return result

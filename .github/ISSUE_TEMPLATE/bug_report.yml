@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug in ArcSSH desktop, mobile, or SSH MCP bridge
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & Installer Type
+      options:
+        - Windows (NSIS Setup .exe)
+        - macOS (Universal .dmg)
+        - Linux (.deb / .rpm / .AppImage)
+        - Android (.apk)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ArcSSH Version
+      description: Copy from Settings → About (or run `arcssh-mcp --version`)
+      placeholder: "e.g. 0.10.0 (abc1234)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly. Do NOT include real passwords, private keys, or sensitive host IPs.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ArcSSH and connect to ...
+        2. Run / click ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics / Logs (redacted)
+      description: Paste sanitized diagnostics from Settings → About → Copy Diagnostics.
+      render: text
+    validations:
+      required: false

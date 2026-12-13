@@ -42,18 +42,10 @@ const MODAL_HEIGHT_CLASSES: Record<ModalHeight, string> = {
   editor: 'h-[min(740px,88vh)]'
 }
 
-const MODAL_TONE_BORDER: Record<ModalTone, string> = {
-  default: 'border-border/90',
-  warning: 'border-[var(--status-warning-border)]',
-  danger: 'border-[var(--status-danger-border)]'
-}
-
 const MODAL_TONE_ICON: Record<ModalTone, string> = {
-  default: 'border-border/80 bg-card text-primary',
-  warning:
-    'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
-  danger:
-    'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]'
+  default: 'text-muted-foreground',
+  warning: 'text-warning',
+  danger: 'text-danger'
 }
 
 interface ModalChromeHeaderProps {
@@ -74,12 +66,12 @@ function ModalChromeHeader({
   showCloseButton = true
 }: ModalChromeHeaderProps) {
   return (
-    <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-card/75 px-5 py-3.5">
+    <div className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-5 py-2.5">
       <div className="flex min-w-0 items-center gap-2.5">
         {icon && (
           <div
             className={cn(
-              'inline-flex size-8 shrink-0 items-center justify-center rounded-lg border shadow-xs',
+              'inline-flex shrink-0 items-center justify-center [&_svg:not([class*=size-])]:size-4',
               MODAL_TONE_ICON[tone]
             )}
           >
@@ -89,7 +81,9 @@ function ModalChromeHeader({
         <div className="min-w-0">
           <DialogTitle className="truncate">{title}</DialogTitle>
           {description ? (
-            <DialogDescription className="mt-0.5 truncate">{description}</DialogDescription>
+            <DialogDescription asChild className="mt-0.5 truncate">
+              <div>{description}</div>
+            </DialogDescription>
           ) : (
             <DialogDescription className="sr-only">{title}</DialogDescription>
           )}
@@ -101,7 +95,7 @@ function ModalChromeHeader({
           {headerExtra}
           {showCloseButton && (
             <DialogClose
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35"
               aria-label="关闭"
             >
               <XIcon className="size-4" />
@@ -172,7 +166,6 @@ export function AppModal({
           'flex flex-col gap-0 overflow-hidden p-0',
           MODAL_SIZE_CLASSES[size],
           MODAL_HEIGHT_CLASSES[height],
-          MODAL_TONE_BORDER[tone],
           className
         )}
       >
@@ -197,7 +190,7 @@ export function AppModal({
         </div>
 
         {hasFooter && (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border/80 bg-card/65 px-5 py-3">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-5 py-3">
             <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>
             <div className="flex shrink-0 items-center gap-2">{footerRight}</div>
           </div>
@@ -226,6 +219,12 @@ interface TabbedModalProps<T extends string> {
   onTabChange: (id: T) => void
   size?: 'md' | 'lg'
   navWidthClass?: string
+  /** 导航顶部插槽（如「搜索设置」输入框） */
+  navHeader?: ReactNode
+  /** 完全自定义导航内容（如可折叠的二级分组），传入后不再渲染 tabs 列表 */
+  navContent?: ReactNode
+  /** 右侧内容区内层类名，默认限制最大宽 720px */
+  contentClassName?: string
   tabHeader?: ReactNode
   footerLeft?: ReactNode
   footerRight?: ReactNode
@@ -251,7 +250,10 @@ export function TabbedModal<T extends string>({
   activeTab,
   onTabChange,
   size = 'md',
-  navWidthClass = 'w-44',
+  navWidthClass = 'w-50',
+  navHeader,
+  navContent,
+  contentClassName,
   tabHeader,
   footerLeft,
   footerRight,
@@ -280,56 +282,64 @@ export function TabbedModal<T extends string>({
           <nav
             aria-label="设置分组"
             className={cn(
-              'shrink-0 overflow-y-auto border-r border-border/80 bg-rail/60 p-2.5 space-y-1',
+              'flex shrink-0 flex-col overflow-hidden bg-surface-1',
               navWidthClass
             )}
           >
-            {tabs.map((tab) => {
-              const Icon = tab.icon
-              const active = activeTab === tab.id
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onTabChange(tab.id)}
-                  className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-[color,background-color,border-color,box-shadow,transform] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.985]',
-                    active
-                      ? 'border-primary/35 bg-primary/12 text-foreground font-medium shadow-xs'
-                      : 'border-transparent text-muted-foreground hover:bg-accent/65 hover:text-foreground'
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Icon
+            {navHeader && <div className="shrink-0 px-2 pt-2">{navHeader}</div>}
+            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2">
+              {navContent ??
+                tabs.map((tab) => {
+                  const Icon = tab.icon
+                  const active = activeTab === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => onTabChange(tab.id)}
                       className={cn(
-                        'size-3.5 shrink-0',
-                        active ? 'text-primary' : 'text-muted-foreground'
+                        'flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-base transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/35',
+                        active
+                          ? 'bg-selected font-medium text-foreground'
+                          : 'text-muted-foreground hover:bg-hover hover:text-foreground'
                       )}
-                    />
-                    <span className="truncate">{tab.label}</span>
-                  </span>
-                  {tab.badge !== undefined && (
-                    <span className="rounded-full border border-border/70 bg-background/70 px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
-                      {tab.badge}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Icon
+                          className={cn(
+                            'size-4 shrink-0',
+                            active ? 'text-foreground' : 'text-muted-foreground'
+                          )}
+                        />
+                        <span className="truncate">{tab.label}</span>
+                      </span>
+                      {tab.badge !== undefined && (
+                        <span className="rounded-sm bg-hover px-1.5 text-xs text-muted-foreground tabular-nums">
+                          {tab.badge}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+            </div>
           </nav>
 
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-popover">
             {tabHeader && (
-              <div className="shrink-0 border-b border-border/75 bg-card/45 px-5 py-2.5">
+              <div className="shrink-0 border-b border-line-subtle px-6 py-2.5">
                 {tabHeader}
               </div>
             )}
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+              <div className={cn('mx-auto w-full max-w-180 space-y-6', contentClassName)}>
+                {children}
+              </div>
+            </div>
           </div>
         </div>
 
         {hasFooter && (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border/80 bg-card/65 px-5 py-3">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-5 py-3">
             <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>
             <div className="flex shrink-0 items-center gap-2">{footerRight}</div>
           </div>
@@ -380,16 +390,15 @@ export function ConfirmDialog({
       <AlertDialogContent
         className={cn(
           'flex flex-col gap-0 overflow-hidden p-0 sm:max-w-[460px]',
-          MODAL_TONE_BORDER[tone],
           className
         )}
       >
-        <AlertDialogHeader className="border-b border-border/80 bg-card/75 px-5 py-3.5">
-          <div className="flex items-start gap-2.5">
+        <AlertDialogHeader className="px-5 pt-5 pb-1">
+          <div className="flex items-start gap-3">
             {icon && (
               <div
                 className={cn(
-                  'mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg border shadow-xs',
+                  'mt-0.5 inline-flex shrink-0 items-center justify-center [&_svg:not([class*=size-])]:size-4',
                   MODAL_TONE_ICON[tone]
                 )}
               >
@@ -399,17 +408,17 @@ export function ConfirmDialog({
             <div className="min-w-0 flex-1">
               <AlertDialogTitle>{title}</AlertDialogTitle>
               {description && (
-                <AlertDialogDescription className="mt-1">
-                  {description}
+                <AlertDialogDescription asChild className="mt-1">
+                  <div>{description}</div>
                 </AlertDialogDescription>
               )}
             </div>
           </div>
         </AlertDialogHeader>
 
-        {children && <div className="px-5 py-4">{children}</div>}
+        {children && <div className="px-5 py-3">{children}</div>}
 
-        <AlertDialogFooter className="border-t border-border/80 bg-card/65 px-5 py-3">
+        <AlertDialogFooter className="px-5 pt-3 pb-5">
           <AlertDialogCancel
             disabled={loading}
             onClick={onCancel ? () => void onCancel() : undefined}
@@ -488,10 +497,10 @@ export function PromptDialog({
       size="sm"
       footerRight={
         <>
-          <Button variant="outline" disabled={loading} onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" size="lg" disabled={loading} onClick={() => onOpenChange(false)}>
             {cancelText}
           </Button>
-          <Button disabled={loading} onClick={() => void onSubmit()}>
+          <Button size="lg" disabled={loading} onClick={() => void onSubmit()}>
             {loading ? '处理中' : confirmText}
           </Button>
         </>

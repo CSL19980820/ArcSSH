@@ -108,7 +108,7 @@ func TestEndToEndNoGoroutineLeak(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	t.Run("connect, PTY WebSocket, SFTP, monitor and teardown", func(t *testing.T) {
 		h := setup(t)
-		cfg := h.demo.Host("平台服务2", "")
+		cfg := h.demo.Host("生产-API-01", "")
 		cfg.Prefs.KeepaliveMs = 25
 		cfg.Prefs.Encoding = "gbk"
 		saved := must(h.app.SaveHost(cfg))(t)

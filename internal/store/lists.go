@@ -7,11 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func readList[T any](file string) ([]T, error) {
@@ -28,55 +29,60 @@ func readList[T any](file string) ([]T, error) {
 	}
 	return list, nil
 }
+
 func (s *Store) initLists() error {
-	file := filepath.Join(s.dir, "snippets.json")
-	_, err := readList[model.Snippet](file)
+	snippetsFile := filepath.Join(s.dir, "snippets.json")
+	snippets, err := readList[model.Snippet](snippetsFile)
 	if errors.Is(err, os.ErrNotExist) {
-		err = writeJSON(file, presets())
+		snippets = presets()
+		err = writeJSON(snippetsFile, snippets)
 	}
 	if err != nil {
 		return err
 	}
-	file = filepath.Join(s.dir, "services.json")
-	_, err = readList[model.MountedService](file)
+	s.snippets = snippets
+
+	servicesFile := filepath.Join(s.dir, "services.json")
+	services, err := readList[model.MountedService](servicesFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return writeJSON(file, []model.MountedService{})
+		services = []model.MountedService{}
+		err = writeJSON(servicesFile, services)
 	}
-	return err
-}
-func mutateList[T any](s *Store, file string, change func([]T) ([]T, error)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
-	}
-	file = filepath.Join(s.dir, file)
-	list, err := readList[T](file)
 	if err != nil {
 		return err
 	}
-	list, err = change(list)
-	if err != nil {
-		return err
-	}
-	return writeJSON(file, list)
+	s.services = services
+	return nil
 }
+
+func cloneService(v model.MountedService) model.MountedService {
+	v.BackendPorts = slices.Clone(v.BackendPorts)
+	return v
+}
+
+func cloneSnippet(v model.Snippet) model.Snippet {
+	v.Tags = slices.Clone(v.Tags)
+	return v
+}
+
 func (s *Store) ListMountedServices(hostID string) ([]model.MountedService, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	all, err := readList[model.MountedService](filepath.Join(s.dir, "services.json"))
-	if err != nil {
-		return nil, err
+	out := make([]model.MountedService, 0, len(s.services))
+	for _, v := range s.services {
+		if hostID != "" && v.HostID != hostID {
+			continue
+		}
+		out = append(out, cloneService(v))
 	}
-	return slices.DeleteFunc(all, func(v model.MountedService) bool { return hostID != "" && v.HostID != hostID }), nil
+	return out, nil
 }
+
 func (s *Store) ListServicesByIDs(ids []string) ([]model.MountedService, error) {
-	list, err := s.ListMountedServices("")
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]model.MountedService{}
-	for _, v := range list {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byID := make(map[string]model.MountedService, len(s.services))
+	for _, v := range s.services {
 		byID[v.ID] = v
 	}
 	result := make([]model.MountedService, 0, len(ids))
@@ -85,82 +91,136 @@ func (s *Store) ListServicesByIDs(ids []string) ([]model.MountedService, error) 
 		if !ok {
 			return nil, fmt.Errorf("service %q not found", id)
 		}
-		result = append(result, v)
+		result = append(result, cloneService(v))
 	}
 	return result, nil
 }
+
 func (s *Store) ListSnippets() ([]model.Snippet, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return readList[model.Snippet](filepath.Join(s.dir, "snippets.json"))
+	out := make([]model.Snippet, len(s.snippets))
+	for i, v := range s.snippets {
+		out[i] = cloneSnippet(v)
+	}
+	return out, nil
 }
+
 func (s *Store) SaveMountedService(v model.MountedService) (model.MountedService, error) {
-	err := mutateList(s, "services.json", func(list []model.MountedService) ([]model.MountedService, error) {
-		if _, err := hostIndex(s.vault.Hosts, v.HostID); err != nil {
-			return nil, err
-		}
-		if v.BackendPorts == nil {
-			v.BackendPorts = []int{}
-		}
-		v.UpdatedAt = time.Now().UnixMilli()
-		if v.ID == "" {
-			v.ID = uuid.NewString()
-			v.CreatedAt = v.UpdatedAt
-			return append(list, v), nil
-		}
-		for i, old := range list {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return v, os.ErrClosed
+	}
+	if _, err := s.hostIndexLocked(v.HostID); err != nil {
+		return v, err
+	}
+	if v.BackendPorts == nil {
+		v.BackendPorts = []int{}
+	} else {
+		v.BackendPorts = slices.Clone(v.BackendPorts)
+	}
+	v.UpdatedAt = time.Now().UnixMilli()
+	next := slices.Clone(s.services)
+	if v.ID == "" {
+		v.ID = uuid.NewString()
+		v.CreatedAt = v.UpdatedAt
+		next = append(next, v)
+	} else {
+		found := false
+		for i, old := range next {
 			if old.ID == v.ID {
 				v.CreatedAt = old.CreatedAt
-				list[i] = v
-				return list, nil
+				next[i] = v
+				found = true
+				break
 			}
 		}
-		return nil, fmt.Errorf("MountedService %q not found", v.ID)
-	})
-	return v, err
+		if !found {
+			return v, fmt.Errorf("MountedService %q not found", v.ID)
+		}
+	}
+	if err := writeJSON(filepath.Join(s.dir, "services.json"), next); err != nil {
+		return v, err
+	}
+	s.services = next
+	return cloneService(v), nil
 }
+
 func (s *Store) DeleteMountedService(id string) error {
-	return mutateList(s, "services.json", func(list []model.MountedService) ([]model.MountedService, error) {
-		for i, v := range list {
-			if v.ID == id {
-				return slices.Delete(list, i, i+1), nil
-			}
-		}
-		return nil, fmt.Errorf("MountedService %q not found", id)
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return os.ErrClosed
+	}
+	idx := slices.IndexFunc(s.services, func(v model.MountedService) bool { return v.ID == id })
+	if idx < 0 {
+		return fmt.Errorf("MountedService %q not found", id)
+	}
+	next := slices.Delete(slices.Clone(s.services), idx, idx+1)
+	if err := writeJSON(filepath.Join(s.dir, "services.json"), next); err != nil {
+		return err
+	}
+	s.services = next
+	return nil
 }
+
 func (s *Store) SaveSnippet(v model.Snippet) (model.Snippet, error) {
-	err := mutateList(s, "snippets.json", func(list []model.Snippet) ([]model.Snippet, error) {
-		if v.Tags == nil {
-			v.Tags = []string{}
-		}
-		v.UpdatedAt = time.Now().UnixMilli()
-		if v.ID == "" {
-			v.ID = uuid.NewString()
-			v.CreatedAt = v.UpdatedAt
-			return append(list, v), nil
-		}
-		for i, old := range list {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return v, os.ErrClosed
+	}
+	if v.Tags == nil {
+		v.Tags = []string{}
+	} else {
+		v.Tags = slices.Clone(v.Tags)
+	}
+	v.UpdatedAt = time.Now().UnixMilli()
+	next := slices.Clone(s.snippets)
+	if v.ID == "" {
+		v.ID = uuid.NewString()
+		v.CreatedAt = v.UpdatedAt
+		next = append(next, v)
+	} else {
+		found := false
+		for i, old := range next {
 			if old.ID == v.ID {
 				v.CreatedAt = old.CreatedAt
-				list[i] = v
-				return list, nil
+				next[i] = v
+				found = true
+				break
 			}
 		}
-		return nil, fmt.Errorf("Snippet %q not found", v.ID)
-	})
-	return v, err
+		if !found {
+			return v, fmt.Errorf("Snippet %q not found", v.ID)
+		}
+	}
+	if err := writeJSON(filepath.Join(s.dir, "snippets.json"), next); err != nil {
+		return v, err
+	}
+	s.snippets = next
+	return cloneSnippet(v), nil
 }
+
 func (s *Store) DeleteSnippet(id string) error {
-	return mutateList(s, "snippets.json", func(list []model.Snippet) ([]model.Snippet, error) {
-		for i, v := range list {
-			if v.ID == id {
-				return slices.Delete(list, i, i+1), nil
-			}
-		}
-		return nil, fmt.Errorf("Snippet %q not found", id)
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return os.ErrClosed
+	}
+	idx := slices.IndexFunc(s.snippets, func(v model.Snippet) bool { return v.ID == id })
+	if idx < 0 {
+		return fmt.Errorf("Snippet %q not found", id)
+	}
+	next := slices.Delete(slices.Clone(s.snippets), idx, idx+1)
+	if err := writeJSON(filepath.Join(s.dir, "snippets.json"), next); err != nil {
+		return err
+	}
+	s.snippets = next
+	return nil
 }
+
 func (s *Store) HostConfigHash(id string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -171,7 +231,7 @@ func (s *Store) HostConfigHash(id string) (string, error) {
 			return "", fmt.Errorf("jump cycle at %q", id)
 		}
 		seen[id] = true
-		i, err := hostIndex(s.vault.Hosts, id)
+		i, err := s.hostIndexLocked(id)
 		if err != nil {
 			return "", err
 		}
@@ -209,22 +269,34 @@ func ChainHash(chain []model.HostConfig) (string, error) {
 	}
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
+
 func presets() []model.Snippet {
 	now := time.Now().UnixMilli()
-	list := []model.Snippet{}
-	add := func(name, body, shell, tag string) {
-		list = append(list, model.Snippet{ID: uuid.NewString(), Name: name, Body: body, Shell: shell, Tags: []string{tag}, CreatedAt: now, UpdatedAt: now})
+	list := make([]model.Snippet, 0, 12)
+	add := func(name, body, tag string, pinned, dangerous bool) {
+		list = append(list, model.Snippet{
+			ID:        uuid.NewString(),
+			Name:      name,
+			Body:      body,
+			Shell:     "linux",
+			Tags:      []string{tag},
+			Pinned:    pinned,
+			Dangerous: dangerous,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
 	}
-	add("JVM heap and port options", "ps -C java -o pid,comm,args | grep -E -- '-Xmx|-Dserver.port'", "linux", "Java")
-	add("Listening sockets", "ss -tlpn", "linux", "Network")
-	add("Nacos log tail", "tail -n 100 logs/nacos.log", "linux", "Nacos")
-	add("Spring Boot errors", "grep -Ein 'error|exception' logs/*.log | tail -n 50", "linux", "Spring Boot")
-	add("DM8 processes", "ps -C dmserver -o pid,comm,rss,etime", "linux", "DM8")
-	add("Redis availability", "redis-cli PING", "linux", "Redis")
-	add("Nginx status", "systemctl status nginx --no-pager", "linux", "Nginx")
-	add("Disk usage", "df -h", "linux", "Disk")
-	add("E: application logs", "Get-ChildItem -LiteralPath E:\\ -Filter *.log -File -Recurse | Select-Object FullName,Length,LastWriteTime", "powershell", "Logs")
-	add("E: Java processes", "Get-CimInstance Win32_Process -Filter \"Name = 'java.exe'\" | Where-Object { $_.ExecutablePath -like 'E:\\*' } | Select-Object ProcessId,ExecutablePath,WorkingSetSize", "powershell", "Java")
-	add("E: free space", "Get-Volume -DriveLetter E | Select-Object DriveLetter,Size,SizeRemaining", "powershell", "Disk")
+	add("查看监听端口", "ss -tlpn", "网络", true, false)
+	add("查看系统负载与进程", "top -bn1 | head -n 20", "系统", true, false)
+	add("查看磁盘空间占用", "df -hT", "磁盘", true, false)
+	add("查看内存与交换分区", "free -h", "内存", true, false)
+	add("查找当前目录大文件", "du -h --max-depth=1 | sort -hr | head -n 20", "磁盘", false, false)
+	add("排查日志错误关键词", "grep -Ein 'error|exception|fatal' {{日志路径:/var/log/messages}} | tail -n {{行数:100}}", "日志", false, false)
+	add("查看进程内存占用排行", "ps aux --sort=-%mem | head -n 15", "进程", false, false)
+	add("查看系统服务状态", "systemctl status {{服务名:nginx}} --no-pager", "服务", false, false)
+	add("查看实时连接状态统计", "ss -s", "网络", false, false)
+	add("查看运行中的容器", "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'", "容器", false, false)
+	add("检查并重载 Nginx 配置", "nginx -t && systemctl reload nginx", "Nginx", false, true)
+	add("清理系统页面缓存", "sync && echo 3 > /proc/sys/vm/drop_caches", "系统", false, true)
 	return list
 }

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ArcSSH</string>
+
+    <!-- 前台 SSH 保活通知 -->
+    <string name="notif_channel_session_name">SSH 活跃会话保活</string>
+    <string name="notif_channel_session_desc">在后台保持活跃的 SSH 终端连接不断开。</string>
+    <string name="notif_session_title">ArcSSH 正在后台运行</string>
+    <string name="notif_session_content_single">正在保持 1 个活跃 SSH 会话</string>
+    <string name="notif_session_content_plural">正在保持 %1$d 个活跃 SSH 会话</string>
+    <string name="notif_session_action_disconnect_all">断开全部</string>
+
+    <!-- SFTP 文件下载通知 -->
+    <string name="notif_channel_download_name">SFTP 文件下载</string>
+    <string name="notif_channel_download_desc">显示远端 SFTP 文件下载进度与保存结果。</string>
+    <string name="download_started">正在下载 %1$s…</string>
+    <string name="download_completed_title">文件下载完成</string>
+    <string name="download_completed_body">已保存 %1$s 至 Downloads/ArcSSH</string>
+    <string name="download_failed_title">文件下载失败</string>
+    <string name="download_failed_body">下载 %1$s 失败：%2$s</string>
+
+    <!-- 启动、报错与返回提示 -->
+    <string name="startup_loading">正在启动 ArcSSH 核心引擎…</string>
+    <string name="startup_error_title">ArcSSH 核心启动失败</string>
+    <string name="startup_retry">重试</string>
+    <string name="back_press_exit_hint">再按一次返回键退出 ArcSSH</string>
+    <string name="back_press_background_hint">已切入后台继续保持 %1$d 个 SSH 会话</string>
+</resources>

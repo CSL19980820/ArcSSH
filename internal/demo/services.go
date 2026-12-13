@@ -42,7 +42,7 @@ func (s *Server) serviceSample() string {
 		name, exe, args string
 		port            int
 	}{
-		{"java", "/usr/bin/java", "java\x00-DappName=qiz-ai-gateway-2.0\x00-Xmx2g\x00-Dauth.password=secret\x00-Dserver.port=10022\x00-jar\x00gateway.jar", 10022}, {"java", "/usr/bin/java", "java\x00-DappName=nacos\x00-jar\x00nacos.jar", 8848}, {"redis-server", "/usr/bin/redis-server", "redis-server", 6379}, {"dmserver", "/opt/dm/bin/dmserver", "dmserver", 5236}, {"nginx", "/usr/sbin/nginx", "nginx", 80}, {"node", "/usr/bin/node", "node\x00server.js", 18080}} {
+		{"java", "/usr/bin/java", "java\x00-DappName=api-gateway\x00-Xmx2g\x00-Dauth.password=secret\x00-Dserver.port=10022\x00-jar\x00gateway.jar", 10022}, {"java", "/usr/bin/java", "java\x00-DappName=nacos\x00-jar\x00nacos.jar", 8848}, {"redis-server", "/usr/bin/redis-server", "redis-server", 6379}, {"dmserver", "/opt/dm/bin/dmserver", "dmserver", 5236}, {"nginx", "/usr/sbin/nginx", "nginx", 80}, {"node", "/usr/bin/node", "node\x00server.js", 18080}} {
 		id := 100 + i
 		fmt.Fprintf(&b, "ss\tLISTEN 0 128 0.0.0.0:%d 0.0.0.0:* users:((%q,pid=%d,fd=4))\n", v.port, v.name, id)
 		if v.port == 18080 {

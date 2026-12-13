@@ -6,7 +6,16 @@
   "frontend:build": "pnpm run build",
   "frontend:dev:watcher": "pnpm run dev",
   "frontend:dev:serverUrl": "auto",
+  "nsisType": "multiple",
   "author": {
-    "name": "ArcSSH"
+    "name": "ArcSSH Contributors",
+    "email": "security@arcssh.dev"
+  },
+  "info": {
+    "companyName": "ArcSSH",
+    "productName": "ArcSSH",
+    "productVersion": "0.10.0",
+    "copyright": "Copyright (c) 2026 ArcSSH Contributors",
+    "comments": "Cross-platform lightweight SSH, SFTP & MCP workbench"
   }
 }

@@ -69,7 +69,7 @@ func TestDevserverAPIEventsAndPTY(t *testing.T) {
 		t.Fatal("SSE is not available")
 	}
 	list := bridgeCall[model.HostListPayload](t, server, ctx, "ListHosts")
-	if len(list.Groups) != 2 || len(list.Hosts) != 4 || list.Groups[0].Name != "研发二部" || list.Groups[1].Name != "售前" {
+	if len(list.Groups) != 2 || len(list.Hosts) != 4 || list.Groups[0].Name != "生产集群" || list.Groups[1].Name != "演练环境" {
 		t.Fatalf("unexpected demo seeds: %+v", list)
 	}
 	snippets := bridgeCall[[]model.Snippet](t, server, ctx, "ListSnippets")

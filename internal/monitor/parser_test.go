@@ -79,3 +79,65 @@ func TestParseMissingAndMalformedCounters(t *testing.T) {
 		}
 	}
 }
+
+func TestParseLoadProcsAndVirtualInterfaceFilter(t *testing.T) {
+	extra := procSample + `@@load
+1.25 0.90 0.45 2/412 19823
+@@procs
+1024 root 45.2 12.3 java
+2048 nginx 8.5 1.1 nginx
+badline ignored
+3072 postgres 3.2 4.0 postgres
+`
+	withVirtualNics := strings.Replace(extra,
+		" lo: 99999 0 0 0 0 0 0 0 99999 0 0 0 0 0 0 0",
+		" lo: 99999 0 0 0 0 0 0 0 99999 0 0 0 0 0 0 0\n"+
+			" docker0: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" br-abcdef12: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" veth9a1b2c: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" virbr0: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" cali12345: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" flannel.1: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" cni0: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0\n"+
+			" kube-ipvs0: 50000 0 0 0 0 0 0 0 50000 0 0 0 0 0 0 0", 1)
+
+	snap, _, err := parse(withVirtualNics, time.Unix(200, 0), sample{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.NetRxTotalBytes != 1000 || snap.NetTxTotalBytes != 800 {
+		t.Fatalf("virtual interfaces leaked into totals: rx=%d tx=%d", snap.NetRxTotalBytes, snap.NetTxTotalBytes)
+	}
+	if snap.Load1 != 1.25 || snap.Load5 != 0.90 || snap.Load15 != 0.45 {
+		t.Fatalf("unexpected loadavg: %v %v %v", snap.Load1, snap.Load5, snap.Load15)
+	}
+	if len(snap.TopProcs) != 3 || snap.TopProcs[0].PID != 1024 || snap.TopProcs[0].Command != "java" || snap.TopProcs[0].CPUPercent != 45.2 {
+		t.Fatalf("unexpected topProcs: %+v", snap.TopProcs)
+	}
+}
+
+func TestParseProbePair(t *testing.T) {
+	input := `@@cpu1
+cpu 100 0 0 100 0 0 0 0 0 0
+cpu0 50 0 0 50 0 0 0 0 0 0
+@@net1
+Inter-| Receive | Transmit
+ eth0: 1000 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0
+` + strings.NewReplacer(
+		"cpu 20 0 10 70", "cpu 120 0 0 120",
+		"cpu0 10 0 5 35", "cpu0 70 0 0 60",
+		"eth0: 1000", "eth0: 3000",
+		"0 800 0", "0 900 0",
+	).Replace(procSample)
+
+	snap, err := parseProbePair(input, time.Unix(500, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.CPUTotalPercent != 50 {
+		t.Fatalf("expected 50%% cpu, got %v", snap.CPUTotalPercent)
+	}
+	if snap.NetRxBytesPerSec != 10000 || snap.NetTxBytesPerSec != 2000 {
+		t.Fatalf("expected 10000/2000 B/s over 200ms, got rx=%v tx=%v", snap.NetRxBytesPerSec, snap.NetTxBytesPerSec)
+	}
+}

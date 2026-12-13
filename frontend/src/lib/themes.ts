@@ -1,4 +1,5 @@
 import type { ITheme } from '@xterm/xterm'
+import { syncNativeThemeBars } from './platform'
 import type { AppPrefs } from '@/types/arcssh'
 
 export type ThemeId =
@@ -12,6 +13,7 @@ export type ThemeId =
   | 'graphite'
   | 'catppuccin-latte'
   | 'paper-light'
+  | 'github-light'
 
 export interface ArcThemeDefinition {
   id: ThemeId
@@ -21,36 +23,27 @@ export interface ArcThemeDefinition {
   bgRgb: [number, number, number]
   previewColors: [string, string, string, string]
   cssVars: {
-    '--background': string
+    '--surface-0': string
+    '--surface-1': string
+    '--surface-2': string
+    '--surface-3': string
     '--foreground': string
-    '--card': string
-    '--card-foreground': string
-    '--popover': string
-    '--popover-foreground': string
+    '--muted-foreground': string
+    '--subtle-foreground': string
     '--primary': string
     '--primary-foreground': string
-    '--secondary': string
-    '--secondary-foreground': string
-    '--muted': string
-    '--muted-foreground': string
-    '--accent': string
-    '--accent-foreground': string
+    '--brand': string
+    '--brand-foreground': string
     '--destructive': string
     '--destructive-foreground': string
-    '--border': string
-    '--input': string
-    '--ring': string
-    '--surface-titlebar': string
-    '--surface-rail': string
     '--terminal-bg': string
-    '--scrollbar-thumb': string
   }
   terminal: ITheme
 }
 
 export const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
   { label: '跟随主题', color: '' },
-  { label: '翡翠绿', color: '#22c55e' },
+  { label: '翡翠绿', color: '#10b981' },
   { label: '钴蓝', color: '#3b82f6' },
   { label: '靛青', color: '#6366f1' },
   { label: '青碧', color: '#14b8a6' },
@@ -61,93 +54,95 @@ export const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
 
 export const UI_FONT_PRESETS: Array<{ label: string; value: string }> = [
   {
-    label: '系统默认（Inter / 微软雅黑）',
-    value: "'Inter', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif"
+    label: 'Inter（默认）',
+    value:
+      "'Inter Variable', 'Inter', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif"
   },
   {
     label: 'MiSans / 思源黑体',
-    value: "'MiSans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+    value:
+      "'Inter Variable', 'MiSans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
   },
   {
-    label: 'Segoe UI Variable / 系统原生',
-    value: "'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif"
+    label: '系统原生（Segoe UI / SF Pro）',
+    value:
+      "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
   }
 ]
 
 export const MONO_FONT_PRESETS: Array<{ label: string; value: string }> = [
   {
-    label: 'Cascadia Mono + JetBrains Mono',
-    value: "'Cascadia Mono', 'JetBrains Mono', Consolas, monospace"
+    label: 'JetBrains Mono（默认）',
+    value:
+      "'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'Sarasa Mono SC', monospace"
   },
   {
-    label: 'JetBrains Mono',
-    value: "'JetBrains Mono', 'Cascadia Mono', Consolas, monospace"
+    label: 'Cascadia Mono + SF Mono',
+    value:
+      "'Cascadia Mono', 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Roboto Mono', monospace"
+  },
+  {
+    label: 'SF Mono / Menlo',
+    value: "'SF Mono', Menlo, Monaco, 'Roboto Mono', Consolas, 'DejaVu Sans Mono', monospace"
   },
   {
     label: 'Consolas',
-    value: "Consolas, 'Cascadia Mono', monospace"
+    value: "Consolas, 'Cascadia Mono', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace"
   },
   {
     label: 'Sarasa Term SC (更纱黑体)',
-    value: "'Sarasa Term SC', 'Cascadia Mono', Consolas, monospace"
+    value:
+      "'Sarasa Term SC', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace"
   }
 ]
 
 export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'obsidian',
-    name: '曜石深灰',
-    subtitle: '高对比工程默认暗色',
+    name: '曜石石墨',
+    subtitle: '温润中性炭灰暗色',
     mode: 'dark',
-    bgRgb: [17, 19, 23],
-    previewColors: ['#111317', '#181b21', '#22c55e', '#eef2f6'],
+    bgRgb: [24, 24, 24],
+    previewColors: ['#212121', '#181818', '#3b82f6', '#ececec'],
     cssVars: {
-      '--background': '#111317',
-      '--foreground': '#ebeef4',
-      '--card': '#171a20',
-      '--card-foreground': '#ebeef4',
-      '--popover': '#1c2028',
-      '--popover-foreground': '#ebeef4',
-      '--primary': '#22c55e',
-      '--primary-foreground': '#052e16',
-      '--secondary': '#22262f',
-      '--secondary-foreground': '#d8dee9',
-      '--muted': '#1d212a',
-      '--muted-foreground': '#8b95a5',
-      '--accent': '#242934',
-      '--accent-foreground': '#f3f6fc',
-      '--destructive': '#ef4444',
-      '--destructive-foreground': '#fafafa',
-      '--border': '#292e3a',
-      '--input': '#242934',
-      '--ring': '#22c55e',
-      '--surface-titlebar': '#0d0f13',
-      '--surface-rail': '#0f1115',
-      '--terminal-bg': '#0c0e12',
-      '--scrollbar-thumb': '#343b4a'
+      '--surface-0': '#121212',
+      '--surface-1': '#181818',
+      '--surface-2': '#212121',
+      '--surface-3': '#2a2a2a',
+      '--foreground': '#ececec',
+      '--muted-foreground': '#b4b4b4',
+      '--subtle-foreground': '#858585',
+      '--primary': '#f3f3f3',
+      '--primary-foreground': '#171717',
+      '--brand': '#3b82f6',
+      '--brand-foreground': '#ffffff',
+      '--destructive': '#e5535e',
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#171717'
     },
     terminal: {
-      background: '#0c0e12',
-      foreground: '#e6edf3',
-      cursor: '#3fb950',
-      cursorAccent: '#0c0e12',
-      selectionBackground: 'rgba(63, 185, 80, 0.28)',
-      black: '#1f2328',
-      red: '#f85149',
-      green: '#3fb950',
-      yellow: '#d29922',
-      blue: '#58a6ff',
-      magenta: '#bc8cff',
-      cyan: '#39c5cf',
-      white: '#d0d7de',
-      brightBlack: '#6e7681',
-      brightRed: '#ff7b72',
-      brightGreen: '#56d364',
-      brightYellow: '#e3b341',
-      brightBlue: '#79c0ff',
-      brightMagenta: '#d2a8ff',
-      brightCyan: '#56d4dd',
-      brightWhite: '#ffffff'
+      background: '#171717',
+      foreground: '#ececec',
+      cursor: '#ececec',
+      cursorAccent: '#171717',
+      selectionBackground: 'rgba(255, 255, 255, 0.16)',
+      overviewRulerBorder: '#171717',
+      black: '#1f2229',
+      red: '#d16969',
+      green: '#68b88a',
+      yellow: '#d4a759',
+      blue: '#6ba8d6',
+      magenta: '#b28cd9',
+      cyan: '#5eb5b5',
+      white: '#c8cdd6',
+      brightBlack: '#636977',
+      brightRed: '#e08585',
+      brightGreen: '#85c9a1',
+      brightYellow: '#e3bc78',
+      brightBlue: '#8bc0e6',
+      brightMagenta: '#c7a7e8',
+      brightCyan: '#7ecaca',
+      brightWhite: '#f0f2f6'
     }
   },
   {
@@ -155,38 +150,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Tokyo Night',
     subtitle: '深邃夜蓝与霓虹青蓝',
     mode: 'dark',
-    bgRgb: [26, 27, 38],
-    previewColors: ['#1a1b26', '#24283b', '#7aa2f7', '#c0caf5'],
+    bgRgb: [22, 22, 30],
+    previewColors: ['#1a1b26', '#16161e', '#7aa2f7', '#c0caf5'],
     cssVars: {
-      '--background': '#1a1b26',
+      '--surface-0': '#121319',
+      '--surface-1': '#16161e',
+      '--surface-2': '#1a1b26',
+      '--surface-3': '#222435',
       '--foreground': '#c0caf5',
-      '--card': '#202331',
-      '--card-foreground': '#c0caf5',
-      '--popover': '#24283b',
-      '--popover-foreground': '#c0caf5',
-      '--primary': '#7aa2f7',
-      '--primary-foreground': '#0f1320',
-      '--secondary': '#292e42',
-      '--secondary-foreground': '#c0caf5',
-      '--muted': '#24283b',
-      '--muted-foreground': '#7982a9',
-      '--accent': '#2f3549',
-      '--accent-foreground': '#dce4ff',
+      '--muted-foreground': '#9aa5ce',
+      '--subtle-foreground': '#626a92',
+      '--primary': '#c0caf5',
+      '--primary-foreground': '#16161e',
+      '--brand': '#7aa2f7',
+      '--brand-foreground': '#11131c',
       '--destructive': '#f7768e',
       '--destructive-foreground': '#1a1b26',
-      '--border': '#32384f',
-      '--input': '#2a3044',
-      '--ring': '#7aa2f7',
-      '--surface-titlebar': '#161720',
-      '--surface-rail': '#171923',
-      '--terminal-bg': '#15161e',
-      '--scrollbar-thumb': '#3b4261'
+      '--terminal-bg': '#14151e'
     },
     terminal: {
-      background: '#15161e',
+      background: '#14151e',
       foreground: '#c0caf5',
       cursor: '#7aa2f7',
-      cursorAccent: '#15161e',
+      cursorAccent: '#14151e',
       selectionBackground: 'rgba(122, 162, 247, 0.28)',
       black: '#15161e',
       red: '#f7768e',
@@ -211,38 +197,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Catppuccin Mocha',
     subtitle: '温润柔和的低眩光深紫褐',
     mode: 'dark',
-    bgRgb: [30, 30, 46],
-    previewColors: ['#1e1e2e', '#26273a', '#cba6f7', '#cdd6f4'],
+    bgRgb: [24, 24, 37],
+    previewColors: ['#1e1e2e', '#181825', '#89b4fa', '#cdd6f4'],
     cssVars: {
-      '--background': '#1e1e2e',
+      '--surface-0': '#11111b',
+      '--surface-1': '#181825',
+      '--surface-2': '#1e1e2e',
+      '--surface-3': '#27273a',
       '--foreground': '#cdd6f4',
-      '--card': '#252637',
-      '--card-foreground': '#cdd6f4',
-      '--popover': '#2a2b3d',
-      '--popover-foreground': '#cdd6f4',
-      '--primary': '#cba6f7',
+      '--muted-foreground': '#a6adc8',
+      '--subtle-foreground': '#7f849c',
+      '--primary': '#cdd6f4',
       '--primary-foreground': '#181825',
-      '--secondary': '#313244',
-      '--secondary-foreground': '#cdd6f4',
-      '--muted': '#2a2b3c',
-      '--muted-foreground': '#9399b2',
-      '--accent': '#383a4f',
-      '--accent-foreground': '#f5e0dc',
+      '--brand': '#89b4fa',
+      '--brand-foreground': '#11111b',
       '--destructive': '#f38ba8',
       '--destructive-foreground': '#181825',
-      '--border': '#3c3e54',
-      '--input': '#313244',
-      '--ring': '#cba6f7',
-      '--surface-titlebar': '#181825',
-      '--surface-rail': '#1a1a28',
-      '--terminal-bg': '#181825',
-      '--scrollbar-thumb': '#45475a'
+      '--terminal-bg': '#161622'
     },
     terminal: {
-      background: '#181825',
+      background: '#161622',
       foreground: '#cdd6f4',
       cursor: '#f5e0dc',
-      cursorAccent: '#181825',
+      cursorAccent: '#161622',
       selectionBackground: 'rgba(203, 166, 247, 0.25)',
       black: '#45475a',
       red: '#f38ba8',
@@ -267,38 +244,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Nord Polar',
     subtitle: '冷峻克制的北欧极地冰蓝',
     mode: 'dark',
-    bgRgb: [36, 41, 51],
-    previewColors: ['#242933', '#2e3440', '#88c0d0', '#eceff4'],
+    bgRgb: [32, 36, 45],
+    previewColors: ['#242933', '#20242d', '#88c0d0', '#eceff4'],
     cssVars: {
-      '--background': '#242933',
+      '--surface-0': '#1b1f27',
+      '--surface-1': '#20242d',
+      '--surface-2': '#242933',
+      '--surface-3': '#2e3440',
       '--foreground': '#eceff4',
-      '--card': '#2b313d',
-      '--card-foreground': '#eceff4',
-      '--popover': '#2e3440',
-      '--popover-foreground': '#eceff4',
-      '--primary': '#88c0d0',
-      '--primary-foreground': '#182029',
-      '--secondary': '#3b4252',
-      '--secondary-foreground': '#e5e9f0',
-      '--muted': '#323846',
-      '--muted-foreground': '#9aa5b8',
-      '--accent': '#434c5e',
-      '--accent-foreground': '#eceff4',
+      '--muted-foreground': '#b4bccb',
+      '--subtle-foreground': '#7b8496',
+      '--primary': '#eceff4',
+      '--primary-foreground': '#20242d',
+      '--brand': '#88c0d0',
+      '--brand-foreground': '#1b2029',
       '--destructive': '#bf616a',
-      '--destructive-foreground': '#eceff4',
-      '--border': '#404859',
-      '--input': '#363d4d',
-      '--ring': '#88c0d0',
-      '--surface-titlebar': '#1e222a',
-      '--surface-rail': '#21262f',
-      '--terminal-bg': '#1d222b',
-      '--scrollbar-thumb': '#4c566a'
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#1b2029'
     },
     terminal: {
-      background: '#1d222b',
+      background: '#1b2029',
       foreground: '#eceff4',
       cursor: '#88c0d0',
-      cursorAccent: '#1d222b',
+      cursorAccent: '#1b2029',
       selectionBackground: 'rgba(136, 192, 208, 0.25)',
       black: '#3b4252',
       red: '#bf616a',
@@ -323,38 +291,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Rosé Pine',
     subtitle: '优雅温和的暮色松韵',
     mode: 'dark',
-    bgRgb: [25, 23, 36],
-    previewColors: ['#191724', '#1f1d2e', '#ebbcba', '#e0def4'],
+    bgRgb: [21, 19, 31],
+    previewColors: ['#191724', '#15131f', '#ebbcba', '#e0def4'],
     cssVars: {
-      '--background': '#191724',
+      '--surface-0': '#110f1a',
+      '--surface-1': '#15131f',
+      '--surface-2': '#191724',
+      '--surface-3': '#211f30',
       '--foreground': '#e0def4',
-      '--card': '#1f1d2e',
-      '--card-foreground': '#e0def4',
-      '--popover': '#26233a',
-      '--popover-foreground': '#e0def4',
-      '--primary': '#ebbcba',
-      '--primary-foreground': '#191724',
-      '--secondary': '#2a273f',
-      '--secondary-foreground': '#e0def4',
-      '--muted': '#232136',
-      '--muted-foreground': '#908caa',
-      '--accent': '#312e47',
-      '--accent-foreground': '#f2e9e1',
+      '--muted-foreground': '#a8a4c4',
+      '--subtle-foreground': '#6e6a86',
+      '--primary': '#e0def4',
+      '--primary-foreground': '#15131f',
+      '--brand': '#ebbcba',
+      '--brand-foreground': '#191724',
       '--destructive': '#eb6f92',
       '--destructive-foreground': '#191724',
-      '--border': '#393552',
-      '--input': '#2a273f',
-      '--ring': '#ebbcba',
-      '--surface-titlebar': '#15131f',
-      '--surface-rail': '#171522',
-      '--terminal-bg': '#151320',
-      '--scrollbar-thumb': '#44415a'
+      '--terminal-bg': '#14121f'
     },
     terminal: {
-      background: '#151320',
+      background: '#14121f',
       foreground: '#e0def4',
       cursor: '#ebbcba',
-      cursorAccent: '#151320',
+      cursorAccent: '#14121f',
       selectionBackground: 'rgba(235, 188, 186, 0.26)',
       black: '#26233a',
       red: '#eb6f92',
@@ -379,38 +338,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Gruvbox Dark',
     subtitle: '复古温暖的琥珀护眼色调',
     mode: 'dark',
-    bgRgb: [29, 32, 33],
-    previewColors: ['#1d2021', '#282828', '#d79921', '#ebdbb2'],
+    bgRgb: [24, 25, 26],
+    previewColors: ['#1d2021', '#18191a', '#fabd2f', '#ebdbb2'],
     cssVars: {
-      '--background': '#1d2021',
+      '--surface-0': '#141617',
+      '--surface-1': '#18191a',
+      '--surface-2': '#1d2021',
+      '--surface-3': '#282828',
       '--foreground': '#ebdbb2',
-      '--card': '#262626',
-      '--card-foreground': '#ebdbb2',
-      '--popover': '#2d2d2d',
-      '--popover-foreground': '#ebdbb2',
-      '--primary': '#fabd2f',
+      '--muted-foreground': '#bdae93',
+      '--subtle-foreground': '#7c6f64',
+      '--primary': '#ebdbb2',
       '--primary-foreground': '#1d2021',
-      '--secondary': '#3c3836',
-      '--secondary-foreground': '#ebdbb2',
-      '--muted': '#32302f',
-      '--muted-foreground': '#a89984',
-      '--accent': '#443f3c',
-      '--accent-foreground': '#fbf1c7',
+      '--brand': '#fabd2f',
+      '--brand-foreground': '#1d2021',
       '--destructive': '#fb4934',
       '--destructive-foreground': '#1d2021',
-      '--border': '#46413e',
-      '--input': '#383533',
-      '--ring': '#fabd2f',
-      '--surface-titlebar': '#181a1b',
-      '--surface-rail': '#1b1d1e',
-      '--terminal-bg': '#191b1c',
-      '--scrollbar-thumb': '#504945'
+      '--terminal-bg': '#181a1b'
     },
     terminal: {
-      background: '#191b1c',
+      background: '#181a1b',
       foreground: '#ebdbb2',
       cursor: '#fabd2f',
-      cursorAccent: '#191b1c',
+      cursorAccent: '#181a1b',
       selectionBackground: 'rgba(250, 189, 47, 0.25)',
       black: '#282828',
       red: '#cc241d',
@@ -435,38 +385,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'One Dark Pro',
     subtitle: '清晰明快的经典开发者配色',
     mode: 'dark',
-    bgRgb: [30, 34, 42],
-    previewColors: ['#1e222a', '#262b35', '#61afef', '#abb2bf'],
+    bgRgb: [26, 29, 35],
+    previewColors: ['#1e222a', '#1a1d23', '#61afef', '#dce0e8'],
     cssVars: {
-      '--background': '#1e222a',
+      '--surface-0': '#15181e',
+      '--surface-1': '#1a1d23',
+      '--surface-2': '#1e222a',
+      '--surface-3': '#272c35',
       '--foreground': '#dce0e8',
-      '--card': '#252a34',
-      '--card-foreground': '#dce0e8',
-      '--popover': '#2a303c',
-      '--popover-foreground': '#dce0e8',
-      '--primary': '#61afef',
-      '--primary-foreground': '#0e141c',
-      '--secondary': '#313744',
-      '--secondary-foreground': '#dce0e8',
-      '--muted': '#2b313c',
-      '--muted-foreground': '#8b93a6',
-      '--accent': '#373e4c',
-      '--accent-foreground': '#eef2f7',
+      '--muted-foreground': '#9ba2b2',
+      '--subtle-foreground': '#636b7b',
+      '--primary': '#dce0e8',
+      '--primary-foreground': '#1a1d23',
+      '--brand': '#61afef',
+      '--brand-foreground': '#0e141c',
       '--destructive': '#e06c75',
-      '--destructive-foreground': '#181a1f',
-      '--border': '#39404f',
-      '--input': '#303643',
-      '--ring': '#61afef',
-      '--surface-titlebar': '#191c23',
-      '--surface-rail': '#1c2028',
-      '--terminal-bg': '#181a20',
-      '--scrollbar-thumb': '#434b5b'
+      '--destructive-foreground': '#1e222a',
+      '--terminal-bg': '#171a21'
     },
     terminal: {
-      background: '#181a20',
+      background: '#171a21',
       foreground: '#abb2bf',
       cursor: '#61afef',
-      cursorAccent: '#181a20',
+      cursorAccent: '#171a21',
       selectionBackground: 'rgba(97, 175, 239, 0.25)',
       black: '#282c34',
       red: '#e06c75',
@@ -491,38 +432,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Linear Graphite',
     subtitle: '纯粹中性的冷静极简灰黑',
     mode: 'dark',
-    bgRgb: [15, 15, 17],
-    previewColors: ['#0f0f11', '#18181b', '#38bdf8', '#f4f4f5'],
+    bgRgb: [13, 13, 16],
+    previewColors: ['#111114', '#0d0d10', '#38bdf8', '#f4f4f5'],
     cssVars: {
-      '--background': '#0f0f11',
+      '--surface-0': '#09090b',
+      '--surface-1': '#0d0d10',
+      '--surface-2': '#111114',
+      '--surface-3': '#19191d',
       '--foreground': '#f4f4f5',
-      '--card': '#161619',
-      '--card-foreground': '#f4f4f5',
-      '--popover': '#1c1c20',
-      '--popover-foreground': '#f4f4f5',
-      '--primary': '#38bdf8',
-      '--primary-foreground': '#082f49',
-      '--secondary': '#232328',
-      '--secondary-foreground': '#e4e4e7',
-      '--muted': '#1d1d21',
-      '--muted-foreground': '#91919c',
-      '--accent': '#27272d',
-      '--accent-foreground': '#fafafa',
+      '--muted-foreground': '#a1a1aa',
+      '--subtle-foreground': '#6b6b75',
+      '--primary': '#f4f4f5',
+      '--primary-foreground': '#0d0d10',
+      '--brand': '#38bdf8',
+      '--brand-foreground': '#082f49',
       '--destructive': '#f43f5e',
-      '--destructive-foreground': '#fafafa',
-      '--border': '#292930',
-      '--input': '#222228',
-      '--ring': '#38bdf8',
-      '--surface-titlebar': '#0a0a0c',
-      '--surface-rail': '#0d0d0f',
-      '--terminal-bg': '#09090b',
-      '--scrollbar-thumb': '#373740'
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#0b0b0e'
     },
     terminal: {
-      background: '#09090b',
+      background: '#0b0b0e',
       foreground: '#e4e4e7',
       cursor: '#38bdf8',
-      cursorAccent: '#09090b',
+      cursorAccent: '#0b0b0e',
       selectionBackground: 'rgba(56, 189, 248, 0.25)',
       black: '#18181b',
       red: '#f43f5e',
@@ -547,38 +479,29 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
     name: 'Catppuccin Latte',
     subtitle: '柔和米灰浅色主题，日间不刺眼',
     mode: 'light',
-    bgRgb: [239, 241, 245],
-    previewColors: ['#eff1f5', '#ffffff', '#1e66f5', '#4c4f69'],
+    bgRgb: [230, 233, 239],
+    previewColors: ['#eff1f5', '#e6e9ef', '#1e66f5', '#3c3f57'],
     cssVars: {
-      '--background': '#eff1f5',
+      '--surface-0': '#dce0e8',
+      '--surface-1': '#e6e9ef',
+      '--surface-2': '#eff1f5',
+      '--surface-3': '#fbfcfd',
       '--foreground': '#3c3f57',
-      '--card': '#ffffff',
-      '--card-foreground': '#3c3f57',
-      '--popover': '#ffffff',
-      '--popover-foreground': '#3c3f57',
-      '--primary': '#1e66f5',
+      '--muted-foreground': '#5c5f77',
+      '--subtle-foreground': '#8c8fa1',
+      '--primary': '#3c3f57',
       '--primary-foreground': '#ffffff',
-      '--secondary': '#e2e5ed',
-      '--secondary-foreground': '#3c3f57',
-      '--muted': '#e6e9ef',
-      '--muted-foreground': '#6c6f85',
-      '--accent': '#dce0e8',
-      '--accent-foreground': '#2d3047',
+      '--brand': '#1e66f5',
+      '--brand-foreground': '#ffffff',
       '--destructive': '#d20f39',
       '--destructive-foreground': '#ffffff',
-      '--border': '#cfd5e2',
-      '--input': '#dce0e8',
-      '--ring': '#1e66f5',
-      '--surface-titlebar': '#e4e7ef',
-      '--surface-rail': '#e8ebf2',
-      '--terminal-bg': '#f8f9fc',
-      '--scrollbar-thumb': '#bcc0cc'
+      '--terminal-bg': '#fafbfe'
     },
     terminal: {
-      background: '#f8f9fc',
+      background: '#fafbfe',
       foreground: '#3c3f57',
       cursor: '#1e66f5',
-      cursorAccent: '#f8f9fc',
+      cursorAccent: '#fafbfe',
       selectionBackground: 'rgba(30, 102, 245, 0.18)',
       black: '#4c4f69',
       red: '#d20f39',
@@ -601,57 +524,97 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'paper-light',
     name: '静白文档',
-    subtitle: '干净素雅的高可读浅色工作台',
+    subtitle: '温润纸感浅色工作台',
     mode: 'light',
-    bgRgb: [247, 248, 250],
-    previewColors: ['#f7f8fa', '#ffffff', '#0f766e', '#18181b'],
+    bgRgb: [248, 248, 247],
+    previewColors: ['#ffffff', '#f8f8f7', '#2563eb', '#1d1d1f'],
     cssVars: {
-      '--background': '#f7f8fa',
-      '--foreground': '#18181b',
-      '--card': '#ffffff',
-      '--card-foreground': '#18181b',
-      '--popover': '#ffffff',
-      '--popover-foreground': '#18181b',
-      '--primary': '#0f766e',
+      '--surface-0': '#f0f0ef',
+      '--surface-1': '#f8f8f7',
+      '--surface-2': '#ffffff',
+      '--surface-3': '#ffffff',
+      '--foreground': '#1d1d1f',
+      '--muted-foreground': '#52525b',
+      '--subtle-foreground': '#7c7c85',
+      '--primary': '#1d1d1f',
       '--primary-foreground': '#ffffff',
-      '--secondary': '#eceef2',
-      '--secondary-foreground': '#27272a',
-      '--muted': '#f1f3f6',
-      '--muted-foreground': '#64748b',
-      '--accent': '#e7ebf0',
-      '--accent-foreground': '#09090b',
+      '--brand': '#2563eb',
+      '--brand-foreground': '#ffffff',
       '--destructive': '#dc2626',
       '--destructive-foreground': '#ffffff',
-      '--border': '#dde1e8',
-      '--input': '#e4e7ec',
-      '--ring': '#0f766e',
-      '--surface-titlebar': '#eef0f4',
-      '--surface-rail': '#f1f3f6',
-      '--terminal-bg': '#ffffff',
-      '--scrollbar-thumb': '#cbd5e1'
+      '--terminal-bg': '#ffffff'
     },
     terminal: {
       background: '#ffffff',
-      foreground: '#1e293b',
-      cursor: '#0f766e',
+      foreground: '#1e222a',
+      cursor: '#2c303a',
       cursorAccent: '#ffffff',
-      selectionBackground: 'rgba(15, 118, 110, 0.16)',
-      black: '#1e293b',
-      red: '#dc2626',
-      green: '#15803d',
-      yellow: '#b45309',
-      blue: '#2563eb',
-      magenta: '#9333ea',
-      cyan: '#0891b2',
+      selectionBackground: 'rgba(15, 23, 42, 0.12)',
+      overviewRulerBorder: '#ffffff',
+      black: '#1e222a',
+      red: '#c2414b',
+      green: '#2f7d4c',
+      yellow: '#a16818',
+      blue: '#2c6aa0',
+      magenta: '#7c4da8',
+      cyan: '#1f7a85',
       white: '#cbd5e1',
-      brightBlack: '#64748b',
-      brightRed: '#ef4444',
-      brightGreen: '#16a34a',
-      brightYellow: '#d97706',
-      brightBlue: '#3b82f6',
-      brightMagenta: '#a855f7',
-      brightCyan: '#06b6d4',
-      brightWhite: '#0f172a'
+      brightBlack: '#68707d',
+      brightRed: '#d15c64',
+      brightGreen: '#3b915b',
+      brightYellow: '#b87a24',
+      brightBlue: '#3b82c4',
+      brightMagenta: '#9463c2',
+      brightCyan: '#28909c',
+      brightWhite: '#111215'
+    }
+  },
+  {
+    id: 'github-light',
+    name: 'GitHub 亮白',
+    subtitle: '纯白清爽的无框经典浅色',
+    mode: 'light',
+    bgRgb: [246, 248, 250],
+    previewColors: ['#ffffff', '#f6f8fa', '#0969da', '#1f2328'],
+    cssVars: {
+      '--surface-0': '#eaeef2',
+      '--surface-1': '#f6f8fa',
+      '--surface-2': '#ffffff',
+      '--surface-3': '#ffffff',
+      '--foreground': '#1f2328',
+      '--muted-foreground': '#59636e',
+      '--subtle-foreground': '#818b98',
+      '--primary': '#1f2328',
+      '--primary-foreground': '#ffffff',
+      '--brand': '#0969da',
+      '--brand-foreground': '#ffffff',
+      '--destructive': '#cf222e',
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#ffffff'
+    },
+    terminal: {
+      background: '#ffffff',
+      foreground: '#1f2328',
+      cursor: '#1f2328',
+      cursorAccent: '#ffffff',
+      selectionBackground: 'rgba(15, 23, 42, 0.12)',
+      overviewRulerBorder: '#ffffff',
+      black: '#24292f',
+      red: '#c2414b',
+      green: '#2f7d4c',
+      yellow: '#9a6700',
+      blue: '#2c6aa0',
+      magenta: '#7c4da8',
+      cyan: '#1f7a85',
+      white: '#6e7781',
+      brightBlack: '#57606a',
+      brightRed: '#a40e26',
+      brightGreen: '#3b915b',
+      brightYellow: '#b87a24',
+      brightBlue: '#3b82c4',
+      brightMagenta: '#9463c2',
+      brightCyan: '#28909c',
+      brightWhite: '#1f2328'
     }
   }
 ]
@@ -679,7 +642,7 @@ export function contrastingTextColor(hex: string): string {
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
   }
   const L = 0.2126 * toLinear(rgb[0]) + 0.7152 * toLinear(rgb[1]) + 0.0722 * toLinear(rgb[2])
-  return L > 0.36 ? '#09090b' : '#ffffff'
+  return L > 0.42 ? '#09090b' : '#ffffff'
 }
 
 export function resolveEffectiveTerminalTheme(prefs: Pick<AppPrefs, 'theme' | 'accentColor'>): {
@@ -700,6 +663,41 @@ export function resolveEffectiveTerminalTheme(prefs: Pick<AppPrefs, 'theme' | 'a
   return { mode: def.mode, terminal: def.terminal }
 }
 
+/** 旧版本默认界面字体栈：用户未主动更改时升级为新默认栈 */
+const LEGACY_DEFAULT_UI_FONTS = new Set([
+  "'Inter', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Microsoft YaHei UI', Roboto, system-ui, sans-serif",
+  "'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif"
+])
+
+/** 是否为默认界面字体（含旧版本默认值），设置页据此判断是否显示「自定义」 */
+export function isDefaultUiFont(value?: string): boolean {
+  const v = value?.trim()
+  return !v || v === UI_FONT_PRESETS[0].value || LEGACY_DEFAULT_UI_FONTS.has(v)
+}
+
+/** 旧版本由主题直接写入、现已改为 CSS 推导的变量，切换时清掉遗留的行内值 */
+const DERIVED_VARS = [
+  '--background',
+  '--card',
+  '--card-foreground',
+  '--popover',
+  '--popover-foreground',
+  '--primary-glow',
+  '--secondary',
+  '--secondary-foreground',
+  '--muted',
+  '--accent',
+  '--accent-foreground',
+  '--border',
+  '--input',
+  '--ring',
+  '--surface-titlebar',
+  '--surface-statusbar',
+  '--surface-rail',
+  '--scrollbar-thumb'
+]
+
 export function applyAppearancePrefs(prefs: AppPrefs): ArcThemeDefinition {
   const def = getThemeDefinition(prefs.theme)
   const root = document.documentElement
@@ -709,33 +707,49 @@ export function applyAppearancePrefs(prefs: AppPrefs): ArcThemeDefinition {
   root.dataset.theme = def.id
   root.dataset.density = prefs.uiDensity || 'compact'
 
+  for (const key of DERIVED_VARS) {
+    root.style.removeProperty(key)
+  }
   for (const [key, val] of Object.entries(def.cssVars)) {
     root.style.setProperty(key, val)
   }
 
+  // 自定义强调色只替换品牌色（焦点、选中、开关、进度），主按钮保持中性
   const customAccent = prefs.accentColor?.trim()
   if (customAccent && parseHexColor(customAccent)) {
-    root.style.setProperty('--primary', customAccent)
-    root.style.setProperty('--ring', customAccent)
-    root.style.setProperty('--primary-foreground', contrastingTextColor(customAccent))
+    root.style.setProperty('--brand', customAccent)
+    root.style.setProperty('--brand-foreground', contrastingTextColor(customAccent))
   }
 
-  if (prefs.uiFontFamily?.trim()) {
-    root.style.setProperty('--font-sans', prefs.uiFontFamily.trim())
-  } else {
-    root.style.setProperty(
-      '--font-sans',
-      "'Inter', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif"
-    )
-  }
+  const uiFont = prefs.uiFontFamily?.trim()
+  root.style.setProperty(
+    '--font-sans',
+    uiFont && !LEGACY_DEFAULT_UI_FONTS.has(uiFont) ? uiFont : UI_FONT_PRESETS[0].value
+  )
 
   if (prefs.fontFamily?.trim()) {
     root.style.setProperty('--font-mono', prefs.fontFamily.trim())
+  } else {
+    root.style.setProperty('--font-mono', MONO_FONT_PRESETS[0].value)
   }
 
+  // 界面字号偏好只缩放字阶与行高，不改 html 根字号（间距和控件尺寸保持固定像素）
   const uiSize = Math.min(18, Math.max(11, prefs.uiFontSize || 13))
+  const scale = Math.min(1.25, Math.max(0.85, uiSize / 13))
   root.style.setProperty('--ui-font-size', `${uiSize}px`)
-  root.style.fontSize = `${uiSize}px`
+  root.style.setProperty('--ui-font-scale', scale.toFixed(4))
+  root.style.removeProperty('font-size')
+
+  // 同步 Android 原生状态栏与导航栏深浅色图标
+  syncNativeThemeBars(def.mode)
+
+  // 持久化当前主题窗口底色与深浅模式，供 index.html 首帧内联脚本读取消除启动白闪
+  try {
+    window.localStorage.setItem('arcssh.bootBg', def.cssVars['--surface-1'])
+    window.localStorage.setItem('arcssh.bootMode', def.mode)
+  } catch {
+    // 忽略受限存储环境错误
+  }
 
   return def
 }

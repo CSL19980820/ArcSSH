@@ -39,10 +39,14 @@ func (e *UntrustedKeyError) Error() string {
 }
 
 type KnownHosts struct {
-	mu      sync.Mutex
-	file    string
-	pending map[string]*pendingKey
-	emit    func(string, any)
+	mu            sync.RWMutex
+	file          string
+	pending       map[string]*pendingKey
+	emit          func(string, any)
+	cachedCheck   ssh.HostKeyCallback
+	cachedModTime time.Time
+	cachedSize    int64
+	cachedValid   bool
 }
 
 func NewKnownHosts(dir string, emit func(string, any)) *KnownHosts {
@@ -57,15 +61,8 @@ const (
 	trustWait
 )
 
-func (k *KnownHosts) verify(address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, error) {
-	check, err := knownhosts.New(k.file)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, &knownhosts.KeyError{}
-	}
-	if err != nil {
-		return nil, err
-	}
-	err = check(address, remote, key)
+func verifyWithCheck(check ssh.HostKeyCallback, address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, error) {
+	err := check(address, remote, key)
 	var rejected *knownhosts.KeyError
 	if errors.As(err, &rejected) {
 		return rejected.Want, err
@@ -73,10 +70,75 @@ func (k *KnownHosts) verify(address string, remote net.Addr, key ssh.PublicKey) 
 	return nil, err
 }
 
+func (k *KnownHosts) cachedCheckerRLocked() (ssh.HostKeyCallback, bool, error) {
+	info, err := os.Stat(k.file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if k.cachedValid && info.Size() == k.cachedSize && info.ModTime().Equal(k.cachedModTime) {
+		return k.cachedCheck, true, nil
+	}
+	return nil, false, nil
+}
+
+func (k *KnownHosts) loadCacheLocked(force bool) (ssh.HostKeyCallback, error) {
+	info, err := os.Stat(k.file)
+	if errors.Is(err, os.ErrNotExist) {
+		k.cachedCheck = nil
+		k.cachedValid = false
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !force && k.cachedValid && info.Size() == k.cachedSize && info.ModTime().Equal(k.cachedModTime) {
+		return k.cachedCheck, nil
+	}
+	check, err := knownhosts.New(k.file)
+	if err != nil {
+		k.cachedCheck = nil
+		k.cachedValid = false
+		return nil, err
+	}
+	k.cachedCheck = check
+	k.cachedModTime = info.ModTime()
+	k.cachedSize = info.Size()
+	k.cachedValid = true
+	return check, nil
+}
+
+func (k *KnownHosts) verifyLocked(address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, error) {
+	check, err := k.loadCacheLocked(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, &knownhosts.KeyError{}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return verifyWithCheck(check, address, remote, key)
+}
+
 func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trustMode) ssh.HostKeyCallback {
 	return func(address string, remote net.Addr, key ssh.PublicKey) error {
+		k.mu.RLock()
+		check, hit, statErr := k.cachedCheckerRLocked()
+		k.mu.RUnlock()
+		if statErr != nil {
+			return statErr
+		}
+		if hit {
+			_, err := verifyWithCheck(check, address, remote, key)
+			var rejected *knownhosts.KeyError
+			if !errors.As(err, &rejected) {
+				return err
+			}
+		}
+
 		k.mu.Lock()
-		previous, err := k.verify(address, remote, key)
+		previous, err := k.verifyLocked(address, remote, key)
 		var rejected *knownhosts.KeyError
 		if !errors.As(err, &rejected) {
 			k.mu.Unlock()
@@ -157,7 +219,7 @@ func (k *KnownHosts) Respond(id string, accept bool) error {
 }
 
 func (k *KnownHosts) persist(p *pendingKey) error {
-	previous, err := k.verify(p.address, p.remote, p.key)
+	previous, err := k.verifyLocked(p.address, p.remote, p.key)
 	if err == nil {
 		return nil
 	}
@@ -210,5 +272,12 @@ func (k *KnownHosts) persist(p *pendingKey) error {
 	}
 	lines = slices.DeleteFunc(lines, func(line string) bool { return line == "" })
 	lines = append(lines, knownhosts.Line([]string{p.address}, p.key))
-	return store.WriteAtomic(k.file, []byte(strings.Join(lines, "\n")+"\n"))
+	if err := store.WriteAtomic(k.file, []byte(strings.Join(lines, "\n")+"\n")); err != nil {
+		return err
+	}
+	if _, err := k.loadCacheLocked(true); err != nil {
+		k.cachedCheck = nil
+		k.cachedValid = false
+	}
+	return nil
 }

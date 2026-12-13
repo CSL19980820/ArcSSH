@@ -1,6 +1,7 @@
 package mcpcore
 
 import (
+	"arcssh/internal/version"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -39,56 +40,87 @@ func (e *Engine) Handle(ctx context.Context, c Caller, raw []byte) any {
 	return e.one(ctx, c, raw)
 }
 
+func negotiateProtocolVersion(requested string) string {
+	switch requested {
+	case "2025-11-25":
+		return "2025-11-25"
+	default:
+		return "2025-03-26"
+	}
+}
+
 func toolSchema(name string) object {
 	props := object{}
 	required := []string{}
 	desc := name
+	hostProps := func() {
+		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID (optional if hostName is provided)"}
+		props["hostName"] = object{"type": "string", "description": "Saved ArcSSH host name or address (case-insensitive)"}
+	}
 	switch name {
 	case "arcssh_list_hosts":
-		props["hostId"] = object{"type": "string", "description": "Optional saved ArcSSH host ID filter"}
+		hostProps()
 		desc = "List saved SSH hosts permitted by MCP access policy (without secrets)"
 	case "arcssh_list_services":
-		props["hostId"] = object{"type": "string", "description": "Optional saved ArcSSH host ID filter"}
+		hostProps()
 		desc = "List mounted services and configured ports/URLs permitted by MCP access policy"
 	case "arcssh_host_status":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
-		required = []string{"hostId"}
+		hostProps()
 		desc = "Probe live CPU, memory, disk, network and latency on a saved SSH host"
 	case "arcssh_discover_services":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
-		required = []string{"hostId"}
+		hostProps()
 		desc = "Discover listening services, ports, working directories and logs on a saved host"
 	case "arcssh_sftp_list":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
+		hostProps()
 		props["path"] = object{"type": "string", "description": "Clean absolute remote directory path"}
 		props["showHidden"] = object{"type": "boolean", "description": "Include dotfiles when true"}
-		required = []string{"hostId", "path"}
+		required = []string{"path"}
 		desc = "List remote directory entries over SFTP"
 	case "arcssh_sftp_read":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
-		props["path"] = object{"type": "string", "description": "Clean absolute remote UTF-8 text file path (subject to the configured edit size limit)"}
-		required = []string{"hostId", "path"}
+		hostProps()
+		props["path"] = object{"type": "string", "description": "Clean absolute remote UTF-8 text file path (subject to configured edit size limit)"}
+		required = []string{"path"}
 		desc = "Read a UTF-8 text file over SFTP"
+	case "arcssh_sftp_tail":
+		hostProps()
+		props["path"] = object{"type": "string", "description": "Clean absolute remote log/text file path"}
+		props["lines"] = object{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Number of trailing lines to return (default 100, max 1000)"}
+		props["offsetBytes"] = object{"type": "integer", "minimum": 0, "description": "Optional byte offset for ranged read instead of tail"}
+		props["maxBytes"] = object{"type": "integer", "minimum": 1, "maximum": 262144, "description": "Maximum bytes to read when using offsetBytes (default 65536, max 262144)"}
+		required = []string{"path"}
+		desc = "Read trailing lines or a bounded byte range of a large remote log file over SFTP (read-only)"
 	case "arcssh_sftp_write":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
+		hostProps()
 		props["path"] = object{"type": "string", "description": "Clean absolute remote target file path"}
-		props["content"] = object{"type": "string", "description": "UTF-8 file content to write atomically (subject to the configured edit size limit)"}
-		required = []string{"hostId", "path", "content"}
+		props["content"] = object{"type": "string", "description": "UTF-8 file content to write atomically (subject to configured edit size limit)"}
+		required = []string{"path", "content"}
 		desc = "Write a UTF-8 text file atomically over SFTP (requires write; system paths require high-risk approval)"
 	case "arcssh_sftp_relay":
 		props["srcHostId"] = object{"type": "string", "description": "Source saved ArcSSH host ID"}
+		props["srcHostName"] = object{"type": "string", "description": "Source saved ArcSSH host name"}
 		props["srcPath"] = object{"type": "string", "description": "Clean absolute source file or directory path"}
 		props["dstHostId"] = object{"type": "string", "description": "Destination saved ArcSSH host ID"}
+		props["dstHostName"] = object{"type": "string", "description": "Destination saved ArcSSH host name"}
 		props["dstPath"] = object{"type": "string", "description": "Clean absolute destination path (must not already exist)"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 300}
-		required = []string{"srcHostId", "srcPath", "dstHostId", "dstPath"}
+		required = []string{"srcPath", "dstPath"}
 		desc = "Stream files or directories directly from source host to destination host via SFTP"
+	case "arcssh_exec_readonly":
+		hostProps()
+		props["command"] = object{"type": "string", "description": "Safe read-only diagnostic shell command (pipes, redirections and mutating commands are rejected)"}
+		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
+		required = []string{"command"}
+		desc = "Execute a statically verified read-only diagnostic command on a saved host"
 	case "arcssh_exec":
-		props["hostId"] = object{"type": "string", "description": "Saved ArcSSH host ID"}
+		hostProps()
 		props["command"] = object{"type": "string", "description": "Shell command to run on the host"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
-		required = []string{"hostId", "command"}
-		desc = "Execute a shell command on a saved host (gated by host ACL, risk classifier, custom rules, and desktop approval)"
+		required = []string{"command"}
+		desc = "Execute a shell command on a saved host (gated by 7-layer ACL, risk classifier, custom rules, and desktop approval)"
+	case "arcssh_open_terminal":
+		hostProps()
+		props["remoteDir"] = object{"type": "string", "description": "Optional absolute directory to open/cd into in desktop terminal"}
+		desc = "Open an interactive SSH terminal tab for the target host in the running ArcSSH desktop app"
 	}
 	return object{
 		"name":        name,
@@ -113,15 +145,26 @@ func (e *Engine) one(ctx context.Context, c Caller, raw []byte) any {
 	if req.ID == nil {
 		return nil
 	}
-	if req.ID[0] != '"' && (req.ID[0] < '0' || req.ID[0] > '9') && req.ID[0] != '-' {
+	if len(req.ID) == 0 || (req.ID[0] != '"' && (req.ID[0] < '0' || req.ID[0] > '9') && req.ID[0] != '-') {
 		return failure(nil, -32600, "Invalid id")
 	}
 	var result any
 	switch req.Method {
 	case "initialize":
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
+		}
+		_ = json.Unmarshal(req.Params, &initParams)
+		if initParams.ClientInfo.Name != "" {
+			e.rememberClient(c.Source, initParams.ClientInfo.Name, initParams.ClientInfo.Version)
+		}
 		result = object{
-			"protocolVersion": "2025-03-26",
-			"serverInfo":      object{"name": "arcssh", "version": "2"},
+			"protocolVersion": negotiateProtocolVersion(initParams.ProtocolVersion),
+			"serverInfo":      object{"name": "arcssh", "version": version.Version},
 			"capabilities":    object{"tools": object{}, "resources": object{}},
 		}
 	case "ping":
@@ -141,6 +184,8 @@ func (e *Engine) one(ctx context.Context, c Caller, raw []byte) any {
 			{"uri": "arcssh://hosts", "name": "Hosts", "mimeType": "application/json"},
 			{"uri": "arcssh://services", "name": "Mounted services", "mimeType": "application/json"},
 		}}
+	case "resources/templates/list":
+		result = object{"resourceTemplates": []object{}}
 	case "tools/call", "resources/read":
 		var params struct {
 			Name, URI string
@@ -163,6 +208,9 @@ func (e *Engine) one(ctx context.Context, c Caller, raw []byte) any {
 		}
 		if !slices.Contains(Tools, tool) {
 			return failure(req.ID, -32602, "Unknown tool")
+		}
+		if c.ClientName == "" {
+			c.ClientName, c.ClientVersion = e.lastClient(c.Source)
 		}
 		v, err := e.Call(ctx, c, tool, params.Arguments)
 		body, marshalErr := json.Marshal(v)

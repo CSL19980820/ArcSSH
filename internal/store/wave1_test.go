@@ -3,11 +3,10 @@ package store
 import (
 	"arcssh/internal/model"
 	"encoding/json"
-	"errors"
-	"golang.org/x/sys/windows"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -18,9 +17,6 @@ func TestDataDirectoryProcessLock(t *testing.T) {
 		if err == nil {
 			defer s.Close()
 			t.Fatal("child acquired parent's directory")
-		}
-		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-			t.Fatal(err)
 		}
 		return
 	}
@@ -43,29 +39,31 @@ func TestAtomicReplaceFailurePreservesTarget(t *testing.T) {
 	if err := WriteAtomic(target, []byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := os.Open(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaceErr := WriteAtomic(target, []byte("second"))
-	if err := reader.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if replaceErr == nil {
-		t.Fatal("replaced a file opened without delete sharing")
-	}
-	b, err := os.ReadFile(target)
-	if err != nil || string(b) != "first" {
-		t.Fatal("original file lost", err)
-	}
-	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 1 {
-		t.Fatal("temporary file left behind", err)
+	if runtime.GOOS == "windows" {
+		reader, err := os.Open(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaceErr := WriteAtomic(target, []byte("second"))
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if replaceErr == nil {
+			t.Fatal("replaced a file opened without delete sharing")
+		}
+		b, err := os.ReadFile(target)
+		if err != nil || string(b) != "first" {
+			t.Fatal("original file lost", err)
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) != 1 {
+			t.Fatal("temporary file left behind", err)
+		}
 	}
 	if err := WriteAtomic(target, []byte("second")); err != nil {
 		t.Fatal(err)
 	}
-	b, err = os.ReadFile(target)
+	b, err := os.ReadFile(target)
 	if err != nil || string(b) != "second" {
 		t.Fatal("replacement missing", err)
 	}

@@ -13,21 +13,40 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
+const (
+	maxDiagLogs        = 100
+	authFailWindow     = 60 * time.Second
+	authFailThreshold  = 10
+	authLockoutPeriod  = 60 * time.Second
+	maxTrackedAuthIPs  = 256
+)
+
+type authFailRecord struct {
+	count       int
+	windowStart time.Time
+	lockedUntil time.Time
+}
+
 type Endpoint struct {
 	URL   string `json:"url"`
 	Token string `json:"token"`
 }
+
 type listener struct {
 	srv      *http.Server
 	addr     string
+	port     string
+	path     string
 	cancel   context.CancelFunc
 	done     chan error
 	mu       sync.Mutex
@@ -53,28 +72,44 @@ type scoped struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 }
+
 type Server struct {
 	mu                       sync.RWMutex
 	dir                      string
+	dataDirMode              string
 	maxEditMB                func() int
 	engine                   *mcpcore.Engine
 	root                     context.Context
 	bridge, http             *listener
+	httpCfg                  model.McpHTTPConfig
 	external, token, httpErr string
 	runs                     map[string]scoped
+	diag                     []string
+	authFails                map[string]authFailRecord
 	configMu                 sync.Mutex
 	closed                   bool
 }
 
 func token() string          { var b [32]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func match(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
 func New(ctx context.Context, dir string, e *mcpcore.Engine, maxEditMB func() int) (*Server, error) {
-	b := &Server{dir: dir, engine: e, root: ctx, maxEditMB: maxEditMB, external: token(), runs: map[string]scoped{}}
-	l, err := b.listen("127.0.0.1:0", false)
+	b := &Server{
+		dir:       dir,
+		engine:    e,
+		root:      ctx,
+		maxEditMB: maxEditMB,
+		external:  token(),
+		runs:      map[string]scoped{},
+		diag:      make([]string, 0, maxDiagLogs),
+		authFails: map[string]authFailRecord{},
+	}
+	l, err := b.listen("127.0.0.1:0", "/mcp", false)
 	if err != nil {
 		return nil, err
 	}
 	b.bridge = l
+	b.addDiag("local MCP bridge listening on http://%s/mcp", l.addr)
 	data, err := json.Marshal(Endpoint{"http://" + l.addr + "/mcp", b.external})
 	if err == nil {
 		err = privateFile(filepath.Join(dir, "mcp-bridge.json"), data)
@@ -85,89 +120,289 @@ func New(ctx context.Context, dir string, e *mcpcore.Engine, maxEditMB func() in
 	b.Configure(e.Policy.Get())
 	return b, nil
 }
-func (b *Server) listen(addr string, httpMode bool) (*listener, error) {
-	ln, err := net.Listen("tcp4", addr)
+
+func (b *Server) SetDataDirMode(mode string) {
+	b.mu.Lock()
+	b.dataDirMode = mode
+	b.mu.Unlock()
+}
+
+func (b *Server) addDiagLocked(format string, args ...any) {
+	line := time.Now().Format("15:04:05") + " " + fmt.Sprintf(format, args...)
+	if len(b.diag) >= maxDiagLogs {
+		copy(b.diag, b.diag[1:])
+		b.diag[len(b.diag)-1] = line
+	} else {
+		b.diag = append(b.diag, line)
+	}
+}
+
+func (b *Server) addDiag(format string, args ...any) {
+	b.mu.Lock()
+	b.addDiagLocked(format, args...)
+	b.mu.Unlock()
+}
+
+func clientIPKey(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return strings.TrimSpace(remoteAddr)
+	}
+	return host
+}
+
+func (b *Server) isAuthLocked(ip string, now time.Time) bool {
+	b.mu.RLock()
+	rec, ok := b.authFails[ip]
+	b.mu.RUnlock()
+	return ok && now.Before(rec.lockedUntil)
+}
+
+func (b *Server) recordAuthFailure(ip string, now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.authFails) >= maxTrackedAuthIPs {
+		for k, v := range b.authFails {
+			if now.Sub(v.windowStart) > authFailWindow && now.After(v.lockedUntil) {
+				delete(b.authFails, k)
+			}
+		}
+		if len(b.authFails) >= maxTrackedAuthIPs {
+			clear(b.authFails)
+		}
+	}
+	rec := b.authFails[ip]
+	if rec.windowStart.IsZero() || now.Sub(rec.windowStart) > authFailWindow {
+		rec = authFailRecord{count: 1, windowStart: now}
+	} else {
+		rec.count++
+	}
+	locked := false
+	if rec.count >= authFailThreshold {
+		rec.lockedUntil = now.Add(authLockoutPeriod)
+		locked = true
+		b.addDiagLocked("rate-limited client %s for %ds after %d auth failures", ip, int(authLockoutPeriod.Seconds()), rec.count)
+	}
+	b.authFails[ip] = rec
+	return locked
+}
+
+func (b *Server) clearAuthFailures(ip string) {
+	b.mu.Lock()
+	delete(b.authFails, ip)
+	b.mu.Unlock()
+}
+
+func (b *Server) Diagnostics() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Clone(b.diag)
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func splitHostPortLoose(raw string) (host, port string) {
+	h, p, err := net.SplitHostPort(raw)
+	if err == nil {
+		return strings.Trim(h, "[]"), p
+	}
+	return strings.Trim(raw, "[]"), ""
+}
+
+func (b *Server) hostAllowed(reqHost, listenPort string, httpMode bool, cfg model.McpHTTPConfig) bool {
+	h, p := splitHostPortLoose(reqHost)
+	if !httpMode {
+		// Internal bridge strictly accepts loopback on its exact port.
+		return isLoopbackHostname(h) && p == listenPort
+	}
+	if isLoopbackHostname(h) && (p == "" || p == listenPort) {
+		return true
+	}
+	if !cfg.AllowRemote {
+		return false
+	}
+	for _, allowed := range cfg.AllowedHosts {
+		ah, ap := splitHostPortLoose(strings.TrimSpace(allowed))
+		if strings.EqualFold(ah, h) && (ap == "" || ap == p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Server) originAllowed(origins []string, httpMode bool, cfg model.McpHTTPConfig) bool {
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) > 1 {
+		return false
+	}
+	if !httpMode {
+		// Reject browser cross-site Origin requests against the local stdio/Pi bridge.
+		return false
+	}
+	u, err := url.Parse(origins[0])
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if isLoopbackHostname(u.Hostname()) {
+		return true
+	}
+	if !cfg.AllowRemote {
+		return false
+	}
+	for _, allowed := range cfg.AllowedOrigins {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(allowed), "/"), strings.TrimRight(origins[0], "/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, error) {
+	if endpointPath == "" {
+		endpointPath = "/mcp"
+	}
+	network := "tcp4"
+	if host, _, err := net.SplitHostPort(addr); err == nil && strings.Contains(host, ":") {
+		network = "tcp"
+	}
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		return nil, err
 	}
+	_, listenPort, _ := net.SplitHostPort(ln.Addr().String())
 	ctx, cancel := context.WithCancel(b.root)
-	l := &listener{addr: ln.Addr().String(), cancel: cancel, done: make(chan error, 1)}
-	l.srv = &http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		l.mu.Lock()
-		if l.closing {
-			l.mu.Unlock()
-			http.Error(w, "Server closing", 503)
-			return
-		}
-		l.requests.Add(1)
-		l.mu.Unlock()
-		defer l.requests.Done()
-		if r.URL.Path != "/mcp" {
-			http.NotFound(w, r)
-			return
-		}
-		orig := r.Header.Values("Origin")
-		if r.Host != l.addr || len(orig) > 1 || len(orig) == 1 && orig[0] != "http://"+l.addr {
-			http.Error(w, "Forbidden", 403)
-			return
-		}
-		auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok {
-			http.Error(w, "Unauthorized", 401)
-			return
-		}
-		b.mu.RLock()
-		var caller mcpcore.Caller
-		var runCtx context.Context
-		switch {
-		case httpMode && match(b.token, auth):
-			caller.Source = "http-mcp"
-		case !httpMode && match(b.external, auth):
-			caller.Source = "external-mcp"
-		case !httpMode:
-			if scope, found := b.runs[auth]; found {
-				caller = scope.caller
-				runCtx = scope.ctx
-			}
-		}
-		b.mu.RUnlock()
-		if caller.Source == "" {
-			http.Error(w, "Unauthorized", 401)
-			return
-		}
-		if r.Method != "POST" {
-			w.Header().Set("Allow", "POST")
-			http.Error(w, "Method not allowed", 405)
-			return
-		}
-		if cap, ok := r.Header["X-Arcssh-Allow-Writes"]; ok {
-			caller.ReadOnly = caller.ReadOnly || len(cap) != 1 || !mcpcore.AllowsWrites(cap[0])
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(model.EditRequestBytes(b.maxEditMB()))))
-		if err != nil {
-			http.Error(w, "Invalid request body", 400)
-			return
-		}
-		requestCtx := r.Context()
-		if runCtx != nil {
-			var stop context.CancelFunc
-			requestCtx, stop = context.WithCancel(requestCtx)
-			defer stop()
-			after := context.AfterFunc(runCtx, stop)
-			defer after()
-			if runCtx.Err() != nil {
-				http.Error(w, "Revoked", 401)
+	l := &listener{addr: ln.Addr().String(), port: listenPort, path: endpointPath, cancel: cancel, done: make(chan error, 1)}
+	l.srv = &http.Server{
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			l.mu.Lock()
+			if l.closing {
+				l.mu.Unlock()
+				http.Error(w, "Server closing", 503)
 				return
 			}
-		}
-		result := b.engine.Handle(requestCtx, caller, raw)
-		if result == nil {
-			w.WriteHeader(202)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
-	})}
+			l.requests.Add(1)
+			l.mu.Unlock()
+			defer l.requests.Done()
+
+			b.mu.RLock()
+			cfg := b.httpCfg
+			b.mu.RUnlock()
+
+			expectedPath := l.path
+			if httpMode && cfg.Path != "" {
+				expectedPath = cfg.Path
+			}
+			if r.URL.Path != expectedPath {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+
+			if !b.hostAllowed(r.Host, l.port, httpMode, cfg) || !b.originAllowed(r.Header.Values("Origin"), httpMode, cfg) {
+				b.addDiag("rejected request (403): host=%q origin=%v", r.Host, r.Header.Values("Origin"))
+				http.Error(w, "Forbidden", 403)
+				return
+			}
+			clientIP := clientIPKey(r.RemoteAddr)
+			now := time.Now()
+			if b.isAuthLocked(clientIP, now) {
+				w.Header().Set("Retry-After", strconv.Itoa(int(authLockoutPeriod.Seconds())))
+				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+				return
+			}
+			auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok {
+				if b.recordAuthFailure(clientIP, now) {
+					w.Header().Set("Retry-After", strconv.Itoa(int(authLockoutPeriod.Seconds())))
+					http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+					return
+				}
+				http.Error(w, "Unauthorized", 401)
+				return
+			}
+			b.mu.RLock()
+			var caller mcpcore.Caller
+			var runCtx context.Context
+			switch {
+			case httpMode && match(b.token, auth):
+				caller.Source = "http-mcp"
+				caller.Transport = "http"
+			case !httpMode && match(b.external, auth):
+				caller.Source = "external-mcp"
+				caller.Transport = "stdio"
+			case !httpMode:
+				if scope, found := b.runs[auth]; found {
+					caller = scope.caller
+					caller.Transport = "pi"
+					runCtx = scope.ctx
+				}
+			}
+			b.mu.RUnlock()
+			if caller.Source == "" {
+				b.addDiag("rejected request (401): invalid bearer token")
+				if b.recordAuthFailure(clientIP, now) {
+					w.Header().Set("Retry-After", strconv.Itoa(int(authLockoutPeriod.Seconds())))
+					http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+					return
+				}
+				http.Error(w, "Unauthorized", 401)
+				return
+			}
+			b.clearAuthFailures(clientIP)
+			if r.Method != "POST" {
+				w.Header().Set("Allow", "POST")
+				http.Error(w, "Method not allowed", 405)
+				return
+			}
+			if cap, ok := r.Header["X-Arcssh-Allow-Writes"]; ok {
+				caller.ReadOnly = caller.ReadOnly || len(cap) != 1 || !mcpcore.AllowsWrites(cap[0])
+			}
+			if cn := strings.TrimSpace(r.Header.Get("X-Arcssh-Client-Name")); cn != "" {
+				caller.ClientName = cn
+				caller.ClientVersion = strings.TrimSpace(r.Header.Get("X-Arcssh-Client-Version"))
+			}
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(model.EditRequestBytes(b.maxEditMB()))))
+			if err != nil {
+				http.Error(w, "Invalid request body", 400)
+				return
+			}
+			requestCtx := r.Context()
+			if runCtx != nil {
+				var stop context.CancelFunc
+				requestCtx, stop = context.WithCancel(requestCtx)
+				defer stop()
+				after := context.AfterFunc(runCtx, stop)
+				defer after()
+				if runCtx.Err() != nil {
+					http.Error(w, "Revoked", 401)
+					return
+				}
+			}
+			result := b.engine.Handle(requestCtx, caller, raw)
+			if result == nil {
+				w.WriteHeader(202)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(result)
+		}),
+	}
 	go func() {
 		err := l.srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -177,6 +412,7 @@ func (b *Server) listen(addr string, httpMode bool) (*listener, error) {
 	}()
 	return l, nil
 }
+
 func (b *Server) RegisterPiRunToken(ids []string, writes bool) (Endpoint, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -185,9 +421,10 @@ func (b *Server) RegisterPiRunToken(ids []string, writes bool) (Endpoint, func()
 	}
 	key := token()
 	ctx, cancel := context.WithCancel(b.root)
-	b.runs[key] = scoped{mcpcore.Caller{Source: "pi-agent", HostIDs: slices.Clone(ids), ReadOnly: !writes}, ctx, cancel}
+	b.runs[key] = scoped{mcpcore.Caller{Source: "pi-agent", Transport: "pi", HostIDs: slices.Clone(ids), ReadOnly: !writes}, ctx, cancel}
 	return Endpoint{"http://" + b.bridge.addr + "/mcp", key}, func() { b.mu.Lock(); delete(b.runs, key); cancel(); b.mu.Unlock() }, nil
 }
+
 func (b *Server) Rotate() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -199,40 +436,86 @@ func (b *Server) Rotate() error {
 		return err
 	}
 	b.token = t
+	b.addDiagLocked("rotated HTTP bearer token")
 	return nil
 }
+
+// Configure updates HTTP listener atomically: when switching bind address/port,
+// it binds the new listener first and rolls back cleanly keeping the previous listener alive on failure.
 func (b *Server) Configure(p model.McpPolicy) {
 	b.configMu.Lock()
 	defer b.configMu.Unlock()
+
+	cfg := p.HTTP
+	if cfg.Host == "" {
+		cfg.Host = "127.0.0.1"
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 18930
+	}
+	if cfg.Path == "" {
+		cfg.Path = "/mcp"
+	}
+	targetAddr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", p.HTTPPort)
 	old := b.http
-	if p.HTTPEnabled && old != nil && old.addr == addr {
-		b.mu.Unlock()
-		return
-	}
-	b.http = nil
+	oldCfg := b.httpCfg
+	b.httpCfg = cfg
 	b.httpErr = ""
 	b.mu.Unlock()
-	err := old.stop()
-	var l *listener
-	if p.HTTPEnabled && err == nil {
-		err = b.ensureToken()
-		if err == nil {
-			l, err = b.listen(addr, true)
+
+	if !cfg.Enabled {
+		if old != nil {
+			_ = old.stop()
+			b.mu.Lock()
+			b.http = nil
+			b.mu.Unlock()
+			b.addDiag("stopped HTTP MCP listener on %s", old.addr)
 		}
+		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.http = l
-	if err != nil {
+
+	if err := b.ensureToken(); err != nil {
+		b.mu.Lock()
 		b.httpErr = err.Error()
+		b.mu.Unlock()
+		b.addDiag("HTTP MCP token error: %v", err)
+		return
+	}
+
+	// Same bind address: update path/whitelist in-place with zero downtime.
+	if old != nil && old.addr == targetAddr {
+		b.addDiag("updated HTTP MCP config in-place on http://%s%s", old.addr, cfg.Path)
+		return
+	}
+
+	// Try binding the new address first so a port conflict preserves the old working listener.
+	newL, err := b.listen(targetAddr, cfg.Path, true)
+	if err != nil {
+		b.mu.Lock()
+		b.httpCfg = oldCfg
+		b.httpErr = err.Error()
+		b.mu.Unlock()
+		b.addDiag("failed to bind HTTP MCP on %s (rolled back): %v", targetAddr, err)
+		return
+	}
+
+	b.mu.Lock()
+	b.http = newL
+	b.httpErr = ""
+	b.mu.Unlock()
+	b.addDiag("started HTTP MCP listener on http://%s%s", newL.addr, cfg.Path)
+
+	if old != nil {
+		_ = old.stop()
 	}
 }
+
 func (b *Server) ensureToken() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -246,26 +529,46 @@ func (b *Server) ensureToken() error {
 	} else if err != nil {
 		return err
 	}
-	decoded, err := hex.DecodeString(string(data))
+	decoded, err := hex.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil || len(decoded) != 32 {
 		return errors.New("invalid MCP HTTP token file")
 	}
-	if err := privateFile(file, data); err != nil {
+	clean := []byte(strings.TrimSpace(string(data)))
+	if err := privateFile(file, clean); err != nil {
 		return err
 	}
-	b.token = string(data)
+	b.token = string(clean)
 	return nil
 }
-func (b *Server) Status(binary string) model.McpStatus {
+
+func (b *Server) Status(binary, stableBinary string, stableInstalled bool) model.McpStatus {
 	p := b.engine.Policy.Get()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	s := model.McpStatus{BridgeRunning: !b.closed, DataDir: b.dir, McpBinaryPath: binary, HTTPEnabled: p.HTTPEnabled, HTTPRunning: b.http != nil, HTTPError: b.httpErr, HTTPToken: b.token}
+	httpPath := p.HTTP.Path
+	if httpPath == "" {
+		httpPath = "/mcp"
+	}
+	s := model.McpStatus{
+		BridgeRunning:         !b.closed,
+		DataDir:               b.dir,
+		DataDirMode:           b.dataDirMode,
+		McpBinaryPath:         binary,
+		StableBinaryPath:      stableBinary,
+		StableBinaryInstalled: stableInstalled,
+		EmergencyReadOnly:     p.EmergencyReadOnly,
+		HTTPEnabled:           p.HTTP.Enabled,
+		HTTPRunning:           b.http != nil,
+		HTTPPath:              httpPath,
+		HTTPError:             b.httpErr,
+		HTTPToken:             b.token,
+	}
 	if b.http != nil {
-		s.HTTPEndpoint = "http://" + b.http.addr + "/mcp"
+		s.HTTPEndpoint = "http://" + b.http.addr + httpPath
 	}
 	return s
 }
+
 func (b *Server) Close() error {
 	b.configMu.Lock()
 	defer b.configMu.Unlock()

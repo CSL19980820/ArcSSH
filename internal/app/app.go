@@ -5,11 +5,13 @@ import (
 	"arcssh/internal/mcpcore"
 	"arcssh/internal/model"
 	"arcssh/internal/monitor"
+	"arcssh/internal/paths"
 	"arcssh/internal/piagent"
 	"arcssh/internal/service"
 	fileops "arcssh/internal/sftp"
 	"arcssh/internal/sshclient"
 	"arcssh/internal/store"
+	"arcssh/internal/version"
 	"arcssh/internal/ws"
 	"context"
 	"errors"
@@ -22,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type Emitter interface {
@@ -36,44 +40,51 @@ type Dialogs struct {
 	SelectPrivateKey func() (string, error)
 	SelectUploads    func() ([]string, error)
 	SelectDownload   func(string) (string, error)
+	SelectDirectory  func() (string, error)
+	SaveTextFile     func(defaultName string) (string, error)
+	ForceQuit        func()
 }
 
 type App struct {
-	engine        *mcpcore.Engine
-	bridge        *mcpbridge.Server
-	pi            *piagent.Runtime
-	mcpSettings   sync.Mutex
-	store         *store.Store
-	keys          *sshclient.KnownHosts
-	sessions      *sshclient.Manager
-	ws            *ws.Server
-	files         *fileops.Service
-	dialogs       Dialogs
-	ctx           context.Context
-	cancel        context.CancelFunc
-	collector     service.Collector
-	serviceCancel context.CancelFunc
-	serviceDone   chan struct{}
-	probeMu       sync.Mutex
-	probeCancel   context.CancelFunc
-	probeDone     chan struct{}
-	probeWork     sync.WaitGroup
-	shutdownErr   error
-	shutdownOnce  sync.Once
-	shutdownDone  chan struct{}
-	emit          func(string, any)
+	dataDir        string
+	dataDirMode    string
+	engine         *mcpcore.Engine
+	bridge         *mcpbridge.Server
+	pi             *piagent.Runtime
+	mcpSettings    sync.Mutex
+	store          *store.Store
+	keys           *sshclient.KnownHosts
+	sessions       *sshclient.Manager
+	ws             *ws.Server
+	files          *fileops.Service
+	dialogs        Dialogs
+	ctx            context.Context
+	cancel         context.CancelFunc
+	collector      service.Collector
+	serviceCancel  context.CancelFunc
+	probeMu        sync.Mutex
+	probeCancel    context.CancelFunc
+	probeWork      sync.WaitGroup
+	ephemeralMu    sync.Mutex
+	ephemeralHosts map[string]model.HostConfig
+	sessionHostIDs map[string]string
+	shutdownErr    error
+	shutdownOnce   sync.Once
+	shutdownDone   chan struct{}
+	emit           func(string, any)
 }
 
 func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
-	if dataDir == "" {
-		dataDir = os.Getenv("ARCSSH_DATA_DIR")
-	}
-	if dataDir == "" {
-		exe, err := os.Executable()
+	dataDirMode := paths.ModeEnv
+	if strings.TrimSpace(dataDir) == "" {
+		res, err := paths.ResolveDataDir()
 		if err != nil {
 			return nil, err
 		}
-		dataDir = filepath.Join(filepath.Dir(exe), "data")
+		dataDir = res.Dir
+		dataDirMode = res.Mode
+	} else {
+		dataDir = filepath.Clean(dataDir)
 	}
 	vault, err := store.Open(dataDir)
 	if err != nil {
@@ -90,13 +101,51 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 	terminal.Sessions = sessions
 	terminal.Start()
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &App{store: vault, keys: keys, sessions: sessions, ws: terminal, files: fileops.New(emit), dialogs: dialogs, ctx: ctx, cancel: cancel, shutdownDone: make(chan struct{}), emit: emit}
+	a := &App{
+		dataDir:        dataDir,
+		dataDirMode:    dataDirMode,
+		store:          vault,
+		keys:           keys,
+		sessions:       sessions,
+		ws:             terminal,
+		files:          fileops.New(emit),
+		dialogs:        dialogs,
+		ctx:            ctx,
+		cancel:         cancel,
+		ephemeralHosts: make(map[string]model.HostConfig),
+		sessionHostIDs: make(map[string]string),
+		shutdownDone:   make(chan struct{}),
+		emit:           emit,
+	}
 	if err := a.startMCP(dataDir); err != nil {
 		cancel()
 		sessions.Shutdown()
 		return nil, errors.Join(err, terminal.Shutdown(context.Background()), vault.Close())
 	}
 	return a, nil
+}
+
+func (a *App) invalidateMcpApprovals(reason string) {
+	if a.engine != nil {
+		a.engine.InvalidatePendingAndGrants(reason)
+	}
+}
+
+func (a *App) GetAppBuildInfo() (model.BuildInfo, error) {
+	v := version.Current(a.dataDir, a.dataDirMode)
+	return model.BuildInfo{
+		Version:     v.Version,
+		Commit:      v.Commit,
+		BuildDate:   v.BuildDate,
+		OS:          v.OS,
+		Arch:        v.Arch,
+		DataDir:     v.DataDir,
+		DataDirMode: v.DataDirMode,
+	}, nil
+}
+
+func (a *App) OpenDataDir() error {
+	return paths.OpenDir(a.dataDir)
 }
 
 func Shutdown(ctx context.Context, a *App) error {
@@ -110,7 +159,12 @@ func Shutdown(ctx context.Context, a *App) error {
 			bridgeErr := a.bridge.Close()
 			a.sessions.Shutdown()
 			a.StopHostProbing()
+			a.StopServiceProbing()
 			a.probeWork.Wait()
+			a.ephemeralMu.Lock()
+			clear(a.ephemeralHosts)
+			clear(a.sessionHostIDs)
+			a.ephemeralMu.Unlock()
 			a.shutdownErr = errors.Join(bridgeErr, a.store.Close())
 		}()
 	})
@@ -132,16 +186,30 @@ func (a *App) SaveGroup(group model.Group) (model.Group, error) {
 	if group.Name == "" {
 		return model.Group{}, errors.New("group name is required")
 	}
-	return a.store.SaveGroup(group)
+	saved, err := a.store.SaveGroup(group)
+	if err == nil {
+		a.invalidateMcpApprovals("host_changed")
+	}
+	return saved, err
 }
 
-func (a *App) DeleteGroup(groupId string) error { return a.store.DeleteGroup(groupId) }
+func (a *App) DeleteGroup(groupId string) error {
+	err := a.store.DeleteGroup(groupId)
+	if err == nil {
+		a.invalidateMcpApprovals("host_changed")
+	}
+	return err
+}
 
 func (a *App) SaveHost(cfg model.HostConfig) (model.HostSummary, error) {
 	if err := normalizeHost(&cfg, true); err != nil {
 		return model.HostSummary{}, err
 	}
-	return a.store.SaveHost(cfg)
+	saved, err := a.store.SaveHost(cfg)
+	if err == nil {
+		a.invalidateMcpApprovals("host_changed")
+	}
+	return saved, err
 }
 
 func normalizeHost(h *model.HostConfig, requireName bool) error {
@@ -157,6 +225,12 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 	if err := validateEndpoint(h.Host, h.Port); err != nil {
 		return err
 	}
+	h.Color = strings.ToLower(strings.TrimSpace(h.Color))
+	switch h.Color {
+	case "", "red", "orange", "blue", "green", "purple":
+	default:
+		return fmt.Errorf("unsupported host color %q", h.Color)
+	}
 	if h.Auth.Username == "" || strings.ContainsAny(h.Auth.Username, "\r\n\x00") {
 		return errors.New("SSH username is required")
 	}
@@ -166,6 +240,9 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 	supported := []string{"password", "key", "keyboard-interactive"}
 	if !slices.Contains(supported, h.Auth.Method) {
 		return fmt.Errorf("unsupported authentication method %q", h.Auth.Method)
+	}
+	if len(h.Auth.AuthOrder) == 0 {
+		h.Auth.AuthOrder = []string{"key", "password", "keyboard-interactive"}
 	}
 	for _, method := range h.Auth.AuthOrder {
 		if !slices.Contains(supported, method) {
@@ -233,12 +310,32 @@ func validateEndpoint(host string, port int) error {
 	return nil
 }
 
+func normalizeTermSize(cols, rows int) (int, int) {
+	if cols <= 0 {
+		cols = 80
+	}
+	if rows <= 0 {
+		rows = 24
+	}
+	return cols, rows
+}
+
 func (a *App) GetHostForEdit(hostId string) (model.HostConfig, error) {
 	return a.store.GetHostForEdit(hostId)
 }
-func (a *App) DeleteHost(hostId string) error { return a.store.DeleteHost(hostId) }
+func (a *App) DeleteHost(hostId string) error {
+	err := a.store.DeleteHost(hostId)
+	if err == nil {
+		a.invalidateMcpApprovals("host_changed")
+	}
+	return err
+}
 func (a *App) DuplicateHost(hostId string) (model.HostSummary, error) {
-	return a.store.DuplicateHost(hostId)
+	saved, err := a.store.DuplicateHost(hostId)
+	if err == nil {
+		a.invalidateMcpApprovals("host_changed")
+	}
+	return saved, err
 }
 func (a *App) ToggleFavorite(hostId string, favorite bool) error {
 	return a.store.ToggleFavorite(hostId, favorite)
@@ -259,6 +356,117 @@ func (a *App) SelectPrivateKeyFile() (string, error) {
 		return "", errors.New("native file dialog is unavailable")
 	}
 	return a.dialogs.SelectPrivateKey()
+}
+
+func (a *App) ListLocalSSHKeys() ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return []string{}, nil
+	}
+	return scanSSHKeyDir(filepath.Join(home, ".ssh")), nil
+}
+
+func scanSSHKeyDir(sshDir string) []string {
+	entries, err := os.ReadDir(sshDir)
+	if err != nil {
+		return []string{}
+	}
+	const maxKeyBytes = 64 << 10
+	keys := make([]string, 0, 8)
+	for _, entry := range entries {
+		name := entry.Name()
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".pub") ||
+			strings.HasSuffix(lower, ".bak") ||
+			strings.HasSuffix(lower, ".old") ||
+			strings.HasSuffix(lower, ".log") ||
+			strings.HasSuffix(lower, ".txt") ||
+			strings.HasSuffix(lower, ".md") ||
+			strings.HasSuffix(lower, ".json") ||
+			strings.HasPrefix(lower, "known_hosts") ||
+			strings.HasPrefix(lower, "authorized_keys") ||
+			lower == "config" ||
+			strings.HasPrefix(lower, "config.") ||
+			lower == "environment" ||
+			lower == "rc" ||
+			lower == ".ds_store" {
+			continue
+		}
+		fullPath := filepath.Join(sshDir, name)
+		info, err := os.Stat(fullPath)
+		if err != nil || info.IsDir() || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxKeyBytes {
+			continue
+		}
+		if !looksLikePrivateKeyFile(fullPath) {
+			continue
+		}
+		keys = append(keys, fullPath)
+	}
+	priority := func(p string) int {
+		switch strings.ToLower(filepath.Base(p)) {
+		case "id_ed25519":
+			return 0
+		case "id_rsa":
+			return 1
+		case "id_ecdsa":
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		pa, pb := priority(a), priority(b)
+		if pa != pb {
+			return pa - pb
+		}
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return keys
+}
+
+func looksLikePrivateKeyFile(fullPath string) bool {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [256]byte
+	n, _ := f.Read(buf[:])
+	head := string(buf[:n])
+	return strings.Contains(head, "PRIVATE KEY-----") || strings.Contains(head, "PuTTY-User-Key-File")
+}
+
+func (a *App) SaveTextFileDialog(defaultName, content string) (string, error) {
+	safeDefault := strings.TrimSpace(filepath.Base(defaultName))
+	if safeDefault == "" || safeDefault == "." || safeDefault == ".." {
+		safeDefault = "terminal.log"
+	}
+	var (
+		target string
+		err    error
+	)
+	switch {
+	case a.dialogs.SaveTextFile != nil:
+		target, err = a.dialogs.SaveTextFile(safeDefault)
+	case a.dialogs.SelectDownload != nil:
+		target, err = a.dialogs.SelectDownload(safeDefault)
+	default:
+		return "", errors.New("native save dialog is unavailable")
+	}
+	if err != nil || strings.TrimSpace(target) == "" {
+		return "", err
+	}
+	if err := store.WriteAtomic(target, []byte(content)); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+func (a *App) ForceQuit() error {
+	if a.dialogs.ForceQuit != nil {
+		a.dialogs.ForceQuit()
+	}
+	return nil
 }
 
 func (a *App) TestConnection(cfg model.HostConfig) (model.TestConnectResult, error) {
@@ -295,15 +503,28 @@ func (a *App) RespondHostKey(challengeId string, accept bool) error {
 	return a.keys.Respond(challengeId, accept)
 }
 
+func (a *App) RespondAuthPrompt(challengeId string, answers []string, accept bool) error {
+	return a.sessions.RespondAuthPrompt(challengeId, answers, accept)
+}
+
 func (a *App) ConnectHost(hostId string) (model.SessionInfo, error) {
+	return a.ConnectHostWithSize(hostId, 80, 24)
+}
+
+func (a *App) ConnectHostWithSize(hostId string, cols, rows int) (model.SessionInfo, error) {
+	cols, rows = normalizeTermSize(cols, rows)
 	h, err := a.store.GetHostForEdit(hostId)
 	if err != nil {
 		return model.SessionInfo{}, err
 	}
-	info, err := a.sessions.Connect(h)
+	info, err := a.sessions.ConnectWithSize(h, cols, rows)
 	if err != nil {
 		return model.SessionInfo{}, err
 	}
+	info.Encoding = sessionEncoding(h.Prefs.Encoding)
+	a.ephemeralMu.Lock()
+	a.sessionHostIDs[info.SessionID] = hostId
+	a.ephemeralMu.Unlock()
 	if err := a.store.RecordUsage(hostId); err != nil {
 		warning := fmt.Sprintf("record connection usage: %v", err)
 		if info.Error != "" {
@@ -314,12 +535,123 @@ func (a *App) ConnectHost(hostId string) (model.SessionInfo, error) {
 	return info, nil
 }
 
-func (a *App) OpenShell(sessionId string) (model.ShellInfo, error) {
-	s, err := a.sessions.Session(sessionId)
-	if err != nil {
-		return model.ShellInfo{}, err
+func (a *App) QuickConnect(req model.QuickConnectRequest) (model.SessionInfo, error) {
+	host := strings.TrimSpace(req.Host)
+	username := strings.TrimSpace(req.Username)
+	name := strings.TrimSpace(req.Name)
+	if name == "" && host != "" {
+		if username != "" {
+			name = username + "@" + host
+		} else {
+			name = host
+		}
 	}
-	return s.OpenShell()
+	method := strings.TrimSpace(req.AuthMethod)
+	if method == "" {
+		if strings.TrimSpace(req.PrivateKeyPath) != "" {
+			method = "key"
+		} else {
+			method = "password"
+		}
+	}
+	cfg := model.HostConfig{
+		Name:    name,
+		GroupID: strings.TrimSpace(req.GroupID),
+		Host:    host,
+		Port:    req.Port,
+		Color:   req.Color,
+		Auth: model.AuthConfig{
+			Method:         method,
+			Username:       username,
+			Password:       req.Password,
+			PrivateKeyPath: strings.TrimSpace(req.PrivateKeyPath),
+			Passphrase:     req.Passphrase,
+		},
+		Proxy: model.ProxyConfig{Type: "none"},
+		Prefs: defaultNewHostPrefs(),
+	}
+	if err := normalizeHost(&cfg, true); err != nil {
+		return model.SessionInfo{}, err
+	}
+	cols, rows := normalizeTermSize(req.Cols, req.Rows)
+	if req.SaveHost {
+		saved, err := a.store.SaveHost(cfg)
+		if err != nil {
+			return model.SessionInfo{}, err
+		}
+		a.invalidateMcpApprovals("host_changed")
+		return a.ConnectHostWithSize(saved.ID, cols, rows)
+	}
+	cfg.ID = "quick-" + uuid.NewString()
+	info, err := a.sessions.ConnectWithSize(cfg, cols, rows)
+	if err != nil {
+		return model.SessionInfo{}, err
+	}
+	info.Encoding = sessionEncoding(cfg.Prefs.Encoding)
+	a.ephemeralMu.Lock()
+	a.ephemeralHosts[info.SessionID] = cfg
+	a.ephemeralMu.Unlock()
+	return info, nil
+}
+
+func (a *App) ReconnectSession(sessionId string, cols, rows int) (model.SessionInfo, error) {
+	if strings.TrimSpace(sessionId) == "" {
+		return model.SessionInfo{}, errors.New("session id is required")
+	}
+	cols, rows = normalizeTermSize(cols, rows)
+	var (
+		cfg       model.HostConfig
+		persisted bool
+		err       error
+	)
+	a.ephemeralMu.Lock()
+	eph, isEphemeral := a.ephemeralHosts[sessionId]
+	hostID := a.sessionHostIDs[sessionId]
+	a.ephemeralMu.Unlock()
+
+	if isEphemeral {
+		cfg = eph
+	} else {
+		if hostID == "" {
+			s, sErr := a.sessions.Session(sessionId)
+			if sErr != nil {
+				return model.SessionInfo{}, sErr
+			}
+			hostID = s.Info().HostID
+		}
+		cfg, err = a.store.GetHostForEdit(hostID)
+		if err != nil {
+			return model.SessionInfo{}, err
+		}
+		persisted = true
+	}
+	info, err := a.sessions.ReconnectSession(sessionId, cfg, cols, rows)
+	if err != nil {
+		return model.SessionInfo{}, err
+	}
+	info.Encoding = sessionEncoding(cfg.Prefs.Encoding)
+	if persisted {
+		a.ephemeralMu.Lock()
+		a.sessionHostIDs[sessionId] = cfg.ID
+		a.ephemeralMu.Unlock()
+		if err := a.store.RecordUsage(cfg.ID); err != nil {
+			warning := fmt.Sprintf("record connection usage: %v", err)
+			if info.Error != "" {
+				warning = info.Error + "; " + warning
+			}
+			info.Error = warning
+		}
+	}
+	return info, nil
+}
+
+func (a *App) OpenShell(sessionId string) (model.ShellInfo, error) {
+	return a.OpenShellWithSize(sessionId, 80, 24)
+}
+
+func (a *App) OpenShellWithSize(sessionId string, cols, rows int) (model.ShellInfo, error) {
+	cols, rows = normalizeTermSize(cols, rows)
+	return a.sessions.OpenShellWithSize(sessionId, cols, rows)
 }
 
 func (a *App) CloseShell(sessionId, shellId string) error {
@@ -330,8 +662,46 @@ func (a *App) CloseShell(sessionId, shellId string) error {
 	return s.CloseShell(shellId)
 }
 
-func (a *App) CloseSession(sessionId string) error        { return a.sessions.CloseSession(sessionId) }
-func (a *App) ListSessions() ([]model.SessionInfo, error) { return a.sessions.List(), nil }
+func (a *App) CloseSession(sessionId string) error {
+	a.ephemeralMu.Lock()
+	delete(a.ephemeralHosts, sessionId)
+	delete(a.sessionHostIDs, sessionId)
+	a.ephemeralMu.Unlock()
+	return a.sessions.CloseSession(sessionId)
+}
+
+func sessionEncoding(enc string) string {
+	if enc == "" {
+		return "utf-8"
+	}
+	return enc
+}
+
+func (a *App) ListSessions() ([]model.SessionInfo, error) {
+	list := a.sessions.List()
+	if len(list) == 0 {
+		return list, nil
+	}
+	encByHost := make(map[string]string)
+	for _, h := range a.store.ListHosts().Hosts {
+		encByHost[h.ID] = sessionEncoding(h.Encoding)
+	}
+	a.ephemeralMu.Lock()
+	for i := range list {
+		if list[i].Encoding != "" {
+			continue
+		}
+		if eph, ok := a.ephemeralHosts[list[i].SessionID]; ok {
+			list[i].Encoding = sessionEncoding(eph.Prefs.Encoding)
+		} else if enc, ok := encByHost[list[i].HostID]; ok {
+			list[i].Encoding = enc
+		} else {
+			list[i].Encoding = "utf-8"
+		}
+	}
+	a.ephemeralMu.Unlock()
+	return list, nil
+}
 
 func (a *App) GetShellCwd(sessionId, shellId string) (string, error) {
 	s, err := a.sessions.Session(sessionId)
@@ -342,14 +712,14 @@ func (a *App) GetShellCwd(sessionId, shellId string) (string, error) {
 }
 
 func (a *App) StartMonitor(sessionId string, intervalMs int) error {
+	return a.SetMonitorMode(sessionId, intervalMs, false)
+}
+
+func (a *App) SetMonitorMode(sessionId string, intervalMs int, includeProcs bool) error {
 	if intervalMs < 0 || int64(intervalMs) > int64((1<<63-1)/time.Millisecond) {
 		return errors.New("invalid monitor interval")
 	}
-	s, err := a.sessions.Session(sessionId)
-	if err != nil {
-		return err
-	}
-	return s.StartMonitor(time.Duration(intervalMs) * time.Millisecond)
+	return a.sessions.SetMonitorMode(sessionId, intervalMs, includeProcs)
 }
 
 func (a *App) StopMonitor(sessionId string) error {

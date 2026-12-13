@@ -1,10 +1,47 @@
+# Runtime & local state
 data/
 runtime/
+*.log
+
+# Build outputs & distribution packages
 build/bin/
+build/windows/installer/tmp/
+build/windows/installer/wails_tools.nsh
+build/darwin/icon.icns
+dist/
+.tools/
+*.exe
+*.dmg
+*.deb
+*.rpm
+*.AppImage
+*.apk
+*.aab
+*.aar
+*.syso
+
+# Frontend artifacts
 frontend/node_modules/
 frontend/dist/
 frontend/wailsjs/
 frontend/package.json.md5
-*.exe
-*.log
+
+# Android Gradle & generated native/web assets
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/libs/*.aar
+mobile/android/app/src/main/jniLibs/
+mobile/android/app/src/main/assets/web/
+mobile/android/local.properties
+
+# Signing keys & certificates (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.mobileprovision
+
+# OS clutter
 .DS_Store
+Thumbs.db

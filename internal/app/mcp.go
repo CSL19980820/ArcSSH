@@ -34,12 +34,15 @@ func (a *App) startMCP(dir string) error {
 	}
 	engine.Hash = a.store.HostConfigHash
 	engine.Hosts = func() []model.HostSummary { return a.store.ListHosts().Hosts }
+	engine.Groups = func() []model.Group { return a.store.ListHosts().Groups }
+	engine.Secrets = a.store.HostSecrets
 	engine.Run = a.diagnostic
 	a.engine = engine
 	b, err := mcpbridge.New(a.ctx, dir, engine, func() int { return a.store.AppPrefs().MaxEditFileSizeMB })
 	if err != nil {
 		return err
 	}
+	b.SetDataDirMode(a.dataDirMode)
 	a.bridge = b
 	a.pi = piagent.New(a.ctx, dir, b, a.emit)
 	return nil
@@ -136,13 +139,35 @@ func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any,
 	if tool == "arcssh_sftp_relay" {
 		return a.relayMCP(ctx, v)
 	}
+	if tool == "arcssh_open_terminal" {
+		if _, err := a.store.GetHostForEdit(v.HostID); err != nil {
+			return nil, err
+		}
+		if v.RemoteDir != "" {
+			if err := validCleanAbsPath(v.RemoteDir); err != nil {
+				return nil, err
+			}
+		}
+		a.emit("mcp:open-terminal", model.McpOpenTerminalEvent{
+			HostID:    v.HostID,
+			RemoteDir: v.RemoteDir,
+		})
+		return map[string]any{
+			"status":    "opened",
+			"hostId":    v.HostID,
+			"remoteDir": v.RemoteDir,
+		}, nil
+	}
 	h, err := a.store.GetHostForEdit(v.HostID)
 	if err != nil {
 		return nil, err
 	}
 	sec := v.TimeoutSec
 	if sec == 0 {
-		sec = 30
+		sec = a.engine.Policy.Get().DefaultExecTimeoutSec
+		if sec <= 0 {
+			sec = 30
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(min(120, max(1, sec)))*time.Second)
 	defer cancel()
@@ -155,11 +180,11 @@ func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any,
 			defer stop()
 			var collector monitor.Collector
 			value, e = collector.Collect(ctx, c.Client, "", h.Host)
-		case "arcssh_exec":
+		case "arcssh_exec", "arcssh_exec_readonly":
 			value, e = c.Exec(ctx, v.Command)
 		case "arcssh_discover_services":
 			value, e = a.inspect(ctx, c, h)
-		case "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_write":
+		case "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_sftp_write":
 			if err := validCleanAbsPath(v.Path); err != nil {
 				return err
 			}
@@ -186,6 +211,8 @@ func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any,
 				var text string
 				text, e = files.ReadText(client, v.Path, a.store.AppPrefs().MaxEditFileSizeMB)
 				value = text
+			case "arcssh_sftp_tail":
+				value, e = files.ReadTail(client, v.Path, v.Lines, v.OffsetBytes, v.MaxBytes)
 			case "arcssh_sftp_write":
 				if e = files.WriteText(client, v.Path, v.Content, a.store.AppPrefs().MaxEditFileSizeMB); e == nil {
 					value = map[string]any{"path": v.Path, "bytes": len(v.Content)}
@@ -210,10 +237,35 @@ func (a *App) SaveMcpPolicy(p model.McpPolicy) (model.McpPolicy, error) {
 	v, err := a.engine.Policy.Save(p)
 	if err == nil {
 		a.bridge.Configure(v)
+		_ = a.engine.Audit.Prune(v.AuditRetentionDays, v.AuditMaxEntries)
 	}
 	return v, err
 }
-func (a *App) GetMcpStatus() (model.McpStatus, error) { return a.bridge.Status(piagent.Binary()), nil }
+func (a *App) GetMcpStatus() (model.McpStatus, error) {
+	stablePath, stableInstalled := stableMcpBinaryStatus()
+	return a.bridge.Status(piagent.Binary(), stablePath, stableInstalled), nil
+}
+func (a *App) EvaluateMcpAccess() ([]model.McpEffectiveHostAccess, error) {
+	return a.engine.EvaluateAll(false), nil
+}
+func (a *App) SetMcpEmergencyReadOnly(enabled bool) (model.McpPolicy, error) {
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.McpPolicy{}, err
+	}
+	defer done()
+	a.mcpSettings.Lock()
+	defer a.mcpSettings.Unlock()
+	p := a.engine.Policy.Get()
+	p.EmergencyReadOnly = enabled
+	return a.engine.Policy.Save(p)
+}
+func (a *App) GetMcpDiagnostics() ([]string, error) {
+	return a.bridge.Diagnostics(), nil
+}
+func (a *App) ClearMcpAudit() error {
+	return a.engine.Audit.Clear()
+}
 func (a *App) RotateMcpHttpToken() (model.McpStatus, error) {
 	if err := a.bridge.Rotate(); err != nil {
 		return model.McpStatus{}, err

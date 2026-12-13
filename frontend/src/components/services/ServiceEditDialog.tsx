@@ -14,9 +14,14 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { FormField } from '@/components/ui/surface'
+import {
+  SETTING_CONTROL_WIDTH,
+  SectionCard,
+  SettingRow
+} from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { cn } from '@/lib/utils'
 
 interface ServiceEditDialogProps {
   open: boolean
@@ -26,7 +31,7 @@ interface ServiceEditDialogProps {
 }
 
 /**
- * 挂载或编辑主机运行服务的统一桌面弹窗（固定头尾，独立表单滚动区）
+ * 挂载或编辑主机运行服务弹窗（单层分组 + 左右结构行）
  */
 export function ServiceEditDialog({
   open,
@@ -81,7 +86,7 @@ export function ServiceEditDialog({
       return
     }
     if (!matchPattern.trim()) {
-      toast.warning('请填写进程匹配规则值（端口号、可执行路径或命令行关键词）')
+      toast.warning('请填写进程匹配规则值')
       return
     }
 
@@ -116,7 +121,7 @@ export function ServiceEditDialog({
         createdAt: initial?.createdAt ?? 0,
         updatedAt: 0
       })
-      toast.success(id ? '服务配置已更新' : '已挂载到 SSH 主机')
+      toast.success(id ? '服务配置已更新' : '已挂载服务')
       onOpenChange(false)
       onSaved?.(saved)
     } catch (err) {
@@ -130,163 +135,165 @@ export function ServiceEditDialog({
     <AppModal
       open={open}
       onOpenChange={onOpenChange}
-      title={id ? '编辑挂载服务' : '挂载服务到 SSH 主机'}
-      description="将服务进程与端口绑定到指定主机，无需打开交互终端即可定时巡检"
+      title={id ? '编辑挂载服务' : '挂载服务'}
       size="lg"
-      height="md"
+      height="lg"
       footerLeft={
-        <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+        <label className="inline-flex cursor-pointer items-center gap-2 text-base text-foreground select-none">
           <Switch size="sm" checked={favorite} onCheckedChange={setFavorite} />
-          <span>置顶收藏此服务</span>
+          <span>置顶收藏</span>
         </label>
       }
       footerRight={
         <>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button size="lg" variant="secondary" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button disabled={saving} onClick={() => void handleSave()}>
-            {saving ? '保存中...' : '保存配置'}
+          <Button size="lg" disabled={saving} onClick={() => void handleSave()}>
+            {saving ? '保存中...' : '保存'}
           </Button>
         </>
       }
     >
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-        <FormField label="所属 SSH 主机" required>
-          <Select value={hostId} onValueChange={setHostId}>
-            <SelectTrigger className="w-full">
-              <SelectValue placeholder="选择主机" />
-            </SelectTrigger>
-            <SelectContent>
-              {hosts.map((h) => (
-                <SelectItem key={h.id} value={h.id}>
-                  {h.name} ({h.host}:{h.port})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </FormField>
+      <div className="space-y-5">
+        <SectionCard title="基本信息" padding="none">
+          <SettingRow label="所属 SSH 主机">
+            <Select value={hostId} onValueChange={setHostId}>
+              <SelectTrigger className={SETTING_CONTROL_WIDTH.text}>
+                <SelectValue placeholder="选择主机" />
+              </SelectTrigger>
+              <SelectContent>
+                {hosts.map((h) => (
+                  <SelectItem key={h.id} value={h.id}>
+                    {h.name} ({h.host}:{h.port})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </SettingRow>
 
-        <FormField label="服务名称" required>
-          <Input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="例如：AI Gateway 网关服务"
-          />
-        </FormField>
+          <SettingRow label="服务名称">
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="例如：API 网关服务"
+              className={SETTING_CONTROL_WIDTH.text}
+            />
+          </SettingRow>
 
-        <FormField label="应用类型">
-          <Select value={appType} onValueChange={setAppType}>
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {APP_TYPE_OPTIONS.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value}>
-                  {opt.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </FormField>
+          <SettingRow label="应用类型">
+            <Select value={appType} onValueChange={setAppType}>
+              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {APP_TYPE_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </SettingRow>
+        </SectionCard>
 
-        <FormField label="后台监听端口">
-          <Input
-            value={backendPortsText}
-            onChange={(e) => setBackendPortsText(e.target.value)}
-            placeholder="例如：10022 或 8080, 9090"
-            className="font-mono"
-          />
-        </FormField>
+        <SectionCard title="进程与端口识别" padding="none">
+          <SettingRow label="识别方式">
+            <Select
+              value={matchMode}
+              onValueChange={(v) => setMatchMode(v as ServiceMatchMode)}
+            >
+              <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="listen_port">按监听端口识别</SelectItem>
+                <SelectItem value="cmdline_contains">按命令行关键词识别</SelectItem>
+                <SelectItem value="exe_exact">按可执行文件精确路径</SelectItem>
+              </SelectContent>
+            </Select>
+          </SettingRow>
 
-        <FormField label="进程识别方式">
-          <Select
-            value={matchMode}
-            onValueChange={(v) => setMatchMode(v as ServiceMatchMode)}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="listen_port">按监听端口识别</SelectItem>
-              <SelectItem value="cmdline_contains">按命令行关键词识别</SelectItem>
-              <SelectItem value="exe_exact">按可执行文件精确路径</SelectItem>
-            </SelectContent>
-          </Select>
-        </FormField>
+          <SettingRow label="识别匹配值">
+            <Input
+              value={matchPattern}
+              onChange={(e) => setMatchPattern(e.target.value)}
+              placeholder={
+                matchMode === 'listen_port'
+                  ? '10022'
+                  : matchMode === 'exe_exact'
+                    ? '/usr/sbin/nginx'
+                    : 'gateway-starter.jar'
+              }
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
 
-        <FormField label="识别匹配值" required>
-          <Input
-            value={matchPattern}
-            onChange={(e) => setMatchPattern(e.target.value)}
-            placeholder={
-              matchMode === 'listen_port'
-                ? '10022'
-                : matchMode === 'exe_exact'
-                  ? '/usr/sbin/nginx'
-                  : 'qiz-ai-gateway-starter.jar'
-            }
-            className="font-mono"
-          />
-        </FormField>
+          <SettingRow label="后台监听端口">
+            <Input
+              value={backendPortsText}
+              onChange={(e) => setBackendPortsText(e.target.value)}
+              placeholder="8080, 9090"
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
 
-        <FormField label="用户访问前台端口">
-          <Input
-            value={frontendPort}
-            onChange={(e) => setFrontendPort(e.target.value)}
-            placeholder="例如 Nginx 反代出口 80 或 8080"
-            className="font-mono"
-          />
-        </FormField>
+          <SettingRow label="健康检查地址">
+            <Input
+              value={healthUrl}
+              onChange={(e) => setHealthUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8080/health"
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
+        </SectionCard>
 
-        <FormField label="用户访问地址">
-          <Input
-            value={frontendUrl}
-            onChange={(e) => setFrontendUrl(e.target.value)}
-            placeholder="例如 http://192.168.2.215:8080"
-            className="font-mono"
-          />
-        </FormField>
+        <SectionCard title="访问入口与目录" padding="none">
+          <SettingRow label="前台访问端口">
+            <Input
+              value={frontendPort}
+              onChange={(e) => setFrontendPort(e.target.value)}
+              placeholder="8080"
+              className={cn(SETTING_CONTROL_WIDTH.number, 'text-right font-mono tabular-nums')}
+            />
+          </SettingRow>
 
-        <FormField label="部署工作目录">
-          <Input
-            value={workDir}
-            onChange={(e) => setWorkDir(e.target.value)}
-            placeholder="/home/qizhi/workdir/platform"
-            className="font-mono"
-          />
-        </FormField>
+          <SettingRow label="前台访问地址">
+            <Input
+              value={frontendUrl}
+              onChange={(e) => setFrontendUrl(e.target.value)}
+              placeholder="http://192.168.1.10:8080"
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
 
-        <FormField label="日志文件路径">
-          <Input
-            value={logPath}
-            onChange={(e) => setLogPath(e.target.value)}
-            placeholder="/home/qizhi/workdir/logs/gateway.log"
-            className="font-mono"
-          />
-        </FormField>
+          <SettingRow label="部署工作目录">
+            <Input
+              value={workDir}
+              onChange={(e) => setWorkDir(e.target.value)}
+              placeholder="/opt/app/service"
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
 
-        <FormField
-          label="健康检查地址"
-          hint="经目标 SSH 隧道探测，仅支持 HTTP/HTTPS"
-          className="sm:col-span-2"
-        >
-          <Input
-            value={healthUrl}
-            onChange={(e) => setHealthUrl(e.target.value)}
-            placeholder="例如 http://127.0.0.1:10022/actuator/health"
-            className="font-mono"
-          />
-        </FormField>
+          <SettingRow label="日志文件路径">
+            <Input
+              value={logPath}
+              onChange={(e) => setLogPath(e.target.value)}
+              placeholder="/opt/app/logs/app.log"
+              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+            />
+          </SettingRow>
 
-        <FormField label="备注" className="sm:col-span-2">
-          <Textarea
-            rows={2}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="记录维护说明、环境用途等（请勿存放明文密码）"
-          />
-        </FormField>
+          <SettingRow label="备注" wide>
+            <Textarea
+              rows={2}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="维护说明或用途（勿存明文密码）"
+            />
+          </SettingRow>
+        </SectionCard>
       </div>
     </AppModal>
   )

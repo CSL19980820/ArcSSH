@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,24 @@ func validRemote(target string) error {
 	return nil
 }
 
+func parseOctalMode(modeOctal string) (os.FileMode, error) {
+	mode, err := strconv.ParseUint(strings.TrimSpace(modeOctal), 8, 12)
+	if err != nil {
+		return 0, errors.New("permission mode must be octal (0000–7777)")
+	}
+	perm := os.FileMode(mode & 0777)
+	if mode&04000 != 0 {
+		perm |= os.ModeSetuid
+	}
+	if mode&02000 != 0 {
+		perm |= os.ModeSetgid
+	}
+	if mode&01000 != 0 {
+		perm |= os.ModeSticky
+	}
+	return perm, nil
+}
+
 func (a *App) SftpList(sessionId, path string, showHidden bool) ([]model.SftpEntry, error) {
 	if err := validRemote(path); err != nil {
 		return nil, err
@@ -56,6 +75,19 @@ func (a *App) SftpList(sessionId, path string, showHidden bool) ([]model.SftpEnt
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		var err error
 		result, err = fileops.List(c, path, showHidden)
+		return err
+	})
+	return result, err
+}
+
+func (a *App) SftpStat(sessionId, remotePath string) (model.SftpEntry, error) {
+	if err := validRemote(remotePath); err != nil {
+		return model.SftpEntry{}, err
+	}
+	var result model.SftpEntry
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		var err error
+		result, err = fileops.Stat(c, remotePath)
 		return err
 	})
 	return result, err
@@ -94,25 +126,33 @@ func (a *App) SftpDelete(sessionId, target string) error {
 	return a.withFiles(sessionId, func(c *sftp.Client) error { return fileops.Delete(c, target) })
 }
 
+func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	for _, p := range remotePaths {
+		if err := validRemote(p); err != nil {
+			return err
+		}
+	}
+	return a.withFiles(sessionId, func(c *sftp.Client) error { return fileops.DeletePaths(c, remotePaths) })
+}
+
 func (a *App) SftpChmod(sessionId, path, modeOctal string) error {
-	if err := validRemote(path); err != nil {
+	return a.SftpChmodRecursive(sessionId, path, modeOctal, false)
+}
+
+func (a *App) SftpChmodRecursive(sessionId, remotePath, permOctal string, recursive bool) error {
+	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	mode, err := strconv.ParseUint(modeOctal, 8, 12)
+	perm, err := parseOctalMode(permOctal)
 	if err != nil {
-		return errors.New("permission mode must be octal (0000–7777)")
+		return err
 	}
-	perm := os.FileMode(mode & 0777)
-	if mode&04000 != 0 {
-		perm |= os.ModeSetuid
-	}
-	if mode&02000 != 0 {
-		perm |= os.ModeSetgid
-	}
-	if mode&01000 != 0 {
-		perm |= os.ModeSticky
-	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Chmod(path, perm) })
+	return a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.ChmodRecursive(c, remotePath, perm, recursive)
+	})
 }
 
 func (a *App) SftpReadText(sessionId, path string) (string, error) {
@@ -138,13 +178,17 @@ func (a *App) SftpWriteText(sessionId, path, content string) error {
 }
 
 func (a *App) SftpReadEditableFile(sessionId, remotePath string, force bool) (model.EditableFile, error) {
+	return a.SftpReadEditableFileWithEncoding(sessionId, remotePath, force, "")
+}
+
+func (a *App) SftpReadEditableFileWithEncoding(sessionId, remotePath string, force bool, encoding string) (model.EditableFile, error) {
 	var result model.EditableFile
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		var err error
-		result, err = fileops.ReadEditable(c, remotePath, force, a.store.AppPrefs().MaxEditFileSizeMB)
+		result, err = fileops.ReadEditableWithEncoding(c, remotePath, force, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
 		return err
 	})
 	return result, err
@@ -221,6 +265,44 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 		return "", err
 	}
 	return target, nil
+}
+
+// SftpDownloadPaths downloads one or more remote files/directories into localDir.
+// Target directory precedence: explicit localDir -> AppPrefs.DefaultDownloadDir -> native directory dialog.
+func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir string) error {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	for _, p := range remotePaths {
+		if err := validRemote(p); err != nil {
+			return err
+		}
+	}
+	destDir := strings.TrimSpace(localDir)
+	if destDir == "" {
+		destDir = strings.TrimSpace(a.store.AppPrefs().DefaultDownloadDir)
+	}
+	if destDir == "" {
+		switch {
+		case a.dialogs.SelectDirectory != nil:
+			chosen, err := a.dialogs.SelectDirectory()
+			if err != nil || strings.TrimSpace(chosen) == "" {
+				return err
+			}
+			destDir = chosen
+		case a.dialogs.SelectDownload != nil:
+			chosen, err := a.dialogs.SelectDownload(path.Base(strings.TrimRight(remotePaths[0], "/")))
+			if err != nil || strings.TrimSpace(chosen) == "" {
+				return err
+			}
+			destDir = filepath.Dir(chosen)
+		default:
+			return errors.New("native directory dialog is unavailable")
+		}
+	}
+	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		return a.files.DownloadPaths(ctx, session.TransferFiles, sessionId, remotePaths, destDir)
+	})
 }
 
 func (a *App) GetTransfer(id string) (model.TransferProgress, error) { return a.files.GetTransfer(id) }

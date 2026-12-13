@@ -12,9 +12,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
+)
+
+const (
+	symlinkResolveThreshold = 64
+	sftpMetadataWorkers     = 16
 )
 
 // ClientOptions sets the same per-file pipeline limits on SSH channels and stdio subsystems.
@@ -36,29 +42,65 @@ func New(emit func(string, any)) *Service {
 	return &Service{progress: make(map[string]model.TransferProgress), active: make(map[string]activeTransfer), emit: emit}
 }
 
+func entryFromInfo(target string, item os.FileInfo) model.SftpEntry {
+	isLink := item.Mode()&os.ModeSymlink != 0
+	return model.SftpEntry{
+		Name:      item.Name(),
+		Path:      target,
+		IsDir:     item.IsDir(),
+		IsSymlink: isLink,
+		Size:      item.Size(),
+		Mode:      item.Mode().String(),
+		PermOctal: fmt.Sprintf("%04o", octalPerm(item.Mode())),
+		ModTime:   item.ModTime().UnixMilli(),
+	}
+}
+
 func List(c *sftp.Client, dir string, showHidden bool) ([]model.SftpEntry, error) {
 	entries, err := c.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]model.SftpEntry, 0, len(entries))
+	symlinkIndices := make([]int, 0, 16)
 	for _, item := range entries {
 		name := item.Name()
 		if !showHidden && strings.HasPrefix(name, ".") {
 			continue
 		}
 		target := path.Join(dir, name)
-		isLink := item.Mode()&os.ModeSymlink != 0
-		row := model.SftpEntry{Name: name, Path: target, IsDir: item.IsDir(), IsSymlink: isLink, Size: item.Size(), Mode: item.Mode().String(), PermOctal: fmt.Sprintf("%04o", octalPerm(item.Mode())), ModTime: item.ModTime().UnixMilli()}
-		if isLink {
-			if link, err := c.ReadLink(target); err == nil {
-				row.LinkTarget = link
-			}
-			resolved, statErr := c.Stat(target)
-			row.IsDir = statErr == nil && resolved.IsDir()
+		row := entryFromInfo(target, item)
+		if row.IsSymlink {
+			symlinkIndices = append(symlinkIndices, len(result))
 		}
 		result = append(result, row)
 	}
+
+	// Only resolve symlink targets eagerly when count <= threshold.
+	// Large symlink directories skip eager 2*N RTTs; clicking resolves on demand via Stat.
+	if len(symlinkIndices) > 0 && len(symlinkIndices) <= symlinkResolveThreshold {
+		workerCount := min(sftpMetadataWorkers, len(symlinkIndices))
+		jobs := make(chan int, len(symlinkIndices))
+		for _, idx := range symlinkIndices {
+			jobs <- idx
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range workerCount {
+			wg.Go(func() {
+				for idx := range jobs {
+					target := result[idx].Path
+					if link, err := c.ReadLink(target); err == nil {
+						result[idx].LinkTarget = link
+					}
+					resolved, statErr := c.Stat(target)
+					result[idx].IsDir = statErr == nil && resolved.IsDir()
+				}
+			})
+		}
+		wg.Wait()
+	}
+
 	slices.SortFunc(result, func(a, b model.SftpEntry) int {
 		if a.IsDir != b.IsDir {
 			if a.IsDir {
@@ -69,6 +111,30 @@ func List(c *sftp.Client, dir string, showHidden bool) ([]model.SftpEntry, error
 		return strings.Compare(a.Name, b.Name)
 	})
 	return result, nil
+}
+
+// Stat resolves a single remote path, including symlink target and resolved directory status.
+func Stat(c *sftp.Client, target string) (model.SftpEntry, error) {
+	info, err := c.Lstat(target)
+	if err != nil {
+		return model.SftpEntry{}, err
+	}
+	row := entryFromInfo(target, info)
+	if row.Name == "" || row.Name == "." {
+		row.Name = path.Base(target)
+	}
+	if row.IsSymlink {
+		if link, err := c.ReadLink(target); err == nil {
+			row.LinkTarget = link
+		}
+		if resolved, statErr := c.Stat(target); statErr == nil {
+			row.IsDir = resolved.IsDir()
+			if !resolved.IsDir() {
+				row.Size = resolved.Size()
+			}
+		}
+	}
+	return row, nil
 }
 
 func octalPerm(mode os.FileMode) uint32 {
@@ -93,35 +159,120 @@ func CreateFile(c *sftp.Client, target string) error {
 	return f.Close()
 }
 
-func Delete(c *sftp.Client, target string) error {
+func resolveDeletableTarget(c *sftp.Client, cwd, target string) (string, error) {
 	parent, leaf := path.Split(strings.TrimRight(target, "/"))
 	if leaf == "" || leaf == "." || leaf == ".." {
-		return errors.New("cannot delete root or current directory")
+		return "", errors.New("cannot delete root or current directory")
 	}
 	if parent == "" {
 		parent = "."
 	}
 	resolved, err := c.RealPath(parent)
 	if err != nil {
+		return "", err
+	}
+	full := path.Join(resolved, leaf)
+	if full == "/" || full == cwd || strings.HasPrefix(cwd, full+"/") {
+		return "", errors.New("cannot delete root or current directory")
+	}
+	return full, nil
+}
+
+func Delete(c *sftp.Client, target string) error {
+	cwd, err := c.Getwd()
+	if err != nil {
 		return err
+	}
+	full, err := resolveDeletableTarget(c, cwd, target)
+	if err != nil {
+		return err
+	}
+	info, err := c.Lstat(full)
+	if err != nil {
+		return err
+	}
+	return deleteTreeKnown(c, full, info)
+}
+
+func DeletePaths(c *sftp.Client, targets []string) error {
+	if len(targets) == 0 {
+		return nil
 	}
 	cwd, err := c.Getwd()
 	if err != nil {
 		return err
 	}
-	target = path.Join(resolved, leaf)
-	if target == "/" || target == cwd || strings.HasPrefix(cwd, target+"/") {
-		return errors.New("cannot delete root or current directory")
+	resolved := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		full, err := resolveDeletableTarget(c, cwd, target)
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[full]; dup {
+			continue
+		}
+		seen[full] = struct{}{}
+		resolved = append(resolved, full)
 	}
-	return deleteTree(c, target)
+	for _, full := range resolved {
+		info, err := c.Lstat(full)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := deleteTreeKnown(c, full, info); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func deleteTree(c *sftp.Client, target string) error {
-	info, err := c.Lstat(target)
-	if err != nil {
-		return err
+func runConcurrentStrings(items []string, workers int, fn func(string) error) error {
+	if len(items) == 0 {
+		return nil
 	}
-	if !info.IsDir() {
+	if len(items) == 1 {
+		return fn(items[0])
+	}
+	n := min(workers, len(items))
+	jobs := make(chan string, len(items))
+	for _, item := range items {
+		jobs <- item
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		failed   atomic.Bool
+	)
+	for range n {
+		wg.Go(func() {
+			for item := range jobs {
+				if failed.Load() {
+					return
+				}
+				if err := fn(item); err != nil {
+					if failed.CompareAndSwap(false, true) {
+						errMu.Lock()
+						firstErr = err
+						errMu.Unlock()
+					}
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func deleteTreeKnown(c *sftp.Client, target string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return c.Remove(target)
 	}
 	rows, err := c.ReadDir(target)
@@ -131,12 +282,77 @@ func deleteTree(c *sftp.Client, target string) error {
 	if err := validateDeleteChildren(rows); err != nil {
 		return err
 	}
+	files := make([]string, 0, len(rows))
+	dirs := make([]os.FileInfo, 0, 4)
 	for _, row := range rows {
-		if err := deleteTree(c, path.Join(target, row.Name())); err != nil {
+		if row.Mode()&os.ModeSymlink != 0 || !row.IsDir() {
+			files = append(files, path.Join(target, row.Name()))
+		} else {
+			dirs = append(dirs, row)
+		}
+	}
+	if err := runConcurrentStrings(files, sftpMetadataWorkers, c.Remove); err != nil {
+		return err
+	}
+	for _, dirInfo := range dirs {
+		if err := deleteTreeKnown(c, path.Join(target, dirInfo.Name()), dirInfo); err != nil {
 			return err
 		}
 	}
 	return c.RemoveDirectory(target)
+}
+
+func ChmodRecursive(c *sftp.Client, target string, perm os.FileMode, recursive bool) error {
+	if !recursive {
+		return c.Chmod(target, perm)
+	}
+	info, err := c.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	return chmodTreeKnown(c, target, info, perm)
+}
+
+func chmodTreeKnown(c *sftp.Client, target string, info os.FileInfo, perm os.FileMode) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if !info.IsDir() {
+		return c.Chmod(target, perm)
+	}
+	rows, err := c.ReadDir(target)
+	if err != nil {
+		return err
+	}
+	if err := validateDeleteChildren(rows); err != nil {
+		return err
+	}
+	files := make([]string, 0, len(rows))
+	dirs := make([]os.FileInfo, 0, 4)
+	for _, row := range rows {
+		if row.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if row.IsDir() {
+			dirs = append(dirs, row)
+		} else {
+			files = append(files, path.Join(target, row.Name()))
+		}
+	}
+	if err := runConcurrentStrings(files, sftpMetadataWorkers, func(p string) error {
+		return c.Chmod(p, perm)
+	}); err != nil {
+		return err
+	}
+	for _, dirInfo := range dirs {
+		if err := chmodTreeKnown(c, path.Join(target, dirInfo.Name()), dirInfo, perm); err != nil {
+			return err
+		}
+	}
+	return c.Chmod(target, perm)
 }
 
 func validateDeleteChildren(rows []os.FileInfo) error {
@@ -332,6 +548,35 @@ func (s *Service) upload(ctx context.Context, c *sftp.Client, cleanup func(strin
 	return replace(c, temp, p.RemotePath)
 }
 
+func (s *Service) downloadFile(ctx context.Context, c *sftp.Client, remote, local string, p *model.TransferProgress) error {
+	source, err := c.Open(remote)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if p.BytesTotal == 0 {
+		if info, statErr := source.Stat(); statErr == nil {
+			p.BytesTotal = info.Size()
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(local), 0755); err != nil {
+		return err
+	}
+	target, err := os.CreateTemp(filepath.Dir(local), ".arcssh-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(target.Name())
+	_, copyErr := source.WriteTo(progressWriter{target, &progressMeter{service: s, p: p}})
+	if err := errors.Join(copyErr, target.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(target.Name(), local)
+}
+
 func (s *Service) DownloadToPath(ctx context.Context, open OpenTransfer, id, remote, local string) error {
 	return s.transfer(ctx, model.TransferProgress{SessionID: id, Direction: "download", FileName: path.Base(remote), RemotePath: remote, LocalPath: local}, func(ctx context.Context, p *model.TransferProgress) error {
 		c, finish, err := open(ctx)
@@ -339,28 +584,102 @@ func (s *Service) DownloadToPath(ctx context.Context, open OpenTransfer, id, rem
 			return err
 		}
 		defer finish()
-		source, err := c.Open(remote)
-		if err != nil {
-			return err
-		}
-		defer source.Close()
-		info, err := source.Stat()
-		if err != nil {
-			return err
-		}
-		p.BytesTotal = info.Size()
-		target, err := os.CreateTemp(filepath.Dir(local), ".arcssh-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(target.Name())
-		_, copyErr := source.WriteTo(progressWriter{target, &progressMeter{service: s, p: p}})
-		if err := errors.Join(copyErr, target.Close()); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return os.Rename(target.Name(), local)
+		return s.downloadFile(ctx, c, remote, local, p)
 	})
+}
+
+func safeLocalChild(parent, name string) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("invalid remote file name %q", name)
+	}
+	return filepath.Join(parent, name), nil
+}
+
+// DownloadPaths recursively downloads remote files and directories into localDir on a single transfer channel.
+func (s *Service) DownloadPaths(ctx context.Context, open OpenTransfer, id string, remotePaths []string, localDir string) error {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	localDir = filepath.Clean(localDir)
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		return err
+	}
+	batch, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c, finish, err := open(batch)
+	if err != nil {
+		return err
+	}
+	defer finish()
+
+	var walk func(remote, local string, info os.FileInfo) error
+	walk = func(remote, local string, info os.FileInfo) error {
+		if err := batch.Err(); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(local, 0755); err != nil {
+				return err
+			}
+			rows, err := c.ReadDir(remote)
+			if err != nil {
+				return err
+			}
+			if err := validateDeleteChildren(rows); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if row.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				childLocal, err := safeLocalChild(local, row.Name())
+				if err != nil {
+					return err
+				}
+				if err := walk(path.Join(remote, row.Name()), childLocal, row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		p := model.TransferProgress{
+			SessionID:  id,
+			Direction:  "download",
+			FileName:   info.Name(),
+			RemotePath: remote,
+			LocalPath:  local,
+			BytesTotal: info.Size(),
+		}
+		return s.transfer(batch, p, func(fileCtx context.Context, p *model.TransferProgress) error {
+			stop := context.AfterFunc(fileCtx, cancel)
+			defer stop()
+			return s.downloadFile(fileCtx, c, remote, local, p)
+		})
+	}
+
+	for _, remote := range remotePaths {
+		if err := batch.Err(); err != nil {
+			return err
+		}
+		cleaned := strings.TrimRight(remote, "/")
+		if cleaned == "" {
+			return errors.New("cannot download filesystem root")
+		}
+		info, err := c.Stat(cleaned)
+		if err != nil {
+			return err
+		}
+		base := path.Base(cleaned)
+		dest, err := safeLocalChild(localDir, base)
+		if err != nil {
+			return err
+		}
+		if err := walk(cleaned, dest, info); err != nil {
+			return err
+		}
+	}
+	return nil
 }

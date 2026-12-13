@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ArcSSH" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Dark launch background to eliminate white flash on cold start -->
+        <item name="android:windowBackground">@color/arcssh_bg_dark</item>
+        <item name="android:colorBackground">@color/arcssh_bg_dark</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="colorPrimary">@color/arcssh_accent</item>
+    </style>
+</resources>

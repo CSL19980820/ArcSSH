@@ -1,11 +1,21 @@
 import type { ReactNode } from 'react'
+import { useState } from 'react'
+import { Check, Copy } from 'lucide-react'
 import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
+
+/** 设置行右侧控件的标准宽度（下拉 220 / 数字 96 / 短文本 240） */
+export const SETTING_CONTROL_WIDTH = {
+  select: 'w-55',
+  number: 'w-24',
+  text: 'w-60'
+} as const
 
 interface SectionCardProps {
   title?: string
   description?: string
   action?: ReactNode
+  /** 行与行之间画 1px 细线；不传时，无内边距的容器默认开启 */
   divided?: boolean
   padding?: 'default' | 'compact' | 'none'
   className?: string
@@ -14,13 +24,14 @@ interface SectionCardProps {
 }
 
 /**
- * 桌面设置页与表单页通用的内嵌分组卡片容器，提供一致的表面层级、圆角与分割线节奏
+ * 设置/表单分组：组标题写在容器外，内容放进单层 8px 圆角的底色块（无外框线），
+ * 行间只用左右缩进的极淡细线分隔。禁止在容器里再套容器或再写小标题。
  */
 export function SectionCard({
   title,
   description,
   action,
-  divided = false,
+  divided,
   padding = 'none',
   className,
   contentClassName,
@@ -28,24 +39,18 @@ export function SectionCard({
 }: SectionCardProps) {
   const padClass =
     padding === 'compact' ? 'p-3' : padding === 'default' ? 'p-4' : ''
+  const isDivided = divided ?? padding === 'none'
 
   return (
-    <section
-      className={cn(
-        'rounded-lg border border-border/80 bg-card/75 shadow-[var(--shadow-card)] overflow-hidden',
-        className
-      )}
-    >
+    <section className={cn('space-y-2', className)}>
       {(title || description || action) && (
-        <div className="flex items-center justify-between gap-3 border-b border-border/70 bg-card/90 px-4 py-2.5">
+        <div className="flex min-h-6 items-end justify-between gap-3 px-0.5">
           <div className="min-w-0">
             {title && (
-              <h3 className="text-xs font-semibold text-foreground leading-snug">{title}</h3>
+              <h3 className="text-base font-semibold text-foreground">{title}</h3>
             )}
             {description && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground leading-relaxed">
-                {description}
-              </p>
+              <p className="mt-0.5 text-sm text-muted-foreground">{description}</p>
             )}
           </div>
           {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
@@ -53,8 +58,9 @@ export function SectionCard({
       )}
       <div
         className={cn(
+          'overflow-hidden rounded-lg bg-group',
           padClass,
-          divided && 'divide-y divide-border/60',
+          isDivided && 'arc-group-divided',
           contentClassName
         )}
       >
@@ -68,45 +74,74 @@ interface SettingRowProps {
   label: string
   description?: string
   align?: 'center' | 'start'
+  /** 旧参数：左侧标题最小宽度 */
   labelWidth?: 'sm' | 'md' | 'lg'
+  /** 宽控件（字体多选、文本域、代码框）：标题在上，控件占满整行 */
+  wide?: boolean
+  htmlFor?: string
   className?: string
+  /** 右侧控件区类名（如需要更宽的网格时覆盖默认的 max-w-[60%]） */
+  controlClassName?: string
   children: ReactNode
 }
 
-const ROW_LABEL_WIDTHS = {
-  sm: 'w-36',
-  md: 'w-48',
-  lg: 'w-56'
+const ROW_LABEL_MIN_WIDTHS = {
+  sm: 'min-w-32',
+  md: 'min-w-40',
+  lg: 'min-w-48'
 } as const
 
 /**
- * 水平设置行：左标签说明 + 右控件区，统一桌面配置项排版基线
+ * 设置行：左标题（可带一行短说明）+ 右侧定宽控件，最小高 44px。
+ * 右侧控件宽度请用 SETTING_CONTROL_WIDTH。
  */
 export function SettingRow({
   label,
   description,
   align = 'center',
-  labelWidth = 'md',
+  labelWidth,
+  wide = false,
+  htmlFor,
   className,
+  controlClassName,
   children
 }: SettingRowProps) {
+  const labelNode = (
+    <div className={cn('min-w-0', !wide && 'flex-1', labelWidth && ROW_LABEL_MIN_WIDTHS[labelWidth])}>
+      {htmlFor ? (
+        <label htmlFor={htmlFor} className="text-base font-medium text-foreground">
+          {label}
+        </label>
+      ) : (
+        <div className="text-base font-medium text-foreground">{label}</div>
+      )}
+      {description && (
+        <div className="mt-0.5 text-sm text-muted-foreground">{description}</div>
+      )}
+    </div>
+  )
+
+  if (wide) {
+    return (
+      <div className={cn('space-y-2 px-4 py-3', className)}>
+        {labelNode}
+        <div className="min-w-0">{children}</div>
+      </div>
+    )
+  }
+
   return (
     <div
       className={cn(
-        'flex justify-between gap-4 px-4 py-2.5',
+        'flex min-h-11 justify-between gap-6 px-4 py-2',
         align === 'start' ? 'items-start' : 'items-center',
         className
       )}
     >
-      <div className={cn('shrink-0', ROW_LABEL_WIDTHS[labelWidth])}>
-        <div className="text-xs font-medium text-foreground">{label}</div>
-        {description && (
-          <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-            {description}
-          </div>
-        )}
+      {labelNode}
+      <div className={cn('flex max-w-[60%] shrink-0 items-center justify-end gap-2', controlClassName)}>
+        {children}
       </div>
-      <div className="flex min-w-0 flex-1 items-center justify-end gap-2">{children}</div>
     </div>
   )
 }
@@ -121,7 +156,8 @@ interface FormFieldProps {
 }
 
 /**
- * 纵向表单字段容器：统一标签、必选标记、控件与辅助说明间距
+ * 纵向表单字段：只在确实需要上下排列时使用（如快速连接表单的多列网格）。
+ * 能左右排的设置项请用 SettingRow。
  */
 export function FormField({
   label,
@@ -133,15 +169,15 @@ export function FormField({
 }: FormFieldProps) {
   return (
     <div className={cn('space-y-1.5', className)}>
-      <Label>
+      <Label className="text-sm font-medium text-muted-foreground">
         <span>{label}</span>
-        {required && <span className="text-destructive">*</span>}
+        {required && <span className="text-danger">*</span>}
       </Label>
       {children}
       {error ? (
-        <p className="text-[11px] text-[var(--status-danger-fg)]">{error}</p>
+        <p className="text-sm text-danger">{error}</p>
       ) : hint ? (
-        <p className="text-[11px] text-muted-foreground">{hint}</p>
+        <p className="text-sm text-muted-foreground">{hint}</p>
       ) : null}
     </div>
   )
@@ -151,41 +187,76 @@ export interface KeyValueItem {
   label: string
   value: ReactNode
   mono?: boolean
+  /** 旧参数：在两列布局中横跨两列 */
   span?: 1 | 2
+  /** 传入后行尾悬停出现复制按钮 */
+  copyValue?: string
 }
 
 interface KeyValueGridProps {
   items: KeyValueItem[]
+  /** 2（默认）= 单列左右行；4 = 宽屏下两列左右行 */
   columns?: 2 | 4
+  /** 不铺组底色（已放在 SectionCard 内时使用，避免底色叠加） */
+  bare?: boolean
   className?: string
 }
 
+function CopyValueButton({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      aria-label="复制"
+      title="复制"
+      onClick={() => {
+        void navigator.clipboard?.writeText(value).then(() => {
+          setCopied(true)
+          window.setTimeout(() => setCopied(false), 1200)
+        })
+      }}
+      className={cn(
+        'inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[opacity,background-color,color] duration-150 hover:bg-hover hover:text-foreground focus-visible:opacity-100',
+        copied ? 'opacity-100' : 'opacity-0 group-hover/kv:opacity-100'
+      )}
+    >
+      {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+    </button>
+  )
+}
+
 /**
- * 结构化键值对概览框，用于主机指纹、MCP 审核上下文、详情摘要等
+ * 键值信息：单层左右行（左 140px 次色标签，右主色值），行高 ≥36px。
+ * 用于版本信息、主机指纹、审批上下文等。
  */
-export function KeyValueGrid({ items, columns = 2, className }: KeyValueGridProps) {
+export function KeyValueGrid({ items, columns = 2, bare = false, className }: KeyValueGridProps) {
+  const twoCol = columns === 4
   return (
     <div
       className={cn(
-        'grid gap-x-4 gap-y-2.5 rounded-lg border border-border/80 bg-card/75 p-3 shadow-[var(--shadow-card)] text-xs',
-        columns === 4 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-1 sm:grid-cols-2',
+        !bare && 'overflow-hidden rounded-lg bg-group',
+        twoCol ? 'grid grid-cols-1 sm:grid-cols-2' : 'arc-group-divided',
         className
       )}
     >
-      {items.map((item) => (
+      {items.map((item, idx) => (
         <div
-          key={item.label}
-          className={cn('min-w-0', item.span === 2 && 'sm:col-span-2')}
+          key={`${item.label}-${idx}`}
+          className={cn(
+            'group/kv flex min-h-9 min-w-0 items-center gap-4 px-4 py-1.5',
+            twoCol && item.span === 2 && 'sm:col-span-2'
+          )}
         >
-          <div className="text-[11px] text-muted-foreground">{item.label}</div>
+          <div className="w-35 shrink-0 text-base text-muted-foreground">{item.label}</div>
           <div
             className={cn(
-              'mt-0.5 font-medium text-foreground break-all',
-              item.mono && 'font-mono text-[11.5px] tabular-nums'
+              'min-w-0 flex-1 text-base break-all text-foreground select-text',
+              item.mono && 'font-mono text-sm tabular-nums'
             )}
           >
             {item.value}
           </div>
+          {item.copyValue && <CopyValueButton value={item.copyValue} />}
         </div>
       ))}
     </div>

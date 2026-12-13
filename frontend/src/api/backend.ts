@@ -1,5 +1,6 @@
 import type {
   AppPrefs,
+  BuildInfo,
   EditableFile,
   Group,
   HostConfig,
@@ -8,6 +9,11 @@ import type {
   HostSummary,
   McpApprovalRequest,
   McpAuditEntry,
+  McpBinaryInstallResult,
+  McpClientTarget,
+  McpClientWritePreview,
+  McpClientWriteResult,
+  McpEffectiveHostAccess,
   McpPolicy,
   McpStatus,
   MonitorSnapshot,
@@ -18,14 +24,17 @@ import type {
   PiRunRequest,
   PiRunView,
   PiStatus,
+  QuickConnectRequest,
   ServiceDiscovery,
   ServiceProbeResult,
   SessionInfo,
   SftpEntry,
   ShellInfo,
   Snippet,
+  SshConfigCandidate,
   TestConnectResult,
-  TransferProgress
+  TransferProgress,
+  UpdateCheckResult
 } from '@/types/arcssh'
 
 interface WailsRuntime {
@@ -193,12 +202,29 @@ export const backendApi = {
     callBackend<void>('ToggleFavorite', hostId, favorite),
   copyConnectionInfo: (hostId: string, includeSecret: boolean) =>
     callBackend<string>('CopyConnectionInfo', hostId, includeSecret),
+  updateHostBookmarks: (hostId: string, bookmarks: string[]) =>
+    callBackend<HostSummary>('UpdateHostBookmarks', hostId, bookmarks),
+  parseOpenSSHConfig: () => callBackend<SshConfigCandidate[]>('ParseOpenSSHConfig'),
+  importOpenSSHConfigs: (items: SshConfigCandidate[], groupId = '') =>
+    callBackend<HostSummary[]>('ImportOpenSSHConfigs', items, groupId),
+  exportHostsJSON: (includeSecrets = false) =>
+    callBackend<string>('ExportHostsJSON', includeSecrets),
+  importHostsJSON: (rawJSON: string) => callBackend<number>('ImportHostsJSON', rawJSON),
   saveAppPrefs: (prefs: AppPrefs) => callBackend<void>('SaveAppPrefs', prefs),
   selectPrivateKeyFile: () => callBackend<string>('SelectPrivateKeyFile'),
+  listLocalSSHKeys: () => callBackend<string[]>('ListLocalSSHKeys'),
+  saveTextFileDialog: (defaultName: string, content: string) =>
+    callBackend<string>('SaveTextFileDialog', defaultName, content),
+  forceQuit: () => callBackend<void>('ForceQuit'),
+  getAppBuildInfo: () => callBackend<BuildInfo>('GetAppBuildInfo'),
+  checkForUpdates: () => callBackend<UpdateCheckResult>('CheckForUpdates'),
+  openDataDir: () => callBackend<void>('OpenDataDir'),
 
   testConnection: (cfg: HostConfig) => callBackend<TestConnectResult>('TestConnection', cfg),
   respondHostKey: (challengeId: string, accept: boolean) =>
     callBackend<void>('RespondHostKey', challengeId, accept),
+  respondAuthPrompt: (challengeId: string, answers: string[], accept: boolean) =>
+    callBackend<void>('RespondAuthPrompt', challengeId, answers, accept),
   startHostProbing: (hostIds: string[], includeMetrics: boolean) =>
     callBackend<void>('StartHostProbing', hostIds, includeMetrics),
   stopHostProbing: () => callBackend<void>('StopHostProbing'),
@@ -206,7 +232,14 @@ export const backendApi = {
     callBackend<HostProbeResult[]>('ProbeHostsOnce', hostIds, includeMetrics),
 
   connectHost: (hostId: string) => callBackend<SessionInfo>('ConnectHost', hostId),
+  connectHostWithSize: (hostId: string, cols: number, rows: number) =>
+    callBackend<SessionInfo>('ConnectHostWithSize', hostId, cols, rows),
   openShell: (sessionId: string) => callBackend<ShellInfo>('OpenShell', sessionId),
+  openShellWithSize: (sessionId: string, cols: number, rows: number) =>
+    callBackend<ShellInfo>('OpenShellWithSize', sessionId, cols, rows),
+  reconnectSession: (sessionId: string, cols = 80, rows = 24) =>
+    callBackend<SessionInfo>('ReconnectSession', sessionId, cols, rows),
+  quickConnect: (req: QuickConnectRequest) => callBackend<SessionInfo>('QuickConnect', req),
   closeShell: (sessionId: string, shellId: string) =>
     callBackend<void>('CloseShell', sessionId, shellId),
   closeSession: (sessionId: string) => callBackend<void>('CloseSession', sessionId),
@@ -222,14 +255,37 @@ export const backendApi = {
   sftpRename: (sessionId: string, oldPath: string, newPath: string) =>
     callBackend<void>('SftpRename', sessionId, oldPath, newPath),
   sftpDelete: (sessionId: string, path: string) => callBackend<void>('SftpDelete', sessionId, path),
+  sftpDeletePaths: (sessionId: string, remotePaths: string[]) =>
+    callBackend<void>('SftpDeletePaths', sessionId, remotePaths),
   sftpChmod: (sessionId: string, path: string, modeOctal: string) =>
     callBackend<void>('SftpChmod', sessionId, path, modeOctal),
+  sftpChmodRecursive: (sessionId: string, remotePath: string, permOctal: string, recursive: boolean) =>
+    callBackend<void>('SftpChmodRecursive', sessionId, remotePath, permOctal, recursive),
+  sftpStat: (sessionId: string, remotePath: string) =>
+    callBackend<SftpEntry>('SftpStat', sessionId, remotePath),
+  sftpCompress: (sessionId: string, remotePaths: string[], archiveName: string) =>
+    callBackend<string>('SftpCompress', sessionId, remotePaths, archiveName),
+  sftpExtract: (sessionId: string, remotePath: string) =>
+    callBackend<void>('SftpExtract', sessionId, remotePath),
   sftpReadText: (sessionId: string, path: string) =>
     callBackend<string>('SftpReadText', sessionId, path),
   sftpWriteText: (sessionId: string, path: string, content: string) =>
     callBackend<void>('SftpWriteText', sessionId, path, content),
   sftpReadEditableFile: (sessionId: string, remotePath: string, force: boolean) =>
     callBackend<EditableFile>('SftpReadEditableFile', sessionId, remotePath, force),
+  sftpReadEditableFileWithEncoding: (
+    sessionId: string,
+    remotePath: string,
+    force: boolean,
+    encoding: string
+  ) =>
+    callBackend<EditableFile>(
+      'SftpReadEditableFileWithEncoding',
+      sessionId,
+      remotePath,
+      force,
+      encoding
+    ),
   sftpWriteEditableFile: (
     sessionId: string,
     remotePath: string,
@@ -244,6 +300,8 @@ export const backendApi = {
     callBackend<string>('SftpUploadBytes', sessionId, remotePath, base64Data),
   sftpDownloadDialog: (sessionId: string, remotePath: string) =>
     callBackend<string>('SftpDownloadDialog', sessionId, remotePath),
+  sftpDownloadPaths: (sessionId: string, remotePaths: string[], localDir = '') =>
+    callBackend<void>('SftpDownloadPaths', sessionId, remotePaths, localDir),
   sftpCancelTransfer: (transferId: string) =>
     callBackend<void>('SftpCancelTransfer', transferId),
   sftpRelayTransfer: (srcSessionId: string, srcPath: string, dstSessionId: string, dstPath: string) =>
@@ -268,6 +326,8 @@ export const backendApi = {
 
   startMonitor: (sessionId: string, intervalMs: number) =>
     callBackend<void>('StartMonitor', sessionId, intervalMs),
+  setMonitorMode: (sessionId: string, intervalMs: number, includeProcs: boolean) =>
+    callBackend<void>('SetMonitorMode', sessionId, intervalMs, includeProcs),
   stopMonitor: (sessionId: string) => callBackend<void>('StopMonitor', sessionId),
   getMonitorSnapshot: (sessionId: string) =>
     callBackend<MonitorSnapshot>('GetMonitorSnapshot', sessionId),
@@ -292,12 +352,23 @@ export const backendApi = {
 
   getMcpPolicy: () => callBackend<McpPolicy>('GetMcpPolicy'),
   saveMcpPolicy: (policy: McpPolicy) => callBackend<McpPolicy>('SaveMcpPolicy', policy),
+  evaluateMcpAccess: () => callBackend<McpEffectiveHostAccess[]>('EvaluateMcpAccess'),
+  setMcpEmergencyReadOnly: (enabled: boolean) =>
+    callBackend<McpPolicy>('SetMcpEmergencyReadOnly', enabled),
   getMcpStatus: () => callBackend<McpStatus>('GetMcpStatus'),
+  getMcpDiagnostics: () => callBackend<string[]>('GetMcpDiagnostics'),
   rotateMcpHttpToken: () => callBackend<McpStatus>('RotateMcpHttpToken'),
   listPendingMcpApprovals: () => callBackend<McpApprovalRequest[]>('ListPendingMcpApprovals'),
   respondMcpApproval: (requestId: string, decision: string) =>
     callBackend<void>('RespondMcpApproval', requestId, decision),
   listMcpAudit: (limit = 100) => callBackend<McpAuditEntry[]>('ListMcpAudit', limit),
+  clearMcpAudit: () => callBackend<void>('ClearMcpAudit'),
+  installMcpBinary: () => callBackend<McpBinaryInstallResult>('InstallMcpBinary'),
+  listMcpClientTargets: () => callBackend<McpClientTarget[]>('ListMcpClientTargets'),
+  previewClientMcpConfig: (clientId: string, transport: string) =>
+    callBackend<McpClientWritePreview>('PreviewClientMcpConfig', clientId, transport),
+  applyClientMcpConfig: (clientId: string, transport: string) =>
+    callBackend<McpClientWriteResult>('ApplyClientMcpConfig', clientId, transport),
 
   getPiConfig: () => callBackend<PiConfigView>('GetPiConfig'),
   savePiConfig: (req: PiConfigSaveRequest) => callBackend<PiConfigView>('SavePiConfig', req),

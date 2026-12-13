@@ -159,7 +159,7 @@ func TestServiceProbeNoGoroutineLeak(t *testing.T) {
 			if strings.Contains(p.Cmdline, "=secret") {
 				t.Fatal("credential displayed")
 			}
-			if p.JavaAppName == "qiz-ai-gateway-2.0" && (p.CPUPercent == nil || p.JavaXmx != "2g") {
+			if p.JavaAppName == "api-gateway" && (p.CPUPercent == nil || p.JavaXmx != "2g") {
 				t.Fatal(p)
 			}
 		}

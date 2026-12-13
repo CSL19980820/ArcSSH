@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { useShallow } from 'zustand/react/shallow'
 import { AlertTriangle, CheckCircle2, Loader2, Pin, Radar, Search } from 'lucide-react'
 import { appTypeBadge, fmtMemBytes } from '@/components/services/serviceMeta'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import type { DiscoveredService, MountedService } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Input } from '@/components/ui/input'
@@ -28,7 +28,28 @@ interface ServiceDiscoveryDialogProps {
 }
 
 /**
- * 一键扫描目标主机监听端口与服务实例弹窗（固定高度防止表格跳动）
+ * 将后端服务发现返回的英文诊断告警转换为平实中文
+ */
+function formatDiscoveryWarning(raw: string): string {
+  const text = raw.trim()
+  const lower = text.toLowerCase()
+  if (lower === 'listener pid unavailable' || lower.includes('listener pid unavailable')) {
+    return '部分监听端口因当前 SSH 账号权限不足，未能读取进程 PID 与启动参数'
+  }
+  if (lower.includes('permission denied')) {
+    return '当前账号权限受限，部分进程工作目录或命令行参数未能读取'
+  }
+  if (lower.includes('command not found')) {
+    return '远端主机缺少端口探测命令（ss / netstat），扫描结果可能不完整'
+  }
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return '部分探测步骤超时，扫描结果可能不完整'
+  }
+  return text
+}
+
+/**
+ * 扫描目标主机监听端口与服务实例弹窗
  */
 export function ServiceDiscoveryDialog({
   open,
@@ -37,7 +58,14 @@ export function ServiceDiscoveryDialog({
   onPickToMount
 }: ServiceDiscoveryDialogProps) {
   const hosts = useHostsStore((s) => s.hosts)
-  const { services: mounted, discovering, discoveryResult, discoverHost } = useServicesStore()
+  const { services: mounted, discovering, discoveryResult, discoverHost } = useServicesStore(
+    useShallow((s) => ({
+      services: s.services,
+      discovering: s.discovering,
+      discoveryResult: s.discoveryResult,
+      discoverHost: s.discoverHost
+    }))
+  )
 
   const [hostId, setHostId] = useState('')
   const [filterText, setFilterText] = useState('')
@@ -90,7 +118,9 @@ export function ServiceDiscoveryDialog({
   }
 
   const handleMount = (svc: DiscoveredService) => {
-    const ports = Array.from(new Set((svc.listeners ?? []).map((l) => l.port).filter((p) => p > 0)))
+    const ports = Array.from(
+      new Set((svc.listeners ?? []).map((l) => l.port).filter((p) => p > 0))
+    )
     const primaryPort = svc.javaPort || ports[0] || 0
     const matchMode =
       primaryPort > 0 ? 'listen_port' : svc.execPath ? 'exe_exact' : 'cmdline_contains'
@@ -122,32 +152,30 @@ export function ServiceDiscoveryDialog({
     <AppModal
       open={open}
       onOpenChange={onOpenChange}
-      title="一键扫描主机运行服务"
-      description="免终端探测监听端口、Java 启动参数、部署目录与实时内存"
+      title="扫描主机运行服务"
       icon={<Radar className="size-4" />}
       size="xl"
       height="lg"
       bodyPadding="none"
       bodyScrollable={false}
       footerLeft={
-        <span className="text-[11px] text-muted-foreground tabular-nums">
+        <span className="text-sm text-muted-foreground tabular-nums">
           {discoveryResult && discoveryResult.hostId === hostId
-            ? `共识别 ${discoveryResult.services?.length ?? 0} 个运行实例，当前匹配 ${rows.length} 条`
-            : '选择目标 SSH 主机后开始免终端服务采样'}
+            ? `已识别 ${discoveryResult.services?.length ?? 0} 个实例，当前显示 ${rows.length} 条`
+            : '选择主机开始扫描'}
         </span>
       }
       footerRight={
-        <Button variant="outline" onClick={() => onOpenChange(false)}>
+        <Button size="lg" variant="secondary" onClick={() => onOpenChange(false)}>
           关闭
         </Button>
       }
     >
-      {/* Top Pinned Scan Controls */}
-      <div className="shrink-0 space-y-2.5 border-b border-border/80 bg-card/45 px-5 py-3">
+      <div className="shrink-0 space-y-2.5 border-b border-line-subtle bg-surface-2 px-5 py-3">
         <div className="flex flex-wrap items-center gap-2">
           <Select value={hostId} onValueChange={setHostId}>
-            <SelectTrigger className="w-64">
-              <SelectValue placeholder="选择目标 SSH 主机" />
+            <SelectTrigger className="w-60">
+              <SelectValue placeholder="选择 SSH 主机" />
             </SelectTrigger>
             <SelectContent>
               {hosts.map((h) => (
@@ -158,33 +186,30 @@ export function ServiceDiscoveryDialog({
             </SelectContent>
           </Select>
 
-          <Button
-            disabled={!hostId || discovering}
-            onClick={() => void runScan(hostId)}
-          >
+          <Button size="md" disabled={!hostId || discovering} onClick={() => void runScan(hostId)}>
             {discovering ? (
-              <Loader2 className="size-3.5 animate-spin" />
+              <Loader2 className="size-4 animate-spin" />
             ) : (
-              <Radar className="size-3.5" />
+              <Radar className="size-4" />
             )}
-            <span>{discovering ? '扫描中' : '扫描监听服务'}</span>
+            <span>{discovering ? '扫描中' : '开始扫描'}</span>
           </Button>
 
-          <div className="relative flex-1 min-w-44">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <div className="relative min-w-44 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              placeholder="过滤端口、应用名称、Java Jar、目录..."
+              placeholder="过滤端口、应用名称或目录"
               className="pl-8"
             />
           </div>
         </div>
 
         {scanError && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-[var(--status-danger-fg)]">
+          <div className="flex items-center justify-between gap-2 rounded-md bg-[var(--status-danger-bg)] px-3 py-2 text-sm text-danger">
             <span className="truncate">{scanError}</span>
-            <Button size="xs" variant="outline" onClick={() => void runScan(hostId)}>
+            <Button size="sm" variant="secondary" onClick={() => void runScan(hostId)}>
               重试
             </Button>
           </div>
@@ -193,109 +218,119 @@ export function ServiceDiscoveryDialog({
         {discoveryResult &&
           discoveryResult.hostId === hostId &&
           (discoveryResult.warnings ?? []).length > 0 && (
-            <div className="flex items-start gap-2 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[11px] text-[var(--status-warning-fg)]">
-              <AlertTriangle className="size-3.5 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2 rounded-md bg-[var(--status-warning-bg)] px-3 py-2 text-sm text-warning">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
               <div className="space-y-0.5">
                 {discoveryResult.warnings.map((w, i) => (
-                  <div key={i}>{w}</div>
+                  <div key={i}>{formatDiscoveryWarning(w)}</div>
                 ))}
               </div>
             </div>
           )}
       </div>
 
-      {/* Fixed-Flex Table Viewport */}
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 flex-1 overflow-auto bg-surface-2">
         {discovering && rows.length === 0 ? (
-          <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="size-4 animate-spin text-primary" />
-            <span>正在免终端采样目标主机监听端口与进程详情...</span>
+          <div className="flex h-full items-center justify-center gap-2 text-base text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-brand" />
+            <span>正在扫描监听端口与进程...</span>
           </div>
         ) : rows.length === 0 ? (
           <div className="flex h-full items-center justify-center">
-            <EmptyState
-              icon={Radar}
-              title="尚未显示扫描结果"
-              description="点击“扫描监听服务”拉取目标主机上的 Java、Redis、达梦、Nginx 等运行实例"
-            />
+            <EmptyState icon={Radar} title="暂无扫描结果" />
           </div>
         ) : (
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 border-b border-border/80 bg-card text-[11px] font-medium text-muted-foreground">
-              <tr className="h-8.5">
-                <th className="w-20 px-4">类型</th>
-                <th className="min-w-40 px-2.5">服务名称 / PID</th>
-                <th className="w-32 px-2.5">监听端口</th>
-                <th className="w-24 px-2.5">内存占用</th>
-                <th className="min-w-52 px-2.5">位置与启动参数</th>
-                <th className="w-28 px-4 text-right">操作</th>
+          <table className="w-full border-collapse text-center">
+            <thead className="sticky top-0 z-10 border-b border-line-subtle bg-surface-2 text-sm font-medium text-muted-foreground">
+              <tr className="h-8">
+                <th className="w-24 px-4 text-center font-medium">类型</th>
+                <th className="min-w-40 px-3 text-center font-medium">服务 / PID</th>
+                <th className="w-32 px-3 text-center font-medium">监听端口</th>
+                <th className="w-24 px-3 text-center font-medium">内存</th>
+                <th className="min-w-52 px-3 text-center font-medium">路径与启动参数</th>
+                <th className="w-28 px-4 text-center font-medium">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border/50">
+            <tbody className="divide-y divide-line-subtle">
               {rows.map((svc, idx) => {
                 const badge = appTypeBadge(svc.appType)
                 const already = isAlreadyMounted(svc)
                 return (
-                  <tr key={`${svc.pid ?? 'nopid'}-${idx}`} className="hover:bg-accent/35">
-                    <td className="px-4 py-2.5 align-top">
-                      <Badge variant="outline" className={cn('text-[10px]', badge.cls)}>
-                        {badge.label}
-                      </Badge>
+                  <tr
+                    key={`${svc.pid ?? 'nopid'}-${idx}`}
+                    className="transition-colors hover:bg-hover"
+                  >
+                    <td className="px-4 py-2.5 text-center align-middle">
+                      <span
+                        className={cn(
+                          'inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-xs font-medium',
+                          badge.cls
+                        )}
+                      >
+                        <span className={cn('size-1.5 rounded-full', badge.dotCls)} />
+                        <span>{badge.label}</span>
+                      </span>
                     </td>
-                    <td className="px-2.5 py-2.5 align-top">
-                      <div className="font-medium text-foreground">
+                    <td className="px-3 py-2.5 text-left align-middle">
+                      <div className="text-base font-medium text-foreground">
                         {svc.javaAppName || svc.name}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                      <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1.5 text-sm text-muted-foreground tabular-nums">
                         <span>{svc.pid != null ? `PID ${svc.pid}` : 'PID 受限'}</span>
                         {svc.user && <span>{svc.user}</span>}
                         {svc.javaXmx && <StatusBadge tone="neutral">Xmx {svc.javaXmx}</StatusBadge>}
                       </div>
                     </td>
-                    <td className="px-2.5 py-2.5 align-top font-mono text-[11px] tabular-nums">
-                      <div className="flex flex-wrap gap-1">
+                    <td className="px-3 py-2.5 text-center align-middle">
+                      <div className="flex flex-wrap justify-center gap-1">
                         {(svc.listeners ?? []).map((l, i) => (
-                          <StatusBadge key={i} tone="success" mono title={`${l.addr}:${l.port}`}>
+                          <StatusBadge key={i} tone="neutral" mono title={`${l.addr}:${l.port}`}>
                             :{l.port}
                           </StatusBadge>
                         ))}
                       </div>
                     </td>
-                    <td className="px-2.5 py-2.5 align-top tabular-nums">
-                      <div>{fmtMemBytes(svc.memBytes)}</div>
+                    <td className="px-3 py-2.5 text-center align-middle tabular-nums">
+                      <div className="text-base text-foreground">{fmtMemBytes(svc.memBytes)}</div>
                       {svc.memPercent != null && (
-                        <div className="text-[11px] text-muted-foreground">
+                        <div className="text-sm text-muted-foreground">
                           {svc.memPercent.toFixed(1)}%
                         </div>
                       )}
                     </td>
-                    <td className="px-2.5 py-2.5 align-top max-w-72">
+                    <td className="max-w-72 px-3 py-2.5 text-left align-middle">
                       {svc.workDir && (
-                        <div className="truncate font-mono text-[11px] text-foreground/90" title={svc.workDir}>
+                        <div
+                          className="truncate font-mono text-sm text-foreground"
+                          title={svc.workDir}
+                        >
                           {svc.workDir}
                         </div>
                       )}
-                      <div className="truncate font-mono text-[10.5px] text-muted-foreground" title={svc.cmdline}>
-                        {svc.cmdline || svc.execPath || '--'}
+                      <div
+                        className="truncate font-mono text-xs text-muted-foreground"
+                        title={svc.cmdline}
+                      >
+                        {svc.cmdline || svc.execPath || '—'}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 align-top text-right">
+                    <td className="px-4 py-2.5 text-center align-middle">
                       {already ? (
                         <Button
-                          size="xs"
-                          variant="outline"
+                          size="sm"
+                          variant="secondary"
                           onClick={() => {
                             toast.info('已存在匹配该端口或路径的挂载服务，可继续补充编辑')
                             handleMount(svc)
                           }}
                         >
-                          <CheckCircle2 className="size-3 text-[var(--status-success-fg)]" />
+                          <CheckCircle2 className="size-3.5 text-success" />
                           <span>已挂载</span>
                         </Button>
                       ) : (
-                        <Button size="xs" onClick={() => handleMount(svc)}>
-                          <Pin className="size-3" />
-                          <span>收藏挂载</span>
+                        <Button size="sm" variant="secondary" onClick={() => handleMount(svc)}>
+                          <Pin className="size-3.5" />
+                          <span>挂载</span>
                         </Button>
                       )}
                     </td>

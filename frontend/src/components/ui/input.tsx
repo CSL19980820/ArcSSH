@@ -1,15 +1,16 @@
 import * as React from "react"
 import { cn } from "@/lib/utils"
 
+/** 单行输入框：28px 高、1px 细边、聚焦显示品牌色外环 */
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
   return (
     <input
       type={type}
       data-slot="input"
       className={cn(
-        "h-8 w-full min-w-0 rounded-md border border-[var(--control-border)] bg-[var(--control-bg)] px-2.5 py-1 text-xs text-foreground shadow-xs transition-[color,border-color,background-color,box-shadow] duration-150 outline-none selection:bg-primary/25 selection:text-foreground file:inline-flex file:h-6 file:border-0 file:bg-transparent file:text-xs file:font-medium file:text-foreground placeholder:text-muted-foreground/80 hover:border-[var(--control-border-hover)] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
-        "focus-visible:border-primary/75 focus-visible:ring-2 focus-visible:ring-primary/20",
-        "aria-invalid:border-destructive aria-invalid:ring-destructive/20",
+        "h-7 w-full min-w-0 rounded-md border border-line bg-[var(--control-bg)] px-2.5 text-base text-foreground transition-[color,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] outline-none selection:bg-brand/28 selection:text-foreground file:inline-flex file:h-6 file:border-0 file:bg-transparent file:text-sm file:font-medium file:text-foreground placeholder:text-subtle-foreground hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-45",
+        "focus-visible:border-brand focus-visible:bg-[var(--control-bg-focus)] focus-visible:ring-2 focus-visible:ring-brand/25",
+        "aria-invalid:border-danger aria-invalid:ring-2 aria-invalid:ring-danger/20",
         className
       )}
       {...props}

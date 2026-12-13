@@ -397,3 +397,216 @@ func TestRelaySourceWithLexicalRealPath(t *testing.T) {
 		t.Fatal("MCP symlink policy changed")
 	}
 }
+
+type countingSymlinkLister struct {
+	sftp.FileLister
+	readlinks atomic.Int64
+	stats     atomic.Int64
+}
+
+func (l *countingSymlinkLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method == "Stat" {
+		l.stats.Add(1)
+	}
+	return l.FileLister.Filelist(r)
+}
+
+func (l *countingSymlinkLister) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+	if ll, ok := l.FileLister.(sftp.LstatFileLister); ok {
+		return ll.Lstat(r)
+	}
+	return l.FileLister.Filelist(r)
+}
+
+func (l *countingSymlinkLister) Readlink(p string) (string, error) {
+	l.readlinks.Add(1)
+	if rl, ok := l.FileLister.(interface{ Readlink(string) (string, error) }); ok {
+		return rl.Readlink(p)
+	}
+	return "target", nil
+}
+
+func TestListSkipsEagerResolveWhenManySymlinksAndStatResolvesOnDemand(t *testing.T) {
+	var counter *countingSymlinkLister
+	c := sftpFixture(t, func(h *sftp.Handlers) {
+		counter = &countingSymlinkLister{FileLister: h.FileList}
+		h.FileList = counter
+	})
+	dir := testCwd + "/manylinks"
+	sub := dir + "/realdir"
+	require(t, c.MkdirAll(sub))
+	for i := 0; i < 80; i++ {
+		require(t, c.Symlink(sub, path.Join(dir, "link-"+strings.Repeat("0", 3-len(strconvItoa(i)))+strconvItoa(i))))
+	}
+	counter.readlinks.Store(0)
+	counter.stats.Store(0)
+	rows, err := List(c, dir, true)
+	require(t, err)
+	if len(rows) != 81 {
+		t.Fatalf("expected 81 entries, got %d", len(rows))
+	}
+	if counter.readlinks.Load() != 0 || counter.stats.Load() != 0 {
+		t.Fatalf("expected zero eager ReadLink/Stat when symlinks > 64, got readlinks=%d stats=%d", counter.readlinks.Load(), counter.stats.Load())
+	}
+	entry, err := Stat(c, path.Join(dir, "link-000"))
+	require(t, err)
+	if !entry.IsSymlink || !entry.IsDir || entry.LinkTarget == "" {
+		t.Fatalf("Stat failed to resolve symlink dir on demand: %+v", entry)
+	}
+}
+
+func strconvItoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var digits [12]byte
+	pos := len(digits)
+	for i > 0 {
+		pos--
+		digits[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(digits[pos:])
+}
+
+type offsetGatedRead struct {
+	io.ReaderAt
+	gate      *overlapGate
+	minOffset int64
+}
+
+func (r offsetGatedRead) ReadAt(b []byte, off int64) (int, error) {
+	if off >= r.minOffset {
+		if err := r.gate.wait(); err != nil {
+			return 0, err
+		}
+	}
+	return r.ReaderAt.ReadAt(b, off)
+}
+
+type editableGatedFiles struct {
+	sftp.FileReader
+	sftp.FileWriter
+	reads, writes *overlapGate
+}
+
+func (f editableGatedFiles) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	in, err := f.FileReader.Fileread(r)
+	return offsetGatedRead{in, f.reads, 8192}, err
+}
+func (f editableGatedFiles) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	out, err := f.FileWriter.Filewrite(r)
+	return gatedWrite{out, f.writes}, err
+}
+
+func TestEditableReadAndWriteOverlapConcurrentPipeline(t *testing.T) {
+	reads, writes := &overlapGate{ready: make(chan struct{})}, &overlapGate{ready: make(chan struct{})}
+	c := sftpFixture(t, func(h *sftp.Handlers) {
+		gate := editableGatedFiles{h.FileGet, h.FilePut, reads, writes}
+		h.FileGet = gate
+		h.FilePut = gate
+	})
+	target := testCwd + "/large.conf"
+	body := strings.Repeat("server_name example.local;\n", 40000) // ~1 MiB
+	require(t, WriteEditable(c, target, body, "utf-8", 5))
+	res, err := ReadEditable(c, target, false, 5)
+	require(t, err)
+	if res.Content != body || res.Encoding != "utf-8" {
+		t.Fatalf("editable roundtrip mismatch: len=%d want=%d enc=%s", len(res.Content), len(body), res.Encoding)
+	}
+}
+
+type chmodRecorder struct {
+	sftp.FileCmder
+	seen map[string]os.FileMode
+}
+
+func (r *chmodRecorder) Filecmd(req *sftp.Request) error {
+	if req.Method == "Setstat" && req.AttrFlags().Permissions {
+		r.seen[req.Filepath] = req.Attributes().FileMode().Perm()
+		return nil
+	}
+	return r.FileCmder.Filecmd(req)
+}
+
+func TestDeletePathsChmodRecursiveAndDownloadPaths(t *testing.T) {
+	var rec *chmodRecorder
+	c := sftpFixture(t, func(h *sftp.Handlers) {
+		rec = &chmodRecorder{FileCmder: h.FileCmd, seen: make(map[string]os.FileMode)}
+		h.FileCmd = rec
+	})
+	root := testCwd + "/bundle"
+	require(t, c.MkdirAll(root+"/sub"))
+	for i := 0; i < 30; i++ {
+		require(t, WriteText(c, path.Join(root, "f-"+strconvItoa(i)+".txt"), "hello-"+strconvItoa(i), 5))
+	}
+	require(t, WriteText(c, root+"/sub/nested.txt", "nested-content", 5))
+	require(t, c.Symlink(root+"/sub/nested.txt", root+"/sub/link.txt"))
+
+	require(t, ChmodRecursive(c, root, 0640, true))
+	if rec.seen[root+"/sub/nested.txt"] != 0640 || rec.seen[root] != 0640 || rec.seen[root+"/sub"] != 0640 {
+		t.Fatalf("expected recursive chmod on files and dirs, got %v", rec.seen)
+	}
+	if _, touchedLink := rec.seen[root+"/sub/link.txt"]; touchedLink {
+		t.Fatalf("ChmodRecursive must not follow or chmod symlinks")
+	}
+
+	s := New(func(string, any) {})
+	open := func(context.Context) (*sftp.Client, func(), error) { return c, func() {}, nil }
+	dlDir := t.TempDir()
+	require(t, s.DownloadPaths(t.Context(), open, "sess1", []string{root}, dlDir))
+	got, err := os.ReadFile(filepath.Join(dlDir, "bundle", "sub", "nested.txt"))
+	require(t, err)
+	if string(got) != "nested-content" {
+		t.Fatalf("downloaded nested file mismatch: %q", string(got))
+	}
+	if _, err := os.Lstat(filepath.Join(dlDir, "bundle", "sub", "link.txt")); !os.IsNotExist(err) {
+		t.Fatalf("nested symlink should have been skipped during directory download")
+	}
+
+	require(t, DeletePaths(c, []string{root + "/f-0.txt", root}))
+	if _, err := c.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("bundle directory still exists after DeletePaths: %v", err)
+	}
+}
+
+func TestReadEditableWithExplicitEncoding(t *testing.T) {
+	c := sftpFixture(t, func(*sftp.Handlers) {})
+	utf8Path := testCwd + "/utf8.txt"
+	gbkPath := testCwd + "/gbk.txt"
+	sampleText := "配置项=生产网关"
+
+	require(t, WriteEditable(c, utf8Path, sampleText, "utf-8", 5))
+	require(t, WriteEditable(c, gbkPath, sampleText, "gbk", 5))
+
+	// Auto-detect
+	autoUTF8, err := ReadEditableWithEncoding(c, utf8Path, false, "", 5)
+	require(t, err)
+	if autoUTF8.Encoding != "utf-8" || autoUTF8.Content != sampleText {
+		t.Fatalf("auto utf8 mismatch: %+v", autoUTF8)
+	}
+	autoGBK, err := ReadEditableWithEncoding(c, gbkPath, false, "", 5)
+	require(t, err)
+	if autoGBK.Encoding != "gbk" || autoGBK.Content != sampleText {
+		t.Fatalf("auto gbk mismatch: %+v", autoGBK)
+	}
+
+	// Explicit GBK re-decode on UTF-8 bytes must actually decode via GB18030 rather than staying UTF-8.
+	forcedGBK, err := ReadEditableWithEncoding(c, utf8Path, false, "gbk", 5)
+	require(t, err)
+	if forcedGBK.Encoding != "gbk" || forcedGBK.Content == sampleText {
+		t.Fatalf("explicit gbk did not re-decode utf8 bytes: %+v", forcedGBK)
+	}
+
+	// Explicit UTF-8 re-decode on GBK bytes must return utf-8 with replacement runes instead of auto-falling back to gbk.
+	forcedUTF8, err := ReadEditableWithEncoding(c, gbkPath, false, "utf-8", 5)
+	require(t, err)
+	if forcedUTF8.Encoding != "utf-8" || !strings.ContainsRune(forcedUTF8.Content, '\uFFFD') {
+		t.Fatalf("explicit utf-8 did not re-decode gbk bytes: %+v", forcedUTF8)
+	}
+
+	// Unknown encoding must error cleanly.
+	if _, err := ReadEditableWithEncoding(c, utf8Path, false, "latin1", 5); err == nil {
+		t.Fatal("unknown encoding was accepted")
+	}
+}

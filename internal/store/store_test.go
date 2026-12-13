@@ -137,7 +137,7 @@ func TestAppearanceDefaultsAndLegacyPrefs(t *testing.T) {
 	}
 	defer s.Close()
 	p = s.AppPrefs()
-	if p.Scrollback != 7400 || p.UIFontSize != 11 || p.TerminalLineHeight != 1.8 || p.MaxEditFileSizeMB != 100 {
+	if p.Scrollback != 7400 || p.UIFontSize != 11 || p.TerminalLineHeight != 2.0 || p.MaxEditFileSizeMB != 100 {
 		t.Fatal(p)
 	}
 	p.UIFontSize = 22
@@ -145,11 +145,126 @@ func TestAppearanceDefaultsAndLegacyPrefs(t *testing.T) {
 	p.MaxEditFileSizeMB = -2
 	p.UIDensity = "invalid"
 	p.TerminalCursorStyle = "invalid"
+	p.TerminalFontWeight = "invalid"
+	p.TerminalFontWeightBold = "999"
+	p.TerminalLetterSpacing = 12
+	p.EditorOpenMode = "invalid"
+	p.EditorSplitLayout = "invalid"
+	p.EditorTabSize = 3
+	p.EditorFontSize = 30
+	p.SftpSidebarWidth = 900
+	p.DefaultHostTimeoutMs = 500
+	p.DefaultHostKeepaliveMs = -10
+	p.DefaultHostKeepaliveMaxCount = 99
 	if err := s.SaveAppPrefs(p); err != nil {
 		t.Fatal(err)
 	}
 	p = s.AppPrefs()
-	if p.UIFontSize != 18 || p.TerminalLineHeight != 1 || p.MaxEditFileSizeMB != 1 || p.TerminalCursorStyle != "block" || p.UIDensity != "compact" {
+	if p.UIFontSize != 18 || p.TerminalLineHeight != 1 || p.MaxEditFileSizeMB != 1 || p.TerminalCursorStyle != "block" || p.UIDensity != "compact" ||
+		p.TerminalFontWeight != "400" || p.TerminalFontWeightBold != "600" || p.TerminalLetterSpacing != 6 ||
+		p.EditorOpenMode != "split" || p.EditorSplitLayout != "top" || p.EditorTabSize != 2 || p.EditorFontSize != 20 ||
+		p.SftpSidebarWidth != 480 || p.DefaultHostTimeoutMs != 1000 || p.DefaultHostKeepaliveMs != 0 || p.DefaultHostKeepaliveMaxCount != 30 {
 		t.Fatal(p)
+	}
+	p.TerminalLetterSpacing = -8
+	p.EditorFontSize = 6
+	p.EditorTabSize = 4
+	p.SftpSidebarWidth = 100
+	p.SftpShowHidden = false
+	if err := s.SaveAppPrefs(p); err != nil {
+		t.Fatal(err)
+	}
+	p = s.AppPrefs()
+	if p.TerminalLetterSpacing != -2 || p.EditorFontSize != 11 || p.EditorTabSize != 4 || p.SftpSidebarWidth != 200 || p.SftpShowHidden {
+		t.Fatal(p)
+	}
+}
+
+func TestNewDefaultsLegacyUpgradeAndDebouncedUsageFlush(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate a legacy prefs.json missing all newly added fields.
+	if err := os.WriteFile(filepath.Join(dir, "prefs.json"), []byte(`{"theme":"obsidian","fontSize":15}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.AppPrefs()
+	if p.PrivacyMask != false || !p.CopyOnSelect || p.RightClickAction != "menu" || !p.ConfirmMultiLinePaste ||
+		!p.AutoReconnect || p.SftpDockMode != "left" || !p.TerminalCursorBlink || p.ShowExtensions || p.ShowSnippetBar ||
+		!p.SftpShowHidden || p.TerminalFontWeight != "400" || p.TerminalFontWeightBold != "600" || p.TerminalLetterSpacing != 0 ||
+		!p.TerminalInlineGhost || p.EditorOpenMode != "split" || p.EditorSplitLayout != "top" || !p.EditorWordWrap ||
+		p.EditorTabSize != 2 || p.EditorFontSize != 13 || p.EditorBackupBeforeSave || p.SftpSidebarWidth != 260 ||
+		p.DefaultHostTimeoutMs != 10000 || p.DefaultHostKeepaliveMs != 5000 || p.DefaultHostKeepaliveMaxCount != 3 ||
+		p.DefaultHostTermType != "xterm-256color" || p.DefaultHostEncoding != "utf-8" || p.DefaultHostCompression ||
+		!p.DefaultHostFollowCwd || !p.DefaultHostOpenFiles || p.DefaultHostOpenMonitor {
+		t.Fatalf("unexpected upgraded prefs: %+v", p)
+	}
+
+	h, err := s.SaveHost(model.HostConfig{
+		Name: "web-01", Host: "10.0.0.10", Port: 22, Color: "red", Tags: []string{"prod"},
+		Bookmarks: []string{"/etc/nginx"},
+		Auth:      model.AuthConfig{Method: "password", Username: "ops", Password: "secret"},
+		Prefs:     model.HostPrefs{OpenFilesByDefault: true, OpenMonitorByDefault: false, FollowCwd: true, MonitorIntervalMs: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Color != "red" || len(h.Tags) != 1 || !h.OpenFilesByDefault || h.OpenMonitorByDefault || !h.FollowCwd || h.MonitorIntervalMs != 2000 {
+		t.Fatalf("HostSummary missing non-sensitive prefs: %+v", h)
+	}
+
+	updated, err := s.UpdateHostBookmarks(h.ID, []string{"/var/log", " /var/log ", "/etc/nginx", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Bookmarks) != 2 || updated.Bookmarks[0] != "/var/log" || updated.Bookmarks[1] != "/etc/nginx" {
+		t.Fatalf("unexpected bookmarks: %+v", updated.Bookmarks)
+	}
+
+	// RecordUsage updates memory immediately and must flush cleanly on Close without losing updates.
+	for range 3 {
+		if err := s.RecordUsage(h.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inMem, err := s.GetHostForEdit(h.ID)
+	if err != nil || inMem.UseCount != 3 || inMem.LastConnectedAt == 0 {
+		t.Fatalf("in-memory usage not updated: %+v %v", inMem, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	persisted, err := reopened.GetHostForEdit(h.ID)
+	if err != nil || persisted.UseCount != 3 || persisted.LastConnectedAt == 0 {
+		t.Fatalf("debounced usage lost on Close: %+v %v", persisted, err)
+	}
+
+	// Verify presets are pure Linux Chinese ops snippets with no Windows E:\ scripts.
+	snippets, err := reopened.ListSnippets()
+	if err != nil || len(snippets) < 8 {
+		t.Fatalf("snippets: %v %+v", err, snippets)
+	}
+	hasPinned, hasDangerous := false, false
+	for _, sn := range snippets {
+		if sn.Shell != "linux" || strings.Contains(sn.Body, `E:\`) {
+			t.Fatalf("unexpected non-linux or windows preset: %+v", sn)
+		}
+		if sn.Pinned {
+			hasPinned = true
+		}
+		if sn.Dangerous {
+			hasDangerous = true
+		}
+	}
+	if !hasPinned || !hasDangerous {
+		t.Fatalf("expected pinned and dangerous preset flags")
 	}
 }

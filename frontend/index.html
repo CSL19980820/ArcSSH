@@ -2,10 +2,23 @@
 <html lang="zh-CN" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
+    />
     <title>ArcSSH</title>
+    <script>
+      try {
+        var bg = localStorage.getItem('arcssh.bootBg') || '#111214';
+        document.documentElement.style.backgroundColor = bg;
+        if (localStorage.getItem('arcssh.bootMode') === 'light') {
+          document.documentElement.classList.remove('dark');
+          document.documentElement.classList.add('light');
+        }
+      } catch (e) {}
+    </script>
   </head>
-  <body class="bg-background text-foreground antialiased">
+  <body class="bg-surface-1 text-foreground antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

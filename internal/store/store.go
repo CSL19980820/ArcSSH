@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,17 +21,76 @@ import (
 	"github.com/google/uuid"
 )
 
+const usageFlushDelay = 500 * time.Millisecond
+
+func defaultAuthOrder() []string {
+	return []string{"key", "password", "keyboard-interactive"}
+}
+
 type vault struct {
 	Groups []model.Group      `json:"groups"`
 	Hosts  []model.HostConfig `json:"hosts"`
 }
 
 type Store struct {
-	lock  *os.File
-	mu    sync.RWMutex
-	dir   string
-	vault vault
-	prefs model.AppPrefs
+	lock       *os.File
+	mu         sync.RWMutex
+	dir        string
+	vault      vault
+	hostByID   map[string]int
+	prefs      model.AppPrefs
+	snippets   []model.Snippet
+	services   []model.MountedService
+	dirtyVault bool
+	flushTimer *time.Timer
+	flushWg    sync.WaitGroup
+	closed     bool
+}
+
+func defaultAppPrefs() model.AppPrefs {
+	return model.AppPrefs{
+		Theme:                        "obsidian",
+		UIFontSize:                   13,
+		UIDensity:                    "compact",
+		TerminalLineHeight:           1.25,
+		TerminalCursorStyle:          "block",
+		TerminalCursorBlink:          true,
+		TerminalFontWeight:           "400",
+		TerminalFontWeightBold:       "600",
+		TerminalLetterSpacing:        0,
+		TerminalInlineGhost:          true,
+		MaxEditFileSizeMB:            5,
+		PrivacyMask:                  false,
+		FontFamily:                   "Consolas, 'Cascadia Mono', monospace",
+		FontSize:                     14,
+		Scrollback:                   3000,
+		VisibleColumns:               []string{"favorite", "os", "latency", "name", "address", "metrics", "note", "actions"},
+		CopyOnSelect:                 true,
+		RightClickAction:             "menu",
+		ConfirmMultiLinePaste:        true,
+		AutoReconnect:                true,
+		SftpDockMode:                 "left",
+		SftpSidebarWidth:             260,
+		DefaultDownloadDir:           "",
+		ShowExtensions:               false,
+		ShowSnippetBar:               false,
+		SftpShowHidden:               true,
+		EditorOpenMode:               "split",
+		EditorSplitLayout:            "top",
+		EditorWordWrap:               true,
+		EditorTabSize:                2,
+		EditorFontSize:               13,
+		EditorBackupBeforeSave:       false,
+		DefaultHostTimeoutMs:         10000,
+		DefaultHostKeepaliveMs:       5000,
+		DefaultHostKeepaliveMaxCount: 3,
+		DefaultHostTermType:          "xterm-256color",
+		DefaultHostEncoding:          "utf-8",
+		DefaultHostCompression:       false,
+		DefaultHostFollowCwd:         true,
+		DefaultHostOpenFiles:         true,
+		DefaultHostOpenMonitor:       false,
+	}
 }
 
 func Open(dir string) (_ *Store, err error) {
@@ -40,10 +101,13 @@ func Open(dir string) (_ *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{lock: lock, dir: dir, vault: vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}}, prefs: model.AppPrefs{
-		PrivacyMask: true, FontFamily: "Consolas, 'Cascadia Mono', monospace", FontSize: 14, Scrollback: 3000,
-		VisibleColumns: []string{"favorite", "os", "latency", "name", "address", "metrics", "note", "actions"},
-	}}
+	s := &Store{
+		lock:     lock,
+		dir:      dir,
+		vault:    vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}},
+		hostByID: make(map[string]int),
+		prefs:    defaultAppPrefs(),
+	}
 	defer func() {
 		if err != nil {
 			if closeErr := s.Close(); closeErr != nil {
@@ -54,6 +118,12 @@ func Open(dir string) (_ *Store, err error) {
 	if err := readJSON(filepath.Join(dir, "vault.json"), &s.vault); err != nil {
 		return nil, err
 	}
+	for i := range s.vault.Hosts {
+		if len(s.vault.Hosts[i].Auth.AuthOrder) == 0 {
+			s.vault.Hosts[i].Auth.AuthOrder = defaultAuthOrder()
+		}
+	}
+	s.rebuildHostIndexLocked()
 	if err := readJSON(filepath.Join(dir, "prefs.json"), &s.prefs); err != nil {
 		return nil, err
 	}
@@ -62,6 +132,17 @@ func Open(dir string) (_ *Store, err error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Store) rebuildHostIndexLocked() {
+	if s.hostByID == nil {
+		s.hostByID = make(map[string]int, len(s.vault.Hosts))
+	} else {
+		clear(s.hostByID)
+	}
+	for i, h := range s.vault.Hosts {
+		s.hostByID[h.ID] = i
+	}
 }
 
 func readJSON(name string, dest any) error {
@@ -108,6 +189,39 @@ func writeJSON(name string, value any) error {
 	return WriteAtomic(name, data)
 }
 
+func (s *Store) cancelFlushTimerLocked() {
+	if s.flushTimer != nil {
+		if s.flushTimer.Stop() {
+			s.flushWg.Done()
+		}
+		s.flushTimer = nil
+	}
+}
+
+func (s *Store) scheduleVaultFlushLocked() {
+	if s.closed {
+		return
+	}
+	reused := false
+	if s.flushTimer != nil {
+		reused = s.flushTimer.Stop()
+	}
+	if !reused {
+		s.flushWg.Add(1)
+	}
+	s.flushTimer = time.AfterFunc(usageFlushDelay, func() {
+		defer s.flushWg.Done()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.lock == nil || !s.dirtyVault {
+			return
+		}
+		if err := writeJSON(filepath.Join(s.dir, "vault.json"), s.vault); err == nil {
+			s.dirtyVault = false
+		}
+	})
+}
+
 func (s *Store) change(fn func(*vault) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,7 +236,18 @@ func (s *Store) change(fn func(*vault) error) error {
 		return err
 	}
 	s.vault = next
+	s.dirtyVault = false
+	s.cancelFlushTimerLocked()
+	s.rebuildHostIndexLocked()
 	return nil
+}
+
+func clonePrefs(p model.AppPrefs) model.AppPrefs {
+	p.VisibleColumns = slices.Clone(p.VisibleColumns)
+	if p.Keybindings != nil {
+		p.Keybindings = maps.Clone(p.Keybindings)
+	}
+	return p
 }
 
 func (s *Store) ListHosts() model.HostListPayload {
@@ -142,14 +267,27 @@ func (s *Store) ListHosts() model.HostListPayload {
 		}
 		return 0
 	})
-	prefs := s.prefs
-	prefs.VisibleColumns = append([]string{}, prefs.VisibleColumns...)
-	return model.HostListPayload{Groups: groups, Hosts: hosts, Prefs: prefs}
+	return model.HostListPayload{Groups: groups, Hosts: hosts, Prefs: clonePrefs(s.prefs)}
+}
+
+func normalizeFontWeight(raw, fallback string) string {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "normal", "bold", "100", "200", "300", "400", "500", "600", "700", "800", "900":
+		return strings.TrimSpace(strings.ToLower(raw))
+	default:
+		return fallback
+	}
 }
 
 func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	if p.Theme == "" {
 		p.Theme = "obsidian"
+	}
+	if p.FontFamily == "" {
+		p.FontFamily = "Consolas, 'Cascadia Mono', monospace"
+	}
+	if p.FontSize == 0 {
+		p.FontSize = 14
 	}
 	if p.UIFontSize == 0 {
 		p.UIFontSize = 13
@@ -163,25 +301,79 @@ func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	if p.TerminalLineHeight == 0 {
 		p.TerminalLineHeight = 1.25
 	}
-	p.TerminalLineHeight = max(1.0, min(1.8, p.TerminalLineHeight))
+	p.TerminalLineHeight = max(1.0, min(2.0, p.TerminalLineHeight))
 	switch p.TerminalCursorStyle {
 	case "underline", "bar":
 	default:
 		p.TerminalCursorStyle = "block"
 	}
+	p.TerminalFontWeight = normalizeFontWeight(p.TerminalFontWeight, "400")
+	p.TerminalFontWeightBold = normalizeFontWeight(p.TerminalFontWeightBold, "600")
+	p.TerminalLetterSpacing = max(-2, min(6, p.TerminalLetterSpacing))
 	if p.MaxEditFileSizeMB == 0 {
 		p.MaxEditFileSizeMB = 5
 	}
 	p.MaxEditFileSizeMB = max(1, min(model.MaxEditFileSizeMB, p.MaxEditFileSizeMB))
+	switch p.RightClickAction {
+	case "menu", "smart", "paste":
+	default:
+		p.RightClickAction = "menu"
+	}
+	switch p.SftpDockMode {
+	case "left", "bottom":
+	default:
+		p.SftpDockMode = "left"
+	}
+	if p.SftpSidebarWidth == 0 {
+		p.SftpSidebarWidth = 260
+	}
+	p.SftpSidebarWidth = max(200, min(480, p.SftpSidebarWidth))
+	switch p.EditorOpenMode {
+	case "split", "modal":
+	default:
+		p.EditorOpenMode = "split"
+	}
+	switch p.EditorSplitLayout {
+	case "top", "right":
+	default:
+		p.EditorSplitLayout = "top"
+	}
+	switch p.EditorTabSize {
+	case 2, 4, 8:
+	default:
+		p.EditorTabSize = 2
+	}
+	if p.EditorFontSize == 0 {
+		p.EditorFontSize = 13
+	}
+	p.EditorFontSize = max(11, min(20, p.EditorFontSize))
+	if p.DefaultHostTimeoutMs == 0 {
+		p.DefaultHostTimeoutMs = 10000
+	}
+	p.DefaultHostTimeoutMs = max(1000, min(120000, p.DefaultHostTimeoutMs))
+	p.DefaultHostKeepaliveMs = max(0, min(300000, p.DefaultHostKeepaliveMs))
+	if p.DefaultHostKeepaliveMaxCount == 0 {
+		p.DefaultHostKeepaliveMaxCount = 3
+	}
+	p.DefaultHostKeepaliveMaxCount = max(1, min(30, p.DefaultHostKeepaliveMaxCount))
+	p.DefaultHostTermType = strings.TrimSpace(p.DefaultHostTermType)
+	if p.DefaultHostTermType == "" {
+		p.DefaultHostTermType = "xterm-256color"
+	}
+	p.DefaultHostEncoding = strings.TrimSpace(p.DefaultHostEncoding)
+	if p.DefaultHostEncoding == "" {
+		p.DefaultHostEncoding = "utf-8"
+	}
+	if p.VisibleColumns == nil {
+		p.VisibleColumns = []string{"favorite", "os", "latency", "name", "address", "metrics", "note", "actions"}
+	}
 	return p
 }
 
 func (s *Store) AppPrefs() model.AppPrefs {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p := s.prefs
-	p.VisibleColumns = slices.Clone(p.VisibleColumns)
-	return p
+	return clonePrefs(s.prefs)
 }
 
 func (s *Store) SaveAppPrefs(prefs model.AppPrefs) error {
@@ -194,13 +386,38 @@ func (s *Store) SaveAppPrefs(prefs model.AppPrefs) error {
 	if err := writeJSON(filepath.Join(s.dir, "prefs.json"), prefs); err != nil {
 		return err
 	}
-	prefs.VisibleColumns = slices.Clone(prefs.VisibleColumns)
-	s.prefs = prefs
+	s.prefs = clonePrefs(prefs)
 	return nil
 }
 
 func (s *Store) SaveGroup(g model.Group) (model.Group, error) {
 	err := s.change(func(v *vault) error {
+		if g.ParentID != "" {
+			if g.ID != "" && g.ParentID == g.ID {
+				return errors.New("group cannot be its own parent")
+			}
+			byID := make(map[string]model.Group, len(v.Groups))
+			for _, existing := range v.Groups {
+				byID[existing.ID] = existing
+			}
+			if _, ok := byID[g.ParentID]; !ok {
+				return fmt.Errorf("parent group %q not found", g.ParentID)
+			}
+			// Check parent chain for cycles when editing an existing group.
+			if g.ID != "" {
+				cur := g.ParentID
+				for cur != "" {
+					if cur == g.ID {
+						return errors.New("group parent cycle detected")
+					}
+					parent, ok := byID[cur]
+					if !ok {
+						break
+					}
+					cur = parent.ParentID
+				}
+			}
+		}
 		if g.ID == "" {
 			g.ID = uuid.NewString()
 			g.CreatedAt = time.Now().UnixMilli()
@@ -226,19 +443,39 @@ func (s *Store) DeleteGroup(id string) error {
 			return fmt.Errorf("group %q not found", id)
 		}
 		v.Groups = slices.Delete(v.Groups, index, index+1)
+		for i := range v.Groups {
+			if v.Groups[i].ParentID == id {
+				v.Groups[i].ParentID = ""
+			}
+		}
+		now := time.Now().UnixMilli()
 		for i := range v.Hosts {
 			if v.Hosts[i].GroupID == id {
 				v.Hosts[i].GroupID = ""
-				v.Hosts[i].UpdatedAt = time.Now().UnixMilli()
+				v.Hosts[i].UpdatedAt = now
 			}
 		}
 		return nil
 	})
 }
 
+func cloneHostSlices(h *model.HostConfig) {
+	if len(h.Auth.AuthOrder) == 0 {
+		h.Auth.AuthOrder = defaultAuthOrder()
+	} else {
+		h.Auth.AuthOrder = slices.Clone(h.Auth.AuthOrder)
+	}
+	if h.Prefs.InitCommands == nil {
+		h.Prefs.InitCommands = []string{}
+	} else {
+		h.Prefs.InitCommands = slices.Clone(h.Prefs.InitCommands)
+	}
+	h.Tags = slices.Clone(h.Tags)
+	h.Bookmarks = slices.Clone(h.Bookmarks)
+}
+
 func (s *Store) SaveHost(h model.HostConfig) (model.HostSummary, error) {
-	h.Auth.AuthOrder = append([]string{}, h.Auth.AuthOrder...)
-	h.Prefs.InitCommands = append([]string{}, h.Prefs.InitCommands...)
+	cloneHostSlices(&h)
 	if err := seal(&h, crypto.ProtectString); err != nil {
 		return model.HostSummary{}, err
 	}
@@ -266,6 +503,37 @@ func (s *Store) SaveHost(h model.HostConfig) (model.HostSummary, error) {
 	return summary(h), err
 }
 
+func (s *Store) SaveHostsBatch(items []model.HostConfig) ([]model.HostSummary, error) {
+	if len(items) == 0 {
+		return []model.HostSummary{}, nil
+	}
+	sealed := make([]model.HostConfig, len(items))
+	for i := range items {
+		h := items[i]
+		cloneHostSlices(&h)
+		if err := seal(&h, crypto.ProtectString); err != nil {
+			return nil, err
+		}
+		sealed[i] = h
+	}
+	summaries := make([]model.HostSummary, len(sealed))
+	err := s.change(func(v *vault) error {
+		now := time.Now().UnixMilli()
+		for i := range sealed {
+			h := sealed[i]
+			if h.GroupID != "" && !slices.ContainsFunc(v.Groups, func(g model.Group) bool { return g.ID == h.GroupID }) {
+				return fmt.Errorf("group %q not found", h.GroupID)
+			}
+			h.ID, h.CreatedAt, h.UpdatedAt = uuid.NewString(), now, now
+			h.UseCount, h.LastConnectedAt = 0, 0
+			v.Hosts = append(v.Hosts, h)
+			summaries[i] = summary(h)
+		}
+		return nil
+	})
+	return summaries, err
+}
+
 func hostIndex(hosts []model.HostConfig, id string) (int, error) {
 	i := slices.IndexFunc(hosts, func(h model.HostConfig) bool { return h.ID == id })
 	if i < 0 {
@@ -274,10 +542,17 @@ func hostIndex(hosts []model.HostConfig, id string) (int, error) {
 	return i, nil
 }
 
+func (s *Store) hostIndexLocked(id string) (int, error) {
+	if i, ok := s.hostByID[id]; ok && i < len(s.vault.Hosts) && s.vault.Hosts[i].ID == id {
+		return i, nil
+	}
+	return -1, fmt.Errorf("host %q not found", id)
+}
+
 func (s *Store) host(id string) (model.HostConfig, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	i, err := hostIndex(s.vault.Hosts, id)
+	i, err := s.hostIndexLocked(id)
 	if err != nil {
 		return model.HostConfig{}, err
 	}
@@ -292,8 +567,7 @@ func (s *Store) GetHostForEdit(id string) (model.HostConfig, error) {
 	if err := seal(&h, crypto.UnprotectString); err != nil {
 		return model.HostConfig{}, err
 	}
-	h.Auth.AuthOrder = append([]string{}, h.Auth.AuthOrder...)
-	h.Prefs.InitCommands = append([]string{}, h.Prefs.InitCommands...)
+	cloneHostSlices(&h)
 	return h, nil
 }
 
@@ -316,6 +590,7 @@ func (s *Store) DuplicateHost(id string) (model.HostSummary, error) {
 			return err
 		}
 		h = v.Hosts[i]
+		cloneHostSlices(&h)
 		h.ID, h.Name = uuid.NewString(), h.Name+" (副本)"
 		h.UseCount, h.LastConnectedAt = 0, 0
 		h.CreatedAt = time.Now().UnixMilli()
@@ -344,11 +619,155 @@ func (s *Store) ToggleFavorite(id string, favorite bool) error {
 	})
 }
 
-func (s *Store) RecordUsage(id string) error {
-	return s.updateHost(id, func(h *model.HostConfig) {
-		h.UseCount++
-		h.LastConnectedAt = time.Now().UnixMilli()
+func (s *Store) UpdateHostBookmarks(id string, bookmarks []string) (model.HostSummary, error) {
+	cleaned := make([]string, 0, len(bookmarks))
+	seen := make(map[string]struct{}, len(bookmarks))
+	for _, b := range bookmarks {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if _, dup := seen[b]; dup {
+			continue
+		}
+		seen[b] = struct{}{}
+		cleaned = append(cleaned, b)
+	}
+	var out model.HostSummary
+	err := s.updateHost(id, func(h *model.HostConfig) {
+		h.Bookmarks = cleaned
+		h.UpdatedAt = time.Now().UnixMilli()
+		out = summary(*h)
 	})
+	return out, err
+}
+
+// RecordUsage updates in-memory counters immediately and coalesces vault writes
+// via a 500ms trailing debounce so SSH connect hot paths never block on fsync.
+func (s *Store) RecordUsage(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil || s.closed {
+		return os.ErrClosed
+	}
+	i, err := s.hostIndexLocked(id)
+	if err != nil {
+		return err
+	}
+	s.vault.Hosts[i].UseCount++
+	s.vault.Hosts[i].LastConnectedAt = time.Now().UnixMilli()
+	s.dirtyVault = true
+	s.scheduleVaultFlushLocked()
+	return nil
+}
+
+func (s *Store) ExportVault(includeSecrets bool) ([]model.Group, []model.HostConfig, error) {
+	s.mu.RLock()
+	groups := slices.Clone(s.vault.Groups)
+	hosts := slices.Clone(s.vault.Hosts)
+	s.mu.RUnlock()
+
+	out := make([]model.HostConfig, len(hosts))
+	for i, h := range hosts {
+		cloneHostSlices(&h)
+		if includeSecrets {
+			if err := seal(&h, crypto.UnprotectString); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			h.Auth.Password = ""
+			h.Auth.PrivateKeyPem = ""
+			h.Auth.Passphrase = ""
+			h.Proxy.Password = ""
+		}
+		out[i] = h
+	}
+	return groups, out, nil
+}
+
+func (s *Store) ImportVault(groups []model.Group, hosts []model.HostConfig) (int, error) {
+	sealedHosts := make([]model.HostConfig, len(hosts))
+	for i := range hosts {
+		h := hosts[i]
+		cloneHostSlices(&h)
+		if err := seal(&h, crypto.ProtectString); err != nil {
+			return 0, err
+		}
+		sealedHosts[i] = h
+	}
+	imported := 0
+	err := s.change(func(v *vault) error {
+		now := time.Now().UnixMilli()
+		groupIDMap := make(map[string]string, len(groups))
+		existingGroupByID := make(map[string]struct{}, len(v.Groups))
+		existingGroupByName := make(map[string]string, len(v.Groups))
+		for _, g := range v.Groups {
+			existingGroupByID[g.ID] = struct{}{}
+			existingGroupByName[g.ParentID+"\x00"+g.Name] = g.ID
+		}
+		for _, g := range groups {
+			name := strings.TrimSpace(g.Name)
+			if name == "" {
+				continue
+			}
+			oldID := g.ID
+			parentID := ""
+			if g.ParentID != "" {
+				if mapped, ok := groupIDMap[g.ParentID]; ok {
+					parentID = mapped
+				} else if _, ok := existingGroupByID[g.ParentID]; ok {
+					parentID = g.ParentID
+				}
+			}
+			if existID, ok := existingGroupByName[parentID+"\x00"+name]; ok {
+				if oldID != "" {
+					groupIDMap[oldID] = existID
+				}
+				continue
+			}
+			newID := uuid.NewString()
+			g.ID = newID
+			g.Name = name
+			g.ParentID = parentID
+			if g.CreatedAt == 0 {
+				g.CreatedAt = now
+			}
+			v.Groups = append(v.Groups, g)
+			existingGroupByID[newID] = struct{}{}
+			existingGroupByName[parentID+"\x00"+name] = newID
+			if oldID != "" {
+				groupIDMap[oldID] = newID
+			}
+		}
+
+		existingEndpoint := make(map[string]struct{}, len(v.Hosts))
+		for _, h := range v.Hosts {
+			existingEndpoint[fmt.Sprintf("%s:%d:%s", strings.ToLower(h.Host), h.Port, h.Auth.Username)] = struct{}{}
+		}
+		for _, h := range sealedHosts {
+			key := fmt.Sprintf("%s:%d:%s", strings.ToLower(h.Host), h.Port, h.Auth.Username)
+			if _, dup := existingEndpoint[key]; dup {
+				continue
+			}
+			if h.GroupID != "" {
+				if mapped, ok := groupIDMap[h.GroupID]; ok {
+					h.GroupID = mapped
+				} else if _, ok := existingGroupByID[h.GroupID]; !ok {
+					h.GroupID = ""
+				}
+			}
+			h.ID = uuid.NewString()
+			h.CreatedAt = now
+			h.UpdatedAt = now
+			h.UseCount = 0
+			h.LastConnectedAt = 0
+			v.Hosts = append(v.Hosts, h)
+			existingEndpoint[key] = struct{}{}
+			imported++
+		}
+		return nil
+	})
+	return imported, err
 }
 
 func (s *Store) CopyConnectionInfo(id string, includeSecret bool) (string, error) {
@@ -384,9 +803,13 @@ func quoteSSHArg(value string) string {
 	if safeSSHArg.MatchString(value) {
 		return value
 	}
-	// Single-quoted PowerShell arguments escape quote characters by doubling them.
-	quoted := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’").Replace(value)
-	return "'" + quoted + "'"
+	if runtime.GOOS == "windows" {
+		// Single-quoted PowerShell arguments escape quote characters by doubling them.
+		quoted := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’").Replace(value)
+		return "'" + quoted + "'"
+	}
+	// POSIX sh single-quote escaping.
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // ProbeEndpoint returns the first TCP endpoint of a route without opening stored credentials.
@@ -399,7 +822,7 @@ func (s *Store) ProbeEndpoint(id string) (string, error) {
 			return "", fmt.Errorf("ProxyJump cycle at host %q", id)
 		}
 		visited[id] = true
-		index, err := hostIndex(s.vault.Hosts, id)
+		index, err := s.hostIndexLocked(id)
 		if err != nil {
 			return "", err
 		}
@@ -427,10 +850,211 @@ func seal(h *model.HostConfig, transform func(string) (string, error)) error {
 }
 
 func summary(h model.HostConfig) model.HostSummary {
-	return model.HostSummary{
-		ID: h.ID, Name: h.Name, GroupID: h.GroupID, Host: h.Host, Port: h.Port, Username: h.Auth.Username, AuthMethod: h.Auth.Method,
-		Note: h.Note, Favorite: h.Favorite, OSHint: h.OSHint, JumpEnabled: h.Jump.Enabled, ProxyType: h.Proxy.Type,
-		HasPassword: h.Auth.Password != "", HasPrivateKey: h.Auth.PrivateKeyPath != "" || h.Auth.PrivateKeyPem != "",
-		UseCount: h.UseCount, LastConnectedAt: h.LastConnectedAt, CreatedAt: h.CreatedAt, UpdatedAt: h.UpdatedAt,
+	interval := h.Prefs.MonitorIntervalMs
+	if interval == 0 {
+		interval = 2000
 	}
+	encoding := h.Prefs.Encoding
+	if encoding == "" {
+		encoding = "utf-8"
+	}
+	return model.HostSummary{
+		ID:                   h.ID,
+		Name:                 h.Name,
+		GroupID:              h.GroupID,
+		Host:                 h.Host,
+		Port:                 h.Port,
+		Username:             h.Auth.Username,
+		AuthMethod:           h.Auth.Method,
+		Note:                 h.Note,
+		Favorite:             h.Favorite,
+		OSHint:               h.OSHint,
+		Color:                h.Color,
+		Tags:                 slices.Clone(h.Tags),
+		Bookmarks:            slices.Clone(h.Bookmarks),
+		ReadOnly:             h.ReadOnly,
+		IsProduction:         h.IsProduction,
+		OpenFilesByDefault:   h.Prefs.OpenFilesByDefault,
+		OpenMonitorByDefault: h.Prefs.OpenMonitorByDefault,
+		FollowCwd:            h.Prefs.FollowCwd,
+		MonitorIntervalMs:    interval,
+		Encoding:             encoding,
+		JumpEnabled:          h.Jump.Enabled,
+		ProxyType:            h.Proxy.Type,
+		HasPassword:          h.Auth.Password != "",
+		HasPrivateKey:        h.Auth.PrivateKeyPath != "" || h.Auth.PrivateKeyPem != "",
+		UseCount:             h.UseCount,
+		LastConnectedAt:      h.LastConnectedAt,
+		CreatedAt:            h.CreatedAt,
+		UpdatedAt:            h.UpdatedAt,
+	}
+}
+
+// ReadOnlySnapshot reads the latest persisted groups, hosts (still encrypted), prefs, and services
+// without acquiring the desktop writer lock. Used by standalone offline arcssh-mcp.
+type Snapshot struct {
+	Groups   []model.Group
+	Hosts    []model.HostConfig
+	Prefs    model.AppPrefs
+	Services []model.MountedService
+}
+
+func ReadOnlySnapshot(dir string) (Snapshot, error) {
+	snap := Snapshot{
+		Groups:   []model.Group{},
+		Hosts:    []model.HostConfig{},
+		Prefs:    defaultAppPrefs(),
+		Services: []model.MountedService{},
+	}
+	var v vault
+	if err := readJSON(filepath.Join(dir, "vault.json"), &v); err != nil {
+		return snap, err
+	}
+	if v.Groups != nil {
+		snap.Groups = v.Groups
+	}
+	for i := range v.Hosts {
+		cloneHostSlices(&v.Hosts[i])
+	}
+	if v.Hosts != nil {
+		snap.Hosts = v.Hosts
+	}
+	if err := readJSON(filepath.Join(dir, "prefs.json"), &snap.Prefs); err != nil {
+		return snap, err
+	}
+	snap.Prefs = normalizePrefs(snap.Prefs)
+	services, err := readList[model.MountedService](filepath.Join(dir, "services.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return snap, err
+	}
+	if services != nil {
+		snap.Services = services
+	}
+	return snap, nil
+}
+
+// UnsealHost decrypts a HostConfig obtained from ReadOnlySnapshot on demand.
+func UnsealHost(h model.HostConfig) (model.HostConfig, error) {
+	cloneHostSlices(&h)
+	if err := seal(&h, crypto.UnprotectString); err != nil {
+		return model.HostConfig{}, err
+	}
+	return h, nil
+}
+
+// HostSummaryOf builds a secret-free HostSummary from a HostConfig.
+func HostSummaryOf(h model.HostConfig) model.HostSummary {
+	return summary(h)
+}
+
+// SnapshotConfigHash computes the route approval binding hash for a host ID in a read-only snapshot.
+func (s Snapshot) HostConfigHash(id string) (string, error) {
+	byID := make(map[string]model.HostConfig, len(s.Hosts))
+	for _, h := range s.Hosts {
+		byID[h.ID] = h
+	}
+	var chain []model.HostConfig
+	seen := map[string]bool{}
+	for {
+		if seen[id] {
+			return "", fmt.Errorf("jump cycle at %q", id)
+		}
+		seen[id] = true
+		h, ok := byID[id]
+		if !ok {
+			return "", fmt.Errorf("host %q not found", id)
+		}
+		plain, err := UnsealHost(h)
+		if err != nil {
+			return "", err
+		}
+		chain = append(chain, plain)
+		if !plain.Jump.Enabled {
+			break
+		}
+		id = plain.Jump.HostID
+	}
+	return ChainHash(chain)
+}
+
+// OpenReadOnly opens the data directory without acquiring the desktop writer lock.
+// Mutating operations on a read-only Store fail with os.ErrClosed.
+func OpenReadOnly(dir string) (*Store, error) {
+	s := &Store{
+		dir:      dir,
+		vault:    vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}},
+		hostByID: make(map[string]int),
+		prefs:    defaultAppPrefs(),
+		services: []model.MountedService{},
+		snippets: []model.Snippet{},
+	}
+	if err := s.ReloadReadOnly(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// ReloadReadOnly refreshes persisted vault, prefs, and services from disk without taking the writer lock.
+func (s *Store) ReloadReadOnly() error {
+	nextVault := vault{Groups: []model.Group{}, Hosts: []model.HostConfig{}}
+	if err := readJSON(filepath.Join(s.dir, "vault.json"), &nextVault); err != nil {
+		return err
+	}
+	if nextVault.Groups == nil {
+		nextVault.Groups = []model.Group{}
+	}
+	if nextVault.Hosts == nil {
+		nextVault.Hosts = []model.HostConfig{}
+	}
+	for i := range nextVault.Hosts {
+		if len(nextVault.Hosts[i].Auth.AuthOrder) == 0 {
+			nextVault.Hosts[i].Auth.AuthOrder = defaultAuthOrder()
+		}
+	}
+	nextPrefs := defaultAppPrefs()
+	if err := readJSON(filepath.Join(s.dir, "prefs.json"), &nextPrefs); err != nil {
+		return err
+	}
+	nextPrefs = normalizePrefs(nextPrefs)
+	nextServices, err := readList[model.MountedService](filepath.Join(s.dir, "services.json"))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		nextServices = []model.MountedService{}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.vault = nextVault
+	s.prefs = nextPrefs
+	s.services = nextServices
+	s.rebuildHostIndexLocked()
+	return nil
+}
+
+// HostSecrets returns decrypted non-empty secret strings (password, key passphrase, proxy password)
+// for a saved host so MCP outputs and audit logs can redact them automatically.
+func (s *Store) HostSecrets(hostID string) []string {
+	h, err := s.GetHostForEdit(hostID)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, candidate := range []string{h.Auth.Password, h.Auth.Passphrase, h.Proxy.Password} {
+		if candidate != "" {
+			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+// SnapshotStore adapts a Snapshot to the sshclient.HostStore interface for standalone offline dialing.
+func (s Snapshot) GetHostForEdit(id string) (model.HostConfig, error) {
+	for _, h := range s.Hosts {
+		if h.ID == id {
+			return UnsealHost(h)
+		}
+	}
+	return model.HostConfig{}, fmt.Errorf("host %q not found", id)
 }

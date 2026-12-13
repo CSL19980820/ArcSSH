@@ -118,24 +118,24 @@ func seed(a *app.App, s *demo.Server) error {
 		g, err := a.SaveGroup(model.Group{Name: name, SortOrder: order})
 		return g.ID, err
 	}
-	dev, err := group("研发二部", 0)
+	prod, err := group("生产集群", 0)
 	if err != nil {
 		return err
 	}
-	sales, err := group("售前", 1)
+	sandbox, err := group("演练环境", 1)
 	if err != nil {
 		return err
 	}
-	platform := s.Host("平台服务2", dev)
-	platform.Note, platform.Favorite = "研发环境 · Rocky Linux 9", true
-	nacos := s.Host("Nacos 节点", dev)
-	nacos.Note = "注册中心"
-	presales := s.Host("售前演示环境", sales)
-	presales.Note = "用于现场演示"
-	offline := s.Host("停机验证", sales)
+	gateway := s.Host("核心网关-01", prod)
+	gateway.Note, gateway.Favorite, gateway.Color = "生产环境 · Rocky Linux 9", true, "red"
+	configNode := s.Host("配置节点-01", prod)
+	configNode.Note, configNode.Color = "配置中心", "blue"
+	localDemo := s.Host("本地演示环境", sandbox)
+	localDemo.Note, localDemo.Color = "通用运维演示", "green"
+	offline := s.Host("停机验证", sandbox)
 	offline.Port = 1
-	offline.Note = "用于验证离线状态"
-	for _, host := range []model.HostConfig{platform, nacos, presales, offline} {
+	offline.Note, offline.Color = "用于验证离线状态", "orange"
+	for _, host := range []model.HostConfig{gateway, configNode, localDemo, offline} {
 		if _, err := a.SaveHost(host); err != nil {
 			return err
 		}

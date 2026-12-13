@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0C0E14</color>
+    <color name="arcssh_bg_dark">#0C0E14</color>
+    <color name="arcssh_bg_light">#F6F8FB</color>
+    <color name="arcssh_accent">#3B82F6</color>
+    <color name="arcssh_text_primary">#E6EDF3</color>
+    <color name="arcssh_text_secondary">#8B949E</color>
+</resources>

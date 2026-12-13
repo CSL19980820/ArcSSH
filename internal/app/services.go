@@ -8,7 +8,13 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+)
+
+const (
+	serviceProbeHostWorkers   = 6
+	serviceProbeHealthWorkers = 4
 )
 
 func (a *App) ListMountedServices(hostId string) ([]model.MountedService, error) {
@@ -64,61 +70,116 @@ func (a *App) ProbeServicesOnce(ids []string) ([]model.ServiceProbeResult, error
 	defer done()
 	return a.probeServices(ctx, ids)
 }
+
+type hostServiceGroup struct {
+	hostID  string
+	indices []int
+}
+
 func (a *App) probeServices(ctx context.Context, ids []string) ([]model.ServiceProbeResult, error) {
 	list, err := a.store.ListServicesByIDs(ids)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]model.ServiceProbeResult, len(list))
-	groups := map[string][]int{}
+	if len(list) == 0 {
+		return out, ctx.Err()
+	}
+
+	groupOrder := make([]hostServiceGroup, 0, 8)
+	groupIndex := make(map[string]int, 8)
 	for i, v := range list {
-		groups[v.HostID] = append(groups[v.HostID], i)
+		idx, ok := groupIndex[v.HostID]
+		if !ok {
+			idx = len(groupOrder)
+			groupIndex[v.HostID] = idx
+			groupOrder = append(groupOrder, hostServiceGroup{hostID: v.HostID})
+		}
+		groupOrder[idx].indices = append(groupOrder[idx].indices, i)
 	}
-	for id, indices := range groups {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		h, err := a.store.GetHostForEdit(id)
-		if err == nil {
-			err = a.sessions.WithHost(ctx, h, false, func(ctx context.Context, c *sshclient.Connection) error {
-				d, inspectErr := a.inspect(ctx, c, h)
-				for _, i := range indices {
-					v := list[i]
-					r := service.Match(v, d)
-					if inspectErr != nil {
-						r.ProcessStatus = "unknown"
-						r.Error = inspectErr.Error()
-						r.ObservedAt = time.Now().UnixMilli()
-					}
-					if v.HealthURL != "" {
-						var healthErr error
-						r.HealthStatus, healthErr = service.Health(ctx, c, v.HealthURL)
-						if e := errors.Join(inspectErr, healthErr); e != nil {
-							r.Error = e.Error()
-						}
-					}
-					out[i] = r
-				}
-				return nil
-			})
-		}
-		for _, i := range indices {
-			if err != nil {
-				r := service.Match(list[i], model.ServiceDiscovery{ObservedAt: time.Now().UnixMilli()})
-				r.Error = err.Error()
-				r.ProcessStatus = "unreachable"
-				if list[i].HealthURL != "" {
-					r.HealthStatus = "unknown"
-				}
-				out[i] = r
-			}
-			if ctx.Err() == nil {
-				a.emit("service:probe", out[i])
-			}
-		}
+
+	jobs := make(chan hostServiceGroup, len(groupOrder))
+	for _, g := range groupOrder {
+		jobs <- g
 	}
+	close(jobs)
+
+	var hostWorkers sync.WaitGroup
+	for range min(serviceProbeHostWorkers, len(groupOrder)) {
+		hostWorkers.Go(func() {
+			for group := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				a.probeHostServices(ctx, list, group, out)
+			}
+		})
+	}
+	hostWorkers.Wait()
 	return out, ctx.Err()
 }
+
+func (a *App) probeHostServices(ctx context.Context, list []model.MountedService, group hostServiceGroup, out []model.ServiceProbeResult) {
+	h, err := a.store.GetHostForEdit(group.hostID)
+	if err == nil {
+		err = a.sessions.WithHost(ctx, h, false, func(ctx context.Context, c *sshclient.Connection) error {
+			d, inspectErr := a.inspect(ctx, c, h)
+			healthJobs := make([]int, 0, len(group.indices))
+			for _, i := range group.indices {
+				v := list[i]
+				r := service.Match(v, d)
+				if inspectErr != nil {
+					r.ProcessStatus = "unknown"
+					r.Error = inspectErr.Error()
+					r.ObservedAt = time.Now().UnixMilli()
+				}
+				out[i] = r
+				if v.HealthURL != "" {
+					healthJobs = append(healthJobs, i)
+				}
+			}
+			if len(healthJobs) > 0 {
+				ch := make(chan int, len(healthJobs))
+				for _, idx := range healthJobs {
+					ch <- idx
+				}
+				close(ch)
+				var hwg sync.WaitGroup
+				for range min(serviceProbeHealthWorkers, len(healthJobs)) {
+					hwg.Go(func() {
+						for idx := range ch {
+							if ctx.Err() != nil {
+								return
+							}
+							status, healthErr := service.Health(ctx, c, list[idx].HealthURL)
+							out[idx].HealthStatus = status
+							if e := errors.Join(inspectErr, healthErr); e != nil {
+								out[idx].Error = e.Error()
+							}
+						}
+					})
+				}
+				hwg.Wait()
+			}
+			return nil
+		})
+	}
+	for _, i := range group.indices {
+		if err != nil {
+			r := service.Match(list[i], model.ServiceDiscovery{ObservedAt: time.Now().UnixMilli()})
+			r.Error = err.Error()
+			r.ProcessStatus = "unreachable"
+			if list[i].HealthURL != "" {
+				r.HealthStatus = "unknown"
+			}
+			out[i] = r
+		}
+		if ctx.Err() == nil {
+			a.emit("service:probe", out[i])
+		}
+	}
+}
+
 func (a *App) StartServiceProbing(ids []string, intervalMs int) error {
 	if intervalMs <= 0 || int64(intervalMs) > int64((1<<63-1)/time.Millisecond) {
 		return errors.New("invalid service probe interval")
@@ -135,15 +196,10 @@ func (a *App) StartServiceProbing(ids []string, intervalMs int) error {
 		a.serviceCancel()
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	previous := a.serviceDone
-	done := make(chan struct{})
-	a.serviceDone, a.serviceCancel = done, cancel
+	a.serviceCancel = cancel
 	ids = slices.Clone(ids)
 	a.probeWork.Go(func() {
-		defer close(done)
-		if previous != nil {
-			<-previous
-		}
+		defer cancel()
 		ticker := time.NewTicker(time.Duration(intervalMs) * time.Millisecond)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
@@ -164,21 +220,14 @@ func (a *App) StartServiceProbing(ids []string, intervalMs int) error {
 	})
 	return nil
 }
+
+// StopServiceProbing cancels active service probing immediately without blocking on remote timeouts.
 func (a *App) StopServiceProbing() error {
 	a.probeMu.Lock()
-	done := a.serviceDone
 	if a.serviceCancel != nil {
 		a.serviceCancel()
+		a.serviceCancel = nil
 	}
 	a.probeMu.Unlock()
-	if done != nil {
-		<-done
-		a.probeMu.Lock()
-		if a.serviceDone == done {
-			a.serviceDone = nil
-			a.serviceCancel = nil
-		}
-		a.probeMu.Unlock()
-	}
 	return nil
 }

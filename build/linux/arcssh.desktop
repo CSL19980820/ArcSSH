@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ArcSSH
+GenericName=SSH & SFTP Client
+Comment=Cross-platform lightweight SSH, SFTP & MCP workbench
+Exec=/usr/bin/arcssh %u
+Icon=arcssh
+Terminal=false
+Categories=Network;RemoteAccess;System;TerminalEmulator;Development;
+Keywords=ssh;sftp;terminal;shell;devops;mcp;
+MimeType=x-scheme-handler/ssh;
+StartupWMClass=ArcSSH
+StartupNotify=true

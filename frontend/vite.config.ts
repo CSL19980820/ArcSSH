@@ -15,7 +15,40 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 40
+            },
+            {
+              name: 'vendor-xterm',
+              test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+              priority: 35
+            },
+            {
+              name: 'vendor-codemirror',
+              test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|crelt|style-mod|w3c-keyname)[\\/]/,
+              priority: 30
+            },
+            {
+              name: 'vendor-radix',
+              test: /[\\/]node_modules[\\/](?:radix-ui|@radix-ui)[\\/]/,
+              priority: 25
+            },
+            {
+              name: 'vendor-lucide',
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              priority: 20
+            }
+          ]
+        }
+      }
+    }
   },
   server: {
     port: 5173,

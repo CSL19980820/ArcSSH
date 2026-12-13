@@ -1,9 +1,29 @@
 export interface Group {
   id: string
   name: string
+  parentId?: string
   sortOrder: number
   createdAt: number
 }
+
+export type HostColor = '' | 'red' | 'orange' | 'blue' | 'green' | 'purple'
+export type RightClickAction = 'menu' | 'smart' | 'paste'
+export type SftpDockMode = 'left' | 'bottom'
+export type TerminalFontWeight =
+  | 'normal'
+  | 'bold'
+  | '100'
+  | '200'
+  | '300'
+  | '400'
+  | '500'
+  | '600'
+  | '700'
+  | '800'
+  | '900'
+export type EditorOpenMode = 'split' | 'modal'
+export type EditorSplitLayout = 'top' | 'right'
+export type EditorTabSize = 2 | 4 | 8
 
 export type AuthMethod = 'password' | 'key' | 'keyboard-interactive'
 export type ProxyType = 'none' | 'socks5' | 'http'
@@ -55,6 +75,11 @@ export interface HostConfig {
   note: string
   favorite: boolean
   osHint: string
+  color?: HostColor | string
+  tags?: string[]
+  bookmarks?: string[]
+  readOnly?: boolean
+  isProduction?: boolean
   auth: AuthConfig
   jump: JumpConfig
   proxy: ProxyConfig
@@ -76,6 +101,16 @@ export interface HostSummary {
   note: string
   favorite: boolean
   osHint: string
+  color?: HostColor | string
+  tags?: string[]
+  bookmarks?: string[]
+  readOnly?: boolean
+  isProduction?: boolean
+  openFilesByDefault: boolean
+  openMonitorByDefault: boolean
+  followCwd: boolean
+  monitorIntervalMs: number
+  encoding?: string
   jumpEnabled: boolean
   proxyType: ProxyType
   hasPassword: boolean
@@ -94,6 +129,11 @@ export interface AppPrefs {
   uiDensity: 'compact' | 'default' | 'comfortable'
   terminalLineHeight: number
   terminalCursorStyle: 'block' | 'underline' | 'bar'
+  terminalCursorBlink: boolean
+  terminalFontWeight: TerminalFontWeight
+  terminalFontWeightBold: TerminalFontWeight
+  terminalLetterSpacing: number
+  terminalInlineGhost: boolean
   maxEditFileSizeMB: number
   privacyMask: boolean
   showHostMetrics: boolean
@@ -102,6 +142,32 @@ export interface AppPrefs {
   fontSize: number
   scrollback: number
   visibleColumns: string[]
+  copyOnSelect: boolean
+  rightClickAction: RightClickAction
+  confirmMultiLinePaste: boolean
+  autoReconnect: boolean
+  sftpDockMode: SftpDockMode
+  sftpSidebarWidth: number
+  defaultDownloadDir: string
+  showExtensions: boolean
+  showSnippetBar: boolean
+  sftpShowHidden: boolean
+  editorOpenMode: EditorOpenMode
+  editorSplitLayout: EditorSplitLayout
+  editorWordWrap: boolean
+  editorTabSize: EditorTabSize
+  editorFontSize: number
+  editorBackupBeforeSave: boolean
+  defaultHostTimeoutMs: number
+  defaultHostKeepaliveMs: number
+  defaultHostKeepaliveMaxCount: number
+  defaultHostTermType: string
+  defaultHostEncoding: string
+  defaultHostCompression: boolean
+  defaultHostFollowCwd: boolean
+  defaultHostOpenFiles: boolean
+  defaultHostOpenMonitor: boolean
+  keybindings?: Record<string, string>
 }
 
 export interface EditableFile {
@@ -149,6 +215,21 @@ export interface HostKeyChallenge {
   previousFingerprint: string
 }
 
+export interface AuthPromptQuestion {
+  prompt: string
+  echo: boolean
+}
+
+export interface AuthPromptChallenge {
+  challengeId: string
+  host: string
+  port: number
+  username: string
+  title: string
+  instruction: string
+  questions: AuthPromptQuestion[]
+}
+
 export interface TestConnectResult {
   ok: boolean
   latencyMs: number
@@ -180,6 +261,7 @@ export interface SessionInfo {
   osName: string
   osVersion: string
   initialCwd: string
+  encoding?: string
   shells: ShellInfo[]
   wsBaseUrl: string
   wsToken: string
@@ -228,6 +310,14 @@ export interface DiskMount {
   percent: number
 }
 
+export interface ProcInfo {
+  pid: number
+  user: string
+  cpuPercent: number
+  memPercent: number
+  command: string
+}
+
 export interface MonitorSnapshot {
   sessionId: string
   timestamp: number
@@ -238,6 +328,10 @@ export interface MonitorSnapshot {
   uptimeSeconds: number
   cpuTotalPercent: number
   cpuCores: number[]
+  load1: number
+  load5: number
+  load15: number
+  topProcs?: ProcInfo[]
   memTotalBytes: number
   memUsedBytes: number
   memCachedBytes: number
@@ -251,6 +345,38 @@ export interface MonitorSnapshot {
   diskTotalBytes: number
   diskUsedBytes: number
   disks: DiskMount[]
+}
+
+export interface QuickConnectRequest {
+  host: string
+  port: number
+  username: string
+  authMethod: 'password' | 'key'
+  password?: string
+  privateKeyPath?: string
+  passphrase?: string
+  saveHost: boolean
+  name?: string
+  groupId?: string
+  color?: HostColor | string
+  cols?: number
+  rows?: number
+}
+
+export interface SshConfigCandidate {
+  alias: string
+  host: string
+  port: number
+  username: string
+  identityFile?: string
+  proxyJump?: string
+  alreadyExists: boolean
+}
+
+export interface ShellCwdEvent {
+  sessionId: string
+  shellId: string
+  cwd: string
 }
 
 export interface ServiceListener {
@@ -344,12 +470,17 @@ export interface Snippet {
   body: string
   shell: 'linux' | 'powershell'
   tags: string[]
+  pinned?: boolean
+  dangerous?: boolean
   createdAt: number
   updatedAt: number
 }
 
-export type McpAccessLevel = 'none' | 'read' | 'write' | 'full'
+export type McpAccessLevel = 'inherit' | 'none' | 'read' | 'write' | 'full'
 export type McpConfirmPolicy = 'off' | 'high_risk' | 'confirm_full_tools'
+export type McpCallConfirmation = 'high_risk' | 'write_and_high_risk' | 'off'
+export type McpVisibility = 'all' | 'selected'
+export type McpPathScope = 'all' | 'selected' | 'none'
 
 export interface McpCustomRule {
   id: string
@@ -360,26 +491,65 @@ export interface McpCustomRule {
   enabled: boolean
 }
 
+export interface McpHostRule {
+  access: McpAccessLevel
+  pathScope?: McpPathScope
+  allowedPaths?: string[]
+}
+
+export interface McpHTTPConfig {
+  enabled: boolean
+  host: string
+  port: number
+  path?: string
+  allowRemote?: boolean
+  allowedHosts?: string[]
+  allowedOrigins?: string[]
+}
+
 export interface McpPolicy {
   version: number
-  defaultAccess: McpAccessLevel
-  confirmPolicy: McpConfirmPolicy
+  visibility: McpVisibility
+  allowedGroupIds?: string[]
+  allowedHostIds?: string[]
+  defaultAccess: Exclude<McpAccessLevel, 'inherit'>
+  callConfirmation: McpCallConfirmation
+  confirmPolicy?: McpConfirmPolicy
   approvalTimeoutSec: number
-  groupRules: Record<string, McpAccessLevel>
-  hostRules: Record<string, McpAccessLevel>
-  enabledTools: Record<string, boolean>
-  customRules: McpCustomRule[]
-  httpEnabled: boolean
-  httpHost: string
-  httpPort: number
+  defaultExecTimeoutSec: number
+  groupRules?: Record<string, McpAccessLevel>
+  hostRules?: Record<string, McpHostRule>
+  enabledTools?: Record<string, boolean>
+  customRules?: McpCustomRule[]
+  http: McpHTTPConfig
+  httpEnabled?: boolean
+  httpHost?: string
+  httpPort?: number
+  emergencyReadOnly?: boolean
+  auditRetentionDays?: number
+  auditMaxEntries?: number
+  generation?: number
+}
+
+export interface McpEffectiveHostAccess {
+  hostId: string
+  visible: boolean
+  effective: Exclude<McpAccessLevel, 'inherit'>
+  source: string
+  readOnlyGuard: boolean
+  isProduction: boolean
+  pathScope: McpPathScope | string
+  allowedPaths?: string[]
 }
 
 export interface McpApprovalRequest {
   requestId: string
   tool: string
   callerSource: 'external-mcp' | 'http-mcp' | 'pi-agent'
+  clientName?: string
   hostId: string
   hostName: string
+  isProduction?: boolean
   command: string
   argumentsJson: string
   risk: 'read' | 'write' | 'high_risk'
@@ -399,6 +569,10 @@ export interface McpAuditEntry {
   requestId: string
   timestamp: number
   callerSource: string
+  transport?: 'stdio' | 'http' | 'pi' | string
+  clientName?: string
+  clientVersion?: string
+  approvalDecision?: string
   hostId: string
   hostName: string
   tool: string
@@ -413,12 +587,82 @@ export interface McpAuditEntry {
 export interface McpStatus {
   bridgeRunning: boolean
   mcpBinaryPath: string
+  stableBinaryPath?: string
+  stableBinaryInstalled?: boolean
   dataDir: string
+  dataDirMode?: 'env' | 'portable' | 'standard' | string
+  emergencyReadOnly?: boolean
   httpEnabled: boolean
   httpRunning: boolean
   httpEndpoint: string
+  httpPath?: string
   httpToken: string
   httpError: string
+}
+
+export interface McpBinaryInstallResult {
+  sourcePath: string
+  targetPath: string
+  version: string
+  pathUpdated: boolean
+  message?: string
+}
+
+export interface McpClientTarget {
+  id: string
+  name: string
+  format: 'json' | 'toml' | string
+  configPath: string
+  detected: boolean
+  configured: boolean
+  supportedTransport: ('stdio' | 'http' | string)[]
+}
+
+export interface McpClientWritePreview {
+  clientId: string
+  clientName: string
+  transport: string
+  configPath: string
+  exists: boolean
+  format: string
+  before: string
+  after: string
+  snippet: string
+}
+
+export interface McpClientWriteResult {
+  clientId: string
+  configPath: string
+  backupPath?: string
+  updated: boolean
+  message?: string
+}
+
+export interface McpOpenTerminalEvent {
+  hostId: string
+  remoteDir?: string
+}
+
+export interface BuildInfo {
+  version: string
+  commit: string
+  buildDate: string
+  os: string
+  arch: string
+  dataDir: string
+  dataDirMode: 'env' | 'portable' | 'standard' | string
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseUrl?: string
+  downloadUrl?: string
+  sha256?: string
+  notes?: string
+  publishedAt?: string
+  checkedAt: number
 }
 
 export interface PiEnvItemView {
