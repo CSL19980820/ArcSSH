@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/sys/windows"
 	"io"
 	"net"
 	"net/http"
@@ -25,7 +24,11 @@ import (
 
 func buildMCP(t *testing.T, dir string) string {
 	t.Helper()
-	exe := filepath.Join(dir, "arcssh-mcp.exe")
+	name := "arcssh-mcp"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	exe := filepath.Join(dir, name)
 	build := exec.Command("go", "build", "-o", exe, "../../cmd/arcssh-mcp")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
@@ -41,7 +44,13 @@ func TestMCPTransportsNoGoroutineLeak(t *testing.T) {
 		check(t, json.Unmarshal(b, &ep))
 		exe := buildMCP(t, t.TempDir())
 		cmd := exec.Command(exe)
-		cmd.Env = []string{"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"), "ARCSSH_DATA_DIR=" + h.dir}
+		env := []string{"ARCSSH_DATA_DIR=" + h.dir}
+		for _, key := range []string{"SYSTEMROOT", "HOME", "PATH"} {
+			if val := os.Getenv(key); val != "" {
+				env = append(env, key+"="+val)
+			}
+		}
+		cmd.Env = env
 		cmd.Stdin = strings.NewReader("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":2}\n")
 		out, err := cmd.Output()
 		check(t, err)
@@ -84,13 +93,7 @@ func TestMCPTransportsNoGoroutineLeak(t *testing.T) {
 			t.Fatal("transport isolation")
 		}
 		for _, name := range []string{"mcp-http-token", "mcp-bridge.json"} {
-			sd, err := windows.GetNamedSecurityInfo(filepath.Join(h.dir, name), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-			check(t, err)
-			acl, _, err := sd.DACL()
-			check(t, err)
-			if acl == nil || acl.AceCount != 1 || !strings.Contains(sd.String(), "D:P") {
-				t.Fatal("unprotected descriptor", sd.String())
-			}
+			assertPrivateFileACL(t, filepath.Join(h.dir, name))
 		}
 		old := s.HTTPToken
 		s = must(h.app.RotateMcpHttpToken())(t)
@@ -105,11 +108,14 @@ func TestMCPTransportsNoGoroutineLeak(t *testing.T) {
 func TestPiRunRPCAndAbort(t *testing.T) {
 	dir := t.TempDir()
 	buildMCP(t, dir)
-	node, err := exec.LookPath("node.exe")
+	node, err := exec.LookPath("node")
+	if err != nil && runtime.GOOS == "windows" {
+		node, err = exec.LookPath("node.exe")
+	}
 	if err != nil {
 		t.Skip("Node unavailable")
 	}
-	t.Setenv("PATH", filepath.Dir(node)+";"+os.Getenv("PATH"))
+	t.Setenv("PATH", filepath.Dir(node)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Chdir(dir)
 	h := setup(t)
 	mock := filepath.Join(dir, "mock.mjs")
@@ -145,21 +151,8 @@ func TestPiRunRPCAndAbort(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			var hs []windows.Handle
-			for _, pid := range []int{pid1, pid2} {
-				handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
-				check(t, err)
-				hs = append(hs, handle)
-				defer windows.CloseHandle(handle)
-			}
 			check(t, h.app.AbortPiRun(id))
-			for _, handle := range hs {
-				v, err := windows.WaitForSingleObject(handle, 3000)
-				check(t, err)
-				if v != windows.WAIT_OBJECT_0 {
-					t.Fatal("orphan after abort")
-				}
-			}
+			assertProcessesExited(t, pid1, pid2)
 		}
 		for {
 			v := must(h.app.GetPiRun(id))(t)
