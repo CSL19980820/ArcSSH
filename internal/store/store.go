@@ -83,8 +83,8 @@ func defaultAppPrefs() model.AppPrefs {
 		EditorFontSize:               13,
 		EditorBackupBeforeSave:       false,
 		DefaultHostTimeoutMs:         10000,
-		DefaultHostKeepaliveMs:       5000,
-		DefaultHostKeepaliveMaxCount: 3,
+		DefaultHostKeepaliveMs:       10000,
+		DefaultHostKeepaliveMaxCount: 5,
 		DefaultHostTermType:          "xterm-256color",
 		DefaultHostEncoding:          "utf-8",
 		DefaultHostCompression:       false,
@@ -367,7 +367,7 @@ func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	p.DefaultHostTimeoutMs = max(1000, min(120000, p.DefaultHostTimeoutMs))
 	p.DefaultHostKeepaliveMs = max(0, min(300000, p.DefaultHostKeepaliveMs))
 	if p.DefaultHostKeepaliveMaxCount == 0 {
-		p.DefaultHostKeepaliveMaxCount = 3
+		p.DefaultHostKeepaliveMaxCount = 5
 	}
 	p.DefaultHostKeepaliveMaxCount = max(1, min(30, p.DefaultHostKeepaliveMaxCount))
 	p.DefaultHostTermType = strings.TrimSpace(p.DefaultHostTermType)

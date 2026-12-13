@@ -1,50 +1,116 @@
 package sshclient
 
 import (
+	"context"
 	"errors"
 	"time"
 )
 
+const maxKeepaliveRequestTimeout = 8 * time.Second
+
+func keepaliveRequestTimeout(interval time.Duration) time.Duration {
+	if interval > maxKeepaliveRequestTimeout {
+		return maxKeepaliveRequestTimeout
+	}
+	return interval
+}
+
 func (s *Session) keepalive() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(time.Duration(s.prefs.KeepaliveMs) * time.Millisecond)
+	s.runKeepaliveLoop(
+		s.ctx,
+		time.Duration(s.prefs.KeepaliveMs)*time.Millisecond,
+		s.prefs.KeepaliveMaxCount,
+		func() error {
+			_, _, err := s.conn.Client.SendRequest("keepalive@openssh.com", true, nil)
+			return err
+		},
+		func(err error) { s.cancel(err) },
+	)
+}
+
+func (s *Session) runKeepaliveLoop(
+	ctx context.Context,
+	interval time.Duration,
+	maxCount int,
+	probe func() error,
+	onDead func(error),
+) {
+	if interval <= 0 {
+		return
+	}
+	if maxCount <= 0 {
+		maxCount = 5
+	}
+	reqTimeout := keepaliveRequestTimeout(interval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var reply chan error
-	failures := 0
+
+	var (
+		reply        chan error
+		reqTimer     *time.Timer
+		reqTimeoutCh <-chan time.Time
+		timedOut     bool
+		failures     int
+	)
+	armTimeout := func() {
+		if reqTimer == nil {
+			reqTimer = time.NewTimer(reqTimeout)
+		} else {
+			reqTimer.Reset(reqTimeout)
+		}
+		reqTimeoutCh = reqTimer.C
+	}
+	disarmTimeout := func() {
+		if reqTimer != nil {
+			reqTimer.Stop()
+		}
+		reqTimeoutCh = nil
+	}
+	defer disarmTimeout()
+
 	send := func() chan error {
 		done := make(chan error, 1)
 		go func() {
-			_, _, err := s.conn.Client.SendRequest("keepalive@openssh.com", true, nil)
-			done <- err
+			done <- probe()
 		}()
 		return done
 	}
-	// The transport is closed before teardown joins this worker and its in-flight request.
-	defer func() {
-		if reply != nil {
-			<-reply
-		}
-	}()
+
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case err := <-reply:
 			reply = nil
+			disarmTimeout()
 			if err == nil {
 				failures = 0
-			} else {
+			} else if !timedOut {
 				failures++
+			}
+			timedOut = false
+		case <-reqTimeoutCh:
+			reqTimeoutCh = nil
+			if !timedOut {
+				failures++
+				timedOut = true
 			}
 		case <-ticker.C:
 			if reply == nil {
 				reply = send()
+				timedOut = false
+				armTimeout()
 			} else {
-				failures++
+				if !timedOut {
+					failures++
+				}
+				timedOut = false
+				armTimeout()
 			}
 		}
-		if failures >= s.prefs.KeepaliveMaxCount {
-			s.cancel(errors.New("SSH keepalive deadline exceeded"))
+		if failures >= maxCount {
+			onDead(errors.New("SSH keepalive deadline exceeded"))
 			return
 		}
 	}

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +23,12 @@ import (
 const (
 	symlinkResolveThreshold = 64
 	sftpMetadataWorkers     = 16
+	maxTransferWorkers      = 4
 )
 
 // ClientOptions sets the same per-file pipeline limits on SSH channels and stdio subsystems.
+// MaxPacket stays at 32768 because pkg/sftp v1.13.13 enforces <=32 KiB in MaxPacket and
+// its concurrent Read/WriteTo pipeline drops trailing bytes when servers cap replies at 32 KiB.
 func ClientOptions() []sftp.ClientOption {
 	return []sftp.ClientOption{sftp.UseConcurrentReads(true), sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(32768)}
 }
@@ -230,21 +235,29 @@ func DeletePaths(c *sftp.Client, targets []string) error {
 	return nil
 }
 
-func runConcurrentStrings(items []string, workers int, fn func(string) error) error {
+func runConcurrent[T any](ctx context.Context, items []T, workers int, fn func(T) error) error {
 	if len(items) == 0 {
 		return nil
 	}
-	if len(items) == 1 {
-		return fn(items[0])
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if len(items) == 1 || workers <= 1 {
+		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	n := min(workers, len(items))
-	jobs := make(chan string, len(items))
-	for _, item := range items {
-		jobs <- item
-	}
-	close(jobs)
-
 	var (
+		nextIdx  atomic.Int64
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
 		firstErr error
@@ -252,15 +265,20 @@ func runConcurrentStrings(items []string, workers int, fn func(string) error) er
 	)
 	for range n {
 		wg.Go(func() {
-			for item := range jobs {
-				if failed.Load() {
+			for {
+				if failed.Load() || workCtx.Err() != nil {
 					return
 				}
-				if err := fn(item); err != nil {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(items) {
+					return
+				}
+				if err := fn(items[idx]); err != nil {
 					if failed.CompareAndSwap(false, true) {
 						errMu.Lock()
 						firstErr = err
 						errMu.Unlock()
+						cancel()
 					}
 					return
 				}
@@ -268,7 +286,10 @@ func runConcurrentStrings(items []string, workers int, fn func(string) error) er
 		})
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func deleteTreeKnown(c *sftp.Client, target string, info os.FileInfo) error {
@@ -291,7 +312,7 @@ func deleteTreeKnown(c *sftp.Client, target string, info os.FileInfo) error {
 			dirs = append(dirs, row)
 		}
 	}
-	if err := runConcurrentStrings(files, sftpMetadataWorkers, c.Remove); err != nil {
+	if err := runConcurrent(context.Background(), files, sftpMetadataWorkers, c.Remove); err != nil {
 		return err
 	}
 	for _, dirInfo := range dirs {
@@ -342,7 +363,7 @@ func chmodTreeKnown(c *sftp.Client, target string, info os.FileInfo, perm os.Fil
 			files = append(files, path.Join(target, row.Name()))
 		}
 	}
-	if err := runConcurrentStrings(files, sftpMetadataWorkers, func(p string) error {
+	if err := runConcurrent(context.Background(), files, sftpMetadataWorkers, func(p string) error {
 		return c.Chmod(p, perm)
 	}); err != nil {
 		return err
@@ -398,39 +419,95 @@ type activeTransfer struct {
 }
 
 type progressMeter struct {
-	service   *Service
-	p         *model.TransferProgress
-	last      time.Time
-	lastBytes int64
+	service    *Service
+	bytesDone  atomic.Int64
+	lastEmitNs atomic.Int64
+	mu         sync.Mutex
+	p          model.TransferProgress
+	started    time.Time
+	lastEmit   time.Time
+	lastBytes  int64
 }
 
-func (m *progressMeter) advance(n int) {
-	if n == 0 {
-		return
+func newProgressMeter(s *Service, p model.TransferProgress) *progressMeter {
+	s.mu.Lock()
+	started := s.active[p.TransferID].started
+	s.mu.Unlock()
+	if started.IsZero() {
+		started = time.Now()
 	}
-	m.p.BytesDone += int64(n)
-	now := time.Now()
-	if !m.last.IsZero() && now.Sub(m.last) < 100*time.Millisecond {
-		return
+	return &progressMeter{
+		service: s,
+		p:       p,
+		started: started,
 	}
-	if m.last.IsZero() {
-		m.service.mu.Lock()
-		m.last = m.service.active[m.p.TransferID].started
-		m.service.mu.Unlock()
+}
+
+func (m *progressMeter) snapshotBytesDone() int64 {
+	return m.bytesDone.Load()
+}
+
+func (m *progressMeter) emitLocked(now time.Time, done int64) model.TransferProgress {
+	base := m.lastEmit
+	if base.IsZero() {
+		base = m.started
 	}
-	if now.After(m.last) {
-		rate := int64(float64(m.p.BytesDone-m.lastBytes) / now.Sub(m.last).Seconds())
+	if now.After(base) {
+		rate := int64(float64(done-m.lastBytes) / now.Sub(base).Seconds())
 		if m.p.BytesPerSec == 0 {
 			m.p.BytesPerSec = rate
 		} else {
 			m.p.BytesPerSec = (m.p.BytesPerSec*3 + rate) / 4
 		}
 	}
-	m.last, m.lastBytes = now, m.p.BytesDone
+	m.lastEmit = now
+	m.lastEmitNs.Store(now.UnixNano())
+	m.lastBytes = done
+	m.p.BytesDone = done
+	m.p.UpdatedAt = now.UnixMilli()
+	snap := m.p
 	m.service.mu.Lock()
-	m.service.progress[m.p.TransferID] = *m.p
+	m.service.progress[snap.TransferID] = snap
 	m.service.mu.Unlock()
-	m.service.emit("sftp:progress", *m.p)
+	return snap
+}
+
+func (m *progressMeter) advance(n int) {
+	if n <= 0 {
+		return
+	}
+	done := m.bytesDone.Add(int64(n))
+	nowNs := time.Now().UnixNano()
+	if prev := m.lastEmitNs.Load(); prev != 0 && nowNs-prev < int64(100*time.Millisecond) {
+		return
+	}
+	m.mu.Lock()
+	now := time.Now()
+	if !m.lastEmit.IsZero() && now.Sub(m.lastEmit) < 100*time.Millisecond {
+		m.mu.Unlock()
+		return
+	}
+	snap := m.emitLocked(now, done)
+	m.mu.Unlock()
+	m.service.emit("sftp:progress", snap)
+}
+
+func (m *progressMeter) updateLabel(name string, force bool) {
+	m.mu.Lock()
+	m.p.FileName = name
+	now := time.Now()
+	if !force && !m.lastEmit.IsZero() && now.Sub(m.lastEmit) < 100*time.Millisecond {
+		m.service.mu.Lock()
+		snap := m.p
+		snap.BytesDone = m.bytesDone.Load()
+		m.service.progress[snap.TransferID] = snap
+		m.service.mu.Unlock()
+		m.mu.Unlock()
+		return
+	}
+	snap := m.emitLocked(now, m.bytesDone.Load())
+	m.mu.Unlock()
+	m.service.emit("sftp:progress", snap)
 }
 
 type progressReader struct {
@@ -458,27 +535,69 @@ func (w progressWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *Service) UploadPaths(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, dir string, paths []string) ([]string, error) {
-	result := make([]string, 0, len(paths))
-	if len(paths) == 0 {
-		return result, nil
+type plannedUpload struct {
+	index      int
+	localPath  string
+	remotePath string
+	fileName   string
+	size       int64
+}
+
+type uploadPlan struct {
+	baseName   string
+	remoteRoot string
+	localRoot  string
+	dirs       []string
+	files      []plannedUpload
+	totalBytes int64
+}
+
+func pathDepth(p string) int {
+	trimmed := strings.Trim(path.Clean(p), "/")
+	if trimmed == "" || trimmed == "." {
+		return 0
 	}
-	batch, cancel := context.WithCancel(ctx)
-	defer cancel()
-	client, finish, err := open(batch)
-	if err != nil {
-		return result, err
+	return strings.Count(trimmed, "/") + 1
+}
+
+func collectUploadPlan(paths []string, remoteDir string, singleFolder bool) (uploadPlan, error) {
+	var plan uploadPlan
+	dirSet := make(map[string]struct{})
+	addDir := func(d string) {
+		clean := path.Clean(d)
+		if clean == "" || clean == "." || clean == "/" {
+			return
+		}
+		dirSet[clean] = struct{}{}
 	}
-	defer finish()
-	for _, local := range paths {
-		local = filepath.Clean(local)
-		root := path.Join(dir, filepath.Base(local))
-		err := filepath.WalkDir(local, func(name string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
+	for _, rawLocal := range paths {
+		local := filepath.Clean(strings.TrimSpace(rawLocal))
+		if singleFolder {
+			if local == "" || local == "." {
+				return uploadPlan{}, errors.New("local directory path is required")
 			}
-			if err := batch.Err(); err != nil {
-				return err
+			info, err := os.Stat(local)
+			if err != nil {
+				return uploadPlan{}, err
+			}
+			if !info.IsDir() {
+				return uploadPlan{}, fmt.Errorf("%q is not a directory", local)
+			}
+			baseName := filepath.Base(local)
+			if baseName == "" || baseName == "." || baseName == ".." || baseName == string(filepath.Separator) || strings.ContainsAny(baseName, `/\`) {
+				return uploadPlan{}, fmt.Errorf("invalid directory name %q", baseName)
+			}
+			plan.baseName = baseName
+			plan.localRoot = local
+			plan.remoteRoot = path.Join(remoteDir, baseName)
+		}
+		root := path.Join(remoteDir, filepath.Base(local))
+		err := filepath.WalkDir(local, func(name string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if singleFolder && name != local && entry.Type()&os.ModeSymlink != 0 {
+				return nil
 			}
 			rel, err := filepath.Rel(local, name)
 			if err != nil {
@@ -486,7 +605,8 @@ func (s *Service) UploadPaths(ctx context.Context, open OpenTransfer, cleanup fu
 			}
 			remote := path.Join(root, filepath.ToSlash(rel))
 			if entry.IsDir() {
-				return client.MkdirAll(remote)
+				addDir(remote)
+				return nil
 			}
 			if !entry.Type().IsRegular() {
 				return nil
@@ -495,26 +615,203 @@ func (s *Service) UploadPaths(ctx context.Context, open OpenTransfer, cleanup fu
 			if err != nil {
 				return err
 			}
-			p := model.TransferProgress{SessionID: id, Direction: "upload", FileName: entry.Name(), LocalPath: name, RemotePath: remote, BytesTotal: info.Size()}
-			err = s.transfer(batch, p, func(fileCtx context.Context, p *model.TransferProgress) error {
-				stop := context.AfterFunc(fileCtx, cancel)
-				defer stop()
-				f, err := os.Open(name)
-				if err != nil {
-					return err
-				}
-				return errors.Join(s.upload(fileCtx, client, cleanup, f, p), f.Close())
+			plan.files = append(plan.files, plannedUpload{
+				index:      len(plan.files),
+				localPath:  name,
+				remotePath: remote,
+				fileName:   entry.Name(),
+				size:       info.Size(),
 			})
+			plan.totalBytes += info.Size()
+			return nil
+		})
+		if err != nil {
+			return uploadPlan{}, err
+		}
+	}
+	plan.dirs = make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		plan.dirs = append(plan.dirs, d)
+	}
+	sort.Slice(plan.dirs, func(i, j int) bool {
+		di, dj := pathDepth(plan.dirs[i]), pathDepth(plan.dirs[j])
+		if di != dj {
+			return di < dj
+		}
+		return plan.dirs[i] < plan.dirs[j]
+	})
+	return plan, nil
+}
+
+func ensureRemoteDirs(ctx context.Context, c *sftp.Client, dirs []string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	dirSet := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		dirSet[d] = struct{}{}
+	}
+	var roots []string
+	levels := make(map[int][]string)
+	var depths []int
+	for _, d := range dirs {
+		parent := path.Dir(d)
+		if _, hasParent := dirSet[parent]; !hasParent {
+			roots = append(roots, d)
+			continue
+		}
+		depth := pathDepth(d)
+		if _, ok := levels[depth]; !ok {
+			depths = append(depths, depth)
+		}
+		levels[depth] = append(levels[depth], d)
+	}
+	for _, r := range roots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.MkdirAll(r); err != nil {
+			return err
+		}
+	}
+	sort.Ints(depths)
+	for _, depth := range depths {
+		if err := runConcurrent(ctx, levels[depth], sftpMetadataWorkers, func(d string) error {
+			if err := c.Mkdir(d); err != nil {
+				if info, statErr := c.Stat(d); statErr == nil && info.IsDir() {
+					return nil
+				}
+				return c.MkdirAll(d)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatFolderTaskName(baseName string, doneFiles, totalFiles int) string {
+	if totalFiles == 0 {
+		return fmt.Sprintf("%s (空目录)", baseName)
+	}
+	return fmt.Sprintf("%s (%d/%d 个文件)", baseName, doneFiles, totalFiles)
+}
+
+func (s *Service) UploadPaths(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, dir string, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return []string{}, nil
+	}
+	plan, err := collectUploadPlan(paths, dir, false)
+	if err != nil {
+		return nil, err
+	}
+	batch, cancel := context.WithCancel(ctx)
+	defer cancel()
+	client, finish, err := open(batch)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	if err := ensureRemoteDirs(batch, client, plan.dirs); err != nil {
+		return nil, err
+	}
+	uploaded := make([]string, len(plan.files))
+	uploadErr := runConcurrent(batch, plan.files, maxTransferWorkers, func(item plannedUpload) error {
+		p := model.TransferProgress{
+			SessionID:  id,
+			Direction:  "upload",
+			FileName:   item.fileName,
+			LocalPath:  item.localPath,
+			RemotePath: item.remotePath,
+			BytesTotal: item.size,
+		}
+		err := s.transfer(batch, p, func(fileCtx context.Context, tp *model.TransferProgress) error {
+			stop := context.AfterFunc(fileCtx, cancel)
+			defer stop()
+			f, err := os.Open(item.localPath)
+			if err != nil {
+				return err
+			}
+			meter := newProgressMeter(s, *tp)
+			temp := path.Join(path.Dir(tp.RemotePath), ".arcssh-"+tp.TransferID)
+			err = s.uploadWithMeter(fileCtx, client, cleanup, f, temp, tp.RemotePath, item.size, meter)
+			tp.BytesDone = meter.snapshotBytesDone()
+			return errors.Join(err, f.Close())
+		})
+		if err == nil {
+			uploaded[item.index] = item.remotePath
+		}
+		return err
+	})
+	result := make([]string, 0, len(plan.files))
+	for _, r := range uploaded {
+		if r != "" {
+			result = append(result, r)
+		}
+	}
+	return result, uploadErr
+}
+
+// UploadDirectory recursively uploads localDir into remoteDir as a single aggregated task using up to 4 workers.
+func (s *Service) UploadDirectory(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, remoteDir, localDir string) ([]string, error) {
+	plan, err := collectUploadPlan([]string{localDir}, remoteDir, true)
+	if err != nil {
+		return nil, err
+	}
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	client, finish, err := open(uploadCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+
+	totalFiles := len(plan.files)
+	progress := s.register(model.TransferProgress{
+		SessionID:  id,
+		Direction:  "upload",
+		FileName:   formatFolderTaskName(plan.baseName, 0, totalFiles),
+		RemotePath: plan.remoteRoot,
+		LocalPath:  plan.localRoot,
+		BytesTotal: plan.totalBytes,
+	}, cancel)
+	s.emit("sftp:progress", progress)
+	meter := newProgressMeter(s, progress)
+
+	uploaded := make([]string, totalFiles)
+	var completed atomic.Int64
+	runErr := ensureRemoteDirs(uploadCtx, client, plan.dirs)
+	if runErr == nil {
+		runErr = runConcurrent(uploadCtx, plan.files, maxTransferWorkers, func(item plannedUpload) error {
+			f, err := os.Open(item.localPath)
+			if err != nil {
+				return err
+			}
+			temp := path.Join(path.Dir(item.remotePath), fmt.Sprintf(".arcssh-%s-%d", progress.TransferID, item.index))
+			err = errors.Join(s.uploadWithMeter(uploadCtx, client, cleanup, f, temp, item.remotePath, item.size, meter), f.Close())
 			if err == nil {
-				result = append(result, remote)
+				uploaded[item.index] = item.remotePath
+				done := int(completed.Add(1))
+				meter.updateLabel(formatFolderTaskName(plan.baseName, done, totalFiles), done == totalFiles || totalFiles <= 16)
 			}
 			return err
 		})
-		if err != nil {
-			return result, err
+	}
+	progress.BytesDone = meter.snapshotBytesDone()
+	if runErr == nil {
+		progress.FileName = formatFolderTaskName(plan.baseName, totalFiles, totalFiles)
+	} else {
+		progress.FileName = formatFolderTaskName(plan.baseName, int(completed.Load()), totalFiles)
+	}
+	finalErr := s.complete(uploadCtx, progress, runErr)
+	result := make([]string, 0, totalFiles)
+	for _, r := range uploaded {
+		if r != "" {
+			result = append(result, r)
 		}
 	}
-	return result, nil
+	return result, finalErr
 }
 
 func (s *Service) UploadBytes(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, remote string, from io.Reader, size int64) error {
@@ -528,24 +825,31 @@ func (s *Service) UploadBytes(ctx context.Context, open OpenTransfer, cleanup fu
 	})
 }
 
-func (s *Service) upload(ctx context.Context, c *sftp.Client, cleanup func(string) error, from io.Reader, p *model.TransferProgress) (err error) {
+func (s *Service) upload(ctx context.Context, c *sftp.Client, cleanup func(string) error, from io.Reader, p *model.TransferProgress) error {
+	meter := newProgressMeter(s, *p)
 	temp := path.Join(path.Dir(p.RemotePath), ".arcssh-"+p.TransferID)
+	err := s.uploadWithMeter(ctx, c, cleanup, from, temp, p.RemotePath, p.BytesTotal, meter)
+	p.BytesDone = meter.snapshotBytesDone()
+	return err
+}
+
+func (s *Service) uploadWithMeter(ctx context.Context, c *sftp.Client, cleanup func(string) error, from io.Reader, temp, remotePath string, size int64, meter *progressMeter) (err error) {
 	f, err := c.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && cleanup != nil {
 			if cleanupErr := cleanup(temp); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove temporary upload: %w", cleanupErr))
 			}
 		}
 	}()
-	_, copyErr := f.ReadFrom(progressReader{from, &progressMeter{service: s, p: p}, p.BytesTotal})
+	_, copyErr := f.ReadFrom(progressReader{from, meter, size})
 	if err := errors.Join(copyErr, f.Close(), ctx.Err()); err != nil {
 		return err
 	}
-	return replace(c, temp, p.RemotePath)
+	return replace(c, temp, remotePath)
 }
 
 func (s *Service) downloadFile(ctx context.Context, c *sftp.Client, remote, local string, p *model.TransferProgress) error {
@@ -567,7 +871,9 @@ func (s *Service) downloadFile(ctx context.Context, c *sftp.Client, remote, loca
 		return err
 	}
 	defer os.Remove(target.Name())
-	_, copyErr := source.WriteTo(progressWriter{target, &progressMeter{service: s, p: p}})
+	meter := newProgressMeter(s, *p)
+	_, copyErr := source.WriteTo(progressWriter{target, meter})
+	p.BytesDone = meter.snapshotBytesDone()
 	if err := errors.Join(copyErr, target.Close()); err != nil {
 		return err
 	}
@@ -595,7 +901,19 @@ func safeLocalChild(parent, name string) (string, error) {
 	return filepath.Join(parent, name), nil
 }
 
-// DownloadPaths recursively downloads remote files and directories into localDir on a single transfer channel.
+type plannedDownload struct {
+	remote string
+	local  string
+	name   string
+	size   int64
+}
+
+type downloadDirScan struct {
+	remote string
+	local  string
+}
+
+// DownloadPaths recursively downloads remote files and directories into localDir using concurrent workers.
 func (s *Service) DownloadPaths(ctx context.Context, open OpenTransfer, id string, remotePaths []string, localDir string) error {
 	if len(remotePaths) == 0 {
 		return nil
@@ -612,54 +930,12 @@ func (s *Service) DownloadPaths(ctx context.Context, open OpenTransfer, id strin
 	}
 	defer finish()
 
-	var walk func(remote, local string, info os.FileInfo) error
-	walk = func(remote, local string, info os.FileInfo) error {
-		if err := batch.Err(); err != nil {
-			return err
-		}
-		if info.IsDir() {
-			if err := os.MkdirAll(local, 0755); err != nil {
-				return err
-			}
-			rows, err := c.ReadDir(remote)
-			if err != nil {
-				return err
-			}
-			if err := validateDeleteChildren(rows); err != nil {
-				return err
-			}
-			for _, row := range rows {
-				if row.Mode()&os.ModeSymlink != 0 {
-					continue
-				}
-				childLocal, err := safeLocalChild(local, row.Name())
-				if err != nil {
-					return err
-				}
-				if err := walk(path.Join(remote, row.Name()), childLocal, row); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		p := model.TransferProgress{
-			SessionID:  id,
-			Direction:  "download",
-			FileName:   info.Name(),
-			RemotePath: remote,
-			LocalPath:  local,
-			BytesTotal: info.Size(),
-		}
-		return s.transfer(batch, p, func(fileCtx context.Context, p *model.TransferProgress) error {
-			stop := context.AfterFunc(fileCtx, cancel)
-			defer stop()
-			return s.downloadFile(fileCtx, c, remote, local, p)
-		})
-	}
-
+	var (
+		mu        sync.Mutex
+		localDirs = make(map[string]struct{})
+		jobs      []plannedDownload
+		pending   []downloadDirScan
+	)
 	for _, remote := range remotePaths {
 		if err := batch.Err(); err != nil {
 			return err
@@ -672,14 +948,84 @@ func (s *Service) DownloadPaths(ctx context.Context, open OpenTransfer, id strin
 		if err != nil {
 			return err
 		}
-		base := path.Base(cleaned)
-		dest, err := safeLocalChild(localDir, base)
+		dest, err := safeLocalChild(localDir, path.Base(cleaned))
 		if err != nil {
 			return err
 		}
-		if err := walk(cleaned, dest, info); err != nil {
+		if info.IsDir() {
+			localDirs[dest] = struct{}{}
+			pending = append(pending, downloadDirScan{remote: cleaned, local: dest})
+		} else if info.Mode().IsRegular() {
+			jobs = append(jobs, plannedDownload{remote: cleaned, local: dest, name: info.Name(), size: info.Size()})
+		}
+	}
+
+	for len(pending) > 0 {
+		var next []downloadDirScan
+		err := runConcurrent(batch, pending, sftpMetadataWorkers, func(d downloadDirScan) error {
+			rows, err := c.ReadDir(d.remote)
+			if err != nil {
+				return err
+			}
+			if err := validateDeleteChildren(rows); err != nil {
+				return err
+			}
+			var subDirs []downloadDirScan
+			var fileJobs []plannedDownload
+			for _, row := range rows {
+				if row.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				childLocal, err := safeLocalChild(d.local, row.Name())
+				if err != nil {
+					return err
+				}
+				childRemote := path.Join(d.remote, row.Name())
+				if row.IsDir() {
+					subDirs = append(subDirs, downloadDirScan{remote: childRemote, local: childLocal})
+				} else if row.Mode().IsRegular() {
+					fileJobs = append(fileJobs, plannedDownload{
+						remote: childRemote,
+						local:  childLocal,
+						name:   row.Name(),
+						size:   row.Size(),
+					})
+				}
+			}
+			mu.Lock()
+			for _, sd := range subDirs {
+				localDirs[sd.local] = struct{}{}
+				next = append(next, sd)
+			}
+			jobs = append(jobs, fileJobs...)
+			mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		pending = next
+	}
+
+	for d := range localDirs {
+		if err := os.MkdirAll(d, 0755); err != nil {
 			return err
 		}
 	}
-	return nil
+
+	return runConcurrent(batch, jobs, maxTransferWorkers, func(job plannedDownload) error {
+		p := model.TransferProgress{
+			SessionID:  id,
+			Direction:  "download",
+			FileName:   job.name,
+			RemotePath: job.remote,
+			LocalPath:  job.local,
+			BytesTotal: job.size,
+		}
+		return s.transfer(batch, p, func(fileCtx context.Context, tp *model.TransferProgress) error {
+			stop := context.AfterFunc(fileCtx, cancel)
+			defer stop()
+			return s.downloadFile(fileCtx, c, job.remote, job.local, tp)
+		})
+	})
 }

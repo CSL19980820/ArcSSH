@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -608,5 +609,180 @@ func TestReadEditableWithExplicitEncoding(t *testing.T) {
 	// Unknown encoding must error cleanly.
 	if _, err := ReadEditableWithEncoding(c, utf8Path, false, "latin1", 5); err == nil {
 		t.Fatal("unknown encoding was accepted")
+	}
+}
+
+func TestEditableMetadataAndWriteEditableCheckedConflict(t *testing.T) {
+	c := sftpFixture(t, func(*sftp.Handlers) {})
+	target := testCwd + "/app.yaml"
+	initialBody := "port: 8080\n"
+	require(t, WriteEditable(c, target, initialBody, "utf-8", 5))
+
+	// ReadEditableWithEncoding populates ModTime, Mode, PermOctal directly without extra Stat.
+	opened, err := ReadEditableWithEncoding(c, target, false, "", 5)
+	require(t, err)
+	if opened.ModTime == 0 || opened.Mode == "" || opened.PermOctal == "" || opened.Size != int64(len(initialBody)) {
+		t.Fatalf("expected stat metadata on EditableFile, got %+v", opened)
+	}
+
+	// Saving with matching baseline succeeds and refreshes ModTime/Size.
+	v2 := "port: 9090\nmode: prod\n"
+	res, err := WriteEditableChecked(c, target, v2, "utf-8", 5, opened.ModTime, opened.Size)
+	require(t, err)
+	if !res.Saved || res.Conflict || res.Size != int64(len(v2)) || res.ModTime == 0 || res.PermOctal == "" {
+		t.Fatalf("unexpected checked save result: %+v", res)
+	}
+
+	// Simulate external modification changing size (and/or modtime).
+	external := "port: 7070\n# modified externally\n"
+	require(t, WriteEditable(c, target, external, "utf-8", 5))
+
+	// Saving with stale baseline detects conflict and preserves external content.
+	conflictRes, err := WriteEditableChecked(c, target, "stale overwrite", "utf-8", 5, res.ModTime, res.Size)
+	require(t, err)
+	if conflictRes.Saved || !conflictRes.Conflict || conflictRes.Size != int64(len(external)) {
+		t.Fatalf("expected conflict without overwrite, got %+v", conflictRes)
+	}
+	currentText, err := ReadText(c, target, 5)
+	require(t, err)
+	if currentText != external {
+		t.Fatalf("conflict save overwrote remote file: got %q want %q", currentText, external)
+	}
+
+	// Skipping baseline check (expectedModTime <= 0 && expectedSize < 0) force-writes cleanly.
+	forcedRes, err := WriteEditableChecked(c, target, "forced content\n", "utf-8", 5, 0, -1)
+	require(t, err)
+	if !forcedRes.Saved || forcedRes.Conflict || forcedRes.Size != int64(len("forced content\n")) {
+		t.Fatalf("force checked save failed: %+v", forcedRes)
+	}
+}
+
+type parallelFileGate struct {
+	sftp.FileReader
+	sftp.FileWriter
+	activeReads  atomic.Int32
+	activeWrites atomic.Int32
+	readBarrier  chan struct{}
+	writeBarrier chan struct{}
+}
+
+func (g *parallelFileGate) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	if strings.Contains(path.Base(r.Filepath), "file-") && g.activeReads.Add(1) == 2 {
+		close(g.readBarrier)
+	}
+	select {
+	case <-g.readBarrier:
+	case <-time.After(2 * time.Second):
+	}
+	return g.FileReader.Fileread(r)
+}
+
+func (g *parallelFileGate) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	if strings.HasPrefix(path.Base(r.Filepath), ".arcssh-") && g.activeWrites.Add(1) == 2 {
+		close(g.writeBarrier)
+	}
+	select {
+	case <-g.writeBarrier:
+	case <-time.After(2 * time.Second):
+	}
+	return g.FileWriter.Filewrite(r)
+}
+
+func TestConcurrentBatchUploadDirectoryAndDownloadPaths(t *testing.T) {
+	gate := &parallelFileGate{
+		readBarrier:  make(chan struct{}),
+		writeBarrier: make(chan struct{}),
+	}
+	c := sftpFixture(t, func(h *sftp.Handlers) {
+		gate.FileReader = h.FileGet
+		gate.FileWriter = h.FilePut
+		h.FileGet = gate
+		h.FilePut = gate
+	})
+	var (
+		mu       sync.Mutex
+		progress []model.TransferProgress
+	)
+	s := New(func(_ string, v any) {
+		mu.Lock()
+		progress = append(progress, v.(model.TransferProgress))
+		mu.Unlock()
+	})
+	open := func(context.Context) (*sftp.Client, func(), error) { return c, func() {}, nil }
+	cleanup := func(p string) error { return c.Remove(p) }
+
+	srcDir := filepath.Join(t.TempDir(), "batch-tree")
+	require(t, os.MkdirAll(filepath.Join(srcDir, "nested", "deep"), 0755))
+	require(t, os.MkdirAll(filepath.Join(srcDir, "empty"), 0755))
+	for i := range 12 {
+		sub := srcDir
+		if i%2 == 0 {
+			sub = filepath.Join(srcDir, "nested", "deep")
+		}
+		require(t, os.WriteFile(filepath.Join(sub, "file-"+strconvItoa(i)+".txt"), []byte("payload-"+strconvItoa(i)), 0600))
+	}
+
+	// UploadDirectory shares a single TransferID across 4 concurrent workers.
+	uploaded, err := s.UploadDirectory(t.Context(), open, cleanup, "sess", testCwd, srcDir)
+	require(t, err)
+	if len(uploaded) != 12 {
+		t.Fatalf("expected 12 uploaded files, got %d", len(uploaded))
+	}
+	if gate.activeWrites.Load() < 2 {
+		t.Fatalf("expected concurrent upload workers, saw activeWrites=%d", gate.activeWrites.Load())
+	}
+
+	// DownloadPaths fetches files concurrently using worker pool.
+	dlDir := t.TempDir()
+	require(t, s.DownloadPaths(t.Context(), open, "sess", []string{testCwd + "/batch-tree"}, dlDir))
+	if gate.activeReads.Load() < 2 {
+		t.Fatalf("expected concurrent download workers, saw activeReads=%d", gate.activeReads.Load())
+	}
+	for i := range 12 {
+		rel := filepath.Join(dlDir, "batch-tree", "file-"+strconvItoa(i)+".txt")
+		if i%2 == 0 {
+			rel = filepath.Join(dlDir, "batch-tree", "nested", "deep", "file-"+strconvItoa(i)+".txt")
+		}
+		got, err := os.ReadFile(rel)
+		require(t, err)
+		if string(got) != "payload-"+strconvItoa(i) {
+			t.Fatalf("downloaded file %s mismatch: %q", rel, string(got))
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dlDir, "batch-tree", "empty")); err != nil {
+		t.Fatalf("empty directory missing after DownloadPaths: %v", err)
+	}
+	mu.Lock()
+	doneCount := 0
+	for _, ev := range progress {
+		if ev.Status == "done" {
+			doneCount++
+		}
+	}
+	mu.Unlock()
+	if doneCount != 13 { // 1 aggregated UploadDirectory + 12 DownloadPaths files
+		t.Fatalf("expected 13 done events, got %d", doneCount)
+	}
+
+	// Verify UploadPaths also runs file uploads concurrently on a single channel.
+	gate2 := &parallelFileGate{
+		readBarrier:  make(chan struct{}),
+		writeBarrier: make(chan struct{}),
+	}
+	c2 := sftpFixture(t, func(h *sftp.Handlers) {
+		gate2.FileReader = h.FileGet
+		gate2.FileWriter = h.FilePut
+		h.FileGet = gate2
+		h.FilePut = gate2
+	})
+	var opens atomic.Int32
+	open2 := func(context.Context) (*sftp.Client, func(), error) {
+		opens.Add(1)
+		return c2, func() {}, nil
+	}
+	upResults, err := s.UploadPaths(t.Context(), open2, func(p string) error { return c2.Remove(p) }, "sess2", testCwd, []string{srcDir})
+	require(t, err)
+	if len(upResults) != 12 || opens.Load() != 1 || gate2.activeWrites.Load() < 2 {
+		t.Fatalf("unexpected concurrent UploadPaths result: len=%d opens=%d activeWrites=%d", len(upResults), opens.Load(), gate2.activeWrites.Load())
 	}
 }

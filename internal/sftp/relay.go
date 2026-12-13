@@ -227,7 +227,7 @@ func (s *Service) runRelay(ctx context.Context, src, dst *sftp.Client, root, tar
 			err = errors.Join(err, fmt.Errorf("cleanup %q: %w", stage, cleanupErr))
 		}
 	}()
-	meter := &progressMeter{service: s, p: p}
+	meter := newProgressMeter(s, *p)
 	for i, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -272,9 +272,11 @@ func (s *Service) runRelay(ctx context.Context, src, dst *sftp.Client, root, tar
 			return errors.Join(err, f.Close(), in.Close())
 		}
 		if err := errors.Join(copyRelay(ctx, src, in, f, meter, info.Size()), f.Close(), in.Close()); err != nil {
+			p.BytesDone = meter.snapshotBytesDone()
 			return err
 		}
 	}
+	p.BytesDone = meter.snapshotBytesDone()
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		if e.mode.IsDir() && e.mode.Perm() != 0700 {
@@ -297,15 +299,20 @@ func (s *Service) runRelay(ctx context.Context, src, dst *sftp.Client, root, tar
 	return dst.Rename(stage, target)
 }
 func (s *Service) register(p model.TransferProgress, cancel context.CancelFunc) model.TransferProgress {
+	now := time.Now()
 	p.TransferID = uuid.NewString()
 	p.Status = "running"
+	p.StartedAt = now.UnixMilli()
+	p.UpdatedAt = p.StartedAt
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.active[p.TransferID] = activeTransfer{cancel, time.Now()}
+	s.active[p.TransferID] = activeTransfer{cancel, now}
 	s.progress[p.TransferID] = p
 	return p
 }
 func (s *Service) complete(ctx context.Context, p model.TransferProgress, err error) error {
+	now := time.Now()
+	p.UpdatedAt = now.UnixMilli()
 	p.Status = "done"
 	if err != nil {
 		p.Status = "error"
@@ -316,7 +323,7 @@ func (s *Service) complete(ctx context.Context, p model.TransferProgress, err er
 		p.Error = err.Error()
 	}
 	s.mu.Lock()
-	if elapsed := time.Since(s.active[p.TransferID].started); elapsed > 0 {
+	if elapsed := now.Sub(s.active[p.TransferID].started); elapsed > 0 {
 		p.BytesPerSec = int64(float64(p.BytesDone) / elapsed.Seconds())
 	}
 	if p.Status == "done" {

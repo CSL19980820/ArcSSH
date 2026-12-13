@@ -171,6 +171,31 @@ func TestSftpUploadDirectoryDialogAndRemoteHistory(t *testing.T) {
 	if err != nil || fetched.Status != "done" || fetched.TransferID != transferID {
 		t.Fatalf("GetTransfer failed for folder upload: err=%v fetched=%+v", err, fetched)
 	}
+
+	// Single-RTT editable file read + checked save + conflict detection via App API.
+	editTarget := demo.Home + "/deploy-bundle/README.md"
+	opened, err := a.SftpReadEditableFileWithEncoding(sess.SessionID, editTarget, false, "utf-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.ModTime == 0 || opened.PermOctal == "" {
+		t.Fatalf("expected editable stat fields from read, got %+v", opened)
+	}
+	savedRes, err := a.SftpSaveEditableFile(sess.SessionID, editTarget, "updated v1\n", "utf-8", opened.ModTime, opened.Size)
+	if err != nil || !savedRes.Saved || savedRes.Conflict || savedRes.Size != int64(len("updated v1\n")) {
+		t.Fatalf("SftpSaveEditableFile failed: res=%+v err=%v", savedRes, err)
+	}
+	if err := a.SftpWriteText(sess.SessionID, editTarget, "external change longer content\n"); err != nil {
+		t.Fatal(err)
+	}
+	conflictRes, err := a.SftpSaveEditableFile(sess.SessionID, editTarget, "stale client edit\n", "utf-8", savedRes.ModTime, savedRes.Size)
+	if err != nil || conflictRes.Saved || !conflictRes.Conflict {
+		t.Fatalf("expected conflict on stale baseline: res=%+v err=%v", conflictRes, err)
+	}
+	forcedRes, err := a.SftpSaveEditableFile(sess.SessionID, editTarget, "forced save\n", "utf-8", 0, -1)
+	if err != nil || !forcedRes.Saved || forcedRes.Conflict {
+		t.Fatalf("expected forced save to succeed: res=%+v err=%v", forcedRes, err)
+	}
 }
 
 func TestAppPiSkillsLifecycle(t *testing.T) {

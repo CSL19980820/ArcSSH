@@ -301,14 +301,26 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 	netCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	root := result.rootConn
+	const tcpSocketBufferBytes = 256 * 1024
 	dial := contextDial(func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{KeepAlive: 15 * time.Second}).DialContext(ctx, network, address)
+		d := &net.Dialer{
+			Timeout: timeout,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     15 * time.Second,
+				Interval: 5 * time.Second,
+				Count:    3,
+			},
+		}
+		conn, err := d.DialContext(ctx, network, address)
 		if err == nil {
 			if tcp, ok := conn.(*net.TCPConn); ok {
 				if err := tcp.SetNoDelay(true); err != nil {
 					conn.Close()
 					return nil, err
 				}
+				_ = tcp.SetReadBuffer(tcpSocketBufferBytes)
+				_ = tcp.SetWriteBuffer(tcpSocketBufferBytes)
 			}
 			result.rootConn = conn
 		}

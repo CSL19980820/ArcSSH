@@ -203,6 +203,19 @@ func (a *App) SftpWriteEditableFile(sessionId, remotePath, content, encoding str
 	})
 }
 
+func (a *App) SftpSaveEditableFile(sessionId, remotePath, content, encoding string, expectedModTime, expectedSize int64) (model.SftpSaveResult, error) {
+	var result model.SftpSaveResult
+	if err := validRemote(remotePath); err != nil {
+		return result, err
+	}
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		var err error
+		result, err = fileops.WriteEditableChecked(c, remotePath, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB, expectedModTime, expectedSize)
+		return err
+	})
+	return result, err
+}
+
 func (a *App) SftpUploadDialog(sessionId, remoteDir string) ([]string, error) {
 	if a.dialogs.SelectUploads == nil {
 		return nil, errors.New("native file dialog is unavailable")
@@ -306,11 +319,6 @@ func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir
 }
 
 func (a *App) GetTransfer(id string) (model.TransferProgress, error) {
-	if a.folderTransfers != nil {
-		if p, ok := a.folderTransfers.get(id); ok {
-			return p, nil
-		}
-	}
 	return a.files.GetTransfer(id)
 }
 func (a *App) SftpRelayTransfer(srcID, srcPath, dstID, dstPath string) (string, error) {
@@ -383,8 +391,5 @@ func (a *App) SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, 
 	})
 }
 func (a *App) SftpCancelTransfer(transferId string) error {
-	if a.folderTransfers != nil && a.folderTransfers.cancel(transferId) {
-		return nil
-	}
 	return a.files.Cancel(transferId)
 }

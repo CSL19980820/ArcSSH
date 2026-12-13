@@ -14,7 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const maxConcurrentTransferChannels = 2
+const maxConcurrentTransferChannels = 4
 
 type transferLimiter struct {
 	sem  chan struct{}
@@ -172,7 +172,7 @@ func (s *Session) openTransferChannel(ctx context.Context, limited bool) (*sftp.
 	return f.client, closeFile, nil
 }
 
-// TransferFiles opens a separate channel (capped to 2 concurrent transfer channels per session)
+// TransferFiles opens a separate channel (capped to 4 concurrent transfer channels per session)
 // so cancellation can interrupt file I/O without closing the shared SFTP channel or the terminal.
 func (s *Session) TransferFiles(ctx context.Context) (*sftp.Client, func(), error) {
 	return s.openTransferChannel(ctx, true)

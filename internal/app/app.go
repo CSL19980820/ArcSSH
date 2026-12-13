@@ -57,10 +57,9 @@ type App struct {
 	store          *store.Store
 	keys           *sshclient.KnownHosts
 	sessions       *sshclient.Manager
-	ws              *ws.Server
-	files           *fileops.Service
-	folderTransfers *folderTransferRegistry
-	dialogs         Dialogs
+	ws             *ws.Server
+	files          *fileops.Service
+	dialogs        Dialogs
 	ctx            context.Context
 	cancel         context.CancelFunc
 	collector      service.Collector
@@ -110,10 +109,9 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 		store:          vault,
 		keys:           keys,
 		sessions:       sessions,
-		ws:              terminal,
-		files:           fileops.New(emit),
-		folderTransfers: newFolderTransferRegistry(),
-		dialogs:         dialogs,
+		ws:             terminal,
+		files:          fileops.New(emit),
+		dialogs:        dialogs,
 		ctx:            ctx,
 		cancel:         cancel,
 		ephemeralHosts: make(map[string]model.HostConfig),
@@ -304,7 +302,7 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 		p.TimeoutMs = 10000
 	}
 	if p.KeepaliveMaxCount == 0 {
-		p.KeepaliveMaxCount = 3
+		p.KeepaliveMaxCount = 5
 	}
 	if p.MonitorIntervalMs == 0 {
 		p.MonitorIntervalMs = 2000

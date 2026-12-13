@@ -196,7 +196,7 @@ func TestNewDefaultsLegacyUpgradeAndDebouncedUsageFlush(t *testing.T) {
 		!p.SftpShowHidden || p.TerminalFontWeight != "400" || p.TerminalFontWeightBold != "600" || p.TerminalLetterSpacing != 0 ||
 		!p.TerminalInlineGhost || p.EditorOpenMode != "split" || p.EditorSplitLayout != "top" || !p.EditorWordWrap ||
 		p.EditorTabSize != 2 || p.EditorFontSize != 13 || p.EditorBackupBeforeSave || p.SftpSidebarWidth != 260 ||
-		p.DefaultHostTimeoutMs != 10000 || p.DefaultHostKeepaliveMs != 5000 || p.DefaultHostKeepaliveMaxCount != 3 ||
+		p.DefaultHostTimeoutMs != 10000 || p.DefaultHostKeepaliveMs != 10000 || p.DefaultHostKeepaliveMaxCount != 5 ||
 		p.DefaultHostTermType != "xterm-256color" || p.DefaultHostEncoding != "utf-8" || p.DefaultHostCompression ||
 		!p.DefaultHostFollowCwd || !p.DefaultHostOpenFiles || p.DefaultHostOpenMonitor {
 		t.Fatalf("unexpected upgraded prefs: %+v", p)

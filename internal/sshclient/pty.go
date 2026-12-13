@@ -21,11 +21,14 @@ import (
 const (
 	// DefaultPTYBufferSize bounds in-flight PTY output per shell at 512 KiB so
 	// fast remote streams backpressure SSH instead of growing memory unboundedly.
-	DefaultPTYBufferSize = 512 * 1024
+	DefaultPTYBufferSize   = 512 * 1024
+	initialPTYBufferSize   = 16 * 1024
+	defaultShrinkIdleDelay = 2 * time.Second
+	shrinkLowWaterDrains   = 4
 
 	defaultPTYCols = 80
 	defaultPTYRows = 24
-	cwdDebounce    = 120 * time.Millisecond
+	cwdDebounce    = 60 * time.Millisecond
 )
 
 var ErrInputEncoding = errors.New("terminal input cannot be represented in GBK")
@@ -78,33 +81,111 @@ func (w *gbkInput) Write(input []byte) (int, error) {
 	return len(input), nil
 }
 
-// OutputBuffer is a fixed-capacity ring buffer decoupling SSH PTY reads from
+// OutputBuffer is an elastic ring buffer decoupling SSH PTY reads from
 // WebSocket writes with clean cancellation and zero leaked goroutines.
+// It starts at 16 KiB (or capacity if smaller), doubles on saturation up to
+// capacity, and shrinks back to 16 KiB when drained and idle or oversized.
 type OutputBuffer struct {
-	mu          sync.Mutex
-	buf         []byte
-	head        int
-	size        int
-	writeClosed bool
-	writeErr    error
-	readClosed  bool
-	readReady   chan struct{}
-	writeReady  chan struct{}
-	writeDoneCh chan struct{}
-	closedCh    chan struct{}
+	mu              sync.Mutex
+	buf             []byte
+	head            int
+	size            int
+	initCap         int
+	maxCap          int
+	maxUsedInWindow int
+	smallDrains     int
+	activitySeq     uint64
+	shrinkGen       uint64
+	shrinkDelay     time.Duration
+	shrinkTimer     *time.Timer
+	writeClosed     bool
+	writeErr        error
+	readClosed      bool
+	readReady       chan struct{}
+	writeReady      chan struct{}
+	writeDoneCh     chan struct{}
+	closedCh        chan struct{}
 }
 
 func NewOutputBuffer(capacity int) *OutputBuffer {
 	if capacity <= 0 {
 		capacity = DefaultPTYBufferSize
 	}
+	initCap := min(capacity, initialPTYBufferSize)
 	return &OutputBuffer{
-		buf:         make([]byte, capacity),
+		buf:         make([]byte, initCap),
+		initCap:     initCap,
+		maxCap:      capacity,
+		shrinkDelay: defaultShrinkIdleDelay,
 		readReady:   make(chan struct{}, 1),
 		writeReady:  make(chan struct{}, 1),
 		writeDoneCh: make(chan struct{}),
 		closedCh:    make(chan struct{}),
 	}
+}
+
+// Cap returns the current allocated backing capacity of the ring buffer.
+func (b *OutputBuffer) Cap() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.buf)
+}
+
+func (b *OutputBuffer) growLocked() {
+	curCap := len(b.buf)
+	if curCap >= b.maxCap {
+		return
+	}
+	nextCap := min(curCap*2, b.maxCap)
+	if nextCap <= curCap {
+		return
+	}
+	next := make([]byte, nextCap)
+	if b.size > 0 {
+		first := min(b.size, curCap-b.head)
+		copy(next[:first], b.buf[b.head:b.head+first])
+		if first < b.size {
+			copy(next[first:b.size], b.buf[0:b.size-first])
+		}
+	}
+	b.buf = next
+	b.head = 0
+	b.smallDrains = 0
+	if b.shrinkTimer != nil {
+		b.shrinkTimer.Stop()
+	}
+}
+
+func (b *OutputBuffer) shrinkLocked() {
+	if b.readClosed || b.size > 0 || len(b.buf) <= b.initCap {
+		return
+	}
+	b.buf = make([]byte, b.initCap)
+	b.head = 0
+	b.maxUsedInWindow = 0
+	b.smallDrains = 0
+	if b.shrinkTimer != nil {
+		b.shrinkTimer.Stop()
+	}
+}
+
+func (b *OutputBuffer) scheduleShrinkLocked() {
+	if b.shrinkDelay <= 0 || b.readClosed || b.size > 0 || len(b.buf) <= b.initCap {
+		return
+	}
+	b.activitySeq++
+	b.shrinkGen = b.activitySeq
+	if b.shrinkTimer != nil {
+		b.shrinkTimer.Reset(b.shrinkDelay)
+		return
+	}
+	b.shrinkTimer = time.AfterFunc(b.shrinkDelay, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.activitySeq == b.shrinkGen {
+			b.shrinkLocked()
+		}
+	})
 }
 
 func signalChan(ch chan struct{}) {
@@ -125,7 +206,15 @@ func (b *OutputBuffer) Write(p []byte) (int, error) {
 			b.mu.Unlock()
 			return written, io.ErrClosedPipe
 		}
+		b.activitySeq++
+		if b.shrinkTimer != nil {
+			b.shrinkTimer.Stop()
+		}
 		space := len(b.buf) - b.size
+		if space == 0 && len(b.buf) < b.maxCap {
+			b.growLocked()
+			space = len(b.buf) - b.size
+		}
 		if space > 0 {
 			n := min(len(p)-written, space)
 			tail := (b.head + b.size) % len(b.buf)
@@ -135,6 +224,12 @@ func (b *OutputBuffer) Write(p []byte) (int, error) {
 				copy(b.buf[0:n-first], p[written+first:written+n])
 			}
 			b.size += n
+			if b.size > b.maxUsedInWindow {
+				b.maxUsedInWindow = b.size
+			}
+			if b.size > len(b.buf)/2 {
+				b.smallDrains = 0
+			}
 			written += n
 			signalChan(b.readReady)
 			b.mu.Unlock()
@@ -162,6 +257,22 @@ func (b *OutputBuffer) drainLocked(dst []byte) int {
 	b.size -= n
 	if b.size == 0 {
 		b.head = 0
+		if len(b.buf) > b.initCap {
+			if b.maxUsedInWindow <= len(b.buf)/4 {
+				b.smallDrains++
+			} else {
+				b.smallDrains = 0
+			}
+			b.maxUsedInWindow = 0
+			if b.smallDrains >= shrinkLowWaterDrains || (len(b.buf) >= b.initCap*16 && b.smallDrains >= 2) {
+				b.shrinkLocked()
+			} else {
+				b.scheduleShrinkLocked()
+			}
+		} else {
+			b.maxUsedInWindow = 0
+			b.smallDrains = 0
+		}
 	} else {
 		b.head = (b.head + n) % len(b.buf)
 	}
@@ -268,6 +379,14 @@ func (b *OutputBuffer) Close() error {
 		return nil
 	}
 	b.readClosed = true
+	b.activitySeq++
+	if b.shrinkTimer != nil {
+		b.shrinkTimer.Stop()
+		b.shrinkTimer = nil
+	}
+	b.buf = nil
+	b.size = 0
+	b.head = 0
 	close(b.closedCh)
 	return nil
 }

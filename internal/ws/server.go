@@ -24,11 +24,18 @@ const (
 	wsReadBufferSize    = 16 * 1024
 	wsWriteBufferSize   = 64 * 1024
 	wsMaxBatchBytes     = 64 * 1024
-	wsCoalesceWindow    = 6 * time.Millisecond
-	wsFastIdleThreshold = 8 * time.Millisecond
+	wsCoalesceWindow    = 3 * time.Millisecond
+	wsFastIdleThreshold = 6 * time.Millisecond
 	wsFlowWindowBytes   = 512 * 1024
 	wsControlTimeout    = time.Second
 )
+
+var wsFramePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, wsMaxBatchBytes+1)
+		return &buf
+	},
+}
 
 var processToken = sync.OnceValues(func() (string, error) {
 	var value [32]byte
@@ -434,7 +441,9 @@ func (s *Server) streamEndpoint(conn *websocket.Conn, ep ptyEndpoint) {
 		}
 	}()
 
-	frame := make([]byte, wsMaxBatchBytes+1)
+	framePtr := wsFramePool.Get().(*[]byte)
+	frame := *framePtr
+	defer wsFramePool.Put(framePtr)
 	frame[0] = 0x00
 	coalesceTimer := time.NewTimer(wsCoalesceWindow)
 	coalesceTimer.Stop()
@@ -454,8 +463,8 @@ func (s *Server) streamEndpoint(conn *websocket.Conn, ep ptyEndpoint) {
 					err = tryErr
 				}
 			}
-			// Low-frequency bursts (>8ms since previous frame) flush immediately at 0ms.
-			// Sustained high-throughput streams coalesce up to 6ms or 64 KiB per frame.
+			// Low-frequency bursts (>6ms since previous frame) flush immediately at 0ms.
+			// Sustained high-throughput streams coalesce up to 3ms or 64 KiB per frame.
 			if err == nil && n < maxChunk && !lastSend.IsZero() && time.Since(lastSend) <= wsFastIdleThreshold {
 				coalesceTimer.Reset(wsCoalesceWindow)
 				for n < maxChunk && err == nil {

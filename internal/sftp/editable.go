@@ -48,13 +48,20 @@ func checkSize(size int64, maxMB int) error {
 	return nil
 }
 
+func fillEditableStat(v *model.EditableFile, info os.FileInfo) {
+	v.Size = info.Size()
+	v.ModTime = info.ModTime().UnixMilli()
+	v.Mode = info.Mode().String()
+	v.PermOctal = fmt.Sprintf("%04o", octalPerm(info.Mode()))
+}
+
 func readFile(c *sftp.Client, target string, maxMB int, stopOnBinary bool) (v model.EditableFile, data []byte, err error) {
 	v = model.EditableFile{Path: target, MaxSizeMB: maxMB}
 	info, err := c.Stat(target)
 	if err != nil {
 		return v, nil, err
 	}
-	v.Size = info.Size()
+	fillEditableStat(&v, info)
 	if err := checkSize(v.Size, maxMB); err != nil {
 		return v, nil, err
 	}
@@ -66,22 +73,30 @@ func readFile(c *sftp.Client, target string, maxMB int, stopOnBinary bool) (v mo
 		return v, nil, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	var prefix [8192]byte
-	n, err := io.ReadFull(f, prefix[:])
+
+	const probeLimit = 8192
+	maxBytes := int64(maxMB) << 20
+	var raw []byte
+	if v.Size < probeLimit {
+		probeLen := min(max(int(v.Size)+1, 512), probeLimit)
+		raw = make([]byte, probeLen)
+	} else {
+		bufCap := int(min(v.Size+bytes.MinRead, maxBytes+bytes.MinRead))
+		raw = make([]byte, probeLimit, max(bufCap, probeLimit))
+	}
+	n, err := io.ReadFull(f, raw)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return v, nil, err
 	}
-	v.IsBinary = bytes.IndexByte(prefix[:n], 0) >= 0
+	v.IsBinary = bytes.IndexByte(raw[:n], 0) >= 0
 	if stopOnBinary && v.IsBinary {
 		return v, nil, nil
 	}
-	if n < len(prefix) {
+	if n < len(raw) {
 		v.Size = int64(n)
-		return v, prefix[:n], nil
+		return v, raw[:n], nil
 	}
-	maxBytes := int64(maxMB) << 20
-	buf := bytes.NewBuffer(make([]byte, 0, max(v.Size, int64(n))+bytes.MinRead))
-	buf.Write(prefix[:n])
+	buf := bytes.NewBuffer(raw[:n])
 	// Use sftp.File.WriteTo directly (without LimitReader wrapper) so pkg/sftp
 	// runs its 64-request concurrent read pipeline for the remainder of the file.
 	cw := &cappedBufferWriter{buf: buf, maxSize: maxBytes - int64(n)}
@@ -91,8 +106,15 @@ func readFile(c *sftp.Client, target string, maxMB int, stopOnBinary bool) (v mo
 		}
 		return v, nil, err
 	}
-	v.Size = int64(buf.Len())
-	return v, buf.Bytes(), checkSize(v.Size, maxMB)
+	out := buf.Bytes()
+	if len(raw) < probeLimit {
+		v.IsBinary = bytes.IndexByte(out[:min(len(out), probeLimit)], 0) >= 0
+		if stopOnBinary && v.IsBinary {
+			return v, nil, nil
+		}
+	}
+	v.Size = int64(len(out))
+	return v, out, checkSize(v.Size, maxMB)
 }
 
 func ReadText(c *sftp.Client, target string, maxMB int) (string, error) {
@@ -154,25 +176,77 @@ func ReadEditableWithEncoding(c *sftp.Client, target string, force bool, encodin
 	}
 }
 
-func WriteEditable(c *sftp.Client, target, content, encoding string, maxMB int) error {
-	switch encoding {
-	case "gbk":
+func encodeEditableContent(content, encoding string, maxMB int) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gbk", "gb18030":
 		value, err := simplifiedchinese.GB18030.NewEncoder().String(content)
 		if err != nil {
-			return err
+			return "", err
 		}
 		content = value
 	case "utf8", "utf-8", "":
 		if !utf8.ValidString(content) {
-			return errors.New("content is not valid UTF-8 text")
+			return "", errors.New("content is not valid UTF-8 text")
 		}
 	default:
-		return fmt.Errorf("unknown encoding %q", encoding)
+		return "", fmt.Errorf("unknown encoding %q", encoding)
 	}
 	if err := checkSize(int64(len(content)), maxMB); err != nil {
+		return "", err
+	}
+	return content, nil
+}
+
+func WriteEditable(c *sftp.Client, target, content, encoding string, maxMB int) error {
+	encoded, err := encodeEditableContent(content, encoding, maxMB)
+	if err != nil {
 		return err
 	}
-	return writeFile(c, target, content, true)
+	return writeFile(c, target, encoded, true)
+}
+
+func saveResultFromInfo(saved, conflict bool, info os.FileInfo) model.SftpSaveResult {
+	return model.SftpSaveResult{
+		Saved:     saved,
+		Conflict:  conflict,
+		ModTime:   info.ModTime().UnixMilli(),
+		Size:      info.Size(),
+		Mode:      info.Mode().String(),
+		PermOctal: fmt.Sprintf("%04o", octalPerm(info.Mode())),
+	}
+}
+
+// WriteEditableChecked performs baseline conflict detection, atomic write, and metadata refresh
+// in a single Stat -> write -> Stat round-trip sequence.
+func WriteEditableChecked(c *sftp.Client, target, content, encoding string, maxMB int, expectedModTime, expectedSize int64) (model.SftpSaveResult, error) {
+	encoded, err := encodeEditableContent(content, encoding, maxMB)
+	if err != nil {
+		return model.SftpSaveResult{}, err
+	}
+	info, statErr := c.Stat(target)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return model.SftpSaveResult{}, statErr
+	}
+	if expectedModTime > 0 || expectedSize >= 0 {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return model.SftpSaveResult{Saved: false, Conflict: true}, nil
+		}
+		if info != nil {
+			actualModTime := info.ModTime().UnixMilli()
+			actualSize := info.Size()
+			if (expectedModTime > 0 && actualModTime != expectedModTime) || (expectedSize >= 0 && actualSize != expectedSize) {
+				return saveResultFromInfo(false, true, info), nil
+			}
+		}
+	}
+	if err := writeFileWithStat(c, target, encoded, true, info, statErr); err != nil {
+		return model.SftpSaveResult{}, err
+	}
+	afterInfo, err := c.Stat(target)
+	if err != nil {
+		return model.SftpSaveResult{}, err
+	}
+	return saveResultFromInfo(true, false, afterInfo), nil
 }
 
 func WriteText(c *sftp.Client, target, content string, maxMB int) error {
@@ -193,10 +267,14 @@ func writeStringConcurrent(f *sftp.File, content string) error {
 	return err
 }
 
-func writeFile(c *sftp.Client, target, content string, direct bool) (err error) {
-	info, err := c.Stat(target)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+func writeFile(c *sftp.Client, target, content string, direct bool) error {
+	info, statErr := c.Stat(target)
+	return writeFileWithStat(c, target, content, direct, info, statErr)
+}
+
+func writeFileWithStat(c *sftp.Client, target, content string, direct bool, info os.FileInfo, statErr error) (err error) {
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
 	temp := path.Join(path.Dir(target), ".arcssh-"+uuid.NewString())
 	f, err := c.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)

@@ -371,6 +371,18 @@ type EditableFile struct {
 	Size      int64  `json:"size"`
 	IsBinary  bool   `json:"isBinary"`
 	MaxSizeMB int    `json:"maxSizeMB"`
+	ModTime   int64  `json:"modTime,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	PermOctal string `json:"permOctal,omitempty"`
+}
+
+type SftpSaveResult struct {
+	Saved     bool   `json:"saved"`
+	Conflict  bool   `json:"conflict"`
+	ModTime   int64  `json:"modTime"`
+	Size      int64  `json:"size"`
+	Mode      string `json:"mode"`
+	PermOctal string `json:"permOctal"`
 }
 
 type TransferProgress struct {

@@ -183,6 +183,7 @@ func (m *Manager) ReconnectSession(sessionID string, h model.HostConfig, cols, r
 	old := m.sessions[sessionID]
 	if old != nil {
 		delete(m.sessions, sessionID)
+		m.lifecycle.Add(1)
 	}
 	m.dialing.Add(1)
 	m.mu.Unlock()
@@ -191,7 +192,10 @@ func (m *Manager) ReconnectSession(sessionID string, h model.HostConfig, cols, r
 	m.emit("session:status", model.SessionStatus{SessionID: sessionID, Status: "connecting"})
 	if old != nil {
 		old.cancel(errSessionReplaced)
-		old.stop()
+		go func() {
+			defer m.lifecycle.Done()
+			old.stop()
+		}()
 	}
 
 	info, err := m.connect(sessionID, h, cols, rows)
@@ -249,10 +253,11 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 		s.stop()
 		return model.SessionInfo{}, err
 	}
-	// Give fast hosts a brief window so initialCwd/homeDir lands in ConnectHost's first response.
+	// Give fast hosts a brief window so initialCwd/homeDir lands in ConnectHost's first response;
+	// slower hosts push shell:cwd asynchronously once identity finishes.
 	select {
 	case <-identityDone:
-	case <-time.After(120 * time.Millisecond):
+	case <-time.After(25 * time.Millisecond):
 	case <-ctx.Done():
 	}
 

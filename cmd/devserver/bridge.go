@@ -111,7 +111,7 @@ func api(a *app.App) http.HandlerFunc {
 		}
 		limit := 64 << 20
 		switch r.PathValue("method") {
-		case "SftpWriteText", "SftpWriteEditableFile":
+		case "SftpWriteText", "SftpWriteEditableFile", "SftpSaveEditableFile":
 			limit = model.EditRequestBytes(model.MaxEditFileSizeMB)
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, int64(limit))
