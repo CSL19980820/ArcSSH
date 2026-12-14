@@ -66,7 +66,10 @@ function ModalChromeHeader({
   showCloseButton = true
 }: ModalChromeHeaderProps) {
   return (
-    <div className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-5 py-2.5">
+    <div
+      data-dialog-drag-handle=""
+      className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-5 py-2.5 select-none"
+    >
       <div className="flex min-w-0 items-center gap-2.5">
         {icon && (
           <div

@@ -1,5 +1,6 @@
 import * as React from "react"
 import { cn } from "@/lib/utils"
+import { mergeRefs, useDraggableDialog } from "@/lib/useDraggableDialog"
 import { XIcon } from "@/components/icons"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
@@ -54,16 +55,29 @@ function DialogContent({
   children,
   showCloseButton = true,
   instant = false,
+  ref,
+  onPointerDownCapture,
+  onDoubleClick,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
   instant?: boolean
 }) {
+  const drag = useDraggableDialog<HTMLDivElement>()
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay instant={instant} />
       <DialogPrimitive.Content
+        ref={mergeRefs(drag.contentRef, ref)}
         data-slot="dialog-content"
+        onPointerDownCapture={(e) => {
+          onPointerDownCapture?.(e)
+          drag.onPointerDownCapture(e)
+        }}
+        onDoubleClick={(e) => {
+          onDoubleClick?.(e)
+          drag.onDoubleClick(e)
+        }}
         className={cn(
           "fixed top-[5%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-0 gap-4 rounded-xl bg-popover p-5 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none sm:max-w-lg",
           instant ? "arc-dialog-instant" : "arc-dialog-anim",
@@ -90,7 +104,8 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-1.5 text-left", className)}
+      data-dialog-drag-handle=""
+      className={cn("flex flex-col gap-1.5 text-left select-none", className)}
       {...props}
     />
   )

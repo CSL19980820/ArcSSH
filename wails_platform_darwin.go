@@ -38,3 +38,9 @@ func registerPlatformAttention(runtimeCtx *atomic.Pointer[context.Context]) {
 		}
 	})
 }
+
+func hideWindowNonBlocking(ctx context.Context) {
+	if ctx != nil {
+		runtime.WindowHide(ctx)
+	}
+}

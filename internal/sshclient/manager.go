@@ -36,6 +36,7 @@ type Manager struct {
 	token              string
 	authMu             sync.Mutex
 	pendingAuthPrompts map[string]chan authPromptResp
+	probes             probePool
 }
 
 func NewManager(dialer *Dialer, emit func(string, any), baseURL, token string, shellInfo func(string, string, int64) model.ShellInfo) *Manager {
@@ -212,6 +213,7 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 		return model.SessionInfo{}, err
 	}
 
+	conn.MarkShared()
 	ctx, cancel := context.WithCancelCause(m.ctx)
 	s := &Session{conn: conn, ctx: ctx, cancel: cancel, done: make(chan struct{}), prefs: h.Prefs, shells: make(map[string]*Shell), emit: m.emit, shellInfo: m.shellInfo}
 	s.info = model.SessionInfo{

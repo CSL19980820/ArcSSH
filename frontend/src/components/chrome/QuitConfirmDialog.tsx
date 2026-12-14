@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { AlertTriangle, FileCode2, LogOut } from '@/components/icons'
-import { useShallow } from 'zustand/react/shallow'
 import { backendApi, isWailsRuntime, quitApp } from '@/api/backend'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { getDirtyEditorFiles, saveAllDirtyEditors, useUiStore } from '@/stores/uiStore'
@@ -10,13 +9,11 @@ import { Button } from '@/components/ui/button'
 
 function QuitConfirmDialogInner() {
   const setOpen = useUiStore((s) => s.setQuitConfirmOpen)
-  const { activeSessions, sessionById } = useSessionsStore(
-    useShallow((s) => ({
-      activeSessions: s.sessions.filter(
-        (item) => item.status === 'connected' || item.status === 'connecting'
-      ),
-      sessionById: s.sessionById
-    }))
+  const sessions = useSessionsStore((s) => s.sessions)
+  const sessionById = useSessionsStore((s) => s.sessionById)
+  const activeSessions = useMemo(
+    () => sessions.filter((item) => item.status === 'connected' || item.status === 'connecting'),
+    [sessions]
   )
   const editorBySession = useUiStore((s) => s.editorBySession)
   const dirtyFiles = useMemo(() => getDirtyEditorFiles(), [editorBySession])
@@ -30,7 +27,6 @@ function QuitConfirmDialogInner() {
 
   const executeQuit = async () => {
     setQuitting(true)
-    setOpen(false)
     if (isWailsRuntime()) {
       try {
         await backendApi.forceQuit()

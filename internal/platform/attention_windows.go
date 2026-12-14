@@ -69,22 +69,33 @@ func RequestAttention() {
 	_, _, _ = procFlashWindowEx.Call(uintptr(unsafe.Pointer(&info)))
 }
 
-func findMainProcessWindow() uintptr {
-	pid := windows.GetCurrentProcessId()
-	var found uintptr
-	cb := syscall.NewCallback(func(hwnd, lparam uintptr) uintptr {
-		var winPID uint32
-		_, _, _ = procGetWindowThreadID.Call(hwnd, uintptr(unsafe.Pointer(&winPID)))
-		if winPID != pid {
-			return 1
-		}
-		visible, _, _ := procIsWindowVisible.Call(hwnd)
-		if visible == 0 {
-			return 1
-		}
-		found = hwnd
-		return 0
+var (
+	enumWindowMu     sync.Mutex
+	enumTargetPID    uint32
+	enumFoundHWND    uintptr
+	enumWindowOnceCB = sync.OnceValue(func() uintptr {
+		return syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+			var winPID uint32
+			_, _, _ = procGetWindowThreadID.Call(hwnd, uintptr(unsafe.Pointer(&winPID)))
+			if winPID != enumTargetPID {
+				return 1
+			}
+			visible, _, _ := procIsWindowVisible.Call(hwnd)
+			if visible == 0 {
+				return 1
+			}
+			enumFoundHWND = hwnd
+			return 0
+		})
 	})
+)
+
+func findMainProcessWindow() uintptr {
+	cb := enumWindowOnceCB()
+	enumWindowMu.Lock()
+	defer enumWindowMu.Unlock()
+	enumTargetPID = windows.GetCurrentProcessId()
+	enumFoundHWND = 0
 	_, _, _ = procEnumWindows.Call(cb, 0)
-	return found
+	return enumFoundHWND
 }

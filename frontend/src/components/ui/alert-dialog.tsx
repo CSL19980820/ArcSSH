@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import { cn } from "@/lib/utils"
+import { mergeRefs, useDraggableDialog } from "@/lib/useDraggableDialog"
 import { AlertDialog as AlertDialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
@@ -47,16 +48,29 @@ function AlertDialogOverlay({
 function AlertDialogContent({
   className,
   size = "default",
+  ref,
+  onPointerDownCapture,
+  onDoubleClick,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Content> & {
   size?: "default" | "sm"
 }) {
+  const drag = useDraggableDialog<HTMLDivElement>()
   return (
     <AlertDialogPortal>
       <AlertDialogOverlay />
       <AlertDialogPrimitive.Content
+        ref={mergeRefs(drag.contentRef, ref)}
         data-slot="alert-dialog-content"
         data-size={size}
+        onPointerDownCapture={(e) => {
+          onPointerDownCapture?.(e)
+          drag.onPointerDownCapture(e)
+        }}
+        onDoubleClick={(e) => {
+          onDoubleClick?.(e)
+          drag.onDoubleClick(e)
+        }}
         className={cn(
           "group/alert-dialog-content fixed top-[5%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-0 gap-4 rounded-xl bg-popover p-5 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
           className
@@ -74,8 +88,9 @@ function AlertDialogHeader({
   return (
     <div
       data-slot="alert-dialog-header"
+      data-dialog-drag-handle=""
       className={cn(
-        "grid grid-rows-[auto_1fr] place-items-start gap-1.5 text-left has-data-[slot=alert-dialog-media]:grid-rows-[auto_1fr]",
+        "grid grid-rows-[auto_1fr] place-items-start gap-1.5 text-left select-none has-data-[slot=alert-dialog-media]:grid-rows-[auto_1fr]",
         className
       )}
       {...props}

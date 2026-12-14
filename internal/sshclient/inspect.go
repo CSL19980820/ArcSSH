@@ -12,8 +12,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// InterruptStalled closes the physical transport only if a cancelled channel operation cannot return.
+// InterruptStalled closes a dedicated transport only if a cancelled channel operation cannot return.
+// Transports shared with an active interactive Session are never closed here; their health is
+// governed exclusively by the Session keepalive loop and explicit session teardown.
 func (c *Connection) InterruptStalled(ctx context.Context) func() {
+	if c == nil || c.IsShared() {
+		return func() {}
+	}
 	finished, joined := make(chan struct{}), make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(joined)

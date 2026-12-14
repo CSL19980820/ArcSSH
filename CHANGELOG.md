@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-13
+## [0.11.0] - 2026-12-14
 
 ### Performance & Resilience
-- **Fast Connection & Stutter-Free Reconnect**: Reduced initial SFTP working directory wait from `120 ms` to `25 ms`, moved reconnect drain/cleanup to asynchronous background routines so dialing is never blocked, and decoupled SSH keepalive probes with independent per-probe timeouts (default `10s × 5` retries) for resilient weak-network recovery.
+- **Fast Connection & Stutter-Free Reconnect**: Reduced initial SFTP working directory wait from `120 ms` to `25 ms`, moved reconnect drain/cleanup to asynchronous background routines so dialing is never blocked, and decoupled SSH keepalive probes into a race-free single-ticker state machine (default `10s × 5` retries with full per-probe grace window and widened TCP keepalive budget) for resilient weak-network recovery.
+- **Pooled Host Probes & Self-Healing Transport**: Reused active terminal sessions and warm pooled SSH connections for background host metrics probing with transparent redial on stale sockets, transient offline debounce to eliminate status flicker, shared-connection stall protection so probe timeouts never drop live sessions, transparent SFTP sub-channel reopen on broken pipes, and extended terminal auto-reconnect backoff (`[2, 4, 8, 12, 15, 20, 30, 30]s`) with instant `online`/foreground wake-up.
 - **Zero-Jitter Terminal Streaming**: Switched low-frequency small terminal inputs/outputs to `0 ms` direct flush with a `3 ms` adaptive batching window under burst traffic.
 - **4-Channel SFTP & Instant Navigation**: Enabled 4 concurrent SFTP channels paired with a multi-file/folder worker pool, SWR instant (`0 ms`) directory listing cache with hover prefetch and optimistic local mutations, and single-round-trip `SftpSaveEditableFile` with baseline revision validation.
 - **Verified Latency Benchmarks**: End-to-end measurements on the release build show **218 ms** first paint, **18–22 ms** terminal echo, **7 ms** initial SFTP directory load, **29–32 ms** hover prefetch, **53 ms** single-RTT inline file save, and **23–26 ms** double-frame in-page tab switching.
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dual-Arch Windows Installers**: Verified native NSIS installer footprints at **13.86 MB** (`windows-amd64`) and **12.87 MB** (`windows-arm64`).
 
 ### UI Polish & New Capabilities
+- **Draggable Modals & Frameless Quit Stability**: Enabled zero-rerender viewport-clamped dragging (with double-click header reset) across 100% of modal dialogs, command palette, quick-open, and history modals; eliminated React 19 + Zustand `useShallow` white-screen crashes on quit confirmation, added top-level `AppErrorBoundary` recovery, and replaced synchronous Win32 window hiding with `ShowWindowAsync` + hard-timeout shutdown guards so closing never hangs.
 - **Refined Desktop Interface**: Removed verbose helper captions and developer jargon across all views, unifying crisp `105–150 ms` tactile press feedback.
 - **Windows System Tray & Quick Connect**: Added background tray residence with active session counter tooltip and favorite/recent host quick-connect menu.
 - **Folder Transfers, Terminal & Ops Productivity**: Added aggregated folder transfer jobs with a unified Transfer Center, streaming terminal semantic syntax highlighting, unified remote + local command history search, a Pi operations skills manager, and cross-platform `mcp_test` compatibility hardening (`go vet` clean across OS targets).

@@ -69,8 +69,8 @@ export const DEFAULT_PREFS: AppPrefs = {
   editorFontSize: 13,
   editorBackupBeforeSave: false,
   defaultHostTimeoutMs: 10000,
-  defaultHostKeepaliveMs: 5000,
-  defaultHostKeepaliveMaxCount: 3,
+  defaultHostKeepaliveMs: 10000,
+  defaultHostKeepaliveMaxCount: 5,
   defaultHostTermType: 'xterm-256color',
   defaultHostEncoding: 'utf-8',
   defaultHostCompression: false,
@@ -466,6 +466,7 @@ export interface HostsState {
 }
 
 let unsubEvents: Array<() => void> = []
+let initialNavApplied = false
 
 export const useHostsStore = create<HostsState>((set, get) => ({
   groups: [],
@@ -507,6 +508,11 @@ export const useHostsStore = create<HostsState>((set, get) => ({
       const prefs = normalizeAppPrefs(payload.prefs)
       set((s) => {
         let nav = s.selectedNav
+        // First load after startup opens the first group instead of "all hosts".
+        if (!initialNavApplied) {
+          initialNavApplied = true
+          if (nav === 'all') nav = buildGroupTree(groups, hosts)[0]?.group.id ?? 'all'
+        }
         if (
           nav !== 'all' &&
           nav !== 'favorites' &&

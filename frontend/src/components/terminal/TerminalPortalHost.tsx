@@ -265,6 +265,18 @@ export function PersistentTerminalHost() {
     }
   }, [livePanes])
 
+  useEffect(() => {
+    return () => {
+      for (const el of hostDivs.values()) {
+        el.remove()
+      }
+      hostDivs.clear()
+      slotMetaMap.clear()
+      slotMetaListeners.clear()
+      parkingDiv = null
+    }
+  }, [])
+
   return (
     <>
       <div

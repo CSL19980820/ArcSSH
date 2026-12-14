@@ -43,6 +43,19 @@ type Connection struct {
 	jumps    []*ssh.Client
 	rootConn net.Conn
 	Latency  time.Duration
+	shared   atomic.Bool
+}
+
+// MarkShared marks the transport as owned by an interactive Session so borrowed
+// background probes or cancelled subchannels never tear down the live connection.
+func (c *Connection) MarkShared() {
+	if c != nil {
+		c.shared.Store(true)
+	}
+}
+
+func (c *Connection) IsShared() bool {
+	return c != nil && c.shared.Load()
 }
 
 func (c *Connection) Close() {
@@ -307,9 +320,9 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 			Timeout: timeout,
 			KeepAliveConfig: net.KeepAliveConfig{
 				Enable:   true,
-				Idle:     15 * time.Second,
-				Interval: 5 * time.Second,
-				Count:    3,
+				Idle:     30 * time.Second,
+				Interval: 10 * time.Second,
+				Count:    6,
 			},
 		}
 		conn, err := d.DialContext(ctx, network, address)

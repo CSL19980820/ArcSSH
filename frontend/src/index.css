@@ -325,6 +325,8 @@
 
 .arc-window-drag { --wails-draggable: drag; }
 .arc-window-no-drag { --wails-draggable: no-drag; }
+[data-dialog-drag-handle] { cursor: grab; }
+[data-dragging='true'], [data-dragging='true'] [data-dialog-drag-handle] { cursor: grabbing !important; }
 .wails-drop-target-active { outline: 2px dashed var(--brand); outline-offset: -2px; }
 
 [data-density='compact'] { --row-height: 36px; --sftp-row-height: 28px; --table-header-height: 34px; --sidebar-item-height: 28px; --pane-padding: 8px; }

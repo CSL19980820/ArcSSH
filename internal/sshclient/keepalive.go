@@ -6,13 +6,17 @@ import (
 	"time"
 )
 
-const maxKeepaliveRequestTimeout = 8 * time.Second
+const minKeepaliveRequestGrace = 10 * time.Second
 
-func keepaliveRequestTimeout(interval time.Duration) time.Duration {
-	if interval > maxKeepaliveRequestTimeout {
-		return maxKeepaliveRequestTimeout
+// keepaliveGraceTicks computes how many ticker intervals a single in-flight
+// keepalive request may stay pending before counting its first timeout failure.
+// Sub-second intervals (used by unit tests) use 1 tick; production intervals
+// (>=1s) tolerate at least 10s of transient network jitter before incrementing failures.
+func keepaliveGraceTicks(interval time.Duration) int {
+	if interval <= 0 || interval < time.Second || interval >= minKeepaliveRequestGrace {
+		return 1
 	}
-	return interval
+	return int((minKeepaliveRequestGrace + interval - 1) / interval)
 }
 
 func (s *Session) keepalive() {
@@ -42,32 +46,16 @@ func (s *Session) runKeepaliveLoop(
 	if maxCount <= 0 {
 		maxCount = 5
 	}
-	reqTimeout := keepaliveRequestTimeout(interval)
+	graceTicks := keepaliveGraceTicks(interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	var (
-		reply        chan error
-		reqTimer     *time.Timer
-		reqTimeoutCh <-chan time.Time
-		timedOut     bool
-		failures     int
+		reply          chan error
+		inFlightTicks  int
+		countedFailure bool
+		failures       int
 	)
-	armTimeout := func() {
-		if reqTimer == nil {
-			reqTimer = time.NewTimer(reqTimeout)
-		} else {
-			reqTimer.Reset(reqTimeout)
-		}
-		reqTimeoutCh = reqTimer.C
-	}
-	disarmTimeout := func() {
-		if reqTimer != nil {
-			reqTimer.Stop()
-		}
-		reqTimeoutCh = nil
-	}
-	defer disarmTimeout()
 
 	send := func() chan error {
 		done := make(chan error, 1)
@@ -83,30 +71,24 @@ func (s *Session) runKeepaliveLoop(
 			return
 		case err := <-reply:
 			reply = nil
-			disarmTimeout()
 			if err == nil {
 				failures = 0
-			} else if !timedOut {
+			} else if !countedFailure {
 				failures++
 			}
-			timedOut = false
-		case <-reqTimeoutCh:
-			reqTimeoutCh = nil
-			if !timedOut {
-				failures++
-				timedOut = true
-			}
+			inFlightTicks = 0
+			countedFailure = false
 		case <-ticker.C:
 			if reply == nil {
 				reply = send()
-				timedOut = false
-				armTimeout()
+				inFlightTicks = 0
+				countedFailure = false
 			} else {
-				if !timedOut {
+				inFlightTicks++
+				if inFlightTicks >= graceTicks {
 					failures++
+					countedFailure = true
 				}
-				timedOut = false
-				armTimeout()
 			}
 		}
 		if failures >= maxCount {

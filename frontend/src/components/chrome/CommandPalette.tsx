@@ -637,7 +637,10 @@ function CommandPaletteInner() {
         className="flex h-[min(540px,72vh)] flex-col gap-0 overflow-hidden rounded-xl border-0 bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-xl"
       >
         <DialogTitle className="sr-only">命令面板</DialogTitle>
-        <div className="flex shrink-0 items-center gap-2.5 border-b border-line-subtle px-3.5 py-2.5">
+        <div
+          data-dialog-drag-handle=""
+          className="flex shrink-0 items-center gap-2.5 border-b border-line-subtle px-3.5 py-2.5 select-none"
+        >
           {mode === 'theme' ? (
             <button
               type="button"
@@ -766,7 +769,10 @@ function CommandPaletteInner() {
           )}
         </div>
 
-        <div className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-2 px-3 text-xs text-subtle-foreground">
+        <div
+          data-dialog-drag-handle=""
+          className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-2 px-3 text-xs text-subtle-foreground select-none"
+        >
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1">
               <span className="font-mono text-muted-foreground">↑↓</span>

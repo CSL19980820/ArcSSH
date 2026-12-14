@@ -137,6 +137,7 @@ func run() error {
 	var runtimeCtx atomic.Pointer[context.Context]
 	var forceQuit atomic.Bool
 	var windowHidden atomic.Bool
+	var lastNativeQuitReqNano atomic.Int64
 	var trayPtr atomic.Pointer[systemTray]
 	var started, stopped, quitOnce sync.Once
 	ready, shutdown := make(chan struct{}), make(chan struct{})
@@ -177,7 +178,7 @@ func run() error {
 	hideMainWindow := func() {
 		if ctx := runtimeCtx.Load(); ctx != nil {
 			windowHidden.Store(true)
-			runtime.WindowHide(*ctx)
+			hideWindowNonBlocking(*ctx)
 		}
 	}
 
@@ -193,16 +194,16 @@ func run() error {
 		})
 	}
 
-	// Hide the native window immediately before WebView2 tears down to eliminate white-screen flashes,
-	// and trigger runtime.Quit asynchronously to prevent deadlocks when invoked from JS bindings or Win32 tray callbacks.
+	// Hide the native window asynchronously without blocking the Win32 UI thread,
+	// trigger runtime.Quit off-thread, and enforce an unconditional hard exit watchdog.
 	initiateQuit := func() {
 		quitOnce.Do(func() {
 			forceQuit.Store(true)
+			windowHidden.Store(true)
 			if ctx := runtimeCtx.Load(); ctx != nil {
-				windowHidden.Store(true)
-				runtime.WindowHide(*ctx)
+				hideWindowNonBlocking(*ctx)
 			}
-			stopTray()
+			go stopTray()
 			go func() {
 				if ctx := runtimeCtx.Load(); ctx != nil {
 					runtime.Quit(*ctx)
@@ -211,11 +212,18 @@ func run() error {
 			go func() {
 				select {
 				case <-shutdown:
-					// Give Wails a brief window to finish process exit normally.
-					time.Sleep(1200 * time.Millisecond)
+					time.Sleep(800 * time.Millisecond)
 					os.Exit(0)
-				case <-time.After(3 * time.Second):
-					closeApp()
+				case <-time.After(2500 * time.Millisecond):
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						closeApp()
+					}()
+					select {
+					case <-done:
+					case <-time.After(1200 * time.Millisecond):
+					}
 					os.Exit(0)
 				}
 			}()
@@ -378,14 +386,25 @@ func run() error {
 					return true
 				}
 				if sessions, err := backend.ListSessions(); err == nil && countActiveSessions(sessions) > 0 {
-					runtime.EventsEmit(ctx, "app:request-quit")
-					return true
+					nowNano := time.Now().UnixNano()
+					prevNano := lastNativeQuitReqNano.Swap(nowNano)
+					// Allow consecutive system close (double Alt+F4 / taskbar close within 3s)
+					// to force exit even if the WebView frontend is unresponsive.
+					if prevNano == 0 || time.Duration(nowNano-prevNano) > 3*time.Second {
+						if windowHidden.Load() {
+							showMainWindow()
+						}
+						runtime.EventsEmit(ctx, "app:request-quit")
+						return true
+					}
+					initiateQuit()
+					return false
 				}
 			}
-			// Hide native window and remove tray icon immediately before teardown to prevent white-screen freeze.
+			// Hide native window asynchronously and detach tray teardown before exit.
 			windowHidden.Store(true)
-			runtime.WindowHide(ctx)
-			stopTray()
+			hideWindowNonBlocking(ctx)
+			go stopTray()
 			return false
 		},
 		OnShutdown: func(context.Context) { closeApp() },

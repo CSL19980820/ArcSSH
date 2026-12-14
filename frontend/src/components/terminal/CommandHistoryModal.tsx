@@ -306,7 +306,10 @@ function CommandHistoryModalBody() {
         </DialogDescription>
 
         {/* 顶部搜索框 + 三范围切换 */}
-        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line-subtle px-3.5">
+        <div
+          data-dialog-drag-handle=""
+          className="flex h-11 shrink-0 items-center gap-2 border-b border-line-subtle px-3.5 select-none"
+        >
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
@@ -480,7 +483,10 @@ function CommandHistoryModalBody() {
         </div>
 
         {/* 底部极简键盘导览栏 */}
-        <div className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-1 px-3.5 text-xs text-subtle-foreground">
+        <div
+          data-dialog-drag-handle=""
+          className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-1 px-3.5 text-xs text-subtle-foreground select-none"
+        >
           <div className="flex items-center gap-3 font-mono">
             <span>↑↓ 选择</span>
             <span>Enter 填入（不执行）</span>

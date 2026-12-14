@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,13 +20,47 @@ import (
 	"github.com/pkg/sftp"
 )
 
+func isStaleSftpChannelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection lost") || strings.Contains(msg, "closed network connection") || strings.Contains(msg, "channel closed")
+}
+
 func (a *App) withFiles(id string, action func(*sftp.Client) error) error {
-	return a.withSession(id, func(_ context.Context, session *sshclient.Session) error {
+	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
 		files, err := session.SFTP()
 		if err != nil {
 			return err
 		}
-		return action(files)
+		err = action(files)
+		if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
+			session.ResetSFTP(files)
+		}
+		return err
+	})
+}
+
+func (a *App) withFilesIdempotent(id string, action func(*sftp.Client) error) error {
+	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
+		files, err := session.SFTP()
+		if err != nil {
+			return err
+		}
+		err = action(files)
+		if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
+			session.ResetSFTP(files)
+			fresh, reopenErr := session.SFTP()
+			if reopenErr != nil {
+				return err
+			}
+			return action(fresh)
+		}
+		return err
 	})
 }
 
@@ -72,7 +107,7 @@ func (a *App) SftpList(sessionId, path string, showHidden bool) ([]model.SftpEnt
 		return nil, err
 	}
 	var result []model.SftpEntry
-	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
 		result, err = fileops.List(c, path, showHidden)
 		return err
@@ -85,7 +120,7 @@ func (a *App) SftpStat(sessionId, remotePath string) (model.SftpEntry, error) {
 		return model.SftpEntry{}, err
 	}
 	var result model.SftpEntry
-	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
 		result, err = fileops.Stat(c, remotePath)
 		return err
@@ -160,7 +195,7 @@ func (a *App) SftpReadText(sessionId, path string) (string, error) {
 		return "", err
 	}
 	var content string
-	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
 		content, err = fileops.ReadText(c, path, a.store.AppPrefs().MaxEditFileSizeMB)
 		return err
@@ -186,7 +221,7 @@ func (a *App) SftpReadEditableFileWithEncoding(sessionId, remotePath string, for
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
 		result, err = fileops.ReadEditableWithEncoding(c, remotePath, force, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
 		return err

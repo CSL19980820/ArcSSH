@@ -135,6 +135,25 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 	return files.client, nil
 }
 
+// ResetSFTP detaches a broken cached SFTP subsystem channel so subsequent file
+// operations transparently open a fresh subsystem over the surviving SSH session.
+func (s *Session) ResetSFTP(failed *sftp.Client) {
+	if failed == nil {
+		return
+	}
+	s.mu.Lock()
+	var stale *fileChannel
+	if s.sftp != nil && s.sftp.client == failed {
+		stale = s.sftp
+		s.sftp = nil
+	}
+	s.mu.Unlock()
+	if stale != nil {
+		stale.remote.Close()
+		_ = stale.client.Close()
+	}
+}
+
 func (s *Session) openTransferChannel(ctx context.Context, limited bool) (*sftp.Client, func(), error) {
 	_, done, err := s.Work()
 	if err != nil {

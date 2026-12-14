@@ -163,7 +163,7 @@ func (a *App) ImportOpenSSHConfigs(items []model.SshConfigCandidate, groupId str
 				PrivateKeyPath: keyPath,
 			},
 			Proxy: model.ProxyConfig{Type: "none"},
-			Prefs: defaultNewHostPrefs(),
+			Prefs: a.defaultHostPrefs(),
 		}
 		if err := normalizeHost(&cfg, true); err != nil {
 			return nil, fmt.Errorf("invalid SSH config host %q: %w", name, err)
@@ -177,11 +177,39 @@ func (a *App) ImportOpenSSHConfigs(items []model.SshConfigCandidate, groupId str
 	return saved, err
 }
 
+func (a *App) defaultHostPrefs() model.HostPrefs {
+	base := defaultNewHostPrefs()
+	if a == nil || a.store == nil {
+		return base
+	}
+	ap := a.store.AppPrefs()
+	if ap.DefaultHostTimeoutMs > 0 {
+		base.TimeoutMs = ap.DefaultHostTimeoutMs
+	}
+	if ap.DefaultHostKeepaliveMs >= 0 {
+		base.KeepaliveMs = ap.DefaultHostKeepaliveMs
+	}
+	if ap.DefaultHostKeepaliveMaxCount > 0 {
+		base.KeepaliveMaxCount = ap.DefaultHostKeepaliveMaxCount
+	}
+	if ap.DefaultHostTermType != "" {
+		base.TermType = ap.DefaultHostTermType
+	}
+	if ap.DefaultHostEncoding != "" {
+		base.Encoding = ap.DefaultHostEncoding
+	}
+	base.Compression = ap.DefaultHostCompression
+	base.FollowCwd = ap.DefaultHostFollowCwd
+	base.OpenFilesByDefault = ap.DefaultHostOpenFiles
+	base.OpenMonitorByDefault = ap.DefaultHostOpenMonitor
+	return base
+}
+
 func defaultNewHostPrefs() model.HostPrefs {
 	return model.HostPrefs{
 		TimeoutMs:            10000,
-		KeepaliveMs:          5000,
-		KeepaliveMaxCount:    3,
+		KeepaliveMs:          10000,
+		KeepaliveMaxCount:    5,
 		TermType:             "xterm-256color",
 		Encoding:             "utf-8",
 		FollowCwd:            true,

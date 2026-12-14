@@ -629,7 +629,7 @@ func (a *App) QuickConnect(req model.QuickConnectRequest) (model.SessionInfo, er
 			Passphrase:     req.Passphrase,
 		},
 		Proxy: model.ProxyConfig{Type: "none"},
-		Prefs: defaultNewHostPrefs(),
+		Prefs: a.defaultHostPrefs(),
 	}
 	if err := normalizeHost(&cfg, true); err != nil {
 		return model.SessionInfo{}, err

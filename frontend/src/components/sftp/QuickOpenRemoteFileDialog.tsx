@@ -293,7 +293,10 @@ function QuickOpenRemoteFileDialogBody({
         <DialogTitle className="sr-only">快速打开文件</DialogTitle>
         <DialogDescription className="sr-only">按文件名筛选或输入路径直接打开</DialogDescription>
 
-        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line-subtle px-3.5">
+        <div
+          data-dialog-drag-handle=""
+          className="flex h-11 shrink-0 items-center gap-2 border-b border-line-subtle px-3.5 select-none"
+        >
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
@@ -365,7 +368,10 @@ function QuickOpenRemoteFileDialogBody({
           )}
         </div>
 
-        <div className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-1 px-3.5 text-xs text-subtle-foreground">
+        <div
+          data-dialog-drag-handle=""
+          className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-1 px-3.5 text-xs text-subtle-foreground select-none"
+        >
           <div className="flex items-center gap-3 font-mono">
             <span>↑↓ 选择</span>
             <span>Enter 打开</span>

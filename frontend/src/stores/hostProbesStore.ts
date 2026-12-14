@@ -14,6 +14,47 @@ interface HostProbesState {
 
 let unsubEvents: Array<() => void> = []
 
+// A reachable host whose metric sample failed once (slow command, transient
+// timeout) keeps its last metrics for a few rounds instead of flashing to "—".
+// Likewise, a single transient reachability timeout on a previously online host
+// is absorbed for 1 round before flipping the row to offline.
+const METRICS_KEEP_ROUNDS = 3
+const REACHABLE_GRACE_ROUNDS = 1
+const metricsMissRounds = new Map<string, number>()
+const offlineMissRounds = new Map<string, number>()
+
+function mergeProbe(prev: HostProbeResult | undefined, next: HostProbeResult): HostProbeResult {
+  if (!next.reachable) {
+    if (prev?.reachable) {
+      const offlineMisses = (offlineMissRounds.get(next.hostId) ?? 0) + 1
+      if (offlineMisses <= REACHABLE_GRACE_ROUNDS) {
+        offlineMissRounds.set(next.hostId, offlineMisses)
+        return {
+          ...prev,
+          error: next.error || prev.error
+        }
+      }
+    }
+    offlineMissRounds.delete(next.hostId)
+    metricsMissRounds.delete(next.hostId)
+    return next
+  }
+
+  offlineMissRounds.delete(next.hostId)
+  if (next.metrics) {
+    metricsMissRounds.delete(next.hostId)
+    return next
+  }
+  if (!prev?.metrics) return next
+  const misses = (metricsMissRounds.get(next.hostId) ?? 0) + 1
+  if (misses > METRICS_KEEP_ROUNDS) {
+    metricsMissRounds.delete(next.hostId)
+    return next
+  }
+  metricsMissRounds.set(next.hostId, misses)
+  return { ...next, metrics: prev.metrics, osName: next.osName || prev.osName }
+}
+
 export const useHostProbesStore = create<HostProbesState>((set, get) => ({
   probes: {},
 
@@ -39,7 +80,7 @@ export const useHostProbesStore = create<HostProbesState>((set, get) => ({
   applyOne: (res) => {
     if (!res?.hostId) return
     set((s) => ({
-      probes: { ...s.probes, [res.hostId]: res }
+      probes: { ...s.probes, [res.hostId]: mergeProbe(s.probes[res.hostId], res) }
     }))
   },
 
@@ -50,7 +91,7 @@ export const useHostProbesStore = create<HostProbesState>((set, get) => ({
       let changed = false
       for (const item of list) {
         if (!item?.hostId) continue
-        next[item.hostId] = item
+        next[item.hostId] = mergeProbe(s.probes[item.hostId], item)
         changed = true
       }
       return changed ? { probes: next } : s
@@ -59,6 +100,8 @@ export const useHostProbesStore = create<HostProbesState>((set, get) => ({
 
   removeProbe: (hostId) => {
     if (!hostId || !(hostId in get().probes)) return
+    metricsMissRounds.delete(hostId)
+    offlineMissRounds.delete(hostId)
     set((s) => {
       const next = { ...s.probes }
       delete next[hostId]
@@ -67,6 +110,8 @@ export const useHostProbesStore = create<HostProbesState>((set, get) => ({
   },
 
   clearProbes: () => {
+    metricsMissRounds.clear()
+    offlineMissRounds.clear()
     if (Object.keys(get().probes).length === 0) return
     set({ probes: {} })
   }

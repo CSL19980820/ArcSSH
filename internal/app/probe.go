@@ -14,7 +14,12 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const hostProbeBatchInterval = 150 * time.Millisecond
+const (
+	hostProbeBatchInterval  = 150 * time.Millisecond
+	hostProbeTCPTimeout     = 3 * time.Second
+	hostProbeDialTimeout    = 10 * time.Second
+	hostProbeMetricsTimeout = 6 * time.Second
+)
 
 func (a *App) backgroundWork() (context.Context, func(), error) {
 	a.probeMu.Lock()
@@ -161,10 +166,10 @@ loop:
 
 func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) model.HostProbeResult {
 	result := model.HostProbeResult{HostID: h.ID, LatencyMs: -1}
-	start := time.Now()
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	if !metrics {
+		start := time.Now()
+		probeCtx, cancel := context.WithTimeout(ctx, hostProbeTCPTimeout)
+		defer cancel()
 		address := net.JoinHostPort(h.Host, strconv.Itoa(h.Port))
 		if h.JumpEnabled || (h.ProxyType != "" && h.ProxyType != "none") {
 			var err error
@@ -189,8 +194,15 @@ func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) 
 		result.Error = err.Error()
 		return result
 	}
-	err = a.sessions.WithHost(probeCtx, cfg, false, func(ctx context.Context, conn *sshclient.Connection) error {
-		stop := conn.InterruptStalled(ctx)
+	// The SSH handshake gets its own budget; pooled transports skip it on later rounds.
+	dialTimeout := time.Duration(cfg.Prefs.TimeoutMs) * time.Millisecond
+	if dialTimeout <= 0 || dialTimeout > hostProbeDialTimeout {
+		dialTimeout = hostProbeDialTimeout
+	}
+	err = a.sessions.WithProbeHost(ctx, cfg, dialTimeout, func(ctx context.Context, conn *sshclient.Connection) error {
+		opCtx, cancelOp := context.WithTimeout(ctx, hostProbeMetricsTimeout)
+		defer cancelOp()
+		stop := conn.InterruptStalled(opCtx)
 		defer stop()
 		start := time.Now()
 		if _, _, err := conn.Client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
@@ -198,14 +210,16 @@ func (a *App) probeHost(ctx context.Context, h model.HostSummary, metrics bool) 
 		}
 		result.LatencyMs = time.Since(start).Milliseconds()
 		result.Reachable = true
-		result = collectHostMetrics(ctx, conn.Client, result, h.Host)
+		result = collectHostMetrics(opCtx, conn.Client, result, h.Host)
 		return nil
 	})
 	if err != nil {
 		result.Error = err.Error()
 		// An authentication failure can still mean the SSH endpoint is reachable.
-		if probeCtx.Err() == nil {
-			if latency, tcpErr := a.sessions.Dialer.ProbeTCP(probeCtx, cfg); tcpErr == nil {
+		if ctx.Err() == nil {
+			tcpCtx, cancel := context.WithTimeout(ctx, hostProbeTCPTimeout)
+			defer cancel()
+			if latency, tcpErr := a.sessions.Dialer.ProbeTCP(tcpCtx, cfg); tcpErr == nil {
 				result.Reachable = true
 				result.LatencyMs = latency.Milliseconds()
 			}

@@ -101,7 +101,7 @@ const PASTE_CHUNK_BYTES = 16 * 1024 // 大粘贴分片大小 16 KiB
 const REMOTE_RESIZE_DEBOUNCE_MS = 70
 const MIN_FONT_SIZE = 10
 const MAX_FONT_SIZE = 28
-const AUTO_RECONNECT_DELAYS = [3, 6, 12] as const
+const AUTO_RECONNECT_DELAYS = [2, 4, 8, 12, 15, 20, 30, 30] as const
 
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false })
@@ -957,7 +957,11 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       onDataDisposable.dispose()
       onResizeDisposable.dispose()
       releaseWebgl(webglPoolKey)
-      term.dispose()
+      try {
+        term.dispose()
+      } catch {
+        // 忽略窗口退出或画布提前回收时的底层释放异常
+      }
       termRef.current = null
       fitRef.current = null
       searchRef.current = null
@@ -1282,12 +1286,13 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       sock.onclose = () => {
         if (closed || activeSock !== sock) return
         if (wsRef.current === sock) wsRef.current = null
-        if (!openedOnce && !receivedExitCtrl && retryCount < 2) {
+        const sessionStillLive = latestRef.current.sessionStatus === 'connected'
+        if (!receivedExitCtrl && ((!openedOnce && retryCount < 2) || (sessionStillLive && retryCount < 2))) {
           retryCount += 1
           retryTimer = window.setTimeout(() => {
             retryTimer = null
             if (!closed) openSocket()
-          }, 180 * retryCount)
+          }, 200 * retryCount)
           return
         }
         setExited(true)
@@ -1392,9 +1397,32 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       }
       return
     }
-    if (!prefs.autoReconnect || autoReconnectCancelled || reconnecting || autoReconnectAttempt >= AUTO_RECONNECT_DELAYS.length) {
+    if (!prefs.autoReconnect || autoReconnectCancelled || reconnecting) {
       return setAutoReconnectCountdown(null)
     }
+
+    // 监听本机网络恢复或窗口切回前台，无需等待长退避倒计时直接唤醒重连
+    const wakeReconnectNow = () => {
+      if (reconnectingRef.current) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      setAutoReconnectCountdown(null)
+      setAutoReconnectAttempt((n) => (n >= AUTO_RECONNECT_DELAYS.length ? 0 : n + 1))
+      void triggerReconnect()
+    }
+    window.addEventListener('online', wakeReconnectNow)
+
+    if (autoReconnectAttempt >= AUTO_RECONNECT_DELAYS.length) {
+      setAutoReconnectCountdown(null)
+      const onVisibilityResume = () => {
+        if (document.visibilityState === 'visible') wakeReconnectNow()
+      }
+      document.addEventListener('visibilitychange', onVisibilityResume)
+      return () => {
+        window.removeEventListener('online', wakeReconnectNow)
+        document.removeEventListener('visibilitychange', onVisibilityResume)
+      }
+    }
+
     let remaining: number = AUTO_RECONNECT_DELAYS[autoReconnectAttempt]
     setAutoReconnectCountdown(remaining)
     const timer = setInterval(() => {
@@ -1408,7 +1436,10 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         setAutoReconnectCountdown(remaining)
       }
     }, 1000)
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('online', wakeReconnectNow)
+    }
   }, [
     isSessionDisconnected,
     isPrimaryReconnectPane,

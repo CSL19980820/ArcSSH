@@ -560,7 +560,9 @@ const HostRow = React.memo(function HostRow({
 
       {layout.showMetricsCol && (
         <div className="flex min-w-0 items-center justify-center overflow-hidden px-2.5" title={metricsEnabled ? metricsTooltip : '已关闭实时资源采集'}>
-          {!metricsEnabled || !probe || !probe.reachable || !metrics ? (
+          {metricsEnabled && !probe ? (
+            <span className="text-xs text-subtle-foreground">采集中…</span>
+          ) : !metricsEnabled || !probe || !probe.reachable || !metrics ? (
             <span className="text-sm text-subtle-foreground">—</span>
           ) : layout.compactMetrics ? (
             <div className="flex items-center gap-2.5 whitespace-nowrap">
@@ -1633,31 +1635,29 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
             onDragLeave={() => setDragOverTarget((prev) => (prev === grp.id ? null : prev))}
             onDrop={(e) => handleGroupDrop(e, grp.id)}
             className={cn(
-              'group/grp flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-base cursor-pointer transition-[color,background-color,transform] duration-125 active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+              'group/grp flex h-7 w-full items-center gap-2 rounded-md pr-2 text-base cursor-pointer transition-[color,background-color,transform] duration-125 active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
               isDragOver ? 'bg-selected text-foreground ring-1 ring-brand/60' : active ? 'bg-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-hover hover:text-foreground'
             )}
           >
-            {hasChildren ? (
-              <button
-                type="button"
-                aria-label={expanded ? '折叠子分组' : '展开子分组'}
-                className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setExpandedGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
-                }}
-              >
-                {expanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-              </button>
-            ) : (
-              <span className="size-4 shrink-0" aria-hidden="true" />
-            )}
             {active || expanded ? (
               <FolderOpen className={cn('size-4 shrink-0 transition-colors duration-125', active ? 'text-info' : 'text-info/80')} />
             ) : (
               <Folder className="size-4 shrink-0 text-info/70 transition-colors duration-125 group-hover/grp:text-info" />
             )}
             <span className="min-w-0 flex-1 truncate">{grp.name}</span>
+            {hasChildren && (
+              <button
+                type="button"
+                aria-label={expanded ? '折叠子分组' : '展开子分组'}
+                className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setExpandedGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
+                }}
+              >
+                {expanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              </button>
+            )}
             <span className="shrink-0 text-sm text-subtle-foreground tabular-nums group-hover/grp:hidden">{node.totalHostCount}</span>
             <div className="hidden shrink-0 items-center gap-0.5 group-hover/grp:flex" onClick={(e) => e.stopPropagation()}>
               <button type="button" title="新建子分组" aria-label="新建子分组" className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground" onClick={() => openCreateGroupDialog(grp)}>
@@ -1765,7 +1765,9 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                 })}
               </div>
 
-              <div className="mt-3">
+              <div className="mx-2 my-3 h-px bg-line-subtle" aria-hidden="true" />
+
+              <div>
                 <div className="group/sec flex h-6 items-center justify-between px-2">
                   <span className="text-xs font-medium tracking-[0.02em] text-subtle-foreground">分组</span>
                   <button
