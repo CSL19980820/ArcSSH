@@ -891,3 +891,76 @@ func startAuthTestSSHServerWithHandler(
 	}()
 	return ln, signer
 }
+
+func TestPrivateKeyPreloadFailureOnPasswordOnlyServer(t *testing.T) {
+	srvCfg := &ssh.ServerConfig{
+		// Only PasswordCallback is configured; PublicKeysCallback is never invoked by x/crypto/ssh.
+		PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "good-pw" {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("denied")
+		},
+	}
+	ln, hostSigner := startAuthTestSSHServer(t, srvCfg)
+	khDir := setupKnownHostsForTest(t, ln.Addr().String(), hostSigner.PublicKey())
+
+	// 1. Invalid PEM survives fallback when password succeeds, and surfaces load error when fallback fails.
+	dialer := &Dialer{Keys: NewKnownHosts(khDir, func(string, any) {})}
+	cfg := model.HostConfig{
+		Host: "127.0.0.1",
+		Port: ln.Addr().(*net.TCPAddr).Port,
+		Auth: model.AuthConfig{
+			Username:      "ops",
+			PrivateKeyPem: "invalid PEM",
+			Password:      "good-pw",
+			AuthOrder:     []string{"key", "password"},
+		},
+		Prefs: model.HostPrefs{TimeoutMs: 3000},
+	}
+	conn, err := dialer.Connect(context.Background(), cfg, true, true)
+	if err != nil {
+		t.Fatalf("password fallback should succeed despite invalid PEM: %v", err)
+	}
+	conn.Close()
+
+	cfg.Auth.Password = "wrong-pw"
+	_, err = dialer.Connect(context.Background(), cfg, true, true)
+	if err == nil || !strings.Contains(err.Error(), "load SSH private key") || !strings.Contains(err.Error(), "unable to authenticate") {
+		t.Fatalf("expected joined private key load + unable to authenticate error, got: %v", err)
+	}
+
+	// 2. Wrong static passphrase also preserves load SSH private key error on password-only server.
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "enc", []byte("right-pass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPEM := string(pem.EncodeToMemory(encBlock))
+	cfg.Auth.PrivateKeyPem = encPEM
+	cfg.Auth.Passphrase = "wrong-pass"
+	_, err = dialer.Connect(context.Background(), cfg, true, true)
+	if err == nil || !strings.Contains(err.Error(), "load SSH private key") || !strings.Contains(err.Error(), "unable to authenticate") {
+		t.Fatalf("expected wrong passphrase error to survive fallback failure, got: %v", err)
+	}
+
+	// 3. Encrypted OpenSSH key without static passphrase must NOT prompt on password-only server.
+	var promptCount atomic.Int32
+	dialerPrompt := &Dialer{
+		Keys: NewKnownHosts(khDir, func(string, any) {}),
+		PromptAuth: func(context.Context, model.AuthPromptChallenge) ([]string, bool, error) {
+			promptCount.Add(1)
+			return nil, false, errors.New("unexpected passphrase prompt")
+		},
+	}
+	cfg.Auth.Passphrase = ""
+	cfg.Auth.Password = "good-pw"
+	conn2, err := dialerPrompt.Connect(context.Background(), cfg, true, true)
+	if err != nil {
+		t.Fatalf("fallback with encrypted key should succeed without prompting: %v", err)
+	}
+	conn2.Close()
+	if promptCount.Load() != 0 {
+		t.Fatalf("expected 0 passphrase prompts on password-only server, got %d", promptCount.Load())
+	}
+}

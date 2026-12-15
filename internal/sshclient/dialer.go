@@ -856,10 +856,15 @@ func (d *Dialer) buildAuthMethods(ctx context.Context, opts authBuildOpts) []ssh
 		}
 	}
 
-	var methods []ssh.AuthMethod
-	var pubKeyAdded bool
-	var staticPasswordUsed atomic.Bool
-	var totpUsed atomic.Bool
+	var (
+		methods            []ssh.AuthMethod
+		pubKeyAdded        bool
+		preloadedKey       *preparedLocalKey
+		preloadErr         error
+		preloaded          bool
+		staticPasswordUsed atomic.Bool
+		totpUsed           atomic.Bool
+	)
 	hasFallbackAuth := cfg.Password != "" || strings.TrimSpace(h.TOTPSecret) != "" || opts.handshakePrompt != nil || slices.Contains(order, "password") || slices.Contains(order, "keyboard-interactive")
 
 	for _, method := range order {
@@ -872,11 +877,20 @@ func (d *Dialer) buildAuthMethods(ctx context.Context, opts authBuildOpts) []ssh
 				continue
 			}
 			pubKeyAdded = true
+			if !preloaded {
+				preloaded = true
+				if hasKey {
+					preloadedKey, preloadErr = d.preloadConfiguredKey(ctx, opts)
+					if preloadErr != nil {
+						opts.setKeyErr(preloadErr)
+					}
+				}
+			}
 			methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 				if opts.cancelled.Load() {
 					return nil, errAuthCancelled
 				}
-				signers, err := d.collectPublicKeySigners(ctx, opts, hasKey, hasAgent, agentBeforeKey)
+				signers, err := d.collectPublicKeySigners(ctx, opts, preloadedKey, preloadErr, hasAgent, agentBeforeKey)
 				if err != nil {
 					if opts.cancelled.Load() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						return nil, err
@@ -1106,10 +1120,21 @@ func tryAutoInteractiveAnswers(
 	return answers, wantTOTP, true
 }
 
+type preparedLocalKey struct {
+	signer         ssh.Signer
+	rawPub         ssh.PublicKey
+	lazyOrSK       bool
+	needAgentForSK bool
+	needsPrompt    bool
+	rawKeyData     []byte
+	parseErr       error
+}
+
 func (d *Dialer) collectPublicKeySigners(
 	ctx context.Context,
 	opts authBuildOpts,
-	hasKey bool,
+	preloaded *preparedLocalKey,
+	preloadErr error,
 	hasAgent bool,
 	agentBeforeKey bool,
 ) ([]ssh.Signer, error) {
@@ -1122,30 +1147,28 @@ func (d *Dialer) collectPublicKeySigners(
 		localCertSigner   ssh.Signer
 		localIsLazyOrSK   bool
 		needAgentForSKKey bool
-		rawKeyData        []byte
 	)
 
-	if hasKey {
-		var err error
-		if cfg.PrivateKeyPem != "" {
-			rawKeyData = []byte(cfg.PrivateKeyPem)
-			if len(rawKeyData) > keyidentity.MaxPrivateKeyBytes() {
-				return nil, keyidentity.ErrTooLarge
-			}
-		} else if cfg.PrivateKeyPath != "" {
-			rawKeyData, err = keyidentity.ReadFile(cfg.PrivateKeyPath)
-			if err != nil {
-				return nil, fmt.Errorf("load SSH private key: %w", err)
-			}
+	if preloadErr != nil {
+		if !hasAgent || h.IdentitiesOnly {
+			return nil, preloadErr
 		}
-		if len(rawKeyData) > 0 {
-			opts.trackSecret(rawKeyData)
-			localSigner, localRawPub, localIsLazyOrSK, needAgentForSKKey, err = d.prepareConfiguredKey(
-				ctx, opts, rawKeyData,
-			)
-			if err != nil {
-				return nil, err
+	} else if preloaded != nil {
+		if preloaded.needsPrompt {
+			if opts.handshakePrompt == nil {
+				return nil, fmt.Errorf("load SSH private key: %w", preloaded.parseErr)
 			}
+			unlocked, unlockErr := promptUnlockPrivateKey(ctx, h, preloaded.rawKeyData, opts.handshakePrompt, opts.cancelled, opts.trackSecret)
+			if unlockErr != nil {
+				return nil, unlockErr
+			}
+			localSigner = unlocked
+			localRawPub = unlocked.PublicKey()
+		} else {
+			localSigner = preloaded.signer
+			localRawPub = preloaded.rawPub
+			localIsLazyOrSK = preloaded.lazyOrSK
+			needAgentForSKKey = preloaded.needAgentForSK
 		}
 	}
 
@@ -1277,118 +1300,144 @@ func (d *Dialer) collectPublicKeySigners(
 	return result, nil
 }
 
-func (d *Dialer) prepareConfiguredKey(
+// preloadConfiguredKey performs non-interactive local key loading and public-half
+// inspection prior to dialing so format/file/passphrase errors survive even when the
+// server does not advertise publickey authentication, while never prompting the user
+// before HostKey verification and server publickey acceptance.
+func (d *Dialer) preloadConfiguredKey(
 	ctx context.Context,
 	opts authBuildOpts,
-	rawKeyData []byte,
-) (signer ssh.Signer, rawPub ssh.PublicKey, lazyOrSK bool, needAgentForSK bool, err error) {
+) (*preparedLocalKey, error) {
 	h := opts.host
 	cfg := h.Auth
 
+	var rawKeyData []byte
+	if cfg.PrivateKeyPem != "" {
+		rawKeyData = []byte(cfg.PrivateKeyPem)
+		if len(rawKeyData) > keyidentity.MaxPrivateKeyBytes() {
+			return nil, fmt.Errorf("load SSH private key: %w", keyidentity.ErrTooLarge)
+		}
+	} else if cfg.PrivateKeyPath != "" {
+		var err error
+		rawKeyData, err = keyidentity.ReadFile(cfg.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load SSH private key: %w", err)
+		}
+	}
+	if len(rawKeyData) == 0 {
+		return nil, nil
+	}
+	opts.trackSecret(rawKeyData)
+
+	makePendingSK := func(pub ssh.PublicKey) *preparedLocalKey {
+		keyCopy := append([]byte(nil), rawKeyData...)
+		opts.trackSecret(keyCopy)
+		pending := &pendingSecurityKeySigner{
+			public:    pub,
+			keyPath:   cfg.PrivateKeyPath,
+			keyBytes:  keyCopy,
+			prompt:    makeHostSKPromptFunc(ctx, h, opts.handshakePrompt),
+			ephemeral: opts.skAgent,
+		}
+		return &preparedLocalKey{
+			signer:         pending,
+			rawPub:         pub,
+			lazyOrSK:       true,
+			needAgentForSK: true,
+		}
+	}
+
+	var rawPub ssh.PublicKey
 	if cfg.Passphrase != "" {
 		pass := []byte(cfg.Passphrase)
 		opts.trackSecret(pass)
 		signer, parseErr := keyidentity.Parse(rawKeyData, pass)
+		clear(pass)
 		if parseErr == nil {
-			return signer, signer.PublicKey(), false, false, nil
+			return &preparedLocalKey{
+				signer: signer,
+				rawPub: signer.PublicKey(),
+			}, nil
 		}
 		var skErr *keyidentity.SecurityKeyError
 		if !errors.As(parseErr, &skErr) {
-			return nil, nil, false, false, fmt.Errorf("load SSH private key: %w", parseErr)
+			return nil, fmt.Errorf("load SSH private key: %w", parseErr)
 		}
-		// Security key passed through SK branch below.
 		rawPub = skErr.PublicKey
 	}
 
-	if rawPub == nil {
-		unencSigner, parseErr := keyidentity.Parse(rawKeyData, nil)
-		if parseErr == nil {
-			return unencSigner, unencSigner.PublicKey(), false, false, nil
-		}
-
-		// Inspect without unlocking first so encrypted OpenSSH/PPK/sk-* public halves
-		// can be offered during publickey probing before asking the user.
-		inspectName := cfg.PrivateKeyPath
-		if inspectName == "" {
-			inspectName = "id_key"
-		}
-		if info, inspectErr := keyidentity.InspectData(inspectName, rawKeyData); inspectErr == nil && info.PublicKey != "" {
-			if pk, _, _, _, pkErr := ssh.ParseAuthorizedKey([]byte(info.PublicKey)); pkErr == nil {
-				rawPub = pk
-			}
-		}
-		if rawPub == nil && cfg.PrivateKeyPath != "" {
-			if pk, pkErr := keyidentity.PublicKey(cfg.PrivateKeyPath); pkErr == nil {
-				rawPub = pk
-			}
-		}
-
-		var skErr *keyidentity.SecurityKeyError
-		if errors.As(parseErr, &skErr) || opts.credIsSK || keyidentity.IsSecurityKey(rawPub) {
-			if rawPub == nil && skErr != nil {
-				rawPub = skErr.PublicKey
-			}
-			if rawPub == nil {
-				return nil, nil, false, true, fmt.Errorf("load SSH security key: %w", parseErr)
-			}
-			keyCopy := append([]byte(nil), rawKeyData...)
-			opts.trackSecret(keyCopy)
-			pending := &pendingSecurityKeySigner{
-				public:    rawPub,
-				keyPath:   cfg.PrivateKeyPath,
-				keyBytes:  keyCopy,
-				prompt:    makeHostSKPromptFunc(ctx, h, opts.handshakePrompt),
-				ephemeral: opts.skAgent,
-			}
-			// Inject sysAgent inside prepareConfiguredKey fallback by returning lazy=true + needAgentForSK=true.
-			// collectPublicKeySigners will replace or inject agent if available.
-			return pending, rawPub, true, true, nil
-		}
-
-		if !isPassphraseMissingError(parseErr) {
-			return nil, nil, false, false, fmt.Errorf("load SSH private key: %w", parseErr)
-		}
-
-		if rawPub != nil {
-			// Clear public key available: wrap in lazy lockedIdentity so HostKeyCallback
-			// and server publickey probe acceptance must succeed before asking passphrase.
-			keyCopy := append([]byte(nil), rawKeyData...)
-			opts.trackSecret(keyCopy)
-			locked := &lockedIdentity{
-				public:      rawPub,
-				keyBytes:    keyCopy,
-				keyPath:     cfg.PrivateKeyPath,
-				host:        h,
-				prompt:      opts.handshakePrompt,
-				cancelled:   opts.cancelled,
-				trackSecret: opts.trackSecret,
-			}
-			return locked, rawPub, true, false, nil
-		}
-
-		// Legacy encrypted PEM / PKCS#8 with no unencrypted public half: unlock now
-		// (note: PublicKeysCallback still only runs after HostKeyCallback succeeds).
-		if opts.handshakePrompt == nil {
-			return nil, nil, false, false, parseErr
-		}
-		unlocked, unlockErr := promptUnlockPrivateKey(ctx, h, rawKeyData, opts.handshakePrompt, opts.cancelled, opts.trackSecret)
-		if unlockErr != nil {
-			return nil, nil, false, false, unlockErr
-		}
-		return unlocked, unlocked.PublicKey(), false, false, nil
+	if rawPub != nil {
+		return makePendingSK(rawPub), nil
 	}
 
-	// Reaching here only if cfg.Passphrase != "" yielded SecurityKeyError.
+	unencSigner, parseErr := keyidentity.Parse(rawKeyData, nil)
+	if parseErr == nil {
+		return &preparedLocalKey{
+			signer: unencSigner,
+			rawPub: unencSigner.PublicKey(),
+		}, nil
+	}
+
+	// Inspect without unlocking first so encrypted OpenSSH/PPK/sk-* public halves
+	// can be offered during publickey probing before asking the user.
+	inspectName := cfg.PrivateKeyPath
+	if inspectName == "" {
+		inspectName = "id_key"
+	}
+	if info, inspectErr := keyidentity.InspectData(inspectName, rawKeyData); inspectErr == nil && info.PublicKey != "" {
+		if pk, _, _, _, pkErr := ssh.ParseAuthorizedKey([]byte(info.PublicKey)); pkErr == nil {
+			rawPub = pk
+		}
+	}
+	if rawPub == nil && cfg.PrivateKeyPath != "" {
+		if pk, pkErr := keyidentity.PublicKey(cfg.PrivateKeyPath); pkErr == nil {
+			rawPub = pk
+		}
+	}
+
+	var skErr *keyidentity.SecurityKeyError
+	if errors.As(parseErr, &skErr) || opts.credIsSK || keyidentity.IsSecurityKey(rawPub) {
+		if rawPub == nil && skErr != nil {
+			rawPub = skErr.PublicKey
+		}
+		if rawPub == nil {
+			return nil, fmt.Errorf("load SSH security key: %w", parseErr)
+		}
+		return makePendingSK(rawPub), nil
+	}
+
+	if !isPassphraseMissingError(parseErr) {
+		return nil, fmt.Errorf("load SSH private key: %w", parseErr)
+	}
+
 	keyCopy := append([]byte(nil), rawKeyData...)
 	opts.trackSecret(keyCopy)
-	pending := &pendingSecurityKeySigner{
-		public:    rawPub,
-		keyPath:   cfg.PrivateKeyPath,
-		keyBytes:  keyCopy,
-		prompt:    makeHostSKPromptFunc(ctx, h, opts.handshakePrompt),
-		ephemeral: opts.skAgent,
+	if rawPub != nil {
+		// Clear public key available: wrap in lazy lockedIdentity so HostKeyCallback
+		// and server publickey probe acceptance must succeed before asking passphrase.
+		locked := &lockedIdentity{
+			public:      rawPub,
+			keyBytes:    keyCopy,
+			keyPath:     cfg.PrivateKeyPath,
+			host:        h,
+			prompt:      opts.handshakePrompt,
+			cancelled:   opts.cancelled,
+			trackSecret: opts.trackSecret,
+		}
+		return &preparedLocalKey{
+			signer:   locked,
+			rawPub:   rawPub,
+			lazyOrSK: true,
+		}, nil
 	}
-	return pending, rawPub, true, true, nil
+
+	// Legacy encrypted PEM / PKCS#8 with no unencrypted public half: defer
+	// interactive passphrase prompt until PublicKeysCallback runs after HostKeyCallback.
+	return &preparedLocalKey{
+		needsPrompt: true,
+		rawKeyData:  keyCopy,
+		parseErr:    parseErr,
+	}, nil
 }
 
 func isPassphraseMissingError(err error) bool {
