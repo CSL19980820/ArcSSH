@@ -1,0 +1,141 @@
+name: Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, for example v0.12.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Homebrew Cask and Scoop Manifest
+    # Strictly guard against forks pushing upstream package manager manifests.
+    if: github.repository == 'CSL19980820/ArcSSH'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Check published release & download SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::${TAG} is not a stable release tag like v0.12.0"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
+          draft="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
+          if [[ "${draft}" != "false" ]]; then
+            echo "::error::${TAG} is still a draft; publish the release before updating package managers"
+            exit 1
+          fi
+
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' > "${RUNNER_TEMP}/assets"
+          for asset in \
+            "ArcSSH-${VERSION}-macos-universal.dmg" \
+            "ArcSSH-${VERSION}-windows-amd64.zip" \
+            "ArcSSH-${VERSION}-windows-arm64.zip" \
+            SHA256SUMS.txt; do
+            if ! grep -qxF "${asset}" "${RUNNER_TEMP}/assets"; then
+              echo "::error::${TAG} is missing required package asset ${asset}"
+              exit 1
+            fi
+          done
+
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern SHA256SUMS.txt --dir "${RUNNER_TEMP}" --clobber
+
+      - name: Render and validate Cask (arcssh.rb) & Scoop manifest (arcssh.json)
+        run: |
+          set -euo pipefail
+          go run ./tools/packages -version "${VERSION}" -sums "${RUNNER_TEMP}/SHA256SUMS.txt" -out "${RUNNER_TEMP}/packages"
+          ruby -c "${RUNNER_TEMP}/packages/Casks/arcssh.rb"
+          jq -e 'type == "object" and .version != null and .architecture."64bit".hash != null and .architecture.arm64.hash != null' \
+            "${RUNNER_TEMP}/packages/arcssh.json" > /dev/null
+
+      - name: Publish Homebrew Cask
+        env:
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAP_GITHUB_TOKEN}" ]]; then
+            echo "::error::TAP_GITHUB_TOKEN is not set (requires write access to CSL19980820/homebrew-tap)"
+            exit 1
+          fi
+          dir="${RUNNER_TEMP}/homebrew-tap"
+          git clone --depth 1 "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/CSL19980820/homebrew-tap.git" "${dir}"
+          mkdir -p "${dir}/Casks"
+
+          existing="$(sed -n 's/^  version "\([^"]*\)"$/\1/p' "${dir}/Casks/arcssh.rb" 2>/dev/null || true)"
+          if [[ -n "${existing}" && "${existing}" != "${VERSION}" ]] && ! printf '%s\n%s\n' "${existing}" "${VERSION}" | sort -V -C; then
+            echo "::error::homebrew-tap is already at ${existing}, newer than ${VERSION}; refusing downgrade"
+            exit 1
+          fi
+
+          cp "${RUNNER_TEMP}/packages/Casks/arcssh.rb" "${dir}/Casks/arcssh.rb"
+          git -C "${dir}" config user.name "github-actions[bot]"
+          git -C "${dir}" config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C "${dir}" add Casks/arcssh.rb
+          if git -C "${dir}" diff --cached --quiet; then
+            echo "homebrew-tap already contains arcssh ${VERSION}"
+            exit 0
+          fi
+          git -C "${dir}" commit -m "arcssh ${VERSION}"
+          if ! git -C "${dir}" push; then
+            echo "::error::failed to push to CSL19980820/homebrew-tap"
+            exit 1
+          fi
+          echo "::notice::Updated CSL19980820/homebrew-tap Casks/arcssh.rb to ${TAG}"
+
+      - name: Publish Scoop Manifest
+        env:
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAP_GITHUB_TOKEN}" ]]; then
+            echo "::error::TAP_GITHUB_TOKEN is not set (requires write access to CSL19980820/scoop-bucket)"
+            exit 1
+          fi
+          dir="${RUNNER_TEMP}/scoop-bucket"
+          git clone --depth 1 "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/CSL19980820/scoop-bucket.git" "${dir}"
+
+          existing="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' "${dir}/arcssh.json" 2>/dev/null || true)"
+          if [[ -n "${existing}" && "${existing}" != "${VERSION}" ]] && ! printf '%s\n%s\n' "${existing}" "${VERSION}" | sort -V -C; then
+            echo "::error::scoop-bucket is already at ${existing}, newer than ${VERSION}; refusing downgrade"
+            exit 1
+          fi
+
+          cp "${RUNNER_TEMP}/packages/arcssh.json" "${dir}/arcssh.json"
+          git -C "${dir}" config user.name "github-actions[bot]"
+          git -C "${dir}" config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C "${dir}" add arcssh.json
+          if git -C "${dir}" diff --cached --quiet; then
+            echo "scoop-bucket already contains arcssh ${VERSION}"
+            exit 0
+          fi
+          git -C "${dir}" commit -m "arcssh ${VERSION}"
+          if ! git -C "${dir}" push; then
+            echo "::error::failed to push to CSL19980820/scoop-bucket"
+            exit 1
+          fi
+          echo "::notice::Updated CSL19980820/scoop-bucket arcssh.json to ${TAG}"

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.11.0)'
+        description: 'Release tag (e.g. v0.12.0)'
         required: true
         type: string
       prerelease:
@@ -17,24 +17,34 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
-    name: Prepare Release Metadata
+    name: Prepare Draft Release
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      commit: ${{ steps.meta.outputs.commit }}
     steps:
-      - name: Checkout
+      - name: Checkout tag ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
-      - name: Resolve tag & version
+      - name: Resolve metadata & validate VERSION
         id: meta
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.tag }}"
             PRERELEASE="${{ inputs.prerelease }}"
@@ -47,12 +57,90 @@ jobs:
             fi
           fi
           VERSION="${TAG#v}"
+          REPO_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${REPO_VERSION}" != "${VERSION}" ]]; then
+            echo "::error::Tag ${TAG} does not match VERSION file (${REPO_VERSION})"
+            exit 1
+          fi
+          COMMIT="$(git rev-parse HEAD)"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${COMMIT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          version = os.environ["VERSION"].strip().lstrip("v")
+          tag = os.environ["TAG"].strip()
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          out_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+
+          notes = ""
+          if changelog_path.is_file():
+              lines = changelog_path.read_text(encoding="utf-8").splitlines()
+              start_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
+              next_re = re.compile(r"^## \[")
+              collecting = False
+              collected = []
+              for line in lines:
+                  if not collecting:
+                      if start_re.match(line):
+                          collecting = True
+                          collected.append(line)
+                  else:
+                      if next_re.match(line):
+                          break
+                      collected.append(line)
+              notes = "\n".join(collected).strip()
+
+          if not notes:
+              notes = f"## ArcSSH {tag}\n\nRelease {tag} installers, portable packages, and checksums."
+
+          out_path.write_text(notes + "\n", encoding="utf-8")
+          print(f"Wrote {len(notes)} chars to {out_path}")
+          PY
+
+      - name: Create or verify Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if state="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "${state}" != "true" ]]; then
+              echo "::error::Release ${TAG} is already published; published releases cannot be overwritten"
+              exit 1
+            fi
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "ArcSSH ${TAG}" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+            echo "Reusing existing draft release ${TAG}"
+          else
+            extra_flags=()
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --draft \
+              --title "ArcSSH ${TAG}" \
+              --target "${COMMIT}" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md" \
+              "${extra_flags[@]}"
+            echo "Created draft release ${TAG}"
+          fi
 
   build-windows:
-    name: Build Windows Installer (${{ matrix.arch }})
+    name: Build Windows Installer & Portable (${{ matrix.arch }})
     needs: prepare
     runs-on: windows-latest
     strategy:
@@ -60,8 +148,14 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
+      - name: Keep LF line endings on Windows checkout
+        run: git config --global core.autocrlf input
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -107,25 +201,53 @@ jobs:
           WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
+          $env:CGO_ENABLED = "0"
           .\scripts\build-windows-installer.ps1 `
             -Version "${{ needs.prepare.outputs.version }}" `
             -Arch "${{ matrix.arch }}" `
             -Scope user
 
-      - name: Upload Windows Installer Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-${{ matrix.arch }}
-          path: dist/ArcSSH-*-windows-${{ matrix.arch }}-setup.exe
-          if-no-files-found: error
+      - name: Verify non-CGO binaries & build Windows Portable ZIP
+        shell: powershell
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          .\scripts\build-windows-portable.ps1 `
+            -Version "${{ needs.prepare.outputs.version }}" `
+            -Arch "${{ matrix.arch }}" `
+            -SkipFrontend
+
+      - name: Upload Windows assets to Draft Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          setup_asset="dist/ArcSSH-${VERSION}-windows-${ARCH}-setup.exe"
+          zip_asset="dist/ArcSSH-${VERSION}-windows-${ARCH}.zip"
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${setup_asset}" "${zip_asset}"; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   build-macos:
-    name: Build macOS Universal DMG
+    name: Build macOS Universal DMG & ZIP
     needs: prepare
     runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -191,20 +313,59 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: bash scripts/build-macos-dmg.sh
 
-      - name: Upload macOS DMG Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-universal
-          path: dist/ArcSSH-*-macos-universal.dmg
-          if-no-files-found: error
+      - name: Verify macOS binaries via tools/checkbuild & package Universal ZIP
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            tmp_mcp="${RUNNER_TEMP}/arcssh-mcp-${arch}"
+            GOOS=darwin GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -o "${tmp_mcp}" ./cmd/arcssh-mcp
+            go run ./tools/checkbuild -program "${tmp_mcp}" -revision "${COMMIT}" -target darwin -arch "${arch}"
+            rm -f "${tmp_mcp}"
+          done
+          ZIP_PATH="dist/ArcSSH-${VERSION}-macos-universal.zip"
+          rm -f "${ZIP_PATH}"
+          ditto -c -k --sequesterRsrc --keepParent "build/bin/ArcSSH.app" "${ZIP_PATH}"
+
+      - name: Upload macOS assets to Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dmg_asset="dist/ArcSSH-${VERSION}-macos-universal.dmg"
+          zip_asset="dist/ArcSSH-${VERSION}-macos-universal.zip"
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${dmg_asset}" "${zip_asset}"; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   build-linux:
-    name: Build Linux Packages (.deb / .rpm / .AppImage)
+    name: Build Linux Packages (${{ matrix.arch }})
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            appimage_arch: x86_64
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            appimage_arch: aarch64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -234,14 +395,14 @@ jobs:
           go install "github.com/wailsapp/wails/v2/cmd/wails@${WAILS_VER:-latest}"
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
 
-          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage"
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
 
       - name: Build Linux .deb, .rpm and .AppImage
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          ARCH: amd64
+          ARCH: ${{ matrix.arch }}
         run: |
           pnpm --dir frontend install --frozen-lockfile
           set +e
@@ -254,15 +415,33 @@ jobs:
             exit "${rc}"
           fi
 
-      - name: Upload Linux Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-amd64
-          path: |
-            dist/ArcSSH-*-linux-amd64.deb
-            dist/ArcSSH-*-linux-amd64.rpm
-            dist/ArcSSH-*-linux-amd64.AppImage
-          if-no-files-found: error
+      - name: Verify binaries via tools/checkbuild
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          go run ./tools/checkbuild -program build/bin/arcssh-mcp -revision "${COMMIT}" -target linux -arch "${ARCH}"
+          go run ./tools/checkbuild -program build/bin/arcssh -revision "${COMMIT}" -target linux -arch "${ARCH}" -require-nocgo=false
+
+      - name: Upload Linux assets to Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          deb_asset="dist/ArcSSH-${VERSION}-linux-${ARCH}.deb"
+          rpm_asset="dist/ArcSSH-${VERSION}-linux-${ARCH}.rpm"
+          appimage_asset="dist/ArcSSH-${VERSION}-linux-${ARCH}.AppImage"
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${deb_asset}" "${rpm_asset}" "${appimage_asset}"; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   build-android:
     name: Build Android APK (16KB aligned)
@@ -271,6 +450,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -343,79 +525,163 @@ jobs:
             exit "${rc}"
           fi
 
-      - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-universal
-          path: dist/ArcSSH-*-android-universal.apk
-          if-no-files-found: error
+      - name: Upload Android APK to Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk_asset="dist/ArcSSH-${VERSION}-android-universal.apk"
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${apk_asset}"; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
 
-  publish:
-    name: Publish GitHub Release & Manifests
+  checksums:
+    name: Verify Matrix, Sign & Generate Manifests
     needs: [prepare, build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Download all platform installers
-        uses: actions/download-artifact@v4
         with:
-          path: release-assets
-          merge-multiple: true
+          ref: ${{ needs.prepare.outputs.commit }}
 
-      - name: Generate SHA256SUMS.txt & latest.json
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Download & validate release asset matrix from Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
+          if [[ "${state}" != "true" ]]; then
+            echo "::error::${TAG} is already published; refusing to mutate published assets"
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir release-assets --pattern 'ArcSSH-*' --clobber
+
+          expected=(
+            "ArcSSH-${VERSION}-windows-amd64-setup.exe"
+            "ArcSSH-${VERSION}-windows-arm64-setup.exe"
+            "ArcSSH-${VERSION}-windows-amd64.zip"
+            "ArcSSH-${VERSION}-windows-arm64.zip"
+            "ArcSSH-${VERSION}-macos-universal.dmg"
+            "ArcSSH-${VERSION}-macos-universal.zip"
+            "ArcSSH-${VERSION}-linux-amd64.deb"
+            "ArcSSH-${VERSION}-linux-amd64.rpm"
+            "ArcSSH-${VERSION}-linux-amd64.AppImage"
+            "ArcSSH-${VERSION}-linux-arm64.deb"
+            "ArcSSH-${VERSION}-linux-arm64.rpm"
+            "ArcSSH-${VERSION}-linux-arm64.AppImage"
+            "ArcSSH-${VERSION}-android-universal.apk"
+          )
+
+          for name in "${expected[@]}"; do
+            if [[ ! -f "release-assets/${name}" ]]; then
+              echo "::error::Missing expected release asset: ${name}"
+              exit 1
+            fi
+          done
+
+          actual_count="$(find release-assets -maxdepth 1 -type f -name 'ArcSSH-*' | wc -l)"
+          if [[ "${actual_count}" -ne "${#expected[@]}" ]]; then
+            echo "::error::Expected ${#expected[@]} package assets, found ${actual_count}"
+            ls -la release-assets
+            exit 1
+          fi
+
+      - name: Sign packages, build latest.json & SHA256SUMS.txt, and emit SIGNATURES
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           REPO: ${{ github.repository }}
+          ARCSSH_UPDATE_SIGNING_KEY: ${{ secrets.ARCSSH_UPDATE_SIGNING_KEY }}
         run: |
-          cd release-assets
-          sha256sum ArcSSH-* | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          set -euo pipefail
+          if [[ -z "${ARCSSH_UPDATE_SIGNING_KEY:-}" ]]; then
+            echo "::error::ARCSSH_UPDATE_SIGNING_KEY is not set; refusing to publish unsigned release updates"
+            exit 1
+          fi
 
+          key_file="$(mktemp)"
+          trap 'rm -f "${key_file}"' EXIT
+          chmod 0600 "${key_file}"
+          printf '%s\n' "${ARCSSH_UPDATE_SIGNING_KEY}" > "${key_file}"
+
+          # 1. Sign all package assets first to populate per-platform signatures in latest.json
+          go run ./tools/updatesign sign -key "${key_file}" -version "${VERSION}" -dir release-assets -out release-assets/SIGNATURES
+
+          # 2. Render latest.json with per-platform SHA-256, size, URL and Ed25519 signature envelope
           python3 - <<'PY'
-          import datetime, hashlib, json, os, glob
+          import datetime, glob, hashlib, json, os
 
           version = os.environ["VERSION"]
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
           base_dl = f"https://github.com/{repo}/releases/download/{tag}"
 
+          sigs = {}
+          with open("release-assets/SIGNATURES", "r", encoding="utf-8") as sf:
+              for line in sf:
+                  line = line.rstrip("\n")
+                  if not line:
+                      continue
+                  fname, sig = line.split("\t", 1)
+                  sigs[fname] = sig
+
           def classify(name: str):
               lower = name.lower()
-              if lower.endswith("-windows-amd64-setup.exe"):
+              if lower.endswith("-windows-amd64.zip"):
                   return "windows-amd64"
-              if lower.endswith("-windows-arm64-setup.exe"):
+              if lower.endswith("-windows-arm64.zip"):
                   return "windows-arm64"
-              if lower.endswith("-macos-universal.dmg"):
+              if lower.endswith("-macos-universal.zip"):
                   return "darwin-universal"
+              if lower.endswith("-linux-amd64.appimage"):
+                  return "linux-amd64-appimage"
               if lower.endswith("-linux-amd64.deb"):
                   return "linux-amd64-deb"
               if lower.endswith("-linux-amd64.rpm"):
                   return "linux-amd64-rpm"
-              if lower.endswith("-linux-amd64.appimage"):
-                  return "linux-amd64-appimage"
+              if lower.endswith("-linux-arm64.appimage"):
+                  return "linux-arm64-appimage"
+              if lower.endswith("-linux-arm64.deb"):
+                  return "linux-arm64-deb"
+              if lower.endswith("-linux-arm64.rpm"):
+                  return "linux-arm64-rpm"
               if lower.endswith("-android-universal.apk"):
                   return "android-universal"
               return None
 
           platforms = {}
-          for path in sorted(glob.glob("ArcSSH-*")):
-              key = classify(path)
+          for full in sorted(glob.glob("release-assets/ArcSSH-*")):
+              fname = os.path.basename(full)
+              key = classify(fname)
               if not key:
                   continue
               h = hashlib.sha256()
-              with open(path, "rb") as f:
+              with open(full, "rb") as f:
                   for chunk in iter(lambda: f.read(1024 * 1024), b""):
                       h.update(chunk)
               platforms[key] = {
-                  "filename": path,
-                  "url": f"{base_dl}/{path}",
+                  "filename": fname,
+                  "url": f"{base_dl}/{fname}",
                   "sha256": h.hexdigest(),
-                  "size": os.path.getsize(path),
+                  "size": os.path.getsize(full),
+                  "signature": sigs[fname],
               }
 
           manifest = {
@@ -424,65 +690,85 @@ jobs:
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "checksums_url": f"{base_dl}/SHA256SUMS.txt",
+              "signatures_url": f"{base_dl}/SIGNATURES",
               "platforms": platforms,
           }
-          with open("latest.json", "w", encoding="utf-8") as f:
+          with open("release-assets/latest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
-          print(json.dumps(manifest, indent=2))
           PY
 
-      - name: Extract release notes from CHANGELOG.md
+          # 3. Compute deterministic SHA256SUMS.txt over all packages + latest.json
+          (cd release-assets && sha256sum ArcSSH-* latest.json | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          # 4. Re-generate SIGNATURES covering packages + latest.json + SHA256SUMS.txt
+          go run ./tools/updatesign sign -key "${key_file}" -version "${VERSION}" -dir release-assets -include-manifests -out release-assets/SIGNATURES
+
+          # 5. Verify all signatures against embedded internal/updatesign ReleasePublicKey
+          go run ./tools/updatesign verify -version "${VERSION}" -dir release-assets -signatures release-assets/SIGNATURES
+
+      - name: Upload SHA256SUMS.txt, latest.json & SIGNATURES to Draft Release
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          python3 - <<'PY'
-          import os, re, pathlib
+          set -euo pipefail
+          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+            release-assets/SHA256SUMS.txt \
+            release-assets/latest.json \
+            release-assets/SIGNATURES
 
-          version = os.environ["VERSION"].strip().lstrip("v")
-          tag = os.environ["TAG"].strip()
-          changelog_path = pathlib.Path("CHANGELOG.md")
-          out_path = pathlib.Path("release-assets/release-notes.md")
-          out_path.parent.mkdir(parents=True, exist_ok=True)
-
-          notes = ""
-          if changelog_path.is_file():
-              lines = changelog_path.read_text(encoding="utf-8").splitlines()
-              start_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
-              next_re = re.compile(r"^## \[")
-              collecting = False
-              collected = []
-              for line in lines:
-                  if not collecting:
-                      if start_re.match(line):
-                          collecting = True
-                          collected.append(line)
-                  else:
-                      if next_re.match(line):
-                          break
-                      collected.append(line)
-              notes = "\n".join(collected).strip()
-
-          if not notes:
-              notes = f"## ArcSSH {tag}\n\nRelease {tag} installers and checksums."
-
-          out_path.write_text(notes + "\n", encoding="utf-8")
-          print(f"Wrote {len(notes)} chars to {out_path}")
-          PY
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+  publish:
+    name: Verify & Publish Release
+    needs: [prepare, checksums]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: ArcSSH ${{ needs.prepare.outputs.tag }}
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          body_path: release-assets/release-notes.md
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            release-assets/ArcSSH-*
-            release-assets/SHA256SUMS.txt
-            release-assets/latest.json
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Cross-verify Draft Release completeness before publishing
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          go run ./tools/releaseverify -tag "${TAG}" -repo "${GITHUB_REPOSITORY}" -allow-draft -sample=false
+
+      - name: Publish Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=(--draft=false)
+          if [[ "${PRERELEASE}" != "true" ]]; then
+            flags+=(--latest)
+          fi
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" "${flags[@]}"
+
+      - name: Verify published GitHub Release end-to-end
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          go run ./tools/releaseverify -tag "${TAG}" -repo "${GITHUB_REPOSITORY}" -sample=false
+
+      - name: Dispatch Packages workflow (Homebrew Cask & Scoop)
+        if: github.repository == 'CSL19980820/ArcSSH' && needs.prepare.outputs.prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh workflow run packages.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "${TAG}" \
+            -f tag="${TAG}"

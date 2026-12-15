@@ -6,22 +6,134 @@ on:
       - main
       - master
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
+  changes:
+    name: Classify Changed Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - name: Classify changes
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          run_all() {
+            echo "$1: running full CI suite"
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          }
+
+          if [[ "${EVENT}" == "workflow_dispatch" ]]; then
+            run_all "manual dispatch"
+          fi
+          if [[ -z "${BASE}" || "${BASE}" == "0000000000000000000000000000000000000000" ]]; then
+            run_all "missing or zero base SHA"
+          fi
+
+          changed="$(mktemp)"
+          if [[ "${EVENT}" == "pull_request" ]]; then
+            gh api "repos/${REPOSITORY}/pulls/${NUMBER}/files" --paginate --jq '.[].filename' > "${changed}" ||
+              run_all "failed to list pull request files"
+          else
+            gh api "repos/${REPOSITORY}/compare/${BASE}...${HEAD}" --jq '.files[].filename' > "${changed}" ||
+              run_all "failed to compare push commits"
+            if [[ "$(wc -l < "${changed}")" -ge 300 ]]; then
+              run_all "compare hit 300-file cap"
+            fi
+          fi
+
+          code="false"
+          while IFS= read -r file; do
+            [[ -n "${file}" ]] || continue
+            case "${file}" in
+              docs/*|website/*|.github/ISSUE_TEMPLATE/*|*.md|LICENSE) ;;
+              *)
+                code="true"
+                break
+                ;;
+            esac
+          done < "${changed}"
+
+          echo "Full build/test required: ${code}"
+          echo "code=${code}" >> "${GITHUB_OUTPUT}"
+
   go-test:
     name: Go Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - name: Keep LF line endings on Windows checkout for gofmt
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf input
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l ./internal ./cmd ./pkg ./tools)"
+          if [[ -n "${unformatted}" ]]; then
+            echo "::error::Unformatted Go files detected:"
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      - name: Go vet (core, CLI & tools)
+        run: go vet ./internal/... ./cmd/... ./pkg/... ./tools/...
+
+      - name: Go test (core, CLI & tools)
+        shell: bash
+        env:
+          ARCSSH_KEYSTORE: file
+        run: |
+          set +e
+          go test -count=1 ./internal/... ./cmd/... ./pkg/... ./tools/... 2>&1 | tee "${RUNNER_TEMP}/go-test.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "${rc}" -ne 0 ]]; then
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/go-test.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Go test failed (exit ${rc}):%0A${err_tail}"
+            exit "${rc}"
+          fi
+
+  go-race:
+    name: Go Race Detector (Ubuntu)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,26 +144,25 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Go vet (cross-platform core & CLI)
-        run: go vet ./internal/... ./cmd/... ./pkg/...
-
-      - name: Go test (cross-platform core & CLI)
+      - name: Go test with -race
         shell: bash
         env:
           ARCSSH_KEYSTORE: file
         run: |
           set +e
-          go test -count=1 ./internal/... ./cmd/... ./pkg/... 2>&1 | tee "${RUNNER_TEMP}/go-test.log"
+          go test -race -p 4 -count=1 ./internal/... ./cmd/... ./pkg/... ./tools/... 2>&1 | tee "${RUNNER_TEMP}/go-race.log"
           rc=${PIPESTATUS[0]}
           set -e
           if [[ "${rc}" -ne 0 ]]; then
-            err_tail="$(tail -n 35 "${RUNNER_TEMP}/go-test.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
-            echo "::error::Go test failed (exit ${rc}):%0A${err_tail}"
+            err_tail="$(tail -n 35 "${RUNNER_TEMP}/go-race.log" | awk '{printf "%s%%0A", $0}' | sed 's/%0A$//')"
+            echo "::error::Go race test failed (exit ${rc}):%0A${err_tail}"
             exit "${rc}"
           fi
 
   cross-compile:
     name: Cross-Platform Compile Gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -65,25 +176,27 @@ jobs:
 
       - name: Cross-compile darwin/arm64 & darwin/amd64
         run: |
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
 
       - name: Cross-compile linux/amd64 & linux/arm64
         run: |
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
 
       - name: Cross-compile windows/amd64 & windows/arm64
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
-          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./cmd/... ./tools/...
 
       - name: Cross-compile android/arm64 core
         run: |
           GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./internal/... ./pkg/mobilecore
 
   frontend-check:
-    name: Frontend Typecheck, Build & Bundle Gate
+    name: Frontend Typecheck, Test, Build & Bundle Gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -110,6 +223,9 @@ jobs:
       - name: TypeScript typecheck
         run: pnpm run typecheck
 
+      - name: Vitest unit tests
+        run: pnpm run test
+
       - name: Production Vite build
         run: pnpm run build
 
@@ -127,8 +243,99 @@ jobs:
             exit 1
           fi
 
+  e2e-ui:
+    name: E2E UI Regression (devserver --demo-sshd)
+    needs: [changes, frontend-check]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build frontend bundle for devserver
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+
+      - name: Install Playwright & run E2E suite against devserver
+        shell: bash
+        env:
+          ARCSSH_KEYSTORE: file
+          ARCSSH_E2E_ADDR: 127.0.0.1:18765
+          ARCSSH_E2E_URL: http://127.0.0.1:18765
+          ARCSSH_E2E_SCREENSHOTS: ${{ runner.temp }}/e2e-screenshots
+        run: |
+          set -euo pipefail
+          mkdir -p "${ARCSSH_E2E_SCREENSHOTS}"
+
+          if [[ ! -f tools/e2e/package.json ]]; then
+            echo "::error::tools/e2e/package.json not found"
+            exit 1
+          fi
+
+          pnpm --dir tools/e2e install
+          pnpm --dir tools/e2e exec playwright install --with-deps chromium
+
+          go build -o "${RUNNER_TEMP}/arcssh-devserver" ./cmd/devserver
+          "${RUNNER_TEMP}/arcssh-devserver" --demo-sshd --addr "${ARCSSH_E2E_ADDR}" > "${RUNNER_TEMP}/devserver.log" 2>&1 &
+          srv_pid=$!
+          trap 'kill "${srv_pid}" 2>/dev/null || true; wait "${srv_pid}" 2>/dev/null || true' EXIT
+
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "${ARCSSH_E2E_URL}/" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "${srv_pid}" 2>/dev/null; then
+              cat "${RUNNER_TEMP}/devserver.log"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          if [[ "${ready}" -ne 1 ]]; then
+            echo "::error::devserver failed to become ready"
+            cat "${RUNNER_TEMP}/devserver.log"
+            exit 1
+          fi
+
+          pnpm --dir tools/e2e test
+
+      - name: Upload E2E screenshots & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: |
+            ${{ runner.temp }}/e2e-screenshots
+            ${{ runner.temp }}/devserver.log
+            tools/e2e/test-results
+            tools/e2e/playwright-report
+          if-no-files-found: ignore
+
   android-build-check:
     name: Android Debug APK & 16KB Alignment Gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
