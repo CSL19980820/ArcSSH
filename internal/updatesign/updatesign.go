@@ -29,7 +29,7 @@ var (
 
 // releasePublicKeyHex is ArcSSH's embedded Ed25519 release verification key (32 bytes hex).
 // The matching private key stays offline / in release CI secrets and is never committed here.
-const releasePublicKeyHex = "6e4a8c5b2f91e03d74b8c1f29a6d5e4c3b2a109f8e7d6c5b4a3f2e1d0c9b8a77"
+const releasePublicKeyHex = "70b4e0a81bd849f0961b4b82c8294a8e28399bf544494f95f3e8988baf4f91e7"
 
 // ReleasePublicKey returns the embedded Ed25519 public key used by Verify*.
 func ReleasePublicKey() ed25519.PublicKey {
