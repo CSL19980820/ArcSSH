@@ -66,3 +66,44 @@ func TestAskpassIPCRoundtripAuthAndCancel(t *testing.T) {
 	}
 	<-done
 }
+
+func TestAskpassRapidSequentialRoundtrips(t *testing.T) {
+	dir := t.TempDir()
+	ln, addr, err := Listen(dir)
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	const rounds = 25
+	const token = "rapid-seq-token"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range rounds {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req Request
+			_ = json.NewDecoder(c).Decode(&req)
+			if req.Token != token {
+				_ = json.NewEncoder(c).Encode(Response{OK: false})
+			} else {
+				_ = json.NewEncoder(c).Encode(Response{OK: true, Response: req.Prompt + "-ok"})
+			}
+			_ = c.Close()
+		}
+	}()
+
+	t.Setenv("SSH_ASKPASS_PROMPT", "")
+	t.Setenv(EnvSocket, addr)
+	t.Setenv(EnvToken, token)
+	for i := range rounds {
+		var out bytes.Buffer
+		if code := HandleCLI([]string{"pin"}, &out); code != 0 || out.String() != "pin-ok\n" {
+			t.Fatalf("round %d failed: code=%d out=%q", i, code, out.String())
+		}
+	}
+	<-done
+}

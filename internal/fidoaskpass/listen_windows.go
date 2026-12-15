@@ -57,10 +57,10 @@ func listen(string) (ListenCloser, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	_ = windows.CloseHandle(h)
 	return &winPipeListener{
 		path:    address,
 		sa:      sa,
+		standby: h,
 		closeCh: make(chan struct{}),
 	}, address, nil
 }
@@ -96,13 +96,76 @@ type winPipeListener struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
+	standbyMu sync.Mutex
+	standby   windows.Handle
+}
+
+func (l *winPipeListener) takeOrCreatePipe() (windows.Handle, error) {
+	l.standbyMu.Lock()
+	if l.closed.Load() {
+		if l.standby != windows.InvalidHandle && l.standby != 0 {
+			_ = windows.CloseHandle(l.standby)
+			l.standby = windows.InvalidHandle
+		}
+		l.standbyMu.Unlock()
+		return windows.InvalidHandle, net.ErrClosed
+	}
+	if l.standby != windows.InvalidHandle && l.standby != 0 {
+		h := l.standby
+		l.standby = windows.InvalidHandle
+		l.standbyMu.Unlock()
+		return h, nil
+	}
+	l.standbyMu.Unlock()
+
+	h, err := createServerPipe(l.path, l.sa, false)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	l.standbyMu.Lock()
+	closed := l.closed.Load()
+	l.standbyMu.Unlock()
+	if closed {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, net.ErrClosed
+	}
+	return h, nil
+}
+
+func (l *winPipeListener) replenishStandby() bool {
+	l.standbyMu.Lock()
+	if l.closed.Load() {
+		l.standbyMu.Unlock()
+		return false
+	}
+	hasStandby := l.standby != windows.InvalidHandle && l.standby != 0
+	l.standbyMu.Unlock()
+	if hasStandby {
+		return true
+	}
+
+	next, err := createServerPipe(l.path, l.sa, false)
+	if err != nil {
+		return !l.closed.Load()
+	}
+	l.standbyMu.Lock()
+	if l.closed.Load() {
+		l.standbyMu.Unlock()
+		_ = windows.CloseHandle(next)
+		return false
+	}
+	if l.standby != windows.InvalidHandle && l.standby != 0 {
+		l.standbyMu.Unlock()
+		_ = windows.CloseHandle(next)
+		return true
+	}
+	l.standby = next
+	l.standbyMu.Unlock()
+	return true
 }
 
 func (l *winPipeListener) Accept() (net.Conn, error) {
-	if l.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	h, err := createServerPipe(l.path, l.sa, false)
+	h, err := l.takeOrCreatePipe()
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +210,9 @@ func (l *winPipeListener) Accept() (net.Conn, error) {
 			}
 		}
 	}
-	if l.closed.Load() {
+	// Pre-create the next standby instance before returning h so closing h
+	// never drops the named pipe instance count to zero.
+	if !l.replenishStandby() {
 		_ = windows.CloseHandle(h)
 		return nil, net.ErrClosed
 	}
@@ -161,6 +226,13 @@ func (l *winPipeListener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
 		close(l.closeCh)
+		l.standbyMu.Lock()
+		h := l.standby
+		l.standby = windows.InvalidHandle
+		l.standbyMu.Unlock()
+		if h != windows.InvalidHandle && h != 0 {
+			_ = windows.CloseHandle(h)
+		}
 	})
 	return nil
 }
@@ -192,7 +264,7 @@ func dial(address string) (Conn, error) {
 			}, nil
 		}
 		if errors.Is(err, windows.ERROR_PIPE_BUSY) && time.Now().Before(deadline) {
-			time.Sleep(15 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 		return nil, err
