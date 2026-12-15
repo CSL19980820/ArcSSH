@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	keychainService        = "com.arcssh.desktop"
-	keychainAccount        = "vault-master-key"
-	darwinKeychainTimeout  = 30 * time.Second
+	keychainService       = "com.arcssh.desktop"
+	keychainAccount       = "vault-master-key"
+	darwinKeychainTimeout = 30 * time.Second
 )
 
 func protectPlatform(plain string) (string, error) {

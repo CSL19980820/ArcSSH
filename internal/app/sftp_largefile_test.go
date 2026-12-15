@@ -308,10 +308,10 @@ func startMockExecSftpServer(t *testing.T, execFn func(cmd string) (string, stri
 		},
 		Proxy: model.ProxyConfig{Type: "none"},
 		Prefs: model.HostPrefs{
-			TimeoutMs:  3000,
-			TermType:   "xterm-256color",
-			Encoding:   "utf-8",
-			FollowCwd:  true,
+			TimeoutMs: 3000,
+			TermType:  "xterm-256color",
+			Encoding:  "utf-8",
+			FollowCwd: true,
 		},
 	}
 	return srv, host

@@ -7,7 +7,7 @@ type TriggerDirection uint8
 
 const (
 	TriggerDownload TriggerDirection = iota + 1 // peer runs sz (ZRQINIT)
-	TriggerUpload                             // peer runs rz (ZRINIT)
+	TriggerUpload                               // peer runs rz (ZRINIT)
 )
 
 // Trigger describes a detected ZMODEM start sequence in the terminal output stream.

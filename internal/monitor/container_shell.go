@@ -16,7 +16,7 @@ var (
 	ErrNoContainerRuntime = errors.New("monitor: neither docker, podman nor nerdctl is installed")
 	ErrNoContainerShell   = errors.New("monitor: no supported shell (sh, bash, ash) found in container")
 
-	containerHexIDRe     = regexp.MustCompile(`^[0-9a-fA-F]{12,64}$`)
+	containerHexIDRe      = regexp.MustCompile(`^[0-9a-fA-F]{12,64}$`)
 	containerPlainShellRe = regexp.MustCompile(`^[A-Za-z0-9._/+:-]{1,64}$`)
 )
 

@@ -142,11 +142,11 @@ func ParseWindowsStreamLine(line []byte) (StreamSample, error) {
 	}
 
 	var raw struct {
-		CPU         *float64 `json:"cpu"`
-		Total       uint64   `json:"total"`
-		Free        uint64   `json:"free"`
-		Uptime      float64  `json:"uptime"`
-		Cores       []struct {
+		CPU    *float64 `json:"cpu"`
+		Total  uint64   `json:"total"`
+		Free   uint64   `json:"free"`
+		Uptime float64  `json:"uptime"`
+		Cores  []struct {
 			ID      string  `json:"id"`
 			Percent float64 `json:"percent"`
 		} `json:"cores"`

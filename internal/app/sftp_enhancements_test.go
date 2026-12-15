@@ -30,13 +30,13 @@ func TestStagedCompressCommandSupportsZipAndOverwriteGuard(t *testing.T) {
 
 func TestBuildConfigValidationCommand(t *testing.T) {
 	cases := map[string]string{
-		"/etc/nginx/nginx.conf":          "nginx -t",
-		"/etc/nginx/conf.d/site.conf":    "nginx -t",
+		"/etc/nginx/nginx.conf":           "nginx -t",
+		"/etc/nginx/conf.d/site.conf":     "nginx -t",
 		"/etc/systemd/system/app.service": "systemd-analyze verify",
-		"/opt/stack/docker-compose.yml":  "docker compose -f",
-		"/etc/caddy/Caddyfile":           "caddy validate",
-		"/etc/haproxy/haproxy.cfg":       "haproxy -c -f",
-		"/etc/ssh/sshd_config":           "sshd -t -f",
+		"/opt/stack/docker-compose.yml":   "docker compose -f",
+		"/etc/caddy/Caddyfile":            "caddy validate",
+		"/etc/haproxy/haproxy.cfg":        "haproxy -c -f",
+		"/etc/ssh/sshd_config":            "sshd -t -f",
 	}
 	for remote, wantSubstr := range cases {
 		tool, cmd, ok := buildConfigValidationCommand(remote)

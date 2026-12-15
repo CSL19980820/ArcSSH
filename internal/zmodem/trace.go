@@ -32,10 +32,18 @@ func (t *trace) add(e traceEntry) {
 	t.total++
 }
 
-func (t *trace) rx(kind byte, position uint32)      { t.add(traceEntry{kind: traceRx, frame: kind, position: position}) }
-func (t *trace) tx(kind byte, position uint32)      { t.add(traceEntry{kind: traceTx, frame: kind, position: position}) }
-func (t *trace) txData(end byte, position uint32)   { t.add(traceEntry{kind: traceTx, frame: end, data: true, position: position}) }
-func (t *trace) note(text string, position uint32)  { t.add(traceEntry{kind: traceNote, note: text, position: position}) }
+func (t *trace) rx(kind byte, position uint32) {
+	t.add(traceEntry{kind: traceRx, frame: kind, position: position})
+}
+func (t *trace) tx(kind byte, position uint32) {
+	t.add(traceEntry{kind: traceTx, frame: kind, position: position})
+}
+func (t *trace) txData(end byte, position uint32) {
+	t.add(traceEntry{kind: traceTx, frame: end, data: true, position: position})
+}
+func (t *trace) note(text string, position uint32) {
+	t.add(traceEntry{kind: traceNote, note: text, position: position})
+}
 
 func (t *trace) lines() []string {
 	n := min(t.total, traceSize)

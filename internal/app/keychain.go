@@ -104,10 +104,10 @@ func (a *App) GenerateCredentialKey(req KeyGenerateRequest) (model.CredentialKey
 	}
 
 	var (
-		privKey    any
-		pubKeyRaw  any
-		algoLabel  string
-		err        error
+		privKey   any
+		pubKeyRaw any
+		algoLabel string
+		err       error
 	)
 	switch keyType {
 	case "ed25519":

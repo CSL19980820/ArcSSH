@@ -64,23 +64,38 @@ func TestStreamingDecoderAll12EncodingsSplitBoundaries(t *testing.T) {
 		{UTF8, "hello 世界 😀", func() []byte { return []byte("hello 世界 😀") }},
 		{
 			"GB18030", "服务器日志𠀀配置",
-			func() []byte { b, _ := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("服务器日志𠀀配置")); return b },
+			func() []byte {
+				b, _ := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("服务器日志𠀀配置"))
+				return b
+			},
 		},
 		{
 			"GBK", "中文路径测试",
-			func() []byte { b, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("中文路径测试")); return b },
+			func() []byte {
+				b, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("中文路径测试"))
+				return b
+			},
 		},
 		{
 			"GB2312", "简体中文测试",
-			func() []byte { b, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("简体中文测试")); return b },
+			func() []byte {
+				b, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("简体中文测试"))
+				return b
+			},
 		},
 		{
 			"Big5", "繁體中文測試",
-			func() []byte { b, _ := traditionalchinese.Big5.NewEncoder().Bytes([]byte("繁體中文測試")); return b },
+			func() []byte {
+				b, _ := traditionalchinese.Big5.NewEncoder().Bytes([]byte("繁體中文測試"))
+				return b
+			},
 		},
 		{
 			"Shift_JIS", "日本語テストｶﾀｶﾅ",
-			func() []byte { b, _ := japanese.ShiftJIS.NewEncoder().Bytes([]byte("日本語テストｶﾀｶﾅ")); return b },
+			func() []byte {
+				b, _ := japanese.ShiftJIS.NewEncoder().Bytes([]byte("日本語テストｶﾀｶﾅ"))
+				return b
+			},
 		},
 		{
 			"EUC-JP", "日本語ファイル名",
@@ -100,7 +115,10 @@ func TestStreamingDecoderAll12EncodingsSplitBoundaries(t *testing.T) {
 		},
 		{
 			"Windows-1252", "“smart” — €100",
-			func() []byte { b, _ := charmap.Windows1252.NewEncoder().Bytes([]byte("“smart” — €100")); return b },
+			func() []byte {
+				b, _ := charmap.Windows1252.NewEncoder().Bytes([]byte("“smart” — €100"))
+				return b
+			},
 		},
 		{
 			"KOI8-R", "Привет мир",

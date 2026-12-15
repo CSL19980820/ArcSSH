@@ -29,16 +29,16 @@ type BudgetInput struct {
 }
 
 const (
-	appBaseBytes       int64 = 96 << 20
-	perSessionBytes    int64 = 24 << 20
-	perTransferBytes   int64 = 32 << 20
-	perLargeFileBytes  int64 = 48 << 20
-	desktopCacheBytes  int64 = 100 << 20
-	desktopBytesPerPx  int64 = 32
-	headroomNum              = 5 // 1.25x headroom
-	headroomDen              = 4
-	floorBytes         int64 = 256 << 20
-	ceilingBytes       int64 = 4 << 30
+	appBaseBytes      int64 = 96 << 20
+	perSessionBytes   int64 = 24 << 20
+	perTransferBytes  int64 = 32 << 20
+	perLargeFileBytes int64 = 48 << 20
+	desktopCacheBytes int64 = 100 << 20
+	desktopBytesPerPx int64 = 32
+	headroomNum             = 5 // 1.25x headroom
+	headroomDen             = 4
+	floorBytes        int64 = 256 << 20
+	ceilingBytes      int64 = 4 << 30
 )
 
 var (

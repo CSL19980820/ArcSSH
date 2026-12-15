@@ -188,12 +188,12 @@ func parseFloatLoose(s string) (float64, bool) {
 // ----------------------------------------------------------------------------
 
 var (
-	ErrReadOnlyHost          = errors.New("operation blocked: host is in read-only mode")
-	ErrProductionConfirmReq  = errors.New("operation blocked: production host requires explicit confirmation")
-	ErrInvalidSignal         = errors.New("unsupported process signal")
-	ErrInvalidUnitName       = errors.New("invalid systemd unit name")
-	ErrInvalidContainerID    = errors.New("invalid container identifier")
-	ErrInvalidOpsAction      = errors.New("unsupported control action")
+	ErrReadOnlyHost         = errors.New("operation blocked: host is in read-only mode")
+	ErrProductionConfirmReq = errors.New("operation blocked: production host requires explicit confirmation")
+	ErrInvalidSignal        = errors.New("unsupported process signal")
+	ErrInvalidUnitName      = errors.New("invalid systemd unit name")
+	ErrInvalidContainerID   = errors.New("invalid container identifier")
+	ErrInvalidOpsAction     = errors.New("unsupported control action")
 
 	safeUnitNameRe    = regexp.MustCompile(`^[A-Za-z0-9@._:-]{1,128}$`)
 	safeContainerIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)

@@ -139,7 +139,7 @@ func Start(opts Options) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) Port() int    { return s.port }
+func (s *Server) Port() int     { return s.port }
 func (s *Server) Token() string { return s.token }
 
 func (s *Server) BootURL() string {

@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	explorerDirKeyPath        = `Software\Classes\Directory\shell\ArcSSH`
-	explorerDirCmdKeyPath     = `Software\Classes\Directory\shell\ArcSSH\command`
-	explorerBgKeyPath         = `Software\Classes\Directory\Background\shell\ArcSSH`
-	explorerBgCmdKeyPath      = `Software\Classes\Directory\Background\shell\ArcSSH\command`
-	explorerContextMenuLabel  = "Open in ArcSSH"
+	explorerDirKeyPath       = `Software\Classes\Directory\shell\ArcSSH`
+	explorerDirCmdKeyPath    = `Software\Classes\Directory\shell\ArcSSH\command`
+	explorerBgKeyPath        = `Software\Classes\Directory\Background\shell\ArcSSH`
+	explorerBgCmdKeyPath     = `Software\Classes\Directory\Background\shell\ArcSSH\command`
+	explorerContextMenuLabel = "Open in ArcSSH"
 )
 
 // GetExplorerContextMenuEnabled reports whether the HKCU "Open in ArcSSH" Windows Explorer entry exists.

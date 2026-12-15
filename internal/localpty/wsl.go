@@ -13,8 +13,8 @@ const wslShellPrefix = "wsl:"
 var (
 	// ErrUNCStatBlocked is returned by SafeStatNonBlocking whenever a caller asks
 	// to os.Stat a UNC or WSL network share path, preventing main/UI-thread freezes.
-	ErrUNCStatBlocked  = errors.New("localpty: refusing blocking os.Stat on UNC/WSL path")
-	ErrWSLUnsupported  = errors.New("localpty: WSL is only available on Windows hosts")
+	ErrUNCStatBlocked = errors.New("localpty: refusing blocking os.Stat on UNC/WSL path")
+	ErrWSLUnsupported = errors.New("localpty: WSL is only available on Windows hosts")
 )
 
 var wslUNCPrefixes = []string{`\\wsl.localhost\`, `\\wsl$\`}

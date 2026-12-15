@@ -34,8 +34,8 @@ type Recorder struct {
 	last    string
 }
 
-func (r *Recorder) Output(now time.Duration)       { r.lastOutput, r.heard = now, true }
-func (r *Recorder) SetPromptOwned(owned bool)     { r.promptOwned = owned }
+func (r *Recorder) Output(now time.Duration)  { r.lastOutput, r.heard = now, true }
+func (r *Recorder) SetPromptOwned(owned bool) { r.promptOwned = owned }
 func (r *Recorder) Reset() {
 	r.armed, r.skip, r.multi, r.tainted, r.inPaste, r.promptOwned = false, false, false, false, false, false
 	r.typed = r.typed[:0]

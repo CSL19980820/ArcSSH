@@ -11,11 +11,11 @@ import (
 )
 
 type fakeScreen struct {
-	rows    []string
-	cx, cy  int
-	alt     bool
+	rows     []string
+	cx, cy   int
+	alt      bool
 	scrolled bool
-	wrapped map[int]bool
+	wrapped  map[int]bool
 }
 
 func (s *fakeScreen) Cursor() (int, int) { return s.cx, s.cy }

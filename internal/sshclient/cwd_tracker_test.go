@@ -190,13 +190,13 @@ func TestCwdTrackerStrategiesAndGuards(t *testing.T) {
 
 func TestCwdTrackerWindowsSupport(t *testing.T) {
 	dirs := map[string]bool{
-		"/C:/":                   true,
-		"/C:/Users/Admin":        true,
-		"/C:/Users/Admin/work":   true,
-		"/C:/Program Files/App":  true,
-		"/D:/":                   true,
-		"/D:/my proj":            true,
-		"/D:/Logs":               true,
+		"/C:/":                  true,
+		"/C:/Users/Admin":       true,
+		"/C:/Users/Admin/work":  true,
+		"/C:/Program Files/App": true,
+		"/D:/":                  true,
+		"/D:/my proj":           true,
+		"/D:/Logs":              true,
 	}
 
 	t.Run("cmd-and-powershell-prompts", func(t *testing.T) {

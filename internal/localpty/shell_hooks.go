@@ -172,4 +172,3 @@ func envDisablesHooks(env []string) bool {
 	}
 	return false
 }
-

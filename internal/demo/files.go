@@ -79,12 +79,12 @@ func (f *filesystem) seed() error {
 		}
 	}
 	for name, content := range map[string]string{
-		"README.md":            "# ArcSSH Demo Workspace\nThis directory is shared by the SSH shell and SFTP.\n",
-		".env.example":         "PORT=8080\nENV=production\n",
-		"logs/app.log":         "[INFO] API gateway started on port 8080\n",
-		"apps/app.yml":         "app:\n  name: api-gateway\n  port: 8080\n",
-		"config/nginx.conf":    "worker_processes auto;\nevents { worker_connections 1024; }\n",
-		"scripts/health.sh":    "#!/usr/bin/env bash\ncurl -sf http://127.0.0.1:8080/health\n",
+		"README.md":         "# ArcSSH Demo Workspace\nThis directory is shared by the SSH shell and SFTP.\n",
+		".env.example":      "PORT=8080\nENV=production\n",
+		"logs/app.log":      "[INFO] API gateway started on port 8080\n",
+		"apps/app.yml":      "app:\n  name: api-gateway\n  port: 8080\n",
+		"config/nginx.conf": "worker_processes auto;\nevents { worker_connections 1024; }\n",
+		"scripts/health.sh": "#!/usr/bin/env bash\ncurl -sf http://127.0.0.1:8080/health\n",
 	} {
 		if err := f.root.WriteFile(f.native(path.Join(Home, name)), []byte(content), 0644); err != nil {
 			return err

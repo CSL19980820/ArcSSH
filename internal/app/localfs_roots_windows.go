@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	kernel32DLL           = windows.NewLazySystemDLL("kernel32.dll")
+	kernel32DLL          = windows.NewLazySystemDLL("kernel32.dll")
 	procGetLogicalDrives = kernel32DLL.NewProc("GetLogicalDrives")
 )
 

@@ -136,9 +136,9 @@ func (r *Redactor) Hide(secret, stand string) {
 	})
 }
 
-func (r *Redactor) HideHost(host string)     { r.Hide(host, "<host>") }
-func (r *Redactor) HideUser(user string)     { r.Hide(user, "<user>") }
-func (r *Redactor) HideProxy(proxy string)   { r.Hide(proxy, "<proxy>") }
+func (r *Redactor) HideHost(host string)       { r.Hide(host, "<host>") }
+func (r *Redactor) HideUser(user string)       { r.Hide(user, "<user>") }
+func (r *Redactor) HideProxy(proxy string)     { r.Hide(proxy, "<proxy>") }
 func (r *Redactor) HideKey(keyMaterial string) { r.Hide(keyMaterial, "<key>") }
 
 var (

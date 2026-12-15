@@ -124,10 +124,10 @@ func TestTOTPSecretAndAutoFillRuleSecretRefSealing(t *testing.T) {
 	defer s.Close()
 
 	saved, err := s.SaveHost(model.HostConfig{
-		Name:       "mfa-node",
-		Host:       "10.1.1.1",
-		Port:       22,
-		TOTPSecret: "JBSWY3DPEHPK3PXP",
+		Name:            "mfa-node",
+		Host:            "10.1.1.1",
+		Port:            22,
+		TOTPSecret:      "JBSWY3DPEHPK3PXP",
 		AutoFillEnabled: true,
 		AutoFillRules: []model.AutoFillRule{
 			{ID: "r1", Name: "sudo-pw", Pattern: "password for", SecretRef: "super-sudo-secret", Kind: "password"},

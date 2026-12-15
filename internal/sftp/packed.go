@@ -1,8 +1,8 @@
 package sftp
 
 import (
-	"arcssh/internal/model"
 	"archive/tar"
+	"arcssh/internal/model"
 	"bytes"
 	"compress/gzip"
 	"context"

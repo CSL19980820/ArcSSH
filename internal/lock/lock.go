@@ -32,11 +32,11 @@ const (
 )
 
 var (
-	ErrLocked          = errors.New("application is locked")
-	ErrInvalidPassword = errors.New("invalid master password")
-	ErrRateLimited     = errors.New("too many failed attempts, please try again later")
+	ErrLocked           = errors.New("application is locked")
+	ErrInvalidPassword  = errors.New("invalid master password")
+	ErrRateLimited      = errors.New("too many failed attempts, please try again later")
 	ErrPasswordTooShort = fmt.Errorf("master password must be at least %d characters", minPasswordLen)
-	ErrNotEnabled      = errors.New("app lock is not enabled")
+	ErrNotEnabled       = errors.New("app lock is not enabled")
 )
 
 // Status represents the public non-sensitive lock state safe to send to UI/MCP.

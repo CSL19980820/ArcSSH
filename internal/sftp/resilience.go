@@ -503,13 +503,13 @@ func (s *Service) runAdaptive(ctx context.Context, c *sftp.Client, count int, wo
 
 	n := min(workers, count)
 	var (
-		nextIdx    atomic.Int64
-		wg         sync.WaitGroup
-		errMu      sync.Mutex
-		firstErr   error
-		failIdx    = -1
-		failOver   bool
-		failed     atomic.Bool
+		nextIdx  atomic.Int64
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		failIdx  = -1
+		failOver bool
+		failed   atomic.Bool
 	)
 	for range n {
 		wg.Go(func() {

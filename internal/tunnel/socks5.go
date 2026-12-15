@@ -19,13 +19,13 @@ const (
 	socks5AtypDomain     = 0x03
 	socks5AtypIPv6       = 0x04
 
-	socks5RepSuccess            = 0x00
-	socks5RepGeneralFailure     = 0x01
-	socks5RepNetUnreachable     = 0x03
-	socks5RepHostUnreachable    = 0x04
-	socks5RepConnRefused        = 0x05
-	socks5RepCmdNotSupported    = 0x07
-	socks5RepAddrNotSupported   = 0x08
+	socks5RepSuccess          = 0x00
+	socks5RepGeneralFailure   = 0x01
+	socks5RepNetUnreachable   = 0x03
+	socks5RepHostUnreachable  = 0x04
+	socks5RepConnRefused      = 0x05
+	socks5RepCmdNotSupported  = 0x07
+	socks5RepAddrNotSupported = 0x08
 )
 
 // handleSocks5Conn completes an RFC 1928 no-auth SOCKS5 CONNECT handshake and

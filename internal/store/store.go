@@ -33,19 +33,19 @@ type vault struct {
 }
 
 type Store struct {
-	lock          *os.File
-	mu            sync.RWMutex
-	dir           string
-	vault         vault
-	hostByID      map[string]int
-	prefs         model.AppPrefs
-	snippets      []model.Snippet
-	services      []model.MountedService
-	keys          []model.CredentialKey
-	identities    []model.Identity
-	proxyProfiles []model.ProxyProfile
-	tunnels       []model.TunnelRule
-	syncConfig    model.SyncConfig
+	lock           *os.File
+	mu             sync.RWMutex
+	dir            string
+	vault          vault
+	hostByID       map[string]int
+	prefs          model.AppPrefs
+	snippets       []model.Snippet
+	services       []model.MountedService
+	keys           []model.CredentialKey
+	identities     []model.Identity
+	proxyProfiles  []model.ProxyProfile
+	tunnels        []model.TunnelRule
+	syncConfig     model.SyncConfig
 	tombstones     map[string]int64
 	dirtyVault     bool
 	flushTimer     *time.Timer

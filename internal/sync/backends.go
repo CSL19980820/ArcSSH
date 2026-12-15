@@ -942,11 +942,11 @@ func (s *s3Backend) Test(ctx context.Context) error {
 // ----------------------------------------------------------------------------
 
 type gistBackend struct {
-	cfg    model.SyncConfig
-	base   *url.URL
-	token  string
-	http   *http.Client
-	gitee  bool
+	cfg   model.SyncConfig
+	base  *url.URL
+	token string
+	http  *http.Client
+	gitee bool
 }
 
 func newGistBackend(cfg model.SyncConfig, token string, client *http.Client, gitee bool) (*gistBackend, error) {
