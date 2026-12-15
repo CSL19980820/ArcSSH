@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from '@/components/icons'
 import { backendApi } from '@/api/backend'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey } from '@/lib/i18n'
 import { useUiStore } from '@/stores/uiStore'
 import type { AuthPromptChallenge } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'
@@ -13,11 +13,11 @@ import { SectionCard, SettingRow } from '@/components/ui/surface'
 function resolvePromptHeading(
   title: string,
   isFido: boolean,
-  isZh: boolean
+  t: (key: I18nKey) => string
 ): { heading: string; icon: 'password' | 'key' | 'otp' } {
   if (isFido) {
     return {
-      heading: isZh ? '硬件安全密钥确认 (FIDO2)' : 'Security Key Verification (FIDO2)',
+      heading: t('auth.fidoHeading'),
       icon: 'key'
     }
   }
@@ -50,7 +50,7 @@ function isFidoTouchOnlyPrompt(promptText: string): boolean {
 }
 
 function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge }) {
-  const { isZh } = useI18n()
+  const { t } = useI18n()
   const shiftAuthPrompt = useUiStore((s) => s.shiftAuthPrompt)
   const fidoMeta = useUiStore((s) => s.fidoPromptsById[challenge.challengeId])
   const isFido = Boolean(fidoMeta)
@@ -75,7 +75,7 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
     setSubmitting(false)
   }, [challenge.challengeId, fidoMeta?.prompt])
 
-  const { heading, icon } = resolvePromptHeading(challenge.title || '', isFido, isZh)
+  const { heading, icon } = resolvePromptHeading(challenge.title || '', isFido, t)
   const targetHost = fidoMeta?.host || challenge.host
   const targetUser = fidoMeta?.username || challenge.username
   const targetPort = fidoMeta?.port || challenge.port || 22
@@ -147,16 +147,10 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
           </Button>
           <Button type="submit" form="auth-prompt-form" size="lg" disabled={submitting}>
             {submitting
-              ? isZh
-                ? '验证中...'
-                : 'Verifying...'
+              ? t('auth.verifying')
               : touchOnly
-                ? isZh
-                  ? '我已触摸确认'
-                  : 'Confirm Touch'
-                : isZh
-                  ? '提交验证'
-                  : 'Submit'}
+                ? t('auth.confirmTouch')
+                : t('auth.submit')}
           </Button>
         </>
       }
@@ -166,9 +160,7 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
           <div className="rounded-lg bg-group px-3 py-2 text-sm leading-relaxed text-foreground whitespace-pre-wrap">
             {isFido
               ? touchOnly
-                ? isZh
-                  ? `请触摸或轻按您的硬件安全密钥，然后点击确认：${fidoPromptText}`
-                  : `Touch your security key, then confirm: ${fidoPromptText}`
+                ? t('auth.touchPrompt', { prompt: fidoPromptText })
                 : fidoPromptText || challenge.instruction
               : challenge.instruction}
           </div>

@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button'
 import { KeyValueGrid } from '@/components/ui/surface'
 
 export function StartupNoticesBanner() {
-  const { isZh } = useI18n()
+  const { t } = useI18n()
   const { crashSummary, devImportStatus, setCrashSummary, setDevImportStatus } = useUiStore(
     useShallow((s) => ({
       crashSummary: s.crashSummary,
@@ -42,9 +42,7 @@ export function StartupNoticesBanner() {
     try {
       const res = await backendApi.exportDiagnosticReport()
       setDiagResult(res)
-      toast.success(
-        isZh ? `已生成脱敏诊断报告：${res.fileName || res.filePath}` : `Exported: ${res.filePath}`
-      )
+      toast.success(t('notices.diagExported', { name: res.fileName || res.filePath }))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -77,9 +75,11 @@ export function StartupNoticesBanner() {
       if (ids) useHostsStore.getState().setIdentities(ids)
       if (proxies) useHostsStore.getState().setProxyProfiles(proxies)
       toast.success(
-        isZh
-          ? `已安全只读导入 ${res.hostCount} 台主机、${res.groupCount} 个分组与 ${res.keyCount} 个密钥`
-          : `Imported ${res.hostCount} hosts, ${res.groupCount} groups, ${res.keyCount} keys`
+        t('notices.devImported', {
+          hosts: res.hostCount,
+          groups: res.groupCount,
+          keys: res.keyCount
+        })
       )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -104,9 +104,7 @@ export function StartupNoticesBanner() {
           <div className="flex min-w-0 items-center gap-2">
             <AlertTriangle className="size-3.5 shrink-0 text-warning" />
             <span className="truncate font-medium">
-              {isZh
-                ? `检测到上次运行存在异常日志 (${crashSummary.fileName})`
-                : `Crash log detected from previous session (${crashSummary.fileName})`}
+              {t('notices.crashDetected', { fileName: crashSummary.fileName })}
             </span>
             {crashSummary.summary && (
               <span className="hidden truncate text-muted-foreground sm:inline">
@@ -122,12 +120,12 @@ export function StartupNoticesBanner() {
               onClick={() => void handleExportDiag()}
             >
               <Download className="size-3" />
-              <span>{exportingDiag ? (isZh ? '导出中' : 'Exporting') : isZh ? '导出诊断报告' : 'Diagnostic Report'}</span>
+              <span>{exportingDiag ? t('notices.exporting') : t('notices.exportDiag')}</span>
             </Button>
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={isZh ? '忽略' : 'Dismiss'}
+              aria-label={t('notices.dismiss')}
               onClick={() => void handleDismissCrash()}
             >
               <X className="size-3.5" />
@@ -141,9 +139,10 @@ export function StartupNoticesBanner() {
           <div className="flex min-w-0 items-center gap-2">
             <FolderInput className="size-3.5 shrink-0 text-info" />
             <span className="truncate">
-              {isZh
-                ? `开发版首次运行：发现正式版数据 (${devImportStatus.hostCount ?? 0} 台主机 / ${devImportStatus.keyCount ?? 0} 个密钥)，可安全只读复制迁移`
-                : `Dev build: Found release data (${devImportStatus.hostCount ?? 0} hosts / ${devImportStatus.keyCount ?? 0} keys)`}
+              {t('notices.devFound', {
+                hosts: devImportStatus.hostCount ?? 0,
+                keys: devImportStatus.keyCount ?? 0
+              })}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -152,7 +151,7 @@ export function StartupNoticesBanner() {
               disabled={importingDev}
               onClick={() => void handleImportRelease()}
             >
-              <span>{importingDev ? (isZh ? '导入中...' : 'Importing...') : isZh ? '只读导入副本' : 'Import Copy'}</span>
+              <span>{importingDev ? t('notices.importing') : t('notices.importCopy')}</span>
             </Button>
             <Button
               size="xs"
@@ -160,7 +159,7 @@ export function StartupNoticesBanner() {
               disabled={importingDev}
               onClick={() => void handleDismissDevImport()}
             >
-              <span>{isZh ? '暂不导入' : 'Dismiss'}</span>
+              <span>{t('notices.skipImport')}</span>
             </Button>
           </div>
         </div>
@@ -171,7 +170,7 @@ export function StartupNoticesBanner() {
         onOpenChange={(open) => {
           if (!open) setDiagResult(null)
         }}
-        title={isZh ? '已生成脱敏诊断报告' : 'Sanitized Diagnostic Report'}
+        title={t('diag.title')}
         icon={<FileText className="size-4 text-brand" />}
         size="md"
         footerRight={
@@ -182,7 +181,7 @@ export function StartupNoticesBanner() {
               void handleDismissCrash()
             }}
           >
-            {isZh ? '知道了' : 'Done'}
+            {t('diag.done')}
           </Button>
         }
       >
@@ -191,17 +190,17 @@ export function StartupNoticesBanner() {
             <KeyValueGrid
               columns={2}
               items={[
-                { label: isZh ? '报告文件名' : 'File Name', value: diagResult.fileName || '-', mono: true },
+                { label: t('diag.fileName'), value: diagResult.fileName || '-', mono: true },
                 {
-                  label: isZh ? '体积' : 'Size',
+                  label: t('diag.size'),
                   value: diagResult.size ? `${Math.max(1, Math.round(diagResult.size / 1024))} KB` : '-',
                   mono: true
                 },
                 {
-                  label: isZh ? '隐私脱敏' : 'Redacted',
-                  value: diagResult.redacted === false ? (isZh ? '否' : 'No') : isZh ? '已脱敏' : 'Yes'
+                  label: t('diag.redacted'),
+                  value: diagResult.redacted === false ? t('diag.redactedNo') : t('diag.redactedYes')
                 },
-                { label: isZh ? '保存路径' : 'Path', value: diagResult.filePath, mono: true, copyValue: diagResult.filePath }
+                { label: t('diag.path'), value: diagResult.filePath, mono: true, copyValue: diagResult.filePath }
               ]}
             />
             {diagResult.summary && (

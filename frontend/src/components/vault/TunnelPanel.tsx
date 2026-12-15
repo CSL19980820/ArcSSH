@@ -356,7 +356,7 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
                     </StatusBadge>
                     {r.allowNonLoopback && (
                       <StatusBadge tone="warning">
-                        {isZh ? '非回环监听' : 'Non-loopback'}
+                        {t('tunnel.nonLoopbackBadge')}
                       </StatusBadge>
                     )}
                     {renderStateBadge(st)}
@@ -508,7 +508,7 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
                 <SelectItem value="remote">{t('tunnel.remote')}</SelectItem>
                 <SelectItem value="dynamic">{t('tunnel.dynamic')}</SelectItem>
                 <SelectItem value="http">
-                  {isZh ? 'HTTP CONNECT 代理' : 'HTTP CONNECT Proxy'}
+                  {t('tunnel.httpProxy')}
                 </SelectItem>
               </SelectContent>
             </Select>
@@ -545,18 +545,18 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
               </div>
             </SettingRow>
           )}
-          <SettingRow label={isZh ? '最大并发流数' : 'Max Streams'}>
+          <SettingRow label={t('tunnel.maxStreams')}>
             <Input
               type="number"
               min={0}
               max={4096}
               className="w-32 font-mono text-xs tabular-nums"
               value={draft.maxStreams ?? 0}
-              placeholder={isZh ? '0 不限' : '0 unlimited'}
+              placeholder={t('tunnel.unlimitedPlaceholder')}
               onChange={(e) => setDraft((p) => ({ ...p, maxStreams: Number(e.target.value) }))}
             />
           </SettingRow>
-          <SettingRow label={isZh ? '允许非回环地址监听' : 'Allow Non-Loopback Listen'}>
+          <SettingRow label={t('tunnel.allowNonLoopback')}>
             <Switch
               checked={Boolean(draft.allowNonLoopback)}
               onCheckedChange={(v) => setDraft((p) => ({ ...p, allowNonLoopback: v }))}
@@ -566,9 +566,7 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
             <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-4 py-2 text-xs text-warning">
               <ShieldAlert className="size-3.5 shrink-0" />
               <span>
-                {isZh
-                  ? '开放 0.0.0.0 或局域网地址会使同网段设备可直接连接该端口'
-                  : 'Listening on non-loopback exposes this forwarded port to the local network'}
+                {t('tunnel.nonLoopbackWarn')}
               </span>
             </div>
           )}

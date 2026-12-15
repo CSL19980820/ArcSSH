@@ -18,7 +18,7 @@ import {
 } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import {
@@ -73,20 +73,20 @@ function resolveTabHostGroupKey(
   tab: WorkspaceTab,
   primarySession: SessionInfo | undefined,
   hostMap: Record<string, HostSummary>,
-  isZh: boolean
+  t: (key: I18nKey, vars?: Record<string, string | number>) => string
 ): { key: string; label: string; host?: HostSummary; isLocal: boolean; osHint?: string } {
   if (!primarySession) {
     return {
       key: `tab:${tab.tabId}`,
-      label: tab.title || (isZh ? '会话' : 'Session'),
+      label: tab.title || t('vtabs.sessionFallback'),
       isLocal: false
     }
   }
   if (primarySession.isLocal) {
-    const shellName = primarySession.localShell || (isZh ? '本地终端' : 'Local Shell')
+    const shellName = primarySession.localShell || t('vtabs.localShellFallback')
     return {
       key: `local:${shellName}`,
-      label: isZh ? `本地终端 · ${shellName}` : `Local · ${shellName}`,
+      label: t('vtabs.localShellLabel', { shell: shellName }),
       isLocal: true
     }
   }
@@ -110,7 +110,7 @@ function resolveTabHostGroupKey(
 }
 
 export const VerticalTabRail = memo(function VerticalTabRail() {
-  const { t, isZh } = useI18n()
+  const { t } = useI18n()
   const { hosts, autoHide, groupByHost, updatePrefs } = useHostsStore(
     useShallow((s) => ({
       hosts: s.hosts,
@@ -153,7 +153,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
     const byKey = new Map<string, HostGroupProjection>()
     tabs.forEach((tab, idx) => {
       const primary = sessionById[tab.primarySessionId]
-      const meta = resolveTabHostGroupKey(tab, primary, hostMetaMap, isZh)
+      const meta = resolveTabHostGroupKey(tab, primary, hostMetaMap, t)
       let grp = byKey.get(meta.key)
       if (!grp) {
         grp = {
@@ -170,7 +170,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
       grp.tabs.push({ tab, originalIdx: idx })
     })
     return groups
-  }, [groupByHost, tabs, sessionById, hostMetaMap, isZh])
+  }, [groupByHost, tabs, sessionById, hostMetaMap, t])
 
   const runWithDirtyCheck = useCallback(
     async (title: string, affectedSessionIds: string[], execute: () => Promise<void>) => {
@@ -191,56 +191,54 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
   const handleCloseTab = useCallback(
     async (tab: WorkspaceTab) => {
       if (tab.pinned) {
-        toast.info(
-          isZh ? '该标签已固定，请先取消固定后再关闭' : 'Tab is pinned. Unpin it first.'
-        )
+        toast.info(t('vtabs.pinnedNotice'))
         return
       }
       const affected = getSessionsClosedByTab(useSessionsStore.getState().tabs, tab.tabId)
       await runWithDirtyCheck(
-        isZh ? '关闭标签前保存修改' : 'Save changes before closing tab',
+        t('vtabs.saveBeforeCloseTab'),
         affected,
         async () => {
           await useSessionsStore.getState().closeTab(tab.tabId)
         }
       )
     },
-    [isZh, runWithDirtyCheck]
+    [t, runWithDirtyCheck]
   )
 
   const handleCloseOtherTabs = useCallback(
     async (tab: WorkspaceTab) => {
       const affected = getSessionsClosedByOtherTabs(useSessionsStore.getState().tabs, tab.tabId)
       await runWithDirtyCheck(
-        isZh ? '关闭其他标签前保存修改' : 'Save changes before closing other tabs',
+        t('vtabs.saveBeforeCloseOther'),
         affected,
         async () => {
           await useSessionsStore.getState().closeOtherTabs(tab.tabId)
         }
       )
     },
-    [isZh, runWithDirtyCheck]
+    [t, runWithDirtyCheck]
   )
 
   const handleCloseTabsToRight = useCallback(
     async (tab: WorkspaceTab) => {
       const affected = getSessionsClosedByTabsToRight(useSessionsStore.getState().tabs, tab.tabId)
       await runWithDirtyCheck(
-        isZh ? '关闭后续标签前保存修改' : 'Save changes before closing tabs',
+        t('vtabs.saveBeforeCloseRight'),
         affected,
         async () => {
           await useSessionsStore.getState().closeTabsToRight(tab.tabId)
         }
       )
     },
-    [isZh, runWithDirtyCheck]
+    [t, runWithDirtyCheck]
   )
 
   const handleDuplicateTab = useCallback(
     async (tab: WorkspaceTab) => {
       const sess = sessionById[tab.primarySessionId]
       if (!sess?.hostId) {
-        toast.info(isZh ? '未保存主机配置的连接暂不支持复制' : 'Only saved hosts can be duplicated')
+        toast.info(t('vtabs.onlySavedHostDup'))
         return
       }
       try {
@@ -250,7 +248,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
         toast.error(err instanceof Error ? err.message : String(err))
       }
     },
-    [isZh, sessionById]
+    [t, sessionById]
   )
 
   const handleReconnectTab = useCallback(
@@ -268,7 +266,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
     const primarySession = sessionById[tab.primarySessionId]
     const isActive = activeView === 'session' && activeTabId === tab.tabId
     const paneCount = countLeafPanes(tab.root)
-    const label = tab.title || primarySession?.hostName || (isZh ? 'SSH 会话' : 'SSH Session')
+    const label = tab.title || primarySession?.hostName || t('vtabs.sshSessionFallback')
     const hostMeta = primarySession?.hostId ? hostMetaMap[primarySession.hostId] : undefined
     const isDropHere = dragFromIdx !== null && dropTargetIdx === idx && dragFromIdx !== idx
 
@@ -369,7 +367,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                   <button
                     type="button"
                     aria-label={t('nav.unpinTab')}
-                    title={isZh ? '取消固定' : 'Unpin'}
+                    title={t('nav.unpinTab')}
                     onClick={(e) => {
                       e.stopPropagation()
                       useSessionsStore.getState().togglePinTab(tab.tabId)
@@ -403,17 +401,17 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
             onSelect={() => void handleDuplicateTab(tab)}
           >
             <CopyPlus className="size-3.5" />
-            <span>{isZh ? '复制会话' : 'Duplicate Session'}</span>
+            <span>{t('vtabs.duplicateSession')}</span>
           </ContextMenuItem>
           <ContextMenuItem onSelect={() => void handleReconnectTab(tab)}>
             <RefreshCw className="size-3.5" />
-            <span>{isZh ? '原地重连' : 'Reconnect'}</span>
+            <span>{t('vtabs.reconnect')}</span>
           </ContextMenuItem>
           <ContextMenuItem
             onSelect={() => setRenameTarget({ tabId: tab.tabId, value: tab.title ?? label })}
           >
             <Edit3 className="size-3.5" />
-            <span>{isZh ? '临时重命名' : 'Rename Tab'}</span>
+            <span>{t('vtabs.renameTab')}</span>
           </ContextMenuItem>
           <ContextMenuItem onSelect={() => useSessionsStore.getState().togglePinTab(tab.tabId)}>
             {tab.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
@@ -424,13 +422,13 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
             disabled={tabs.length <= 1}
             onSelect={() => void handleCloseOtherTabs(tab)}
           >
-            <span>{isZh ? '关闭其他标签' : 'Close Other Tabs'}</span>
+            <span>{t('vtabs.closeOtherTabs')}</span>
           </ContextMenuItem>
           <ContextMenuItem
             disabled={idx >= tabs.length - 1}
             onSelect={() => void handleCloseTabsToRight(tab)}
           >
-            <span>{isZh ? '关闭下方标签' : 'Close Tabs Below'}</span>
+            <span>{t('vtabs.closeTabsBelow')}</span>
           </ContextMenuItem>
           <ContextMenuItem
             disabled={Boolean(tab.pinned)}
@@ -464,7 +462,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
       >
         <aside
           ref={railRef}
-          aria-label={isZh ? '垂直标签栏' : 'Vertical Tabs'}
+          aria-label={t('vtabs.ariaLabel')}
           onMouseEnter={() => setHovered(true)}
           onMouseLeave={() => {
             setHovered(false)
@@ -499,7 +497,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
             {expanded ? (
               <>
                 <span className="truncate px-1 text-xs font-medium text-muted-foreground">
-                  {isZh ? `会话 (${tabs.length})` : `Tabs (${tabs.length})`}
+                  {t('vtabs.tabsCount', { count: tabs.length })}
                 </span>
                 <div className="flex items-center gap-0.5">
                   <Tooltip>
@@ -508,7 +506,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                         type="button"
                         size="icon-xs"
                         variant={groupByHost ? 'secondary' : 'ghost'}
-                        aria-label={isZh ? '按主机聚合标签' : 'Group by host'}
+                        aria-label={t('vtabs.groupByHostAria')}
                         onClick={() =>
                           void updatePrefs({ verticalTabsGroupByHost: !groupByHost })
                         }
@@ -517,7 +515,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>
-                      {isZh ? '按主机聚合（纯视图排序不变）' : 'Group tabs by host'}
+                      {t('vtabs.groupByHostTip')}
                     </TooltipContent>
                   </Tooltip>
 
@@ -527,7 +525,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                         type="button"
                         size="icon-xs"
                         variant={autoHide ? 'ghost' : 'secondary'}
-                        aria-label={autoHide ? (isZh ? '固定侧栏' : 'Pin sidebar') : isZh ? '自动隐藏' : 'Auto-hide'}
+                        aria-label={autoHide ? t('vtabs.pinSidebar') : t('vtabs.autoHide')}
                         onClick={() => void updatePrefs({ verticalTabsAutoHide: !autoHide })}
                       >
                         {autoHide ? (
@@ -538,13 +536,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>
-                      {autoHide
-                        ? isZh
-                          ? '当前自动隐藏（点击固定）'
-                          : 'Auto-hide on (click to pin)'
-                        : isZh
-                          ? '当前已固定（点击开启自动隐藏）'
-                          : 'Pinned (click to auto-hide)'}
+                      {autoHide ? t('vtabs.autoHideTip') : t('vtabs.pinnedTip')}
                     </TooltipContent>
                   </Tooltip>
 
@@ -571,14 +563,14 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                     type="button"
                     size="icon-xs"
                     variant="ghost"
-                    aria-label={isZh ? '展开垂直标签' : 'Expand tabs'}
+                    aria-label={t('vtabs.expandTabs')}
                     onClick={() => setHovered(true)}
                   >
                     <PanelLeftOpen className="size-3.5" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="right">
-                  {isZh ? `会话标签 (${tabs.length})` : `Tabs (${tabs.length})`}
+                  {t('vtabs.tabsTooltipCount', { count: tabs.length })}
                 </TooltipContent>
               </Tooltip>
             )}
@@ -637,7 +629,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
         onOpenChange={(open) => {
           if (!open) setRenameTarget(null)
         }}
-        title={isZh ? '临时重命名标签' : 'Rename Tab'}
+        title={t('vtabs.renameTitle')}
         value={renameTarget?.value ?? ''}
         onValueChange={(value) =>
           setRenameTarget((prev) => (prev ? { ...prev, value } : null))
@@ -680,7 +672,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                   .finally(() => setCloseBusy(false))
               }}
             >
-              {isZh ? '不保存并关闭' : 'Discard & Close'}
+              {t('vtabs.discardClose')}
             </Button>
             <Button
               size="lg"
@@ -697,15 +689,13 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
                   .finally(() => setCloseBusy(false))
               }}
             >
-              {isZh ? '保存并关闭' : 'Save & Close'}
+              {t('vtabs.saveClose')}
             </Button>
           </>
         }
       >
         <div className="text-sm text-foreground">
-          {isZh
-            ? `有 ${pendingClose?.dirtyFiles.length ?? 0} 个已修改文件尚未保存，关闭前是否保存？`
-            : `${pendingClose?.dirtyFiles.length ?? 0} unsaved file(s) will be closed.`}
+          {t('vtabs.unsavedDirtyPrompt', { count: pendingClose?.dirtyFiles.length ?? 0 })}
         </div>
       </AppModal>
     </>

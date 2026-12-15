@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { onEvent, type DevReleaseImportStatus } from '@/api/backend'
+import { t } from '@/lib/i18n'
 import { useHostsStore } from '@/stores/hostsStore'
 import type {
   AppLockStatus,
@@ -544,7 +545,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (s.authPromptQueue.some((item) => item.challengeId === challenge.challengeId)) {
         return { fidoPromptsById: nextFido }
       }
-      const promptText = challenge.prompt || '请验证硬件安全密钥（FIDO2 / U2F）'
+      const promptText = challenge.prompt || t('auth.fidoPromptFallback')
       const synthesized: AuthPromptChallenge = {
         challengeId: challenge.challengeId,
         host: challenge.host || '',

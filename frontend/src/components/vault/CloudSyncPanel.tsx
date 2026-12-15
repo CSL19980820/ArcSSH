@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   Upload
 } from '@/components/icons'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { vaultOpsApi } from '@/lib/vaultOpsApi'
 import { useHostsStore } from '@/stores/hostsStore'
@@ -34,24 +34,23 @@ import { cn } from '@/lib/utils'
 
 interface SyncScopeSpec {
   key: string
-  labelZh: string
-  labelEn: string
+  labelKey: I18nKey
   reserved?: boolean
 }
 
 const SYNC_SCOPE_ITEMS: SyncScopeSpec[] = [
-  { key: 'groups', labelZh: '主机分组', labelEn: 'Groups' },
-  { key: 'hosts', labelZh: '主机配置', labelEn: 'Hosts' },
-  { key: 'keys', labelZh: 'SSH 密钥', labelEn: 'SSH Keys' },
-  { key: 'identities', labelZh: '身份档案', labelEn: 'Identities' },
-  { key: 'proxyProfiles', labelZh: '代理配置', labelEn: 'Proxy Profiles' },
-  { key: 'snippets', labelZh: '快捷片段', labelEn: 'Snippets' },
-  { key: 'services', labelZh: '挂载服务', labelEn: 'Services' },
-  { key: 'tunnels', labelZh: '端口转发', labelEn: 'Tunnels' },
-  { key: 'knownHosts', labelZh: '已知主机指纹', labelEn: 'Known Hosts', reserved: true },
-  { key: 'prefs', labelZh: '外观与偏好', labelEn: 'Preferences', reserved: true },
-  { key: 'mcpRules', labelZh: 'MCP 安全规则', labelEn: 'MCP Rules', reserved: true },
-  { key: 'aiProfiles', labelZh: 'AI 驱动配置', labelEn: 'AI Drivers', reserved: true }
+  { key: 'groups', labelKey: 'sync.scopeGroups' },
+  { key: 'hosts', labelKey: 'sync.scopeHosts' },
+  { key: 'keys', labelKey: 'sync.scopeKeys' },
+  { key: 'identities', labelKey: 'sync.scopeIdentities' },
+  { key: 'proxyProfiles', labelKey: 'sync.scopeProxies' },
+  { key: 'snippets', labelKey: 'sync.scopeSnippets' },
+  { key: 'services', labelKey: 'sync.scopeServices' },
+  { key: 'tunnels', labelKey: 'sync.scopeTunnels' },
+  { key: 'knownHosts', labelKey: 'sync.scopeKnownHosts', reserved: true },
+  { key: 'prefs', labelKey: 'sync.scopePrefs', reserved: true },
+  { key: 'mcpRules', labelKey: 'sync.scopeMcpRules', reserved: true },
+  { key: 'aiProfiles', labelKey: 'sync.scopeAiProfiles', reserved: true }
 ]
 
 function fmtTime(ms: number | undefined, locale: string): string {
@@ -354,7 +353,7 @@ export function CloudSyncPanel() {
                     }
                   />
                 </SettingRow>
-                <SettingRow label={isZh ? '允许局域网 HTTP 地址（仅本机生效）' : 'Allow LAN HTTP (Local Only)'}>
+                <SettingRow label={t('sync.allowLanHttp')}>
                   <Switch
                     checked={Boolean(cfg.allowInsecureHttp)}
                     onCheckedChange={(v) => setCfg((p) => ({ ...p, allowInsecureHttp: v }))}
@@ -363,11 +362,7 @@ export function CloudSyncPanel() {
                 {cfg.allowInsecureHttp && (
                   <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-4 py-2 text-xs text-warning">
                     <AlertTriangle className="size-3.5 shrink-0" />
-                    <span>
-                      {isZh
-                        ? '仅允许可信内网使用 HTTP；外网请使用 HTTPS，且此开关不会随配置导出到远端'
-                        : 'Only use HTTP on trusted LANs; local-only setting'}
-                    </span>
+                    <span>{t('sync.allowLanHttpWarn')}</span>
                   </div>
                 )}
               </>
@@ -391,7 +386,7 @@ export function CloudSyncPanel() {
                     placeholder="us-east-1"
                   />
                 </SettingRow>
-                <SettingRow label={isZh ? 'S3 虚拟主机样式 (Virtual-Hosted)' : 'S3 Virtual-Hosted-Style'}>
+                <SettingRow label={t('sync.s3VirtualHost')}>
                   <Switch
                     checked={Boolean(cfg.s3VirtualHost)}
                     onCheckedChange={(v) => setCfg((p) => ({ ...p, s3VirtualHost: v }))}
@@ -430,11 +425,7 @@ export function CloudSyncPanel() {
                     : 'Personal Access Token'
               }
               description={
-                cfg.provider === 'github-gist'
-                  ? isZh
-                    ? '留空时自动调用本机 gh auth token（不落盘）'
-                    : 'Leave blank to use local `gh auth token`'
-                  : undefined
+                cfg.provider === 'github-gist' ? t('sync.ghTokenDesc') : undefined
               }
             >
               <Input
@@ -448,9 +439,7 @@ export function CloudSyncPanel() {
                       ? '已加密保存，留空不变'
                       : 'Saved; leave blank to keep'
                     : cfg.provider === 'github-gist'
-                      ? isZh
-                        ? '留空自动使用 gh auth token'
-                        : 'Optional if gh CLI authenticated'
+                      ? t('sync.ghTokenPlaceholder')
                       : isZh
                         ? '输入访问密钥'
                         : 'Enter access token'
@@ -500,14 +489,14 @@ export function CloudSyncPanel() {
             <div className="space-y-2 border-t border-line-subtle px-4 py-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-medium text-foreground">
-                  {isZh ? '同步内容范围 (SyncScopes · 12 项)' : 'Sync Scopes (12 categories)'}
+                  {t('sync.scopesTitle')}
                 </span>
                 <button
                   type="button"
                   onClick={() => setCfg((p) => ({ ...p, syncScopes: {} }))}
                   className="text-xs text-brand hover:underline"
                 >
-                  {isZh ? '恢复全选' : 'Select All'}
+                  {t('sync.selectAll')}
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
@@ -534,12 +523,12 @@ export function CloudSyncPanel() {
                           }}
                         />
                         <span className="truncate text-foreground">
-                          {isZh ? item.labelZh : item.labelEn}
+                          {t(item.labelKey)}
                         </span>
                       </span>
                       {item.reserved && (
                         <span className="shrink-0 rounded-sm bg-hover px-1 text-[10px] text-subtle-foreground">
-                          {isZh ? '预留' : 'Ext'}
+                          {t('sync.reservedBadge')}
                         </span>
                       )}
                     </label>

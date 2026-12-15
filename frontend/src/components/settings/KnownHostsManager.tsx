@@ -12,7 +12,7 @@ import { StatusBadge } from '@/components/ui/status-badge'
 import { SectionCard } from '@/components/ui/surface'
 
 export function KnownHostsManager() {
-  const { isZh } = useI18n()
+  const { t } = useI18n()
   const [entries, setEntries] = useState<KnownHostEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
@@ -54,7 +54,7 @@ export function KnownHostsManager() {
       await backendApi.deleteKnownHost(deleteTarget.id)
       setEntries((prev) => prev.filter((item) => item.id !== deleteTarget.id))
       setDeleteTarget(null)
-      toast.success(isZh ? '已移除已知主机指纹' : 'Known host entry removed')
+      toast.success(t('knownHosts.removed'))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
       void refresh()
@@ -71,35 +71,29 @@ export function KnownHostsManager() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isZh ? '搜索主机、端口、密钥类型或指纹…' : 'Search host, key type or fingerprint…'}
+            placeholder={t('knownHosts.searchPlaceholder')}
             className="pl-8 text-sm"
           />
         </div>
         <Button size="md" variant="secondary" disabled={loading} onClick={() => void refresh()}>
           <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>{isZh ? '刷新' : 'Refresh'}</span>
+          <span>{t('common.refresh')}</span>
         </Button>
       </div>
 
       <SectionCard
-        title={isZh ? `受信任主机密钥 (${filtered.length})` : `Trusted Host Keys (${filtered.length})`}
+        title={t('knownHosts.listTitle', { count: filtered.length })}
         padding="none"
       >
         {loading && entries.length === 0 ? (
           <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-            {isZh ? '正在读取 known_hosts…' : 'Loading known_hosts…'}
+            {t('knownHosts.loading')}
           </div>
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-sm text-muted-foreground">
             <ShieldCheck className="size-6 opacity-40" />
             <span>
-              {query.trim()
-                ? isZh
-                  ? '没有匹配的主机指纹记录'
-                  : 'No matching entries'
-                : isZh
-                  ? '当前 known_hosts 为空'
-                  : 'No known_hosts entries'}
+              {query.trim() ? t('knownHosts.noMatches') : t('knownHosts.empty')}
             </span>
           </div>
         ) : (
@@ -116,7 +110,7 @@ export function KnownHostsManager() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <KeyRound className="size-3.5 shrink-0 text-muted-foreground" />
                       <span className="truncate font-mono font-medium text-foreground">
-                        {item.hashed ? (isZh ? `${displayHost} (已散列)` : `${displayHost} (hashed)`) : displayHost}
+                        {item.hashed ? t('knownHosts.hashed', { host: displayHost }) : displayHost}
                       </span>
                       <StatusBadge tone="neutral" mono>
                         {item.keyType}
@@ -136,10 +130,10 @@ export function KnownHostsManager() {
                       <span className="truncate">{item.fingerprint}</span>
                       <button
                         type="button"
-                        title={isZh ? '复制指纹' : 'Copy fingerprint'}
+                        title={t('knownHosts.copyFingerprint')}
                         onClick={() => {
                           void copyTextCrossPlatform(item.fingerprint)
-                          toast.success(isZh ? '已复制指纹' : 'Fingerprint copied')
+                          toast.success(t('knownHosts.fingerprintCopied'))
                         }}
                         className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm hover:bg-hover hover:text-foreground"
                       >
@@ -150,7 +144,7 @@ export function KnownHostsManager() {
                   <Button
                     size="icon-sm"
                     variant="destructive-ghost"
-                    aria-label={isZh ? `删除 ${displayHost}` : `Delete ${displayHost}`}
+                    aria-label={t('knownHosts.deleteAria', { host: displayHost })}
                     onClick={() => setDeleteTarget(item)}
                   >
                     <Trash2 className="size-3.5" />
@@ -168,15 +162,16 @@ export function KnownHostsManager() {
           if (!open && !deleting) setDeleteTarget(null)
         }}
         tone="danger"
-        title={isZh ? '删除已知主机指纹' : 'Delete Known Host Entry'}
+        title={t('knownHosts.deleteTitle')}
         description={
           deleteTarget
-            ? isZh
-              ? `确认移除 ${deleteTarget.host} (${deleteTarget.keyType}) 的信任指纹？下次连接将重新提示核验。`
-              : `Remove trusted fingerprint for ${deleteTarget.host} (${deleteTarget.keyType})?`
+            ? t('knownHosts.deleteConfirmDesc', {
+                host: deleteTarget.host,
+                keyType: deleteTarget.keyType
+              })
             : ''
         }
-        confirmText={deleting ? (isZh ? '删除中…' : 'Deleting…') : isZh ? '确认删除' : 'Delete'}
+        confirmText={deleting ? t('knownHosts.deleting') : t('knownHosts.confirmDelete')}
         onConfirm={() => void handleConfirmDelete()}
       />
     </div>

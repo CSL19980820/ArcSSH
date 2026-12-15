@@ -251,7 +251,7 @@ function MonitorPaneContent({
   intervalMs,
   onClose
 }: Omit<MonitorPaneProps, 'visible'>) {
-  const { isZh } = useI18n()
+  const { t } = useI18n()
   const uid = useId().replace(/:/g, '')
   const currentSession = useSessionsStore((s) => s.sessionById[sessionId])
   const isLocalSession = Boolean(currentSession?.isLocal)
@@ -418,7 +418,7 @@ function MonitorPaneContent({
 
   const refreshOnce = async () => {
     if (isLocalSession) {
-      toast.info(isZh ? '本地会话请开启 WSL 流式采集以实时查看指标' : 'Use WSL stream monitor for local sessions')
+      toast.info(t('monitor.localUseWslStream'))
       return
     }
     setRefreshing(true)
@@ -443,22 +443,22 @@ function MonitorPaneContent({
         if (wslMonitorId) {
           await backendApi.stopWslStreamMonitor(wslMonitorId)
           setWslMonitorId('')
-          toast.info(isZh ? '已停止 WSL 流式监控' : 'Stopped WSL stream monitor')
+          toast.info(t('monitor.wslStreamStopped'))
         } else {
           const monitorId = await backendApi.startWslStreamMonitor(selectedDistro)
           setWslMonitorId(monitorId)
           setMonitorError(null)
-          toast.success(isZh ? `已启动 WSL 流式监控 (${monitorId})` : `WSL stream started (${monitorId})`)
+          toast.success(t('monitor.wslStreamStarted', { id: monitorId }))
         }
       } else if (streamActive) {
         await backendApi.stopStreamMonitor(sessionId)
         setStreamActive(false)
-        toast.info(isZh ? '已切换回常规采样' : 'Switched to polling mode')
+        toast.info(t('monitor.switchedToPolling'))
       } else {
         await backendApi.startStreamMonitor(sessionId)
         setStreamActive(true)
         setMonitorError(null)
-        toast.success(isZh ? '已启用持久单会话流式监控' : 'Persistent stream monitor started')
+        toast.success(t('monitor.streamStarted'))
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -643,7 +643,7 @@ function MonitorPaneContent({
                 variant={streamActive || wslMonitorId ? 'secondary' : 'ghost'}
                 size="icon-xs"
                 disabled={streamBusy}
-                aria-label={isZh ? '切换持久流式监控' : 'Toggle stream monitor'}
+                aria-label={t('monitor.toggleStreamAria')}
                 onClick={() => void toggleStreamMonitor()}
               >
                 <Zap
@@ -657,19 +657,11 @@ function MonitorPaneContent({
             <TooltipContent>
               {isLocalSession
                 ? wslMonitorId
-                  ? isZh
-                    ? '停止 WSL 流式监控'
-                    : 'Stop WSL stream'
-                  : isZh
-                    ? '启动 WSL 流式监控'
-                    : 'Start WSL stream'
+                  ? t('monitor.stopWslStream')
+                  : t('monitor.startWslStream')
                 : streamActive
-                  ? isZh
-                    ? '持久流式采集中（点击切回轮询）'
-                    : 'Streaming active (click to stop)'
-                  : isZh
-                    ? '启用持久流式采集 (1s 流)'
-                    : 'Enable persistent stream'}
+                  ? t('monitor.streamingActiveTip')
+                  : t('monitor.enableStreamTip')}
             </TooltipContent>
           </Tooltip>
 
@@ -705,7 +697,7 @@ function MonitorPaneContent({
             >
               <SelectTrigger
                 size="xs"
-                aria-label={isZh ? 'WSL 发行版' : 'WSL Distro'}
+                aria-label={t('monitor.wslDistroAria')}
                 className="w-auto max-w-28 min-w-[68px] px-2 font-mono text-xs"
               >
                 <SelectValue />

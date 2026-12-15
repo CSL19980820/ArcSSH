@@ -35,7 +35,7 @@ import {
   XCircle
 } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey, type I18nVars } from '@/lib/i18n'
 import { copyTextCrossPlatform, modKeyLabel } from '@/lib/platform'
 import { matchPinyinFields } from '@/lib/pinyin'
 import { fitAllTerminals, focusTerminal, hasTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
@@ -151,83 +151,87 @@ function resolveRunStatusMeta(
   status: AiRunStatus | undefined,
   toolName: string | undefined,
   detail: string | undefined,
-  isZh: boolean
+  t: (key: I18nKey, vars?: I18nVars) => string
 ): { label: string; toneClass: string; spinning: boolean } {
   switch (status) {
     case 'waiting_long':
       return {
-        label: detail || (isZh ? '模型首响应已超 15 秒，请稍候…' : 'Waiting > 15s for model…'),
+        label: detail || t('ai.statusWaitingLong'),
         toneClass: 'text-warning',
         spinning: true
       }
     case 'waiting_model':
       return {
-        label: detail || (isZh ? '等待模型响应…' : 'Waiting for model…'),
+        label: detail || t('ai.statusWaitingModel'),
         toneClass: 'text-brand',
         spinning: true
       }
     case 'analyzing':
       return {
-        label: detail || (isZh ? '分析上下文与系统状态…' : 'Analyzing…'),
+        label: detail || t('ai.statusAnalyzing'),
         toneClass: 'text-brand',
         spinning: true
       }
     case 'answering':
       return {
-        label: detail || (isZh ? '输出回复中…' : 'Answering…'),
+        label: detail || t('ai.statusAnswering'),
         toneClass: 'text-brand',
         spinning: true
       }
     case 'using_tool':
       return {
         label: toolName
-          ? isZh
-            ? `调用工具 ${toolName}…`
-            : `Running tool ${toolName}…`
-          : detail || (isZh ? '调用工具中…' : 'Using tool…'),
+          ? t('ai.statusRunningTool', { tool: toolName })
+          : detail || t('ai.statusUsingTool'),
         toneClass: 'text-info',
         spinning: true
       }
     case 'needs_approval':
       return {
-        label: detail || (isZh ? '等待人工审批操作…' : 'Needs approval…'),
+        label: detail || t('ai.statusNeedsApproval'),
         toneClass: 'text-warning',
         spinning: false
       }
     case 'stopping':
       return {
-        label: detail || (isZh ? '正在中止执行…' : 'Stopping…'),
+        label: detail || t('ai.statusStopping'),
         toneClass: 'text-warning',
         spinning: true
       }
     case 'stopped':
       return {
-        label: detail || (isZh ? '已中止' : 'Stopped'),
+        label: detail || t('ai.statusStopped'),
         toneClass: 'text-warning',
         spinning: false
       }
     case 'failed':
       return {
-        label: detail || (isZh ? '执行失败' : 'Failed'),
+        label: detail || t('ai.statusFailed'),
         toneClass: 'text-danger',
         spinning: false
       }
     case 'completed':
       return {
-        label: detail || (isZh ? '已完成' : 'Completed'),
+        label: detail || t('ai.statusCompleted'),
         toneClass: 'text-success',
         spinning: false
       }
     default:
       return {
-        label: isZh ? '执行中…' : 'Running…',
+        label: t('ai.statusRunning'),
         toneClass: 'text-brand',
         spinning: true
       }
   }
 }
 
-function PiMessageRunFooter({ msg, isZh }: { msg: PiChatMessage; isZh: boolean }) {
+function PiMessageRunFooter({
+  msg,
+  t
+}: {
+  msg: PiChatMessage
+  t: (key: I18nKey, vars?: I18nVars) => string
+}) {
   const isStreaming = msg.status === 'streaming'
   const [nowTs, setNowTs] = useState(() => Date.now())
 
@@ -256,7 +260,7 @@ function PiMessageRunFooter({ msg, isZh }: { msg: PiChatMessage; isZh: boolean }
             : 'completed'),
     msg.runToolName,
     msg.runDetail,
-    isZh
+    t
   )
 
   const hasAnyUsage =
@@ -278,11 +282,9 @@ function PiMessageRunFooter({ msg, isZh }: { msg: PiChatMessage; isZh: boolean }
         <span className="font-mono text-subtle-foreground">
           {hasAnyUsage
             ? `Token ${msg.inputTokens ?? '-'} / ${msg.outputTokens ?? '-'}${
-                msg.totalTokens != null ? ` (共 ${msg.totalTokens})` : ''
-              }${msg.usageIncomplete ? (isZh ? ' · 不完整' : ' · partial') : ''}`
-            : isZh
-              ? 'Token 未知（协议未上报）'
-              : 'Token unknown (not reported)'}
+                msg.totalTokens != null ? t('ai.tokenTotal', { total: msg.totalTokens }) : ''
+              }${msg.usageIncomplete ? t('ai.tokenPartial') : ''}`
+            : t('ai.tokenUnknown')}
         </span>
       )}
     </div>
@@ -366,7 +368,7 @@ function InlineApprovalCard({
 
       {req.saferSuggestion?.trim() && (
         <div className="rounded-md border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-2.5 py-1.5 text-xs text-foreground">
-          <span className="font-medium text-info">{isZh ? '建议：' : 'Safer: '}</span>
+          <span className="font-medium text-info">{t('ai.saferPrefix')}</span>
           <span className="font-mono">{req.saferSuggestion}</span>
         </div>
       )}
@@ -375,7 +377,7 @@ function InlineApprovalCard({
         <Input
           value={confirmInput}
           onChange={(e) => setConfirmInput(e.target.value)}
-          placeholder={isZh ? `输入确认词 ${requiredWord}` : `Type ${requiredWord}`}
+          placeholder={t('ai.confirmWordPlaceholder', { word: requiredWord })}
           className="h-7 font-mono text-xs"
           autoComplete="off"
         />
@@ -1814,7 +1816,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                     </div>
                   )}
 
-                  <PiMessageRunFooter msg={msg} isZh={isZh} />
+                  <PiMessageRunFooter msg={msg} t={t} />
                 </div>
               ))
             )}

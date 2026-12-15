@@ -334,7 +334,7 @@ export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
 }
 
 export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
-  const { isZh } = useI18n()
+  const { t } = useI18n()
   const { readOnly, isProduction } = useSessionHostSafety(sessionId)
   const [units, setUnits] = useState<SystemdUnit[]>([])
   const [containers, setContainers] = useState<ContainerInfo[]>([])
@@ -454,7 +454,7 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
       await useSessionsStore
         .getState()
         .openContainerShellTab(sessionId, c.runtime, c.id, c.name)
-      toast.success(isZh ? `已打开容器终端 · ${c.name}` : `Opened shell for ${c.name}`)
+      toast.success(t('monitor.openedContainerShell', { name: c.name }))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -525,11 +525,11 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
                         size="xs"
                         variant="secondary"
                         disabled={!running || openingShellId === c.id}
-                        title={isZh ? '进入容器交互终端' : 'Open Container Shell'}
+                        title={t('monitor.openContainerShellTip')}
                         onClick={() => void openContainerTerminal(c)}
                       >
                         <Terminal className="size-3" />
-                        <span>{isZh ? '进入终端' : 'Shell'}</span>
+                        <span>{t('monitor.containerShellBtn')}</span>
                       </Button>
                       <Button size="xs" variant="secondary" onClick={() => void openLogs(c)}>
                         <ScrollText className="size-3" />

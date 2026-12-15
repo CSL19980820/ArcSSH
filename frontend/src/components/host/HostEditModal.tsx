@@ -34,7 +34,7 @@ import {
 } from '@/components/icons'
 import { backendApi, isWailsRuntime, type TotpCodeResult } from '@/api/backend'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey } from '@/lib/i18n'
 import { listAllTerminalThemes } from '@/lib/terminalThemes'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
@@ -70,26 +70,26 @@ const FIELD_SELECT_ROW = 'min-w-0 flex-1 max-w-60'
 const FIELD_TEXT_CLS = 'w-full max-w-72'
 const FIELD_SELECT_CLS = 'w-full max-w-60'
 
-const OS_HINT_OPTIONS: Array<{ value: string; labelZh: string; labelEn: string }> = [
-  { value: '', labelZh: '自动识别', labelEn: 'Auto Detect' },
-  { value: 'linux', labelZh: 'Linux 通用', labelEn: 'Linux (Generic)' },
-  { value: 'ubuntu', labelZh: 'Ubuntu', labelEn: 'Ubuntu' },
-  { value: 'debian', labelZh: 'Debian', labelEn: 'Debian' },
-  { value: 'rocky', labelZh: 'Rocky Linux', labelEn: 'Rocky Linux' },
-  { value: 'centos', labelZh: 'CentOS', labelEn: 'CentOS' },
-  { value: 'redhat', labelZh: 'Red Hat', labelEn: 'Red Hat' },
-  { value: 'alma', labelZh: 'AlmaLinux', labelEn: 'AlmaLinux' },
-  { value: 'fedora', labelZh: 'Fedora', labelEn: 'Fedora' },
-  { value: 'arch', labelZh: 'Arch Linux', labelEn: 'Arch Linux' },
-  { value: 'alpine', labelZh: 'Alpine Linux', labelEn: 'Alpine Linux' },
-  { value: 'opensuse', labelZh: 'openSUSE', labelEn: 'openSUSE' },
-  { value: 'openeuler', labelZh: 'openEuler', labelEn: 'openEuler' },
-  { value: 'kylin', labelZh: '麒麟 Kylin', labelEn: 'Kylin' },
-  { value: 'uos', labelZh: '统信 UOS', labelEn: 'UOS' },
-  { value: 'anolis', labelZh: '龙蜥 Anolis', labelEn: 'Anolis' },
-  { value: 'windows', labelZh: 'Windows (OpenSSH)', labelEn: 'Windows (OpenSSH)' },
-  { value: 'macos', labelZh: 'macOS', labelEn: 'macOS' },
-  { value: 'freebsd', labelZh: 'FreeBSD', labelEn: 'FreeBSD' }
+const OS_HINT_OPTIONS: Array<{ value: string; labelKey?: I18nKey; label?: string }> = [
+  { value: '', labelKey: 'hosts.osAutoDetect' },
+  { value: 'linux', labelKey: 'hosts.osLinuxGeneric' },
+  { value: 'ubuntu', label: 'Ubuntu' },
+  { value: 'debian', label: 'Debian' },
+  { value: 'rocky', label: 'Rocky Linux' },
+  { value: 'centos', label: 'CentOS' },
+  { value: 'redhat', label: 'Red Hat' },
+  { value: 'alma', label: 'AlmaLinux' },
+  { value: 'fedora', label: 'Fedora' },
+  { value: 'arch', label: 'Arch Linux' },
+  { value: 'alpine', label: 'Alpine Linux' },
+  { value: 'opensuse', label: 'openSUSE' },
+  { value: 'openeuler', label: 'openEuler' },
+  { value: 'kylin', labelKey: 'hosts.osKylin' },
+  { value: 'uos', labelKey: 'hosts.osUos' },
+  { value: 'anolis', labelKey: 'hosts.osAnolis' },
+  { value: 'windows', label: 'Windows (OpenSSH)' },
+  { value: 'macos', label: 'macOS' },
+  { value: 'freebsd', label: 'FreeBSD' }
 ]
 
 interface NumericDrafts {
@@ -309,7 +309,7 @@ export function HostEditModal() {
 }
 
 function HostEditModalContent() {
-  const { t, isZh } = useI18n()
+  const { t } = useI18n()
   const {
     groups,
     hosts,
@@ -722,19 +722,19 @@ function HostEditModalContent() {
     if (saving || loadingHost) return
     if (!form.host.trim()) {
       setSection('basic')
-      toast.warning(isZh ? '请填写 SSH 主机地址' : 'Please enter the SSH host address')
+      toast.warning(t('hosts.fillHostAddr'))
       return
     }
     if (!form.auth.username.trim()) {
       setSection('basic')
-      toast.warning(isZh ? '请填写登录用户名' : 'Please enter the login username')
+      toast.warning(t('hosts.fillUsername'))
       return
     }
     if (numDrafts.port.trim()) {
       const parsedPort = Number.parseInt(numDrafts.port.trim(), 10)
       if (!Number.isFinite(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
         setSection('basic')
-        toast.warning(isZh ? 'SSH 端口需在 1–65535 之间' : 'SSH port must be between 1 and 65535')
+        toast.warning(t('hosts.sshPortRange'))
         return
       }
     }
@@ -742,7 +742,7 @@ function HostEditModalContent() {
       const parsedProxyPort = Number.parseInt(numDrafts.proxyPort.trim(), 10)
       if (!Number.isFinite(parsedProxyPort) || parsedProxyPort < 1 || parsedProxyPort > 65535) {
         setSection('proxy')
-        toast.warning(isZh ? '代理端口需在 1–65535 之间' : 'Proxy port must be between 1 and 65535')
+        toast.warning(t('hosts.proxyPortRange'))
         return
       }
     }
@@ -750,15 +750,7 @@ function HostEditModalContent() {
     try {
       await saveHost(buildPayload())
       closeEditHostModal()
-      toast.success(
-        editingHostId
-          ? isZh
-            ? '主机配置已更新'
-            : 'Host updated'
-          : isZh
-            ? '已添加 SSH 主机'
-            : 'Host created'
-      )
+      toast.success(editingHostId ? t('hosts.updated') : t('hosts.created'))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -873,7 +865,7 @@ function HostEditModalContent() {
                   </div>
                 </SettingRow>
 
-                <SettingRow label={isZh ? '系统类型' : 'OS Type'} controlClassName={FIELD_SELECT_ROW}>
+                <SettingRow label={t('hosts.osType')} controlClassName={FIELD_SELECT_ROW}>
                   <Select
                     value={form.osHint || NONE_SENTINEL}
                     onValueChange={(v) =>
@@ -893,7 +885,7 @@ function HostEditModalContent() {
                             {opt.value && (
                               <DistroAvatar osHint={opt.value} size={16} showTitle={false} />
                             )}
-                            <span>{isZh ? opt.labelZh : opt.labelEn}</span>
+                            <span>{opt.labelKey ? t(opt.labelKey) : opt.label}</span>
                           </span>
                         </SelectItem>
                       ))}
@@ -975,11 +967,11 @@ function HostEditModalContent() {
                       }}
                     >
                       <SelectTrigger className={FIELD_SELECT_CLS}>
-                        <SelectValue placeholder={isZh ? '不使用复用身份' : 'No shared identity'} />
+                        <SelectValue placeholder={t('hosts.noSharedIdentity')} />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value={NONE_SENTINEL}>
-                          {isZh ? '独立填写凭据' : 'Custom credentials'}
+                          {t('hosts.customCredentials')}
                         </SelectItem>
                         {identities.map((idItem) => (
                           <SelectItem key={idItem.id} value={idItem.id}>
@@ -1003,11 +995,11 @@ function HostEditModalContent() {
                       }
                     >
                       <SelectTrigger className={FIELD_SELECT_CLS}>
-                        <SelectValue placeholder={isZh ? '不绑定钥匙串密钥' : 'No keychain key'} />
+                        <SelectValue placeholder={t('hosts.noKeychainKey')} />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value={NONE_SENTINEL}>
-                          {isZh ? '不使用钥匙串密钥' : 'None'}
+                          {t('common.none')}
                         </SelectItem>
                         {keychains.map((k) => (
                           <SelectItem key={k.id} value={k.id}>
@@ -1233,14 +1225,14 @@ function HostEditModalContent() {
                       </SettingRow>
                     )}
 
-                    <SettingRow label={isZh ? '仅使用配置私钥 (IdentitiesOnly)' : 'IdentitiesOnly'}>
+                    <SettingRow label={t('hosts.identitiesOnly')}>
                       <Switch
                         checked={Boolean(form.identitiesOnly)}
                         onCheckedChange={(v) => setForm((f) => ({ ...f, identitiesOnly: v }))}
                       />
                     </SettingRow>
 
-                    <SettingRow label={isZh ? 'OpenSSH 用户证书路径' : 'User Certificate Path'} controlClassName={FIELD_CONTROL_ROW}>
+                    <SettingRow label={t('hosts.certPath')} controlClassName={FIELD_CONTROL_ROW}>
                       <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
                         <Input
                           value={form.certificatePath || ''}
@@ -1261,7 +1253,7 @@ function HostEditModalContent() {
                     </SettingRow>
 
                     {showCertData && (
-                      <SettingRow label={isZh ? '用户证书内容' : 'Certificate Data'} wide>
+                      <SettingRow label={t('hosts.certData')} wide>
                         <Textarea
                           rows={3}
                           value={form.certificateData || ''}
@@ -1362,7 +1354,7 @@ function HostEditModalContent() {
                 <div className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-2 sm:divide-x sm:divide-y-0">
                   <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
                     <span className="text-base font-medium text-foreground">
-                      {isZh ? '只读保护' : 'Read-Only Protection'}
+                      {t('common.readOnly')}
                     </span>
                     <Switch
                       checked={Boolean(form.readOnly)}
@@ -1371,7 +1363,7 @@ function HostEditModalContent() {
                   </div>
                   <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
                     <span className="text-base font-medium text-foreground">
-                      {isZh ? '生产保护' : 'Production Guard'}
+                      {t('hosts.productionGuard')}
                     </span>
                     <Switch
                       checked={Boolean(form.isProduction)}
@@ -1486,19 +1478,19 @@ function HostEditModalContent() {
                   }
                 />
               </SettingRow>
-              <SettingRow label={isZh ? '单通道堡垒机模式 (InteractiveOnly)' : 'InteractiveOnly Bastion Mode'}>
+              <SettingRow label={t('hosts.interactiveOnly')}>
                 <Switch
                   checked={Boolean(form.interactiveOnly)}
                   onCheckedChange={(v) => setForm((f) => ({ ...f, interactiveOnly: v }))}
                 />
               </SettingRow>
-              <SettingRow label={isZh ? '独立文件传输连接 (SeparateFileConn)' : 'Separate SFTP Connection'}>
+              <SettingRow label={t('hosts.separateFileConn')}>
                 <Switch
                   checked={Boolean(form.separateFileConn)}
                   onCheckedChange={(v) => setForm((f) => ({ ...f, separateFileConn: v }))}
                 />
               </SettingRow>
-              <SettingRow label={isZh ? 'X11 图形转发 (X11Forwarding)' : 'X11 Forwarding'}>
+              <SettingRow label={t('hosts.x11Forwarding')}>
                 <Switch
                   checked={Boolean(form.x11Forwarding)}
                   onCheckedChange={(v) => setForm((f) => ({ ...f, x11Forwarding: v }))}
@@ -1509,8 +1501,8 @@ function HostEditModalContent() {
 
           {section === 'security' && (
             <>
-              <SectionCard title={isZh ? '加密算法策略' : 'Algorithm Policy'}>
-                <SettingRow label={isZh ? '握手套件策略' : 'Suite Policy'} controlClassName={FIELD_SELECT_ROW}>
+              <SectionCard title={t('hosts.algoPolicyTitle')}>
+                <SettingRow label={t('hosts.suitePolicy')} controlClassName={FIELD_SELECT_ROW}>
                   <Select
                     value={form.algorithmPolicy || 'default'}
                     onValueChange={(v) =>
@@ -1525,13 +1517,13 @@ function HostEditModalContent() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="default">
-                        {isZh ? '默认安全套件 (推荐)' : 'Default Secure'}
+                        {t('hosts.suiteDefault')}
                       </SelectItem>
                       <SelectItem value="compatible">
-                        {isZh ? '兼容老旧设备 (含弱算法)' : 'Compatible (Weak Allowed)'}
+                        {t('hosts.suiteCompatible')}
                       </SelectItem>
                       <SelectItem value="custom">
-                        {isZh ? '自定义套件' : 'Custom Suites'}
+                        {t('hosts.suiteCustom')}
                       </SelectItem>
                     </SelectContent>
                   </Select>
@@ -1539,11 +1531,7 @@ function HostEditModalContent() {
                 {form.algorithmPolicy === 'compatible' && (
                   <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-3.5 py-2 text-xs text-warning">
                     <ShieldAlert className="size-3.5 shrink-0" />
-                    <span>
-                      {isZh
-                        ? '注意：兼容模式包含 SHA-1 / CBC 等弱加密套件，仅用于内网可信老旧设备'
-                        : 'Warning: Compatible policy enables legacy weak algorithms'}
-                    </span>
+                    <span>{t('hosts.suiteCompatibleWarn')}</span>
                   </div>
                 )}
                 {form.algorithmPolicy === 'custom' && (
@@ -1584,8 +1572,8 @@ function HostEditModalContent() {
                 )}
               </SectionCard>
 
-              <SectionCard title={isZh ? 'TOTP 双因素动态口令' : 'TOTP Authenticator'}>
-                <SettingRow label={isZh ? 'TOTP 密钥 / URI' : 'TOTP Secret / URI'} controlClassName={FIELD_CONTROL_ROW}>
+              <SectionCard title={t('hosts.totpTitle')}>
+                <SettingRow label={t('hosts.totpSecret')} controlClassName={FIELD_CONTROL_ROW}>
                   <div className={cn('relative flex items-center', FIELD_TEXT_CLS)}>
                     <Input
                       type={showTotpSecret ? 'text' : 'password'}
@@ -1606,7 +1594,7 @@ function HostEditModalContent() {
                   </div>
                 </SettingRow>
                 {form.id && Boolean(form.totpSecret?.trim()) && (
-                  <SettingRow label={isZh ? '当前动态码预览' : 'Current TOTP Code'}>
+                  <SettingRow label={t('hosts.totpPreview')}>
                     <div className="flex items-center gap-2">
                       {totpPreview && (
                         <span className="rounded-md bg-hover px-2 py-0.5 font-mono text-sm font-semibold tracking-wider text-brand tabular-nums">
@@ -1630,7 +1618,7 @@ function HostEditModalContent() {
                         }}
                       >
                         <RefreshCw className={cn('size-3.5', totpLoading && 'animate-spin')} />
-                        <span>{isZh ? '获取动态码' : 'Refresh Code'}</span>
+                        <span>{t('hosts.totpRefresh')}</span>
                       </Button>
                     </div>
                   </SettingRow>
@@ -1638,7 +1626,7 @@ function HostEditModalContent() {
               </SectionCard>
 
               <SectionCard
-                title={isZh ? '终端提示自动填充' : 'Auto-Fill Prompt Rules'}
+                title={t('hosts.autoFillTitle')}
                 action={
                   <Button
                     type="button"
@@ -1647,7 +1635,7 @@ function HostEditModalContent() {
                     onClick={() => {
                       const next: AutoFillRule = {
                         id: `af-${Date.now()}`,
-                        name: isZh ? '新规则' : 'Rule',
+                        name: t('hosts.autoFillNewRule'),
                         pattern: '',
                         kind: 'password' as AutoFillRuleKind,
                         secretRef: ''
@@ -1659,11 +1647,11 @@ function HostEditModalContent() {
                     }}
                   >
                     <Plus className="size-3" />
-                    <span>{isZh ? '添加规则' : 'Add Rule'}</span>
+                    <span>{t('hosts.autoFillAddRule')}</span>
                   </Button>
                 }
               >
-                <SettingRow label={isZh ? '启用提示自动填充 (AutoFillEnabled)' : 'Enable Auto-Fill'}>
+                <SettingRow label={t('hosts.autoFillEnable')}>
                   <Switch
                     checked={Boolean(form.autoFillEnabled)}
                     onCheckedChange={(v) => setForm((f) => ({ ...f, autoFillEnabled: v }))}
@@ -1685,7 +1673,7 @@ function HostEditModalContent() {
                             )
                           }))
                         }
-                        placeholder={isZh ? '规则名称' : 'Name'}
+                        placeholder={t('hosts.autoFillRuleName')}
                         className="w-28 text-xs"
                       />
                       <Select
@@ -1703,10 +1691,10 @@ function HostEditModalContent() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="password">{isZh ? '主机密码' : 'Password'}</SelectItem>
-                          <SelectItem value="totp">{isZh ? 'TOTP 动态码' : 'TOTP'}</SelectItem>
-                          <SelectItem value="passphrase">{isZh ? '私钥口令' : 'Passphrase'}</SelectItem>
-                          <SelectItem value="text">{isZh ? '自定义文本' : 'Custom Text'}</SelectItem>
+                          <SelectItem value="password">{t('hosts.autoFillKindPwd')}</SelectItem>
+                          <SelectItem value="totp">{t('hosts.autoFillKindTotp')}</SelectItem>
+                          <SelectItem value="passphrase">{t('hosts.autoFillKindPassphrase')}</SelectItem>
+                          <SelectItem value="text">{t('hosts.autoFillKindText')}</SelectItem>
                         </SelectContent>
                       </Select>
                       <Input
@@ -1719,14 +1707,14 @@ function HostEditModalContent() {
                             )
                           }))
                         }
-                        placeholder={isZh ? '匹配正则如 sudo password' : 'Regex pattern'}
+                        placeholder={t('hosts.autoFillPatternPlaceholder')}
                         className="min-w-0 flex-1 font-mono text-xs"
                       />
                       <Button
                         type="button"
                         size="icon-xs"
                         variant="destructive-ghost"
-                        aria-label={isZh ? '删除规则' : 'Delete rule'}
+                        aria-label={t('hosts.autoFillDeleteRule')}
                         onClick={() =>
                           setForm((f) => ({
                             ...f,
@@ -1749,7 +1737,7 @@ function HostEditModalContent() {
                             )
                           }))
                         }
-                        placeholder={isZh ? '应答文本或秘钥引用（加密存储）' : 'Secret response value'}
+                        placeholder={t('hosts.autoFillSecretPlaceholder')}
                         className="w-full font-mono text-xs"
                       />
                     )}
@@ -1798,14 +1786,14 @@ function HostEditModalContent() {
 
           {section === 'proxy' && (
             <SectionCard>
-              <SettingRow label={isZh ? '继承系统代理' : 'Use System Proxy'}>
+              <SettingRow label={t('hosts.useSystemProxy')}>
                 <Switch
                   checked={Boolean(form.useSystemProxy)}
                   onCheckedChange={(v) => setForm((f) => ({ ...f, useSystemProxy: v }))}
                 />
               </SettingRow>
               {form.useSystemProxy && (
-                <SettingRow label={isZh ? '代理绕过规则' : 'Proxy Bypass'} controlClassName={FIELD_CONTROL_ROW}>
+                <SettingRow label={t('hosts.proxyBypass')} controlClassName={FIELD_CONTROL_ROW}>
                   <Input
                     value={form.proxyBypass || ''}
                     onChange={(e) => setForm((f) => ({ ...f, proxyBypass: e.target.value }))}
@@ -1826,11 +1814,11 @@ function HostEditModalContent() {
                     }
                   >
                     <SelectTrigger className={FIELD_SELECT_CLS}>
-                      <SelectValue placeholder={isZh ? '不使用代理档案' : 'No proxy profile'} />
+                      <SelectValue placeholder={t('hosts.noProxyProfile')} />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={NONE_SENTINEL}>
-                        {isZh ? '下方自定义配置' : 'Custom below'}
+                        {t('hosts.customProxyBelow')}
                       </SelectItem>
                       {proxyProfiles.map((p) => (
                         <SelectItem key={p.id} value={p.id}>
@@ -1953,7 +1941,7 @@ function HostEditModalContent() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value={NONE_SENTINEL}>
-                      {isZh ? '跟随全局终端配色' : 'Follow Global Terminal Theme'}
+                      {t('hosts.followGlobalTheme')}
                     </SelectItem>
                     {allTerminalThemes.map((preset) => (
                       <SelectItem key={preset.id} value={preset.id}>
@@ -2096,7 +2084,7 @@ function HostEditModalContent() {
         onClick={handleTestConnection}
       >
         <Play className="size-3.5" />
-        <span>{testing ? (isZh ? '测试中…' : 'Testing…') : t('common.test')}</span>
+        <span>{testing ? t('hosts.testing') : t('common.test')}</span>
       </Button>
       {testResult && (
         <span
@@ -2113,9 +2101,7 @@ function HostEditModalContent() {
           {testResult.ok
             ? `${testResult.latencyMs} ms${testResult.osName ? ` (${testResult.osName})` : ''}`
             : testResult.hostKeyPending
-              ? isZh
-                ? '需要确认主机指纹'
-                : 'Host key pending'
+              ? t('hosts.hostKeyPending')
               : testResult.error}
         </span>
       )}
@@ -2129,9 +2115,7 @@ function HostEditModalContent() {
       </Button>
       <Button size="md" disabled={saving || loadingHost} onClick={handleSave}>
         {saving
-          ? isZh
-            ? '保存中'
-            : 'Saving'
+          ? t('hosts.saving')
           : editingHostId
             ? t('common.save')
             : t('common.create')}

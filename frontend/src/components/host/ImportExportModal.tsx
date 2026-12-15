@@ -15,7 +15,7 @@ import {
   Upload
 } from '@/components/icons'
 import { backendApi, type ThirdPartyImportPreview } from '@/api/backend'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type I18nKey } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { vaultOpsApi } from '@/lib/vaultOpsApi'
 import { cn } from '@/lib/utils'
@@ -46,9 +46,16 @@ const LazyOfflineBackupPane = lazy(() =>
 
 const NONE_SENTINEL = '__none__'
 
-const THIRD_PARTY_FORMATS = [
+interface ThirdPartyFormatItem {
+  value: string
+  labelKey?: I18nKey
+  labelZh: string
+  labelEn: string
+}
+
+const THIRD_PARTY_FORMATS: readonly ThirdPartyFormatItem[] = [
   { value: 'auto', labelZh: '自动识别格式', labelEn: 'Auto-detect Format' },
-  { value: 'xshell', labelZh: 'Xshell (.xsh / .xts / 目录)', labelEn: 'Xshell (.xsh / .xts / Dir)' },
+  { value: 'xshell', labelKey: 'import.fmtXshell', labelZh: 'Xshell (.xsh / .xts / 目录)', labelEn: 'Xshell (.xsh / .xts / Dir)' },
   { value: 'tabby', labelZh: 'Tabby (config.yaml)', labelEn: 'Tabby (config.yaml)' },
   { value: 'windterm', labelZh: 'WindTerm (sessions)', labelEn: 'WindTerm (sessions)' },
   { value: 'winscp', labelZh: 'WinSCP (WinSCP.ini)', labelEn: 'WinSCP (WinSCP.ini)' },
@@ -57,7 +64,7 @@ const THIRD_PARTY_FORMATS = [
   { value: 'putty', labelZh: 'PuTTY (.reg 注册表导出)', labelEn: 'PuTTY (.reg)' },
   { value: 'securecrt', labelZh: 'SecureCRT (.ini / .xml)', labelEn: 'SecureCRT (.ini / .xml)' },
   { value: 'csv', labelZh: '标准 CSV 表格', labelEn: 'Standard CSV' }
-] as const
+]
 
 interface FlatGroupOption {
   id: string
@@ -194,9 +201,9 @@ function ImportExportModalContent() {
       { value: 'ssh-config', label: isZh ? 'SSH 配置' : 'SSH Config', icon: FileCode2 },
       { value: 'third-party', label: isZh ? '第三方工具' : 'Third-Party', icon: Upload },
       { value: 'json', label: isZh ? 'JSON 备份' : 'JSON Backup', icon: FileJson },
-      { value: 'offline-backup', label: isZh ? '加密备份' : 'Encrypted', icon: Lock }
+      { value: 'offline-backup', label: t('import.tabOfflineBackup'), icon: Lock }
     ],
-    [isZh]
+    [isZh, t]
   )
 
   // 第三方搬家导入状态（支持文本/文件选择或磁盘路径直读）
@@ -765,7 +772,7 @@ function ImportExportModalContent() {
                 <SelectContent>
                   {THIRD_PARTY_FORMATS.map((f) => (
                     <SelectItem key={f.value} value={f.value}>
-                      {isZh ? f.labelZh : f.labelEn}
+                      {f.labelKey ? t(f.labelKey) : isZh ? f.labelZh : f.labelEn}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -820,11 +827,7 @@ function ImportExportModalContent() {
                   setTpFilePath(e.target.value)
                   setTpFeedback(null)
                 }}
-                placeholder={
-                  isZh
-                    ? '本机文件或目录路径（支持 Xshell 目录 / .xts 压缩包 / 大文件，可留空直接粘贴文本）'
-                    : 'Local file or folder path (optional, supports Xshell dir / .xts archive)'
-                }
+                placeholder={t('import.tpPathPlaceholder')}
                 className="flex-1 font-mono text-xs"
               />
               <Button
@@ -853,20 +856,14 @@ function ImportExportModalContent() {
                   setTpContent(e.target.value)
                   setTpFeedback(null)
                 }}
-                placeholder={
-                  isZh
-                    ? '选择 Xshell / Tabby / WindTerm / WinSCP / MobaXterm / FinalShell / PuTTY / SecureCRT / CSV 导出文件，或粘贴文本内容…'
-                    : 'Choose an export file or paste content…'
-                }
+                placeholder={t('import.tpTextPlaceholder')}
                 className="font-mono text-xs"
               />
             )}
             <div className="flex items-center justify-between gap-2">
               <span className="min-w-0 truncate text-xs text-muted-foreground">
                 {tpFilePath.trim()
-                  ? isZh
-                    ? `将直接从本机路径解析：${tpFilePath.trim()}`
-                    : `Path: ${tpFilePath.trim()}`
+                  ? t('import.tpPathHint', { path: tpFilePath.trim() })
                   : tpFileName
                     ? isZh
                       ? `当前文件：${tpFileName}`
@@ -939,7 +936,7 @@ function ImportExportModalContent() {
         <Suspense
           fallback={
             <div className="flex flex-1 items-center justify-center py-12 text-sm text-muted-foreground">
-              {isZh ? '加载加密备份面板中…' : 'Loading backup panel…'}
+              {t('import.loadingBackupPane')}
             </div>
           }
         >
