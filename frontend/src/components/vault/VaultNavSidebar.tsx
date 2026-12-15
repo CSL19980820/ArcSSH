@@ -46,7 +46,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useI18n } from '@/lib/i18n'
 import { fitAllTerminals } from '@/lib/terminalRegistry'
-import { buildEyeCareTogglePatch, resolveEffectiveShellTheme } from '@/lib/themes'
+import { buildEyeCareTogglePatch, useEffectiveShellTheme } from '@/lib/themes'
 import { useResizableDimension } from '@/lib/useResizableDimension'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
@@ -309,17 +309,13 @@ export const VaultNavSidebar = memo(function VaultNavSidebar({
     [hosts]
   )
 
-  const effectiveTheme = useMemo(
-    () =>
-      resolveEffectiveShellTheme({
-        theme: prefs.theme,
-        themeMode: prefs.themeMode,
-        darkTheme: prefs.darkTheme,
-        lightTheme: prefs.lightTheme,
-        eyeCareTheme: prefs.eyeCareTheme
-      }),
-    [prefs.theme, prefs.themeMode, prefs.darkTheme, prefs.lightTheme, prefs.eyeCareTheme]
-  )
+  const effectiveTheme = useEffectiveShellTheme({
+    theme: prefs.theme,
+    themeMode: prefs.themeMode,
+    darkTheme: prefs.darkTheme,
+    lightTheme: prefs.lightTheme,
+    eyeCareTheme: prefs.eyeCareTheme
+  })
   const isEyeCare = prefs.themeMode === 'eye-care' || Boolean(effectiveTheme.eyeCare)
   const isDarkActive = !isEyeCare && effectiveTheme.mode === 'dark'
   const isLightActive = !isEyeCare && effectiveTheme.mode === 'light'

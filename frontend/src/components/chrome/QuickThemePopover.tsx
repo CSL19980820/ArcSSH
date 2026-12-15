@@ -28,7 +28,9 @@ import {
 import {
   ACCENT_PRESETS,
   ARC_THEMES,
-  resolveEffectiveShellTheme,
+  buildShellThemeSelectionPatch,
+  useEffectiveShellTheme,
+  useSystemColorScheme,
   type ArcThemeDefinition
 } from '@/lib/themes'
 import { cn } from '@/lib/utils'
@@ -79,7 +81,8 @@ function QuickThemePopoverInner() {
   )
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-  const effectiveShell = useMemo(() => resolveEffectiveShellTheme(prefs), [prefs])
+  const systemMode = useSystemColorScheme()
+  const effectiveShell = useEffectiveShellTheme(prefs)
   const allTermThemes = useMemo(
     () => listAllTerminalThemes(prefs.customTerminalThemes),
     [prefs.customTerminalThemes]
@@ -106,7 +109,11 @@ function QuickThemePopoverInner() {
 
   const handleSelectMode = (mode: ThemeMode) => {
     if (mode === 'system') {
-      void updatePrefs({ themeMode: 'system' })
+      const targetTheme =
+        systemMode === 'light'
+          ? prefs.lightTheme || 'paper-light'
+          : prefs.darkTheme || 'obsidian'
+      void updatePrefs({ themeMode: 'system', theme: targetTheme })
       return
     }
     if (mode === 'eye-care') {
@@ -122,19 +129,7 @@ function QuickThemePopoverInner() {
   }
 
   const handleSelectShellTheme = (theme: ArcThemeDefinition) => {
-    if (theme.eyeCare) {
-      void updatePrefs({
-        theme: theme.id,
-        themeMode: 'eye-care',
-        eyeCareTheme: theme.id
-      })
-      return
-    }
-    void updatePrefs({
-      theme: theme.id,
-      themeMode: themeMode === 'system' ? 'system' : theme.mode,
-      ...(theme.mode === 'dark' ? { darkTheme: theme.id } : { lightTheme: theme.id })
-    })
+    void updatePrefs(buildShellThemeSelectionPatch(prefs, theme, systemMode))
   }
 
   const handleSelectTerminalTheme = (id: string) => {
@@ -263,10 +258,19 @@ function QuickThemePopoverInner() {
         <div className="space-y-4 border-b border-line-subtle bg-surface-1/40 p-4 lg:overflow-y-auto lg:border-r lg:border-b-0">
           {/* 1. 外观模式四态（深色 / 浅色 / 护眼 / 跟随系统） */}
           <section className="space-y-1.5">
-            <div className="text-xs font-medium text-muted-foreground">
-              {t('settings.themeMode')}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {t('settings.themeMode')}
+              </span>
+              {themeMode === 'system' && (
+                <span className="truncate text-xs text-subtle-foreground">
+                  {isZh
+                    ? `当前：${systemMode === 'light' ? '浅色' : '深色'}`
+                    : `System: ${systemMode === 'light' ? 'Light' : 'Dark'}`}
+                </span>
+              )}
             </div>
-            <div className="grid grid-cols-4 gap-1 rounded-lg bg-group p-1">
+            <div className="grid grid-cols-4 gap-1 rounded-lg border border-line-subtle bg-hover p-1">
               {(
                 [
                   { id: 'dark', label: t('settings.themeDark') },
@@ -283,7 +287,7 @@ function QuickThemePopoverInner() {
                   className={cn(
                     'rounded-md px-1 py-1 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                     themeMode === opt.id
-                      ? 'bg-surface-3 text-foreground shadow-[var(--btn-secondary-shadow)]'
+                      ? 'bg-[var(--segment-active)] text-foreground ring-1 ring-line shadow-[var(--btn-secondary-shadow)]'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
@@ -455,7 +459,7 @@ function QuickThemePopoverInner() {
             aria-label={isZh ? '终端配色视图切换' : 'Terminal theme view tabs'}
             className="flex shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-4 py-2"
           >
-            <div className="inline-flex items-center gap-1 rounded-lg bg-group p-0.5">
+            <div className="inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-hover p-0.5">
               <button
                 type="button"
                 role="tab"
@@ -464,7 +468,7 @@ function QuickThemePopoverInner() {
                 className={cn(
                   'rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                   tab === 'presets'
-                    ? 'bg-surface-3 text-foreground shadow-[var(--btn-secondary-shadow)]'
+                    ? 'bg-[var(--segment-active)] text-foreground ring-1 ring-line shadow-[var(--btn-secondary-shadow)]'
                     : 'text-muted-foreground hover:text-foreground'
                 )}
               >
@@ -482,7 +486,7 @@ function QuickThemePopoverInner() {
                 className={cn(
                   'rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                   tab === 'editor'
-                    ? 'bg-surface-3 text-foreground shadow-[var(--btn-secondary-shadow)]'
+                    ? 'bg-[var(--segment-active)] text-foreground ring-1 ring-line shadow-[var(--btn-secondary-shadow)]'
                     : 'text-muted-foreground hover:text-foreground'
                 )}
               >
@@ -519,7 +523,7 @@ function QuickThemePopoverInner() {
                     className="h-7 pl-8 text-xs"
                   />
                 </div>
-                <div className="flex shrink-0 items-center gap-1 rounded-lg bg-group p-0.5">
+                <div className="flex shrink-0 items-center gap-1 rounded-lg border border-line-subtle bg-hover p-0.5">
                   {(
                     [
                       { id: 'all', label: t('common.all') },
@@ -536,7 +540,7 @@ function QuickThemePopoverInner() {
                       className={cn(
                         'rounded-md px-2 py-0.5 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                         termFilter === f.id
-                          ? 'bg-surface-3 font-medium text-foreground shadow-[var(--btn-secondary-shadow)]'
+                          ? 'bg-[var(--segment-active)] font-medium text-foreground ring-1 ring-line shadow-[var(--btn-secondary-shadow)]'
                           : 'text-muted-foreground hover:text-foreground'
                       )}
                     >

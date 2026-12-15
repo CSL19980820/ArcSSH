@@ -55,9 +55,9 @@ function DialogContent({
   children,
   showCloseButton = true,
   instant = false,
-  placement = "center",
+  placement = "top",
   ref,
-  onPointerDownCapture,
+  onPointerDown,
   onDoubleClick,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
@@ -73,9 +73,9 @@ function DialogContent({
         ref={mergeRefs(drag.contentRef, ref)}
         data-slot="dialog-content"
         data-dialog-anchor={placement}
-        onPointerDownCapture={(e) => {
-          onPointerDownCapture?.(e)
-          drag.onPointerDownCapture(e)
+        onPointerDown={(e) => {
+          onPointerDown?.(e)
+          drag.onPointerDown(e)
         }}
         onDoubleClick={(e) => {
           onDoubleClick?.(e)
@@ -83,7 +83,7 @@ function DialogContent({
         }}
         className={cn(
           "fixed left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] gap-3.5 rounded-xl bg-popover p-4 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none sm:max-w-lg",
-          placement === "top" ? "top-[10%] translate-y-0" : "top-[50%] translate-y-[-50%]",
+          placement === "top" ? "top-[5%] translate-y-0" : "top-[50%] translate-y-[-50%]",
           instant ? "arc-dialog-instant" : "arc-dialog-anim",
           className
         )}

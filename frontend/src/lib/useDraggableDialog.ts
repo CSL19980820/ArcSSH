@@ -76,11 +76,41 @@ export function mergeRefs<T>(
 }
 
 /**
+ * 计算弹窗拖拽叠加位移后的 CSS `translate` 值，保证各锚点位置计算一致。
+ */
+export function computeDialogTranslate(
+  offset: { x: number; y: number },
+  anchorTop: boolean
+): string | undefined {
+  if (offset.x === 0 && offset.y === 0) return undefined
+  return anchorTop
+    ? `calc(-50% + ${offset.x}px) ${offset.y}px`
+    : `calc(-50% + ${offset.x}px) calc(-50% + ${offset.y}px)`
+}
+
+function clearNonInputSelection(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const active = document.activeElement
+  if (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    (active instanceof HTMLElement && active.isContentEditable)
+  ) {
+    return
+  }
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed) {
+    sel.removeAllRanges()
+  }
+}
+
+/**
  * 为所有基于 DialogContent / AlertDialogContent 的模态弹窗提供零重渲染 GPU 合成层自由拖动：
  * - 按住任意标记 `data-dialog-drag-handle` 的页头/辅助栏非交互区即可流畅拖动；
+ * - 使用冒泡阶段 `onPointerDown` 且不拦截默认事件，避免阻断 Radix DismissableLayer 的树内点击标记；
  * - 使用独立 CSS `translate` 属性叠加位移，与开闭缩放动画（`transform`）互不干扰；
  * - 自动钳制视口安全边界（防止拖出窗口外无法找回），窗口缩放时自动回弹修正；
- * - 双击拖拽栏空白处一键复位至默认居中位置。
+ * - 双击拖拽栏空白处一键复位至弹窗默认定位位置。
  */
 export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
   const contentRef = React.useRef<T | null>(null)
@@ -89,13 +119,11 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
 
   const applyOffset = React.useCallback((el: HTMLElement, next: { x: number; y: number }) => {
     offsetRef.current = next
-    if (next.x === 0 && next.y === 0) {
+    const translateValue = computeDialogTranslate(next, el.dataset.dialogAnchor === 'top')
+    if (!translateValue) {
       el.style.removeProperty('translate')
     } else {
-      const anchorTop = el.dataset.dialogAnchor === 'top'
-      el.style.translate = anchorTop
-        ? `calc(-50% + ${next.x}px) ${next.y}px`
-        : `calc(-50% + ${next.x}px) calc(-50% + ${next.y}px)`
+      el.style.translate = translateValue
     }
   }, [])
 
@@ -118,7 +146,7 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
     }
   }, [applyOffset])
 
-  const onPointerDownCapture = React.useCallback(
+  const onPointerDown = React.useCallback(
     (e: React.PointerEvent<T>) => {
       if (!e.isPrimary) return
       if (e.pointerType === 'mouse' && e.button !== 0) return
@@ -127,8 +155,6 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
       if (!isDragHandleHit(e.target, el)) return
 
       cleanupDragRef.current?.()
-      // 阻止默认文本框选，同时保留弹窗内已聚焦输入框的光标焦点
-      e.preventDefault()
 
       const startClientX = e.clientX
       const startClientY = e.clientY
@@ -149,6 +175,7 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
           if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return
           draggingMarked = true
           el.dataset.dragging = 'true'
+          clearNonInputSelection()
         }
 
         const vw = window.innerWidth
@@ -202,7 +229,7 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
 
   return {
     contentRef,
-    onPointerDownCapture,
+    onPointerDown,
     onDoubleClick
   }
 }

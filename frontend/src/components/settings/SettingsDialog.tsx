@@ -30,10 +30,12 @@ import {
   ACCENT_PRESETS,
   ARC_THEMES,
   UI_FONT_PRESETS,
+  buildShellThemeSelectionPatch,
   contrastingTextColor,
+  getSystemPreferredMode,
   isDefaultUiFont,
-  resolveEffectiveShellTheme,
-  resolveEffectiveTerminalTheme
+  resolveEffectiveTerminalTheme,
+  useEffectiveShellTheme
 } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { DEFAULT_PREFS, useHostsStore } from '@/stores/hostsStore'
@@ -2087,7 +2089,7 @@ function SettingsDialogInner() {
   const darkThemes = useMemo(() => ARC_THEMES.filter((th) => th.mode === 'dark'), [])
   const lightThemes = useMemo(() => ARC_THEMES.filter((th) => th.mode === 'light' && !th.eyeCare), [])
   const eyeCareThemes = useMemo(() => ARC_THEMES.filter((th) => Boolean(th.eyeCare)), [])
-  const activeThemeDef = useMemo(() => resolveEffectiveShellTheme(prefs), [prefs])
+  const activeThemeDef = useEffectiveShellTheme(prefs)
   const effectiveTerminalTheme = useMemo(() => resolveEffectiveTerminalTheme(prefs), [prefs])
   const allTerminalThemes = useMemo(
     () => listAllTerminalThemes(prefs.customTerminalThemes),
@@ -2168,36 +2170,13 @@ function SettingsDialogInner() {
         </div>
         <div className="grid min-w-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-3">
           {themes.map((theme) => {
-            const active = theme.eyeCare
-              ? prefs.themeMode === 'eye-care'
-                ? (prefs.eyeCareTheme || 'eye-care-green') === theme.id
-                : activeThemeDef.id === theme.id
-              : prefs.themeMode === 'system'
-                ? theme.mode === 'dark'
-                  ? (prefs.darkTheme || 'obsidian') === theme.id
-                  : (prefs.lightTheme || 'paper-light') === theme.id
-                : activeThemeDef.id === theme.id
+            const active = activeThemeDef.id === theme.id
             return (
               <button
                 key={theme.id}
                 type="button"
                 onClick={() => {
-                  if (theme.eyeCare) {
-                    void updatePrefs({
-                      theme: theme.id,
-                      eyeCareTheme: theme.id,
-                      themeMode: 'eye-care'
-                    })
-                    return
-                  }
-                  const patch: Partial<AppPrefs> =
-                    theme.mode === 'dark'
-                      ? { theme: theme.id, darkTheme: theme.id }
-                      : { theme: theme.id, lightTheme: theme.id }
-                  if (prefs.themeMode !== 'system') {
-                    patch.themeMode = theme.mode
-                  }
-                  void updatePrefs(patch)
+                  void updatePrefs(buildShellThemeSelectionPatch(prefs, theme))
                 }}
                 className={cn(
                   'flex h-9 items-center gap-2 rounded-md border px-2.5 text-left transition-[color,background-color,border-color,box-shadow,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
@@ -2324,6 +2303,12 @@ function SettingsDialogInner() {
                 if (nextMode === 'dark' && prefs.darkTheme) patch.theme = prefs.darkTheme
                 if (nextMode === 'light' && prefs.lightTheme) patch.theme = prefs.lightTheme
                 if (nextMode === 'eye-care') patch.theme = prefs.eyeCareTheme || 'eye-care-green'
+                if (nextMode === 'system') {
+                  patch.theme =
+                    getSystemPreferredMode() === 'light'
+                      ? prefs.lightTheme || 'paper-light'
+                      : prefs.darkTheme || 'obsidian'
+                }
                 void updatePrefs(patch)
               }}
             />

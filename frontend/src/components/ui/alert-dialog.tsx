@@ -48,12 +48,14 @@ function AlertDialogOverlay({
 function AlertDialogContent({
   className,
   size = "default",
+  placement = "top",
   ref,
-  onPointerDownCapture,
+  onPointerDown,
   onDoubleClick,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Content> & {
   size?: "default" | "sm"
+  placement?: "top" | "center"
 }) {
   const drag = useDraggableDialog<HTMLDivElement>()
   return (
@@ -62,18 +64,19 @@ function AlertDialogContent({
       <AlertDialogPrimitive.Content
         ref={mergeRefs(drag.contentRef, ref)}
         data-slot="alert-dialog-content"
-        data-dialog-anchor="center"
+        data-dialog-anchor={placement}
         data-size={size}
-        onPointerDownCapture={(e) => {
-          onPointerDownCapture?.(e)
-          drag.onPointerDownCapture(e)
+        onPointerDown={(e) => {
+          onPointerDown?.(e)
+          drag.onPointerDown(e)
         }}
         onDoubleClick={(e) => {
           onDoubleClick?.(e)
           drag.onDoubleClick(e)
         }}
         className={cn(
-          "group/alert-dialog-content fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-[-50%] gap-3.5 rounded-xl bg-popover p-4 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
+          "group/alert-dialog-content fixed left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] gap-3.5 rounded-xl bg-popover p-4 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
+          placement === "top" ? "top-[5%] translate-y-0" : "top-[50%] translate-y-[-50%]",
           className
         )}
         {...props}

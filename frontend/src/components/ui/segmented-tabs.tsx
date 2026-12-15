@@ -65,7 +65,7 @@ export function SegmentedTabs<T extends string>({
               active
                 ? tone === 'primary'
                   ? 'bg-primary text-primary-foreground shadow-[var(--btn-primary-shadow)]'
-                  : 'bg-[var(--segment-active)] text-foreground shadow-[var(--btn-secondary-shadow)]'
+                  : 'bg-[var(--segment-active)] text-foreground ring-1 ring-line-subtle shadow-[var(--btn-secondary-shadow)]'
                 : 'text-muted-foreground hover:text-foreground'
             )}
           >

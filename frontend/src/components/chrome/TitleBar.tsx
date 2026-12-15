@@ -37,7 +37,7 @@ import {
 } from '@/api/backend'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { useI18n } from '@/lib/i18n'
-import { buildEyeCareTogglePatch, resolveEffectiveShellTheme } from '@/lib/themes'
+import { buildEyeCareTogglePatch, useEffectiveShellTheme } from '@/lib/themes'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { isDesktopShell, isLinux, isMacOS, useIsMobileViewport } from '@/lib/platform'
 import { cn } from '@/lib/utils'
@@ -305,8 +305,9 @@ const EyeCareToggleButton = memo(function EyeCareToggleButton({
       eyeCareTheme: s.prefs.eyeCareTheme
     }))
   )
+  const effectiveShellTheme = useEffectiveShellTheme(themePrefs)
   const isEyeCare =
-    themePrefs.themeMode === 'eye-care' || Boolean(resolveEffectiveShellTheme(themePrefs).eyeCare)
+    themePrefs.themeMode === 'eye-care' || Boolean(effectiveShellTheme.eyeCare)
   const label = isEyeCare ? disableLabel : enableLabel
   const handleToggle = useCallback(() => {
     void useHostsStore.getState().updatePrefs(buildEyeCareTogglePatch(themePrefs))

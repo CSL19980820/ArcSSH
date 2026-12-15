@@ -50,7 +50,7 @@ import {
 import { backendApi } from '@/api/backend'
 import { resolveCachedServerPath } from '@/components/sftp/sftpCache'
 import { useShallow } from 'zustand/react/shallow'
-import { resolveEffectiveShellTheme } from '@/lib/themes'
+import { useEffectiveShellTheme } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
@@ -1671,7 +1671,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
     const editorWordWrap = useHostsStore((s) => s.prefs.editorWordWrap)
     const editorTabSize = useHostsStore((s) => s.prefs.editorTabSize)
     const maxEditFileSizeMB = useHostsStore((s) => s.prefs.maxEditFileSizeMB)
-    const themeDef = useMemo(() => resolveEffectiveShellTheme(appearancePrefs), [appearancePrefs])
+    const themeDef = useEffectiveShellTheme(appearancePrefs)
 
     const [activeViewerMode, setActiveViewerMode] = useState<'detecting' | 'edit' | 'large'>(() =>
       viewerMode === 'large' ? 'large' : viewerMode === 'edit' ? 'edit' : 'detecting'

@@ -38,7 +38,8 @@ import { sendInputToTerminal } from '@/lib/terminalRegistry'
 import {
   ARC_THEMES,
   buildEyeCareTogglePatch,
-  resolveEffectiveShellTheme,
+  buildShellThemeSelectionPatch,
+  useEffectiveShellTheme,
   type ArcThemeDefinition
 } from '@/lib/themes'
 import { cn } from '@/lib/utils'
@@ -160,25 +161,10 @@ function CommandPaletteInner() {
     }
   }, [activeView, activeTabId, tabs, sessionById])
 
-  const currentThemeMeta = useMemo(
-    () => resolveEffectiveShellTheme(themePrefs),
-    [themePrefs]
-  )
+  const currentThemeMeta = useEffectiveShellTheme(themePrefs)
 
   const applyShellTheme = (theme: ArcThemeDefinition) => {
-    if (theme.eyeCare) {
-      void useHostsStore.getState().updatePrefs({
-        theme: theme.id,
-        themeMode: 'eye-care',
-        eyeCareTheme: theme.id
-      })
-      return
-    }
-    void useHostsStore.getState().updatePrefs({
-      theme: theme.id,
-      themeMode: theme.mode,
-      ...(theme.mode === 'dark' ? { darkTheme: theme.id } : { lightTheme: theme.id })
-    })
+    void useHostsStore.getState().updatePrefs(buildShellThemeSelectionPatch(themePrefs, theme))
   }
 
   const quickTarget = useMemo(() => {

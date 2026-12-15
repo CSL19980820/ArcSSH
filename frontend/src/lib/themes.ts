@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react'
 import type { ITheme } from '@xterm/xterm'
 import { syncNativeThemeBars } from './platform'
 import {
@@ -921,7 +922,9 @@ export function getSystemPreferredMode(): 'dark' | 'light' {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return 'dark'
   }
-  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  if (window.matchMedia('(prefers-color-scheme: light)').matches) return 'light'
+  if (window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark'
+  return 'dark'
 }
 
 export function subscribeSystemColorScheme(onChange: (mode: 'dark' | 'light') => void): () => void {
@@ -938,12 +941,76 @@ export function subscribeSystemColorScheme(onChange: (mode: 'dark' | 'light') =>
   return () => mq.removeListener(handler)
 }
 
+const subscribeSystemColorSchemeStore = (onStoreChange: () => void): (() => void) =>
+  subscribeSystemColorScheme(() => onStoreChange())
+
+const getSystemColorSchemeServerSnapshot = (): 'dark' | 'light' => 'dark'
+
+/**
+ * 响应式读取系统深浅色偏好，操作系统外观变更时自动触发重渲染。
+ */
+export function useSystemColorScheme(): 'dark' | 'light' {
+  return useSyncExternalStore(
+    subscribeSystemColorSchemeStore,
+    getSystemPreferredMode,
+    getSystemColorSchemeServerSnapshot
+  )
+}
+
+/**
+ * 响应式解析当前生效的壳体主题定义：跟随系统时也能在系统明暗变化后即时刷新组件状态。
+ */
+export function useEffectiveShellTheme(
+  prefs: Pick<AppPrefs, 'theme'> &
+    Partial<Pick<AppPrefs, 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>>
+): ArcThemeDefinition {
+  const sysMode = useSystemColorScheme()
+  return resolveEffectiveShellTheme(prefs, sysMode)
+}
+
+/**
+ * 计算用户点击某款壳体主题后应当写入配置的补丁：
+ * - 点击护眼主题：切换至 eye-care 并记住护眼槽位；
+ * - 处于跟随系统模式时：若所选主题与当前系统生效明暗一致，保持跟随系统并实时更新对应槽位；
+ *   若所选主题与当前生效明暗相反（例如系统浅色时主动点选深色主题），则退出跟随系统并立即切至目标明暗。
+ */
+export function buildShellThemeSelectionPatch(
+  prefs: Pick<AppPrefs, 'theme'> &
+    Partial<Pick<AppPrefs, 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>>,
+  theme: Pick<ArcThemeDefinition, 'id' | 'mode' | 'eyeCare'>,
+  systemModeOverride?: 'dark' | 'light'
+): Partial<AppPrefs> {
+  if (theme.eyeCare) {
+    return {
+      theme: theme.id,
+      themeMode: 'eye-care',
+      eyeCareTheme: theme.id
+    }
+  }
+  const slotPatch: Partial<AppPrefs> =
+    theme.mode === 'dark' ? { darkTheme: theme.id } : { lightTheme: theme.id }
+  const currentMode = resolveEffectiveShellTheme(prefs, systemModeOverride).mode
+  if (prefs.themeMode === 'system' && theme.mode === currentMode) {
+    return {
+      theme: theme.id,
+      themeMode: 'system',
+      ...slotPatch
+    }
+  }
+  return {
+    theme: theme.id,
+    themeMode: theme.mode,
+    ...slotPatch
+  }
+}
+
 /**
  * 解析当前生效的壳体主题定义：支持 dark / light / eye-care / system 四态及系统昼夜切换
  */
 export function resolveEffectiveShellTheme(
   prefs: Pick<AppPrefs, 'theme'> &
-    Partial<Pick<AppPrefs, 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>>
+    Partial<Pick<AppPrefs, 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>>,
+  systemModeOverride?: 'dark' | 'light'
 ): ArcThemeDefinition {
   const mode: ThemeMode | undefined = prefs.themeMode
   const fallbackDef = getThemeDefinition(prefs.theme)
@@ -964,7 +1031,7 @@ export function resolveEffectiveShellTheme(
   }
 
   if (mode === 'system') {
-    const sysMode = getSystemPreferredMode()
+    const sysMode = systemModeOverride ?? getSystemPreferredMode()
     if (sysMode === 'light') {
       const targetId =
         prefs.lightTheme || (fallbackDef.mode === 'light' && !fallbackDef.eyeCare ? fallbackDef.id : 'paper-light')
