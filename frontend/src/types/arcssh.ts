@@ -28,6 +28,8 @@ export interface CredentialKey {
   passphraseRef?: string
   fingerprint?: string
   note?: string
+  certificateData?: string
+  isSecurityKey?: boolean
   createdAt: number
   updatedAt?: number
 }
@@ -123,6 +125,17 @@ export interface HostPrefs {
   initCommands: string[]
 }
 
+export type AlgorithmPolicy = '' | 'default' | 'compatible' | 'custom'
+export type AutoFillRuleKind = 'password' | 'totp' | 'passphrase' | 'key' | 'text' | string
+
+export interface AutoFillRule {
+  id: string
+  name: string
+  pattern: string
+  secretRef?: string
+  kind?: AutoFillRuleKind
+}
+
 export interface HostConfig {
   id: string
   name: string
@@ -146,6 +159,22 @@ export interface HostConfig {
   useSshAgent?: boolean
   forwardAgent?: boolean
   proxyCommand?: string
+  identitiesOnly?: boolean
+  certificatePath?: string
+  certificateData?: string
+  algorithmPolicy?: AlgorithmPolicy | string
+  customKex?: string[]
+  customCiphers?: string[]
+  customMacs?: string[]
+  customHostKeys?: string[]
+  totpSecret?: string
+  interactiveOnly?: boolean
+  useSystemProxy?: boolean
+  proxyBypass?: string
+  x11Forwarding?: boolean
+  separateFileConn?: boolean
+  autoFillEnabled?: boolean
+  autoFillRules?: AutoFillRule[]
   auth: AuthConfig
   jump: JumpConfig
   proxy: ProxyConfig
@@ -181,6 +210,22 @@ export interface HostSummary {
   useSshAgent?: boolean
   forwardAgent?: boolean
   proxyCommand?: string
+  identitiesOnly?: boolean
+  certificatePath?: string
+  certificateData?: string
+  algorithmPolicy?: AlgorithmPolicy | string
+  customKex?: string[]
+  customCiphers?: string[]
+  customMacs?: string[]
+  customHostKeys?: string[]
+  hasTotp?: boolean
+  interactiveOnly?: boolean
+  useSystemProxy?: boolean
+  proxyBypass?: string
+  x11Forwarding?: boolean
+  separateFileConn?: boolean
+  autoFillEnabled?: boolean
+  autoFillRules?: AutoFillRule[]
   openFilesByDefault: boolean
   openMonitorByDefault: boolean
   followCwd: boolean
@@ -257,6 +302,12 @@ export interface AppPrefs {
   sftpDefaultConflict?: SftpConflictStrategy
   bridgeReadOnly?: boolean
   mcpPseudonymize?: boolean
+  verticalTabs?: boolean
+  verticalTabsAutoHide?: boolean
+  verticalTabsGroupByHost?: boolean
+  inputCompatGuard?: boolean
+  shellIntegrationEnabled?: boolean
+  autoCheckUpdates?: boolean
   theme: string
   accentColor: string
   uiFontFamily: string
@@ -532,6 +583,7 @@ export interface SessionStatusEvent {
 export interface SftpEntry {
   name: string
   path: string
+  rawPath?: string
   isDir: boolean
   isSymlink: boolean
   linkTarget: string
@@ -869,6 +921,18 @@ export interface McpEffectiveHostAccess {
   allowedPaths?: string[]
 }
 
+export interface McpClassification {
+  required: McpAccessLevel
+  risk: 'read' | 'write' | 'high_risk' | string
+  riskLevel?: string
+  reasons: string[]
+  force?: boolean
+  irreversible?: boolean
+  deny?: string
+  saferSuggestion?: string
+  requireConfirmWord?: string
+}
+
 export interface McpApprovalRequest {
   requestId: string
   tool: string
@@ -880,7 +944,10 @@ export interface McpApprovalRequest {
   command: string
   argumentsJson: string
   risk: 'read' | 'write' | 'high_risk'
+  riskLevel?: string
   reasons: string[]
+  saferSuggestion?: string
+  requireConfirmWord?: string
   allowTimed: boolean
   createdAt: number
   expiresAt: number
@@ -1096,7 +1163,7 @@ export interface PiSkillInfo {
 // 端口转发 / 云同步与容灾 / 应用锁 / 本地终端与日志 / AI-ACP 扩展模型
 // ============================================================================
 
-export type TunnelType = 'local' | 'remote' | 'dynamic'
+export type TunnelType = 'local' | 'remote' | 'dynamic' | 'http'
 export type TunnelState = 'stopped' | 'starting' | 'running' | 'reconnecting' | 'error'
 
 export interface TunnelRule {
@@ -1108,6 +1175,8 @@ export interface TunnelRule {
   localPort: number
   remoteHost?: string
   remotePort?: number
+  allowNonLoopback?: boolean
+  maxStreams?: number
   autoStart?: boolean
   enabled: boolean
   createdAt?: number
@@ -1139,6 +1208,10 @@ export interface SyncConfig {
   autoSync?: boolean
   intervalSec?: number
   lastSyncAt?: number
+  allowInsecureHttp?: boolean
+  s3VirtualHost?: boolean
+  syncScopes?: Record<string, boolean>
+  lastRemoteTag?: string
 }
 
 export interface SyncStatus {
@@ -1315,4 +1388,203 @@ export interface AiMessage {
   createdAt: number
   toolCalls?: AiToolCall[]
   approvalId?: string
+}
+
+// ============================================================================
+// Wave 0 新增 DTO 接口
+// ============================================================================
+
+export interface KnownHostEntry {
+  id: string
+  host: string
+  port?: number
+  keyType: string
+  fingerprint: string
+  publicKey?: string
+  hashed?: boolean
+  lineNumber?: number
+  comment?: string
+  marker?: string
+}
+
+export interface DiagReportResult {
+  reportId?: string
+  filePath: string
+  fileName?: string
+  size?: number
+  createdAt: number
+  version?: string
+  summary?: string
+  includes?: string[]
+  redacted?: boolean
+  warnings?: string[]
+}
+
+export interface CrashLogSummary {
+  id: string
+  fileName: string
+  path: string
+  size: number
+  createdAt: number
+  summary?: string
+  appVersion?: string
+  read?: boolean
+}
+
+export interface OfflineBackupResult {
+  success: boolean
+  filePath: string
+  fileName?: string
+  size?: number
+  checksum?: string
+  encrypted?: boolean
+  hostCount?: number
+  groupCount?: number
+  keyCount?: number
+  createdAt: number
+  warnings?: string[]
+}
+
+export type MuxSessionState =
+  | 'connected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'closed'
+  | 'error'
+  | string
+
+export interface MuxSessionItem {
+  sessionId: string
+  hostId?: string
+  hostName?: string
+  address: string
+  username?: string
+  state: MuxSessionState
+  activeShells?: number
+  activeSftp?: number
+  activeTunnels?: number
+  bridgeAttached?: boolean
+  latencyMs?: number
+  connectedAt?: number
+  lastActiveAt?: number
+}
+
+export interface UpdateInstallCapability {
+  supported: boolean
+  method: string
+  requiresElevation?: boolean
+  reason?: string
+  packageManager?: string
+  upgradeCommand?: string
+}
+
+export type UpdateApplyState =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'ready'
+  | 'restarted'
+  | 'error'
+  | 'cancelled'
+  | string
+
+export interface UpdateApplyStatus {
+  state: UpdateApplyState
+  version?: string
+  bytesDone?: number
+  bytesTotal?: number
+  percent?: number
+  message?: string
+  error?: string
+  installerPath?: string
+  restartRequired?: boolean
+  updatedAt?: number
+}
+
+export type CommandCompletionKind =
+  | 'command'
+  | 'subcommand'
+  | 'flag'
+  | 'arg'
+  | 'path'
+  | 'history'
+  | 'snippet'
+  | 'env'
+  | string
+
+export interface CommandCompletionItem {
+  label: string
+  insertText: string
+  kind: CommandCompletionKind
+  detail?: string
+  description?: string
+  icon?: string
+  score?: number
+  replaceStart?: number
+  replaceEnd?: number
+}
+
+export type TransferBannerProtocol = 'trzsz' | 'zmodem' | 'ymodem' | string
+export type TransferBannerDirection = 'upload' | 'download' | string
+export type TransferBannerState =
+  | 'detecting'
+  | 'waiting_file'
+  | 'transferring'
+  | 'completed'
+  | 'error'
+  | 'cancelled'
+  | string
+
+export interface TransferBannerEvent {
+  sessionId: string
+  shellId: string
+  protocol: TransferBannerProtocol
+  direction: TransferBannerDirection
+  state: TransferBannerState
+  fileName?: string
+  fileIndex?: number
+  fileCount?: number
+  bytesDone?: number
+  bytesTotal?: number
+  bytesPerSec?: number
+  percent?: number
+  error?: string
+  cancellable?: boolean
+  startedAt?: number
+  updatedAt?: number
+}
+
+export interface AiRunUsage {
+  inputTokens?: number
+  outputTokens?: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+}
+
+export type AiRunStatus =
+  | 'waiting_model'
+  | 'waiting_long'
+  | 'analyzing'
+  | 'answering'
+  | 'using_tool'
+  | 'needs_approval'
+  | 'stopping'
+  | 'completed'
+  | 'stopped'
+  | 'failed'
+
+export interface AiRunStatusEvent {
+  runId: string
+  sessionId?: string
+  status: AiRunStatus
+  detail?: string
+  toolName?: string
+  elapsedMs?: number
+  usage?: AiRunUsage
+  usageIncomplete?: boolean
+  error?: string
+  updatedAt?: number
 }

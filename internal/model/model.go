@@ -23,16 +23,18 @@ type Group struct {
 }
 
 type CredentialKey struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	KeyType       string `json:"keyType"`
-	PublicKey     string `json:"publicKey"`
-	PrivateKeyRef string `json:"privateKeyRef"`
-	PassphraseRef string `json:"passphraseRef,omitempty"`
-	Fingerprint   string `json:"fingerprint,omitempty"`
-	Note          string `json:"note,omitempty"`
-	CreatedAt     int64  `json:"createdAt"`
-	UpdatedAt     int64  `json:"updatedAt,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	KeyType         string `json:"keyType"`
+	PublicKey       string `json:"publicKey"`
+	PrivateKeyRef   string `json:"privateKeyRef"`
+	PassphraseRef   string `json:"passphraseRef,omitempty"`
+	Fingerprint     string `json:"fingerprint,omitempty"`
+	Note            string `json:"note,omitempty"`
+	CertificateData string `json:"certificateData,omitempty"`
+	IsSecurityKey   bool   `json:"isSecurityKey,omitempty"`
+	CreatedAt       int64  `json:"createdAt"`
+	UpdatedAt       int64  `json:"updatedAt,omitempty"`
 }
 
 type Identity struct {
@@ -99,77 +101,117 @@ type HostPrefs struct {
 	InitCommands         []string `json:"initCommands"`
 }
 
+type AutoFillRule struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Pattern   string `json:"pattern"`
+	SecretRef string `json:"secretRef,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+}
+
 type HostConfig struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
-	GroupID         string      `json:"groupId"`
-	Host            string      `json:"host"`
-	Port            int         `json:"port"`
-	Note            string      `json:"note"`
-	Favorite        bool        `json:"favorite"`
-	OSHint          string      `json:"osHint"`
-	Color           string      `json:"color,omitempty"`
-	Tags            []string    `json:"tags,omitempty"`
-	Bookmarks       []string    `json:"bookmarks,omitempty"`
-	ReadOnly               bool        `json:"readOnly,omitempty"`
-	IsProduction           bool        `json:"isProduction,omitempty"`
-	CredentialKeyID        string      `json:"credentialKeyId,omitempty"`
-	IdentityID             string      `json:"identityId,omitempty"`
-	ProxyProfileID         string      `json:"proxyProfileId,omitempty"`
-	TerminalThemeID        string      `json:"terminalThemeId,omitempty"`
-	SudoSftp               bool        `json:"sudoSftp,omitempty"`
-	RemoteFilenameEncoding string      `json:"remoteFilenameEncoding,omitempty"`
-	UseSSHAgent            bool        `json:"useSshAgent,omitempty"`
-	ForwardAgent           bool        `json:"forwardAgent,omitempty"`
-	ProxyCommand           string      `json:"proxyCommand,omitempty"`
-	Auth                   AuthConfig  `json:"auth"`
-	Jump            JumpConfig  `json:"jump"`
-	Proxy           ProxyConfig `json:"proxy"`
-	Prefs           HostPrefs   `json:"prefs"`
-	UseCount        int         `json:"useCount"`
-	LastConnectedAt int64       `json:"lastConnectedAt"`
-	CreatedAt       int64       `json:"createdAt"`
-	UpdatedAt       int64       `json:"updatedAt"`
+	ID                     string         `json:"id"`
+	Name                   string         `json:"name"`
+	GroupID                string         `json:"groupId"`
+	Host                   string         `json:"host"`
+	Port                   int            `json:"port"`
+	Note                   string         `json:"note"`
+	Favorite               bool           `json:"favorite"`
+	OSHint                 string         `json:"osHint"`
+	Color                  string         `json:"color,omitempty"`
+	Tags                   []string       `json:"tags,omitempty"`
+	Bookmarks              []string       `json:"bookmarks,omitempty"`
+	ReadOnly               bool           `json:"readOnly,omitempty"`
+	IsProduction           bool           `json:"isProduction,omitempty"`
+	CredentialKeyID        string         `json:"credentialKeyId,omitempty"`
+	IdentityID             string         `json:"identityId,omitempty"`
+	ProxyProfileID         string         `json:"proxyProfileId,omitempty"`
+	TerminalThemeID        string         `json:"terminalThemeId,omitempty"`
+	SudoSftp               bool           `json:"sudoSftp,omitempty"`
+	RemoteFilenameEncoding string         `json:"remoteFilenameEncoding,omitempty"`
+	UseSSHAgent            bool           `json:"useSshAgent,omitempty"`
+	ForwardAgent           bool           `json:"forwardAgent,omitempty"`
+	ProxyCommand           string         `json:"proxyCommand,omitempty"`
+	IdentitiesOnly         bool           `json:"identitiesOnly,omitempty"`
+	CertificatePath        string         `json:"certificatePath,omitempty"`
+	CertificateData        string         `json:"certificateData,omitempty"`
+	AlgorithmPolicy        string         `json:"algorithmPolicy,omitempty"` // "" | "default" | "compatible" | "custom"
+	CustomKex              []string       `json:"customKex,omitempty"`
+	CustomCiphers          []string       `json:"customCiphers,omitempty"`
+	CustomMACs             []string       `json:"customMacs,omitempty"`
+	CustomHostKeys         []string       `json:"customHostKeys,omitempty"`
+	TOTPSecret             string         `json:"totpSecret,omitempty"` // 密文存储；HostSummary 仅暴露 HasTOTP
+	InteractiveOnly        bool           `json:"interactiveOnly,omitempty"`
+	UseSystemProxy         bool           `json:"useSystemProxy,omitempty"`
+	ProxyBypass            string         `json:"proxyBypass,omitempty"`
+	X11Forwarding          bool           `json:"x11Forwarding,omitempty"`
+	SeparateFileConn       bool           `json:"separateFileConn,omitempty"`
+	AutoFillEnabled        bool           `json:"autoFillEnabled,omitempty"`
+	AutoFillRules          []AutoFillRule `json:"autoFillRules,omitempty"`
+	Auth                   AuthConfig     `json:"auth"`
+	Jump                   JumpConfig     `json:"jump"`
+	Proxy                  ProxyConfig    `json:"proxy"`
+	Prefs                  HostPrefs      `json:"prefs"`
+	UseCount               int            `json:"useCount"`
+	LastConnectedAt        int64          `json:"lastConnectedAt"`
+	CreatedAt              int64          `json:"createdAt"`
+	UpdatedAt              int64          `json:"updatedAt"`
 }
 
 type HostSummary struct {
-	ID                   string   `json:"id"`
-	Name                 string   `json:"name"`
-	GroupID              string   `json:"groupId"`
-	Host                 string   `json:"host"`
-	Port                 int      `json:"port"`
-	Username             string   `json:"username"`
-	AuthMethod           string   `json:"authMethod"`
-	Note                 string   `json:"note"`
-	Favorite             bool     `json:"favorite"`
-	OSHint               string   `json:"osHint"`
-	Color                string   `json:"color,omitempty"`
-	Tags                 []string `json:"tags,omitempty"`
-	Bookmarks            []string `json:"bookmarks,omitempty"`
-	ReadOnly               bool     `json:"readOnly,omitempty"`
-	IsProduction           bool     `json:"isProduction,omitempty"`
-	CredentialKeyID        string   `json:"credentialKeyId,omitempty"`
-	IdentityID             string   `json:"identityId,omitempty"`
-	ProxyProfileID         string   `json:"proxyProfileId,omitempty"`
-	TerminalThemeID        string   `json:"terminalThemeId,omitempty"`
-	SudoSftp               bool     `json:"sudoSftp,omitempty"`
-	RemoteFilenameEncoding string   `json:"remoteFilenameEncoding,omitempty"`
-	UseSSHAgent            bool     `json:"useSshAgent,omitempty"`
-	ForwardAgent           bool     `json:"forwardAgent,omitempty"`
-	ProxyCommand           string   `json:"proxyCommand,omitempty"`
-	OpenFilesByDefault     bool     `json:"openFilesByDefault"`
-	OpenMonitorByDefault bool     `json:"openMonitorByDefault"`
-	FollowCwd            bool     `json:"followCwd"`
-	MonitorIntervalMs    int      `json:"monitorIntervalMs"`
-	Encoding             string   `json:"encoding,omitempty"`
-	JumpEnabled          bool     `json:"jumpEnabled"`
-	ProxyType            string   `json:"proxyType"`
-	HasPassword          bool     `json:"hasPassword"`
-	HasPrivateKey        bool     `json:"hasPrivateKey"`
-	UseCount             int      `json:"useCount"`
-	LastConnectedAt      int64    `json:"lastConnectedAt"`
-	CreatedAt            int64    `json:"createdAt"`
-	UpdatedAt            int64    `json:"updatedAt"`
+	ID                     string         `json:"id"`
+	Name                   string         `json:"name"`
+	GroupID                string         `json:"groupId"`
+	Host                   string         `json:"host"`
+	Port                   int            `json:"port"`
+	Username               string         `json:"username"`
+	AuthMethod             string         `json:"authMethod"`
+	Note                   string         `json:"note"`
+	Favorite               bool           `json:"favorite"`
+	OSHint                 string         `json:"osHint"`
+	Color                  string         `json:"color,omitempty"`
+	Tags                   []string       `json:"tags,omitempty"`
+	Bookmarks              []string       `json:"bookmarks,omitempty"`
+	ReadOnly               bool           `json:"readOnly,omitempty"`
+	IsProduction           bool           `json:"isProduction,omitempty"`
+	CredentialKeyID        string         `json:"credentialKeyId,omitempty"`
+	IdentityID             string         `json:"identityId,omitempty"`
+	ProxyProfileID         string         `json:"proxyProfileId,omitempty"`
+	TerminalThemeID        string         `json:"terminalThemeId,omitempty"`
+	SudoSftp               bool           `json:"sudoSftp,omitempty"`
+	RemoteFilenameEncoding string         `json:"remoteFilenameEncoding,omitempty"`
+	UseSSHAgent            bool           `json:"useSshAgent,omitempty"`
+	ForwardAgent           bool           `json:"forwardAgent,omitempty"`
+	ProxyCommand           string         `json:"proxyCommand,omitempty"`
+	IdentitiesOnly         bool           `json:"identitiesOnly,omitempty"`
+	CertificatePath        string         `json:"certificatePath,omitempty"`
+	CertificateData        string         `json:"certificateData,omitempty"`
+	AlgorithmPolicy        string         `json:"algorithmPolicy,omitempty"`
+	CustomKex              []string       `json:"customKex,omitempty"`
+	CustomCiphers          []string       `json:"customCiphers,omitempty"`
+	CustomMACs             []string       `json:"customMacs,omitempty"`
+	CustomHostKeys         []string       `json:"customHostKeys,omitempty"`
+	HasTOTP                bool           `json:"hasTotp,omitempty"`
+	InteractiveOnly        bool           `json:"interactiveOnly,omitempty"`
+	UseSystemProxy         bool           `json:"useSystemProxy,omitempty"`
+	ProxyBypass            string         `json:"proxyBypass,omitempty"`
+	X11Forwarding          bool           `json:"x11Forwarding,omitempty"`
+	SeparateFileConn       bool           `json:"separateFileConn,omitempty"`
+	AutoFillEnabled        bool           `json:"autoFillEnabled,omitempty"`
+	AutoFillRules          []AutoFillRule `json:"autoFillRules,omitempty"`
+	OpenFilesByDefault     bool           `json:"openFilesByDefault"`
+	OpenMonitorByDefault   bool           `json:"openMonitorByDefault"`
+	FollowCwd              bool           `json:"followCwd"`
+	MonitorIntervalMs      int            `json:"monitorIntervalMs"`
+	Encoding               string         `json:"encoding,omitempty"`
+	JumpEnabled            bool           `json:"jumpEnabled"`
+	ProxyType              string         `json:"proxyType"`
+	HasPassword            bool           `json:"hasPassword"`
+	HasPrivateKey          bool           `json:"hasPrivateKey"`
+	UseCount               int            `json:"useCount"`
+	LastConnectedAt        int64          `json:"lastConnectedAt"`
+	CreatedAt              int64          `json:"createdAt"`
+	UpdatedAt              int64          `json:"updatedAt"`
 }
 
 type GlobalBookmark struct {
@@ -233,31 +275,37 @@ type AppPrefs struct {
 	SftpDefaultConflict          string                  `json:"sftpDefaultConflict,omitempty"`
 	BridgeReadOnly               bool                    `json:"bridgeReadOnly,omitempty"`
 	McpPseudonymize              bool                    `json:"mcpPseudonymize,omitempty"`
+	VerticalTabs                 bool                    `json:"verticalTabs,omitempty"`
+	VerticalTabsAutoHide         bool                    `json:"verticalTabsAutoHide,omitempty"`
+	VerticalTabsGroupByHost      bool                    `json:"verticalTabsGroupByHost,omitempty"`
+	InputCompatGuard             bool                    `json:"inputCompatGuard,omitempty"`
+	ShellIntegrationEnabled      bool                    `json:"shellIntegrationEnabled,omitempty"`
+	AutoCheckUpdates             bool                    `json:"autoCheckUpdates,omitempty"`
 	Theme                        string                  `json:"theme"`
-	AccentColor                  string            `json:"accentColor"`
-	UIFontFamily                 string            `json:"uiFontFamily"`
-	UIFontSize                   int               `json:"uiFontSize"`
-	UIDensity                    string            `json:"uiDensity"`
-	TerminalLineHeight           float64           `json:"terminalLineHeight"`
-	TerminalCursorStyle          string            `json:"terminalCursorStyle"`
-	TerminalCursorBlink          bool              `json:"terminalCursorBlink"`
-	TerminalFontWeight           string            `json:"terminalFontWeight"`
-	TerminalFontWeightBold       string            `json:"terminalFontWeightBold"`
-	TerminalLetterSpacing        int               `json:"terminalLetterSpacing"`
-	TerminalInlineGhost          bool              `json:"terminalInlineGhost"`
-	MaxEditFileSizeMB            int               `json:"maxEditFileSizeMB"`
-	PrivacyMask                  bool              `json:"privacyMask"`
-	ShowHostMetrics              bool              `json:"showHostMetrics"`
-	SidebarCollapsed             bool              `json:"sidebarCollapsed"`
-	CloseToTray                  bool              `json:"closeToTray"`
-	FontFamily                   string            `json:"fontFamily"`
-	FontSize                     int               `json:"fontSize"`
-	Scrollback                   int               `json:"scrollback"`
-	VisibleColumns               []string          `json:"visibleColumns"`
-	CopyOnSelect                 bool              `json:"copyOnSelect"`
-	RightClickAction             string            `json:"rightClickAction"`
-	ConfirmMultiLinePaste        bool              `json:"confirmMultiLinePaste"`
-	AutoReconnect                bool              `json:"autoReconnect"`
+	AccentColor                  string                  `json:"accentColor"`
+	UIFontFamily                 string                  `json:"uiFontFamily"`
+	UIFontSize                   int                     `json:"uiFontSize"`
+	UIDensity                    string                  `json:"uiDensity"`
+	TerminalLineHeight           float64                 `json:"terminalLineHeight"`
+	TerminalCursorStyle          string                  `json:"terminalCursorStyle"`
+	TerminalCursorBlink          bool                    `json:"terminalCursorBlink"`
+	TerminalFontWeight           string                  `json:"terminalFontWeight"`
+	TerminalFontWeightBold       string                  `json:"terminalFontWeightBold"`
+	TerminalLetterSpacing        int                     `json:"terminalLetterSpacing"`
+	TerminalInlineGhost          bool                    `json:"terminalInlineGhost"`
+	MaxEditFileSizeMB            int                     `json:"maxEditFileSizeMB"`
+	PrivacyMask                  bool                    `json:"privacyMask"`
+	ShowHostMetrics              bool                    `json:"showHostMetrics"`
+	SidebarCollapsed             bool                    `json:"sidebarCollapsed"`
+	CloseToTray                  bool                    `json:"closeToTray"`
+	FontFamily                   string                  `json:"fontFamily"`
+	FontSize                     int                     `json:"fontSize"`
+	Scrollback                   int                     `json:"scrollback"`
+	VisibleColumns               []string                `json:"visibleColumns"`
+	CopyOnSelect                 bool                    `json:"copyOnSelect"`
+	RightClickAction             string                  `json:"rightClickAction"`
+	ConfirmMultiLinePaste        bool                    `json:"confirmMultiLinePaste"`
+	AutoReconnect                bool                    `json:"autoReconnect"`
 	SftpDockMode                 string                  `json:"sftpDockMode"`
 	SftpSidebarWidth             int                     `json:"sftpSidebarWidth"`
 	VaultSidebarWidth            int                     `json:"vaultSidebarWidth"`
@@ -269,22 +317,22 @@ type AppPrefs struct {
 	EditorBottomTerminalHeight   int                     `json:"editorBottomTerminalHeight"`
 	TerminalMinHeight            int                     `json:"terminalMinHeight"`
 	DefaultDownloadDir           string                  `json:"defaultDownloadDir"`
-	ShowExtensions               bool              `json:"showExtensions"`
-	ShowSnippetBar               bool              `json:"showSnippetBar"`
-	SftpShowHidden               bool              `json:"sftpShowHidden"`
-	EditorOpenMode               string            `json:"editorOpenMode"`
-	EditorSplitLayout            string            `json:"editorSplitLayout"`
-	EditorWordWrap               bool              `json:"editorWordWrap"`
-	EditorTabSize                int               `json:"editorTabSize"`
-	EditorFontSize               int               `json:"editorFontSize"`
-	EditorBackupBeforeSave       bool              `json:"editorBackupBeforeSave"`
-	DefaultHostTimeoutMs         int               `json:"defaultHostTimeoutMs"`
-	DefaultHostKeepaliveMs       int               `json:"defaultHostKeepaliveMs"`
-	DefaultHostKeepaliveMaxCount int               `json:"defaultHostKeepaliveMaxCount"`
-	DefaultHostTermType          string            `json:"defaultHostTermType"`
-	DefaultHostEncoding          string            `json:"defaultHostEncoding"`
-	DefaultHostCompression       bool              `json:"defaultHostCompression"`
-	DefaultHostFollowCwd         bool              `json:"defaultHostFollowCwd"`
+	ShowExtensions               bool                    `json:"showExtensions"`
+	ShowSnippetBar               bool                    `json:"showSnippetBar"`
+	SftpShowHidden               bool                    `json:"sftpShowHidden"`
+	EditorOpenMode               string                  `json:"editorOpenMode"`
+	EditorSplitLayout            string                  `json:"editorSplitLayout"`
+	EditorWordWrap               bool                    `json:"editorWordWrap"`
+	EditorTabSize                int                     `json:"editorTabSize"`
+	EditorFontSize               int                     `json:"editorFontSize"`
+	EditorBackupBeforeSave       bool                    `json:"editorBackupBeforeSave"`
+	DefaultHostTimeoutMs         int                     `json:"defaultHostTimeoutMs"`
+	DefaultHostKeepaliveMs       int                     `json:"defaultHostKeepaliveMs"`
+	DefaultHostKeepaliveMaxCount int                     `json:"defaultHostKeepaliveMaxCount"`
+	DefaultHostTermType          string                  `json:"defaultHostTermType"`
+	DefaultHostEncoding          string                  `json:"defaultHostEncoding"`
+	DefaultHostCompression       bool                    `json:"defaultHostCompression"`
+	DefaultHostFollowCwd         bool                    `json:"defaultHostFollowCwd"`
 	DefaultHostOpenFiles         bool                    `json:"defaultHostOpenFiles"`
 	DefaultHostOpenMonitor       bool                    `json:"defaultHostOpenMonitor"`
 	Keybindings                  map[string]string       `json:"keybindings,omitempty"`
@@ -391,6 +439,7 @@ type SessionStatus struct {
 type SftpEntry struct {
 	Name       string `json:"name"`
 	Path       string `json:"path"`
+	RawPath    string `json:"rawPath,omitempty"` // 服务端原始字节寻址主键，为空回退 Path
 	IsDir      bool   `json:"isDir"`
 	IsSymlink  bool   `json:"isSymlink"`
 	LinkTarget string `json:"linkTarget"`
@@ -753,21 +802,36 @@ type McpEffectiveHostAccess struct {
 	AllowedPaths  []string       `json:"allowedPaths,omitempty"`
 }
 
+type McpClassification struct {
+	Required           McpAccessLevel `json:"required"`
+	Risk               string         `json:"risk"`
+	RiskLevel          string         `json:"riskLevel,omitempty"`
+	Reasons            []string       `json:"reasons"`
+	Force              bool           `json:"force,omitempty"`
+	Irreversible       bool           `json:"irreversible,omitempty"`
+	Deny               string         `json:"deny,omitempty"`
+	SaferSuggestion    string         `json:"saferSuggestion,omitempty"`
+	RequireConfirmWord string         `json:"requireConfirmWord,omitempty"`
+}
+
 type McpApprovalRequest struct {
-	RequestID     string   `json:"requestId"`
-	Tool          string   `json:"tool"`
-	CallerSource  string   `json:"callerSource"`
-	ClientName    string   `json:"clientName,omitempty"`
-	HostID        string   `json:"hostId"`
-	HostName      string   `json:"hostName"`
-	IsProduction  bool     `json:"isProduction,omitempty"`
-	Command       string   `json:"command"`
-	ArgumentsJSON string   `json:"argumentsJson"`
-	Risk          string   `json:"risk"`
-	Reasons       []string `json:"reasons"`
-	AllowTimed    bool     `json:"allowTimed"`
-	CreatedAt     int64    `json:"createdAt"`
-	ExpiresAt     int64    `json:"expiresAt"`
+	RequestID          string   `json:"requestId"`
+	Tool               string   `json:"tool"`
+	CallerSource       string   `json:"callerSource"`
+	ClientName         string   `json:"clientName,omitempty"`
+	HostID             string   `json:"hostId"`
+	HostName           string   `json:"hostName"`
+	IsProduction       bool     `json:"isProduction,omitempty"`
+	Command            string   `json:"command"`
+	ArgumentsJSON      string   `json:"argumentsJson"`
+	Risk               string   `json:"risk"`
+	RiskLevel          string   `json:"riskLevel,omitempty"`
+	Reasons            []string `json:"reasons"`
+	SaferSuggestion    string   `json:"saferSuggestion,omitempty"`
+	RequireConfirmWord string   `json:"requireConfirmWord,omitempty"`
+	AllowTimed         bool     `json:"allowTimed"`
+	CreatedAt          int64    `json:"createdAt"`
+	ExpiresAt          int64    `json:"expiresAt"`
 }
 
 type McpAuditEntry struct {
@@ -968,18 +1032,20 @@ type PiSkillInfo struct {
 // ============================================================================
 
 type TunnelRule struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	HostID     string `json:"hostId"`
-	Type       string `json:"type"`
-	LocalHost  string `json:"localHost"`
-	LocalPort  int    `json:"localPort"`
-	RemoteHost string `json:"remoteHost,omitempty"`
-	RemotePort int    `json:"remotePort,omitempty"`
-	AutoStart  bool   `json:"autoStart,omitempty"`
-	Enabled    bool   `json:"enabled"`
-	CreatedAt  int64  `json:"createdAt,omitempty"`
-	UpdatedAt  int64  `json:"updatedAt,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	HostID           string `json:"hostId"`
+	Type             string `json:"type"` // "local" | "remote" | "dynamic" | "http"
+	LocalHost        string `json:"localHost"`
+	LocalPort        int    `json:"localPort"`
+	RemoteHost       string `json:"remoteHost,omitempty"`
+	RemotePort       int    `json:"remotePort,omitempty"`
+	AllowNonLoopback bool   `json:"allowNonLoopback,omitempty"`
+	MaxStreams       int    `json:"maxStreams,omitempty"`
+	AutoStart        bool   `json:"autoStart,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	CreatedAt        int64  `json:"createdAt,omitempty"`
+	UpdatedAt        int64  `json:"updatedAt,omitempty"`
 }
 
 type TunnelStatus struct {
@@ -993,17 +1059,21 @@ type TunnelStatus struct {
 }
 
 type SyncConfig struct {
-	Provider    string `json:"provider"`
-	Endpoint    string `json:"endpoint,omitempty"`
-	Bucket      string `json:"bucket,omitempty"`
-	Region      string `json:"region,omitempty"`
-	Path        string `json:"path,omitempty"`
-	Username    string `json:"username,omitempty"`
-	TokenRef    string `json:"tokenRef,omitempty"`
-	GistID      string `json:"gistId,omitempty"`
-	AutoSync    bool   `json:"autoSync,omitempty"`
-	IntervalSec int    `json:"intervalSec,omitempty"`
-	LastSyncAt  int64  `json:"lastSyncAt,omitempty"`
+	Provider          string          `json:"provider"`
+	Endpoint          string          `json:"endpoint,omitempty"`
+	Bucket            string          `json:"bucket,omitempty"`
+	Region            string          `json:"region,omitempty"`
+	Path              string          `json:"path,omitempty"`
+	Username          string          `json:"username,omitempty"`
+	TokenRef          string          `json:"tokenRef,omitempty"`
+	GistID            string          `json:"gistId,omitempty"`
+	AutoSync          bool            `json:"autoSync,omitempty"`
+	IntervalSec       int             `json:"intervalSec,omitempty"`
+	LastSyncAt        int64           `json:"lastSyncAt,omitempty"`
+	AllowInsecureHTTP bool            `json:"allowInsecureHttp,omitempty"`
+	S3VirtualHost     bool            `json:"s3VirtualHost,omitempty"`
+	SyncScopes        map[string]bool `json:"syncScopes,omitempty"`
+	LastRemoteTag     string          `json:"lastRemoteTag,omitempty"`
 }
 
 type SyncStatus struct {
@@ -1178,4 +1248,152 @@ type AiMessage struct {
 	CreatedAt  int64        `json:"createdAt"`
 	ToolCalls  []AiToolCall `json:"toolCalls,omitempty"`
 	ApprovalID string       `json:"approvalId,omitempty"`
+}
+
+// ============================================================================
+// Wave 0 新增 DTO 结构体
+// ============================================================================
+
+type KnownHostEntry struct {
+	ID          string `json:"id"`
+	Host        string `json:"host"`
+	Port        int    `json:"port,omitempty"`
+	KeyType     string `json:"keyType"`
+	Fingerprint string `json:"fingerprint"`
+	PublicKey   string `json:"publicKey,omitempty"`
+	Hashed      bool   `json:"hashed,omitempty"`
+	LineNumber  int    `json:"lineNumber,omitempty"`
+	Comment     string `json:"comment,omitempty"`
+	Marker      string `json:"marker,omitempty"`
+}
+
+type DiagReportResult struct {
+	ReportID  string   `json:"reportId,omitempty"`
+	FilePath  string   `json:"filePath"`
+	FileName  string   `json:"fileName,omitempty"`
+	Size      int64    `json:"size,omitempty"`
+	CreatedAt int64    `json:"createdAt"`
+	Version   string   `json:"version,omitempty"`
+	Summary   string   `json:"summary,omitempty"`
+	Includes  []string `json:"includes,omitempty"`
+	Redacted  bool     `json:"redacted,omitempty"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
+type CrashLogSummary struct {
+	ID         string `json:"id"`
+	FileName   string `json:"fileName"`
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	CreatedAt  int64  `json:"createdAt"`
+	Summary    string `json:"summary,omitempty"`
+	AppVersion string `json:"appVersion,omitempty"`
+	Read       bool   `json:"read,omitempty"`
+}
+
+type OfflineBackupResult struct {
+	Success    bool     `json:"success"`
+	FilePath   string   `json:"filePath"`
+	FileName   string   `json:"fileName,omitempty"`
+	Size       int64    `json:"size,omitempty"`
+	Checksum   string   `json:"checksum,omitempty"`
+	Encrypted  bool     `json:"encrypted,omitempty"`
+	HostCount  int      `json:"hostCount,omitempty"`
+	GroupCount int      `json:"groupCount,omitempty"`
+	KeyCount   int      `json:"keyCount,omitempty"`
+	CreatedAt  int64    `json:"createdAt"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+type MuxSessionItem struct {
+	SessionID      string `json:"sessionId"`
+	HostID         string `json:"hostId,omitempty"`
+	HostName       string `json:"hostName,omitempty"`
+	Address        string `json:"address"`
+	Username       string `json:"username,omitempty"`
+	State          string `json:"state"`
+	ActiveShells   int    `json:"activeShells,omitempty"`
+	ActiveSftp     int    `json:"activeSftp,omitempty"`
+	ActiveTunnels  int    `json:"activeTunnels,omitempty"`
+	BridgeAttached bool   `json:"bridgeAttached,omitempty"`
+	LatencyMs      int64  `json:"latencyMs,omitempty"`
+	ConnectedAt    int64  `json:"connectedAt,omitempty"`
+	LastActiveAt   int64  `json:"lastActiveAt,omitempty"`
+}
+
+type UpdateInstallCapability struct {
+	Supported         bool   `json:"supported"`
+	Method            string `json:"method"`
+	RequiresElevation bool   `json:"requiresElevation,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	PackageManager    string `json:"packageManager,omitempty"`
+	UpgradeCommand    string `json:"upgradeCommand,omitempty"`
+}
+
+type UpdateApplyStatus struct {
+	State           string  `json:"state"`
+	Version         string  `json:"version,omitempty"`
+	BytesDone       int64   `json:"bytesDone,omitempty"`
+	BytesTotal      int64   `json:"bytesTotal,omitempty"`
+	Percent         float64 `json:"percent,omitempty"`
+	Message         string  `json:"message,omitempty"`
+	Error           string  `json:"error,omitempty"`
+	InstallerPath   string  `json:"installerPath,omitempty"`
+	RestartRequired bool    `json:"restartRequired,omitempty"`
+	UpdatedAt       int64   `json:"updatedAt,omitempty"`
+}
+
+type CommandCompletionItem struct {
+	Label        string `json:"label"`
+	InsertText   string `json:"insertText"`
+	Kind         string `json:"kind"`
+	Detail       string `json:"detail,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Icon         string `json:"icon,omitempty"`
+	Score        int    `json:"score,omitempty"`
+	ReplaceStart int    `json:"replaceStart,omitempty"`
+	ReplaceEnd   int    `json:"replaceEnd,omitempty"`
+}
+
+// TransferBannerEvent 用于 trzsz/Zmodem 终端带内传输进度与状态横幅。
+type TransferBannerEvent struct {
+	SessionID   string  `json:"sessionId"`
+	ShellID     string  `json:"shellId"`
+	Protocol    string  `json:"protocol"`  // "trzsz" | "zmodem" | "ymodem"
+	Direction   string  `json:"direction"` // "upload" | "download"
+	State       string  `json:"state"`     // "detecting" | "waiting_file" | "transferring" | "completed" | "error" | "cancelled"
+	FileName    string  `json:"fileName,omitempty"`
+	FileIndex   int     `json:"fileIndex,omitempty"`
+	FileCount   int     `json:"fileCount,omitempty"`
+	BytesDone   int64   `json:"bytesDone,omitempty"`
+	BytesTotal  int64   `json:"bytesTotal,omitempty"`
+	BytesPerSec int64   `json:"bytesPerSec,omitempty"`
+	Percent     float64 `json:"percent,omitempty"`
+	Error       string  `json:"error,omitempty"`
+	Cancellable bool    `json:"cancellable,omitempty"`
+	StartedAt   int64   `json:"startedAt,omitempty"`
+	UpdatedAt   int64   `json:"updatedAt,omitempty"`
+}
+
+type AiRunUsage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	TotalTokens      int `json:"totalTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+}
+
+// AiRunStatusEvent 推送 AI 单次运行精细状态：
+// waiting_model | waiting_long | analyzing | answering | using_tool | needs_approval | stopping | completed | stopped | failed
+type AiRunStatusEvent struct {
+	RunID           string      `json:"runId"`
+	SessionID       string      `json:"sessionId,omitempty"`
+	Status          string      `json:"status"`
+	Detail          string      `json:"detail,omitempty"`
+	ToolName        string      `json:"toolName,omitempty"`
+	ElapsedMs       int64       `json:"elapsedMs,omitempty"`
+	Usage           *AiRunUsage `json:"usage,omitempty"`
+	UsageIncomplete bool        `json:"usageIncomplete,omitempty"`
+	Error           string      `json:"error,omitempty"`
+	UpdatedAt       int64       `json:"updatedAt,omitempty"`
 }
