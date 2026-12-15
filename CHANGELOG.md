@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Zero-Bundle ACP AI Drawer**: Replaced bundled RPC assumptions with auto-detection and standard **ACP (`acp-stdio`)** integration for **7 locally installed CLI agents** (OpenAI Codex CLI, Antigravity CLI, Claude Code CLI, Gemini CLI, OpenCode CLI, Kiro CLI, Qwen Code CLI) with persistent multi-turn sessions.
 
 ### Documentation
-- Updated [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) with Light-mode (`paper-light`, `2160 × 1350`) screenshots, full feature breakdown, 7-tool peer comparison, and design inspirations/credits.
+- Updated [README.md](README.md) (default Simplified Chinese) and [README.en.md](README.en.md) (English) with Light-mode (`paper-light`, `2160 × 1350`) screenshots, full feature breakdown, 7-tool peer comparison, and design inspirations/credits.
 
 ## [0.11.0] - 2026-12-14
 
