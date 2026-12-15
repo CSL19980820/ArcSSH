@@ -264,7 +264,11 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
   const sep = <div className="my-1 h-px bg-line-subtle" />
   const uploadTargetDir = target?.isDir ? target.path : currentDir
   const newTargetEntry = target?.isDir ? target : null
-  const terminalTargetDir = target ? (target.isDir ? target.path : parentDir(target.path)) : currentDir
+  const terminalTargetDir = target
+    ? target.isDir
+      ? target.rawPath ?? target.path
+      : parentDir(target.path)
+    : currentDir
 
   const uploadSub: SubMenuSpec = {
     id: 'upload',
@@ -332,7 +336,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
         id: 'insert-path',
         icon: <Send />,
         label: target ? '插入路径到终端' : '插入当前路径到终端',
-        onClick: () => props.onInsertPath(target ? target.path : currentDir)
+        onClick: () => props.onInsertPath(target ? (target.rawPath ?? target.path) : currentDir)
       }
     ]
   }
@@ -352,7 +356,9 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
     }
   }
 
-  const singleIdeSub = target ? buildIdeSub(target.path, target.isDir) : buildIdeSub(currentDir, true)
+  const singleIdeSub = target
+    ? buildIdeSub(target.rawPath ?? target.path, target.isDir)
+    : buildIdeSub(currentDir, true)
   const showHoverBridge = menu.source === 'hover' && Boolean(menu.anchorRect) && layout.ready
 
   return createPortal(
@@ -540,7 +546,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
                   id: 'sub-tail',
                   icon: <ScrollText />,
                   label: '终端 tail -f 追踪',
-                  onClick: () => props.onTailFile(target.path)
+                  onClick: () => props.onTailFile(target.rawPath ?? target.path)
                 },
                 ...(EXTRACTABLE_ARCHIVE_RE.test(target.name)
                   ? [

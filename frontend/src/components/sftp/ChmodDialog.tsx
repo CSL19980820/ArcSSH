@@ -140,7 +140,7 @@ function ChmodDialogInner({
           for (const entry of snapshotEntries) {
             await backendApi.sftpChmodRecursive(
               sessionId,
-              entry.path,
+              entry.rawPath ?? entry.path,
               targetMode,
               entry.isDir ? recursive : false
             )

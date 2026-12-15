@@ -35,9 +35,11 @@ import {
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
 import { SftpPane } from '@/components/sftp/SftpPane'
+import { onMuxAttached } from '@/components/terminal/terminalBackendBridge'
 import { PinnedSnippetBar } from '@/components/terminal/PinnedSnippetBar'
 import { SessionLogsModal } from '@/components/terminal/SessionLogsModal'
 import { TerminalPaneSlot } from '@/components/terminal/TerminalPortalHost'
+import { OPEN_MUX_MODAL_EVENT } from '@/components/terminal/TerminalShellInstance'
 import { TerminalStatusBar } from '@/components/terminal/TerminalStatusBar'
 import { PromptDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
@@ -61,6 +63,9 @@ const LazyQuickOpenRemoteFileDialog = lazy(() =>
 const LazyMonitorPane = lazy(() =>
   import('@/components/monitor/MonitorPane').then((m) => ({ default: m.MonitorPane }))
 )
+const LazyMuxSessionsModal = lazy(() => import('@/components/terminal/MuxSessionsModal'))
+
+const handledMuxAttachedShellIds = new Set<string>()
 
 const EMPTY_PANE_SET: ReadonlySet<string> = new Set()
 
@@ -179,7 +184,6 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   const focusedSession = useSessionsStore((s) => s.sessionById[focusedSessionId])
   const sessionById = useSessionsStore((s) => s.sessionById)
   const hostsList = useHostsStore((s) => s.hosts)
-  const isFocusedLocal = Boolean(focusedSession?.isLocal)
   const isPendingSession = isPendingSessionId(focusedSessionId)
   const [focusSidebarFilter, setFocusSidebarFilter] = useState('')
   const focusSidebarInputRef = useRef<HTMLInputElement | null>(null)
@@ -285,8 +289,73 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   )
   const desiredTermMinH = Math.max(120, Math.min(terminalMinHeight || TERMINAL_DEFAULT_MIN_HEIGHT_PX, 360))
 
-  const showFiles = !isFocusedLocal && (paneState?.showFiles ?? true)
-  const showMonitor = !isFocusedLocal && (paneState?.showMonitor ?? false)
+  const showFiles = paneState?.showFiles ?? true
+  const showMonitor = paneState?.showMonitor ?? false
+  const [muxModalTarget, setMuxModalTarget] = useState<{
+    sessionId: string
+    shellId?: string
+  } | null>(null)
+
+  useEffect(() => {
+    if (!visible) return
+    const onOpenMux = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sessionId?: string; shellId?: string }>).detail
+      const targetSid = detail?.sessionId || focusedSessionId
+      if (!targetSid) return
+      const belongsHere = leaves.some((l) => l.sessionId === targetSid) || targetSid === focusedSessionId
+      if (!belongsHere) return
+      setMuxModalTarget({ sessionId: targetSid, shellId: detail?.shellId || focusedShellId })
+    }
+    window.addEventListener(OPEN_MUX_MODAL_EVENT, onOpenMux)
+    return () => window.removeEventListener(OPEN_MUX_MODAL_EVENT, onOpenMux)
+  }, [visible, focusedSessionId, focusedShellId, leaves])
+
+  useEffect(() => {
+    if (!visible) return
+    return onMuxAttached((ev) => {
+      if (!ev?.sessionId || !ev.shell?.shellId) return
+      if (handledMuxAttachedShellIds.has(ev.shell.shellId)) return
+      const curState = useSessionsStore.getState()
+      const belongsHere =
+        tab.tabId === curState.activeTabId &&
+        leaves.some((l) => l.sessionId === ev.sessionId)
+      if (!belongsHere) return
+      handledMuxAttachedShellIds.add(ev.shell.shellId)
+
+      useSessionsStore.setState((s) => {
+        const existing = s.sessionById[ev.sessionId]
+        if (!existing) return s
+        const hasShell = existing.shells.some((sh) => sh.shellId === ev.shell.shellId)
+        const updated = hasShell
+          ? existing
+          : { ...existing, shells: [...existing.shells, ev.shell] }
+        return {
+          sessions: s.sessions.map((item) => (item.sessionId === ev.sessionId ? updated : item)),
+          sessionById: { ...s.sessionById, [ev.sessionId]: updated },
+          activeShellBySession: {
+            ...s.activeShellBySession,
+            [ev.sessionId]: ev.shell.shellId
+          }
+        }
+      })
+
+      const targetLeaf =
+        leaves.find((l) => l.paneId === tab.focusedPaneId && l.sessionId === ev.sessionId) ||
+        leaves.find((l) => l.sessionId === ev.sessionId)
+      if (targetLeaf) {
+        void useSessionsStore
+          .getState()
+          .splitPane(tab.tabId, targetLeaf.paneId, 'horizontal', {
+            sessionId: ev.sessionId,
+            shellId: ev.shell.shellId
+          })
+          .catch(() => {
+            // 若分屏数量已满，至少保证该 shell 已在当前窗格或会话上激活
+            toast.info(`已附着复用器会话 ${ev.name}`)
+          })
+      }
+    })
+  }, [visible, tab.tabId, tab.focusedPaneId, leaves])
   const isFocusSidebarMode = isMultiPane && !isMobile && tab.viewMode === 'focus'
 
   // 多窗格桌面平铺模式下，每个分屏窗格内置自己独立的文件栏与内联编辑器；专注侧栏模式保留外层共享文件栏
@@ -1532,8 +1601,8 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         onToggleDock={handleToggleDock}
       />
 
-      {/* Ctrl+P 快速打开远端文件浮层（按需懒加载挂载） */}
-      {visible && quickOpenOpen && !isFocusedLocal && (
+      {/* Ctrl+P 快速打开文件浮层（按需懒加载挂载） */}
+      {visible && quickOpenOpen && (
         <Suspense fallback={null}>
           <LazyQuickOpenRemoteFileDialog
             sessionId={focusedSessionId}
@@ -1548,6 +1617,19 @@ export const SessionWorkspace = memo(function SessionWorkspace({
 
       {/* 状态栏「会话日志」快速弹窗（监听 OPEN_SESSION_LOGS_EVENT） */}
       {visible && <SessionLogsModal initialHostId={focusedSession?.hostId || ''} />}
+
+      {visible && muxModalTarget && (
+        <Suspense fallback={null}>
+          <LazyMuxSessionsModal
+            open
+            sessionId={muxModalTarget.sessionId}
+            shellId={muxModalTarget.shellId}
+            onOpenChange={(next) => {
+              if (!next) setMuxModalTarget(null)
+            }}
+          />
+        </Suspense>
+      )}
 
       <PromptDialog
         open={templateDialogOpen}

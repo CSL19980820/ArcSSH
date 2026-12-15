@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CornerLeftUp, File, FileCode2, Folder, Search } from '@/components/icons'
 import { backendApi } from '@/api/backend'
+import { resolveWslDistroFromSession } from '@/lib/inputCompat'
 import { focusTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
@@ -8,13 +9,19 @@ import { useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { type EditorTabItem, useUiStore } from '@/stores/uiStore'
 import type { SftpEntry } from '@/types/arcssh'
+import { sftpExtApi } from '@/components/sftp/sftpApi'
 import {
   formatFileSize,
   getCachedDir,
+  isUncRemotePath,
+  isWindowsRemotePath,
+  mapLocalFsEntriesToSftp,
   normalizeRemotePath,
   parentDir,
-  setCachedDir
+  setCachedDir,
+  toLocalFsPath
 } from '@/components/sftp/sftpCache'
+import { resolveWslLocalRootBridge } from '@/components/terminal/terminalBackendBridge'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 
 const FOCUS_EDITOR_EVENT = 'arcssh:focus-editor'
@@ -23,6 +30,7 @@ const EMPTY_EDITOR_TABS: EditorTabItem[] = []
 interface QuickOpenCandidate {
   kind: 'open-path' | 'parent' | 'entry' | 'open-tab'
   path: string
+  rawPath?: string
   name: string
   isDir: boolean
   detail?: string
@@ -94,8 +102,11 @@ function QuickOpenRemoteFileDialogBody({
     shellId ? s.cwdByShell[makeShellCwdKey(sessionId, shellId)] : undefined
   )
 
+  const isLocalSession = Boolean(session?.isLocal)
+  const wslInfo = useMemo(() => resolveWslDistroFromSession(session), [session])
+
   const homeDir = useMemo(() => {
-    if (session?.initialCwd && session.initialCwd.startsWith('/')) return session.initialCwd
+    if (session?.initialCwd && session.initialCwd.trim()) return session.initialCwd
     if (session?.username === 'root') return '/root'
     if (session?.username) return `/home/${session.username}`
     return '/'
@@ -103,6 +114,23 @@ function QuickOpenRemoteFileDialogBody({
 
   const initialDir = normalizeRemotePath(trackedCwd || homeDir || '/')
   const [browseDir, setBrowseDir] = useState<string>(initialDir)
+
+  useEffect(() => {
+    if (!isLocalSession) return
+    let cancelled = false
+    const initLocal = async () => {
+      const root = wslInfo.isWsl
+        ? await resolveWslLocalRootBridge(wslInfo.distro)
+        : await sftpExtApi.localFsHomeDir().catch(() => '')
+      if (!cancelled && root) {
+        setBrowseDir(normalizeRemotePath(root))
+      }
+    }
+    void initLocal()
+    return () => {
+      cancelled = true
+    }
+  }, [isLocalSession, wslInfo.isWsl, wslInfo.distro])
   const [entries, setEntries] = useState<SftpEntry[]>(() => {
     const cached = getCachedDir(sessionId, showHidden, initialDir)
     return cached ? sortQuickEntries(cached) : []
@@ -125,8 +153,9 @@ function QuickOpenRemoteFileDialogBody({
         setLoading(true)
       }
       try {
-        const list = await backendApi.sftpList(sessionId, normDir, showHidden)
-        const raw = list ?? []
+        const raw = isLocalSession
+          ? mapLocalFsEntriesToSftp(await sftpExtApi.localFsList(toLocalFsPath(normDir), showHidden))
+          : (await backendApi.sftpList(sessionId, normDir, showHidden)) ?? []
         const changed = setCachedDir(sessionId, showHidden, normDir, raw)
         if (!cached || changed) {
           setEntries(sortQuickEntries(raw))
@@ -137,7 +166,7 @@ function QuickOpenRemoteFileDialogBody({
         setLoading(false)
       }
     },
-    [sessionId, showHidden]
+    [sessionId, showHidden, isLocalSession]
   )
 
   useEffect(() => {
@@ -192,7 +221,7 @@ function QuickOpenRemoteFileDialogBody({
 
     const existingPaths = new Set(list.map((c) => c.path))
 
-    if (!trimmed && browseDir !== '/') {
+    if (!trimmed && parentDir(browseDir) !== browseDir) {
       list.push({
         kind: 'parent',
         path: parentDir(browseDir),
@@ -209,6 +238,7 @@ function QuickOpenRemoteFileDialogBody({
       list.push({
         kind: 'entry',
         path: entry.path,
+        rawPath: entry.rawPath,
         name: entry.name,
         isDir: entry.isDir,
         detail: entry.isDir ? '目录' : formatFileSize(entry.size)
@@ -236,9 +266,9 @@ function QuickOpenRemoteFileDialogBody({
         return
       }
 
-      if (item.kind === 'open-path') {
+      if (item.kind === 'open-path' && !isLocalSession && !isWindowsRemotePath(item.path) && !isUncRemotePath(item.path)) {
         try {
-          const stat = await backendApi.sftpStat(sessionId, item.path)
+          const stat = await backendApi.sftpStat(sessionId, item.rawPath ?? item.path)
           if (stat.isDir) {
             setBrowseDir(item.path)
             setQuery('')

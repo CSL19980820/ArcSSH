@@ -1,4 +1,4 @@
-import type { SftpEntry } from '@/types/arcssh'
+import type { LocalFsEntry, SftpEntry } from '@/types/arcssh'
 
 export const SFTP_DIR_CACHE_LIMIT = 256
 export const SFTP_DIR_FRESH_MS = 8000
@@ -39,6 +39,22 @@ export interface SftpNavSnapshot {
 
 const WIN_REMOTE_PATH_RE = /^[\\/]*[A-Za-z]:(?:[\\/]|$)/
 const WIN_DRIVE_ROOT_RE = /^\/[A-Z]:\/$/
+const UNC_REMOTE_PATH_RE = /^\\\\[^\\/]+[\\/][^\\/]+/
+
+export function isUncRemotePath(p: string): boolean {
+  const trimmed = p.trim()
+  return Boolean(trimmed) && UNC_REMOTE_PATH_RE.test(trimmed)
+}
+
+export function splitUncRemotePath(p: string): { root: string; restSegments: string[] } {
+  const trimmed = p.trim().replace(/\//g, '\\')
+  const withoutLeading = trimmed.replace(/^\\+/, '')
+  const parts = withoutLeading.split('\\').filter(Boolean)
+  const server = parts[0] || ''
+  const share = parts[1] || ''
+  const root = server && share ? `\\\\${server}\\${share}\\` : '\\\\'
+  return { root, restSegments: parts.slice(2) }
+}
 
 export function isWindowsRemotePath(p: string): boolean {
   const trimmed = p.trim()
@@ -48,6 +64,10 @@ export function isWindowsRemotePath(p: string): boolean {
 export function normalizeRemotePath(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed || trimmed === '/') return '/'
+  if (isUncRemotePath(trimmed)) {
+    const { root, restSegments } = splitUncRemotePath(trimmed)
+    return restSegments.length > 0 ? `${root}${restSegments.join('\\')}` : root
+  }
   if (isWindowsRemotePath(trimmed)) {
     const collapsed = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+/, '')
     const drive = collapsed[0].toUpperCase()
@@ -57,7 +77,61 @@ export function normalizeRemotePath(raw: string): string {
   return trimmed.replace(/\/+$/, '') || '/'
 }
 
+export function toLocalFsPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (isUncRemotePath(trimmed)) return normalizeRemotePath(trimmed)
+  if (isWindowsRemotePath(trimmed)) {
+    const norm = normalizeRemotePath(trimmed)
+    const drive = norm[1].toUpperCase()
+    const rest = norm.slice(4).replace(/\//g, '\\')
+    return rest ? `${drive}:\\${rest}` : `${drive}:\\`
+  }
+  return trimmed
+}
+
+export function mapLocalFsEntriesToSftp(entries: LocalFsEntry[]): SftpEntry[] {
+  return (entries || []).map((item) => ({
+    name: item.name,
+    path: normalizeRemotePath(item.path),
+    rawPath: item.path,
+    isDir: item.isDir,
+    isSymlink: false,
+    linkTarget: '',
+    size: item.size || 0,
+    mode: item.isDir ? 'drwxr-xr-x' : '-rw-r--r--',
+    permOctal: item.isDir ? '0755' : '0644',
+    modTime: item.modTime || 0
+  }))
+}
+
+export function getSftpEntryAddressPath(entry: Pick<SftpEntry, 'path' | 'rawPath'>): string {
+  return entry.rawPath ?? entry.path
+}
+
+export function resolveCachedServerPath(sessionId: string, displayPath: string): string {
+  if (!sessionId || !displayPath) return displayPath
+  const norm = normalizeRemotePath(displayPath)
+  const pDir = parentDir(norm)
+  for (const showHidden of [false, true]) {
+    const bucket = dirBuckets.get(makeSftpCacheBucketKey(sessionId, showHidden))
+    const rec = bucket?.get(pDir)
+    if (!rec) continue
+    const found = rec.entries.find(
+      (item) => item.path === displayPath || normalizeRemotePath(item.path) === norm
+    )
+    if (found?.rawPath) return found.rawPath
+  }
+  return displayPath
+}
+
 export function joinRemote(dir: string, name: string): string {
+  if (isUncRemotePath(dir)) {
+    const base = normalizeRemotePath(dir)
+    const cleanName = name.replace(/\//g, '\\').replace(/^\\+|\\+$/g, '')
+    if (!cleanName) return base
+    return base.endsWith('\\') ? `${base}${cleanName}` : `${base}\\${cleanName}`
+  }
   if (isWindowsRemotePath(dir)) {
     const base = normalizeRemotePath(dir)
     const cleanName = name.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
@@ -69,6 +143,11 @@ export function joinRemote(dir: string, name: string): string {
 }
 
 export function parentDir(path: string): string {
+  if (isUncRemotePath(path)) {
+    const { root, restSegments } = splitUncRemotePath(path)
+    if (restSegments.length <= 1) return root
+    return `${root}${restSegments.slice(0, -1).join('\\')}`
+  }
   if (isWindowsRemotePath(path)) {
     const norm = normalizeRemotePath(path)
     if (WIN_DRIVE_ROOT_RE.test(norm)) return norm
@@ -249,6 +328,7 @@ export function areSftpEntriesEqual(a: SftpEntry[], b: SftpEntry[]): boolean {
     const y = b[i]
     if (
       x.path !== y.path ||
+      x.rawPath !== y.rawPath ||
       x.name !== y.name ||
       x.isDir !== y.isDir ||
       x.isSymlink !== y.isSymlink ||
@@ -594,6 +674,62 @@ export async function prefetchDirsBatch(
       inFlightBatchDirs.delete(fk)
     }
   }
+}
+
+export function mergeSftpEntriesUpdate(
+  sessionId: string,
+  dirPath: string,
+  updatedEntries: SftpEntry[]
+): boolean {
+  if (!sessionId || !dirPath || !Array.isArray(updatedEntries) || updatedEntries.length === 0) {
+    return false
+  }
+  const normDir = normalizeRemotePath(dirPath)
+  const byPath = new Map<string, SftpEntry>()
+  const byName = new Map<string, SftpEntry>()
+  for (const item of updatedEntries) {
+    byPath.set(normalizeRemotePath(item.path), item)
+    if (item.name) byName.set(item.name, item)
+  }
+
+  let anyChanged = false
+  for (const showHidden of [false, true]) {
+    const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
+    const bucket = dirBuckets.get(bucketKey)
+    const rec = bucket?.get(normDir)
+    if (!bucket || !rec) continue
+
+    let matchedAny = false
+    const nextEntries = rec.entries.map((entry) => {
+      const update = byPath.get(normalizeRemotePath(entry.path)) ?? byName.get(entry.name)
+      if (!update) return entry
+      if (
+        entry.linkTarget === update.linkTarget &&
+        entry.isDir === update.isDir &&
+        entry.isSymlink === update.isSymlink &&
+        entry.rawPath === (update.rawPath ?? entry.rawPath) &&
+        entry.size === update.size &&
+        entry.mode === update.mode &&
+        entry.permOctal === update.permOctal &&
+        entry.modTime === update.modTime
+      ) {
+        return entry
+      }
+      matchedAny = true
+      return {
+        ...entry,
+        ...update,
+        path: entry.path,
+        rawPath: update.rawPath ?? entry.rawPath
+      }
+    })
+    if (!matchedAny) continue
+
+    bucket.set(normDir, { entries: nextEntries, updatedAt: Date.now() })
+    notifyCacheBucket(bucketKey, [normDir])
+    anyChanged = true
+  }
+  return anyChanged
 }
 
 export function updateCachedEntryMetadata(detail: SftpEntryUpdatedDetail): boolean {

@@ -43,12 +43,21 @@ import {
   X
 } from '@/components/icons'
 import { backendApi, isWailsRuntime, onEvent } from '@/api/backend'
+import { useI18n } from '@/lib/i18n'
+import { probeTerminalIdleState, resolveWslDistroFromSession } from '@/lib/inputCompat'
 import { FileOpenerDialog } from '@/components/sftp/FileOpenerDialog'
 import {
   type DetectedEditor,
   getFileAssociation,
   sftpExtApi
 } from '@/components/sftp/sftpApi'
+import {
+  convertWslDropPathBridge,
+  listWslDistrosBridge,
+  onSftpEntriesUpdated,
+  resolveWslLocalRootBridge,
+  sftpListAsyncBridge
+} from '@/components/terminal/terminalBackendBridge'
 import { copyTextCrossPlatform, useIsMobileViewport } from '@/lib/platform'
 import {
   ARCSSH_REMOTE_DRAG_MIME,
@@ -87,8 +96,12 @@ import {
   hasCachedDir,
   isAutoPrefetchSkippedDir,
   isCachedDirFresh,
+  isUncRemotePath,
+  isWindowsRemotePath,
   joinRemote,
   makeSftpCacheBucketKey,
+  mapLocalFsEntriesToSftp,
+  mergeSftpEntriesUpdate,
   normalizeRemotePath,
   parentDir,
   peekCachedDir,
@@ -106,6 +119,7 @@ import {
   type SftpSortField,
   type SftpSortOrder,
   subscribeSftpCache,
+  toLocalFsPath,
   upsertEntryInBucket
 } from '@/components/sftp/sftpCache'
 import { TransferFooter } from '@/components/sftp/TransferFooter'
@@ -192,7 +206,7 @@ function readFileAsBase64(file: File): Promise<string> {
 }
 
 function triggerStreamDownload(sessionId: string, entry: SftpEntry): void {
-  const url = `/api/sftp/download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(entry.path)}`
+  const url = `/api/sftp/download?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(entry.rawPath ?? entry.path)}`
   const link = document.createElement('a')
   link.href = url
   link.download = entry.name
@@ -266,7 +280,16 @@ export const SftpPane = React.memo(function SftpPane({
   onDirChange,
   onClosePane
 }: SftpPaneProps) {
+  const { isZh } = useI18n()
+  const isZhRef = useRef(isZh)
+  isZhRef.current = isZh
   const session = useSessionsStore((s) => s.sessionById[sessionId])
+  const isLocalSession = Boolean(session?.isLocal)
+  const isLocalSessionRef = useRef(isLocalSession)
+  isLocalSessionRef.current = isLocalSession
+  const wslInfo = useMemo(() => resolveWslDistroFromSession(session), [session])
+  const wslInfoRef = useRef(wslInfo)
+  wslInfoRef.current = wslInfo
   const isSessionConnected = session?.status === 'connected'
   const storeActiveShellId = useSessionsStore((s) =>
     shellId ? undefined : s.activeShellBySession[sessionId]
@@ -515,6 +538,14 @@ export const SftpPane = React.memo(function SftpPane({
   }, [sessionId])
 
   useEffect(() => {
+    if (isLocalSession) return
+    return onSftpEntriesUpdated((ev) => {
+      if (!ev || ev.sessionId !== sessionId || !Array.isArray(ev.entries)) return
+      mergeSftpEntriesUpdate(ev.sessionId, ev.path, ev.entries)
+    })
+  }, [isLocalSession, sessionId])
+
+  useEffect(() => {
     const activeBucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
     return subscribeSftpCache((changedBucket, changedDirs) => {
       if (changedBucket !== activeBucketKey) return
@@ -663,6 +694,19 @@ export const SftpPane = React.memo(function SftpPane({
     })
   }, [])
 
+  const fetchDirEntries = useCallback(
+    async (dirPath: string, hidden: boolean): Promise<SftpEntry[]> => {
+      if (isLocalSessionRef.current) {
+        const list = await sftpExtApi.localFsList(toLocalFsPath(dirPath), hidden)
+        return mapLocalFsEntriesToSftp(list)
+      }
+      const asyncEntries = await sftpListAsyncBridge(sessionId, dirPath, hidden)
+      if (asyncEntries !== null) return asyncEntries
+      return backendApi.sftpList(sessionId, dirPath, hidden)
+    },
+    [sessionId]
+  )
+
   // SWR 加载：缓存命中立即 0ms 渲染，后台静默校验仅在数据真实变化时更新；同一目录在飞请求自动去重合并
   const loadDir = useCallback(
     async (
@@ -697,7 +741,7 @@ export const SftpPane = React.memo(function SftpPane({
           sessionId,
           hidden,
           target,
-          (p) => backendApi.sftpList(sessionId, p, hidden),
+          (p) => fetchDirEntries(p, hidden),
           { force: options?.force, protectedDir: currentDirRef.current }
         )
         return loadSeqByPathRef.current.get(target) === nextSeq
@@ -717,7 +761,7 @@ export const SftpPane = React.memo(function SftpPane({
         }
       }
     },
-    [sessionId, isLiveConnected, scheduleSlowLoadIndicator, syncFetchingState]
+    [sessionId, isLiveConnected, fetchDirEntries, scheduleSlowLoadIndicator, syncFetchingState]
   )
 
   const navigateTo = useCallback(
@@ -840,40 +884,73 @@ export const SftpPane = React.memo(function SftpPane({
   useEffect(() => {
     if (!isSessionConnected || initialDir?.trim()) return
     if (probedHomeSessionRef.current === sessionId) return
-    if (homeDir !== '/') {
+    if (!isLocalSession && homeDir !== '/') {
       probedHomeSessionRef.current = sessionId
       return
     }
     let cancelled = false
     probedHomeSessionRef.current = sessionId
-    void backendApi
-      .getShellCwd(sessionId, effectiveShellId || '')
-      .then((cwd) => {
-        if (cancelled || !cwd) return
-        const normalized = normalizeRemotePath(cwd)
-        if (!normalized || normalized === '/') return
-        setProbedHomeDir(normalized)
-        if (
-          !userNavigatedRef.current &&
-          !pendingRevealRef.current &&
-          currentDirRef.current === '/'
-        ) {
-          historyRef.current = { stack: [normalized], index: 0 }
-          syncHistoryFlags()
-          if (visibleRef.current) {
-            void navigateTo(normalized, { recordHistory: false, silent: true, scrollTop: true })
-          } else {
-            setCurrentDir(normalized)
-            currentDirRef.current = normalized
-            loadedKeyRef.current = ''
+
+    const probeRoot = async () => {
+      let resolvedRoot = ''
+      if (isLocalSession) {
+        if (wslInfo.isWsl) {
+          let targetDistro = wslInfo.distro
+          try {
+            const distros = await listWslDistrosBridge()
+            const matched = distros.find(
+              (d) => d.toLowerCase() === wslInfo.distro.toLowerCase()
+            )
+            if (matched) targetDistro = matched
+            else if (!targetDistro && distros.length > 0) targetDistro = distros[0]
+          } catch {
+            // 忽略发行版枚举失败
           }
+          resolvedRoot = await resolveWslLocalRootBridge(targetDistro)
         }
-      })
-      .catch(() => {})
+        if (!resolvedRoot) {
+          resolvedRoot = await sftpExtApi.localFsHomeDir().catch(() => '')
+        }
+      } else {
+        resolvedRoot = await backendApi.getShellCwd(sessionId, effectiveShellId || '').catch(() => '')
+      }
+      if (cancelled || !resolvedRoot) return
+      const normalized = normalizeRemotePath(resolvedRoot)
+      if (!normalized || normalized === '/') return
+      setProbedHomeDir(normalized)
+      if (
+        !userNavigatedRef.current &&
+        !pendingRevealRef.current &&
+        (currentDirRef.current === '/' || isLocalSession)
+      ) {
+        historyRef.current = { stack: [normalized], index: 0 }
+        syncHistoryFlags()
+        if (visibleRef.current) {
+          void navigateTo(normalized, { recordHistory: false, silent: true, scrollTop: true })
+        } else {
+          setCurrentDir(normalized)
+          currentDirRef.current = normalized
+          loadedKeyRef.current = ''
+        }
+      }
+    }
+
+    void probeRoot()
     return () => {
       cancelled = true
     }
-  }, [isSessionConnected, sessionId, effectiveShellId, initialDir, homeDir, navigateTo, syncHistoryFlags])
+  }, [
+    isSessionConnected,
+    isLocalSession,
+    wslInfo.isWsl,
+    wslInfo.distro,
+    sessionId,
+    effectiveShellId,
+    initialDir,
+    homeDir,
+    navigateTo,
+    syncHistoryFlags
+  ])
 
   const executeReveal = useCallback(
     async (detail: SftpRevealDetail) => {
@@ -897,6 +974,8 @@ export const SftpPane = React.memo(function SftpPane({
       } else if (pDir === resolved) {
         entryExists = true
         isDir = true
+      } else if (isLocalSessionRef.current) {
+        entryExists = false
       } else {
         try {
           const stat = await backendApi.sftpStat(sessionId, resolved)
@@ -1312,9 +1391,11 @@ export const SftpPane = React.memo(function SftpPane({
 
   const resolveEntryIfNeeded = useCallback(
     async (entry: SftpEntry): Promise<SftpEntry> => {
-      if (!entry.isSymlink || entry.linkTarget || !isLiveConnected()) return entry
+      if (isLocalSessionRef.current || !entry.isSymlink || entry.linkTarget || !isLiveConnected()) {
+        return entry
+      }
       try {
-        const resolved = await backendApi.sftpStat(sessionId, entry.path)
+        const resolved = await backendApi.sftpStat(sessionId, entry.rawPath ?? entry.path)
         const pDir = parentDir(entry.path)
         const list = peekCachedDir(sessionId, showHiddenRef.current, pDir)
         if (list) {
@@ -1338,6 +1419,7 @@ export const SftpPane = React.memo(function SftpPane({
   const runBatchPrefetch = useCallback(
     (candidateDirs: string[], maxBatch = 12) => {
       if (
+        isLocalSessionRef.current ||
         !visibleRef.current ||
         !isLiveConnected() ||
         effectiveViewModeRef.current !== 'tree' ||
@@ -1524,11 +1606,11 @@ export const SftpPane = React.memo(function SftpPane({
         sessionId,
         showHiddenRef.current,
         dirPath,
-        (p) => backendApi.sftpList(sessionId, p, showHiddenRef.current),
+        (p) => fetchDirEntries(p, showHiddenRef.current),
         currentDirRef.current
       )
     },
-    [sessionId, isLiveConnected]
+    [sessionId, isLiveConnected, fetchDirEntries]
   )
 
   const openEntry = useCallback(
@@ -1537,15 +1619,26 @@ export const SftpPane = React.memo(function SftpPane({
       if (target.isDir) {
         void navigateTo(target.path, { scrollTop: true, userInitiated: true })
       } else {
+        if (isLocalSessionRef.current) {
+          if (!options?.preview) {
+            toast.info(
+              isZhRef.current
+                ? '本地/WSL 文件请直接在终端中查看或拖拽路径至终端'
+                : 'Open local/WSL files in terminal or drag path to insert'
+            )
+          }
+          return
+        }
         if (
           !options?.preview &&
           (!options?.viewerMode || options.viewerMode === 'auto') &&
           isWailsRuntime()
         ) {
           const assoc = getFileAssociation(target.name)
+          const serverPath = target.rawPath ?? target.path
           if (assoc?.mode === 'system' || assoc?.mode === 'custom') {
             void sftpExtApi
-              .sftpOpenExternal(sessionId, target.path, assoc.appPath || '')
+              .sftpOpenExternal(sessionId, serverPath, assoc.appPath || '')
               .then(() =>
                 toast.success(`已使用外部程序打开 ${target.name}，保存后自动回传`)
               )
@@ -1554,7 +1647,7 @@ export const SftpPane = React.memo(function SftpPane({
           }
           if (assoc?.mode === 'ide' && assoc.editorId) {
             void sftpExtApi
-              .sftpOpenInLocalIDE(sessionId, target.path, assoc.editorId, false)
+              .sftpOpenInLocalIDE(sessionId, serverPath, assoc.editorId, false)
               .then(() => toast.success(`正在通过 SSH Bridge 启动 ${assoc.editorId}`))
               .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
             return
@@ -1783,24 +1876,32 @@ export const SftpPane = React.memo(function SftpPane({
   const handleDuplicateEntry = useCallback(
     async (entry: SftpEntry) => {
       if (!isLiveConnected()) return
+      if (isLocalSessionRef.current) {
+        toast.info(isZhRef.current ? '本地目录暂不支持同目录复制副本' : 'Duplicate not supported locally')
+        return
+      }
       try {
-        const created = await sftpExtApi.sftpDuplicate(sessionId, entry.path)
+        const created = await sftpExtApi.sftpDuplicate(sessionId, entry.rawPath ?? entry.path)
         toast.success(`已复制副本：${created.split('/').pop() || created}`)
         void loadDir(parentDir(entry.path), { silent: true })
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err))
       }
     },
-    [sessionId]
+    [sessionId, loadDir]
   )
 
   const handlePackedDownloadEntries = useCallback(
     async (targets: SftpEntry[]) => {
       if (targets.length === 0) return
+      if (isLocalSessionRef.current) {
+        toast.info(isZhRef.current ? '文件已在本地目录中' : 'Files are already local')
+        return
+      }
       try {
         await sftpExtApi.sftpPackedDownloadPaths(
           sessionId,
-          targets.map((t) => t.path),
+          targets.map((t) => t.rawPath ?? t.path),
           ''
         )
         toast.success(
@@ -1989,10 +2090,10 @@ export const SftpPane = React.memo(function SftpPane({
   }, [syncFromTerminalCwd])
 
   const handleExtractArchive = async (entry: SftpEntry) => {
-    if (!isLiveConnected()) return
+    if (!isLiveConnected() || isLocalSessionRef.current) return
     const toastId = toast.loading(`正在解压 ${entry.name}...`)
     try {
-      await backendApi.sftpExtract(sessionId, entry.path)
+      await backendApi.sftpExtract(sessionId, entry.rawPath ?? entry.path)
       toast.success(`已解压 ${entry.name}`, { id: toastId })
       await loadDir(currentDir, { silent: true })
       const pDir = parentDir(entry.path)
@@ -2013,10 +2114,16 @@ export const SftpPane = React.memo(function SftpPane({
     if (!isLiveConnected() || promptBusy) return
     const baseDir = promptTarget?.isDir ? promptTarget.path : currentDir
     const hidden = showHiddenRef.current
+    const isLocal = isLocalSessionRef.current
     setPromptBusy(true)
     try {
       if (promptMode === 'mkdir' || promptMode === 'mkfile') {
         const isDir = promptMode === 'mkdir'
+        if (isLocal && !isDir) {
+          setPromptOpen(false)
+          toast.info(isZhRef.current ? '本地/WSL 新建文件请在终端中操作' : 'Use terminal to create local files')
+          return
+        }
         const newPath = joinRemote(baseDir, val)
         const optimisticEntry = createOptimisticEntry(baseDir, val, isDir)
         setPromptOpen(false)
@@ -2028,12 +2135,14 @@ export const SftpPane = React.memo(function SftpPane({
           [baseDir],
           (bucket) => upsertEntryInBucket(bucket, baseDir, optimisticEntry),
           () =>
-            isDir
-              ? backendApi.sftpMkdir(sessionId, newPath)
-              : backendApi.sftpCreateFile(sessionId, newPath)
+            isLocal
+              ? sftpExtApi.localFsMkdir(toLocalFsPath(newPath))
+              : isDir
+                ? backendApi.sftpMkdir(sessionId, newPath)
+                : backendApi.sftpCreateFile(sessionId, newPath)
         )
         void loadDir(baseDir, { hidden, silent: true })
-        if (!isDir) {
+        if (!isDir && !isLocal) {
           useUiStore.getState().openFileEditor(sessionId, newPath, val, { preview: false })
         }
       } else if (promptMode === 'rename' && promptTarget) {
@@ -2048,7 +2157,13 @@ export const SftpPane = React.memo(function SftpPane({
           hidden,
           [pDir],
           (bucket) => renameEntryInBucket(bucket, target.path, val),
-          () => backendApi.sftpRename(sessionId, target.path, newPath)
+          () =>
+            isLocal
+              ? sftpExtApi.localFsRename(
+                  toLocalFsPath(target.rawPath ?? target.path),
+                  toLocalFsPath(newPath)
+                )
+              : backendApi.sftpRename(sessionId, target.rawPath ?? target.path, newPath)
         )
         if (target.isDir && expandedPathsRef.current[target.path]) {
           setExpandedPaths((prev) => {
@@ -2060,16 +2175,26 @@ export const SftpPane = React.memo(function SftpPane({
         }
         void loadDir(pDir, { hidden, silent: true })
       } else if (promptMode === 'move' && promptTarget) {
+        if (isLocal) {
+          setPromptOpen(false)
+          toast.info(isZhRef.current ? '本地/WSL 移动文件请使用终端或文件管理器' : 'Move local files via terminal')
+          return
+        }
         const target = promptTarget
         const dstDir = resolveRemotePathInput(val, homeDir, currentDir)
         setPromptOpen(false)
         setPromptBusy(false)
-        await sftpExtApi.sftpMove(sessionId, target.path, dstDir)
+        await sftpExtApi.sftpMove(sessionId, target.rawPath ?? target.path, dstDir)
         toast.success(`已移动至 ${dstDir}`)
         void loadDir(parentDir(target.path), { hidden, silent: true })
         void loadDir(dstDir, { hidden, silent: true })
       } else if (promptMode === 'compress' && compressTargets.length > 0) {
-        const targetPaths = compressTargets.map((item) => item.path)
+        if (isLocal) {
+          setPromptOpen(false)
+          toast.info(isZhRef.current ? '本地压缩请直接在终端运行 tar/zip' : 'Compress local files in terminal')
+          return
+        }
+        const targetPaths = compressTargets.map((item) => item.rawPath ?? item.path)
         try {
           const archivePath = await sftpExtApi.sftpCompressWithOverwrite(
             sessionId,
@@ -2102,6 +2227,7 @@ export const SftpPane = React.memo(function SftpPane({
     if (deleteTargets.length === 0) return
     const targets = deleteTargets
     const hidden = showHiddenRef.current
+    const isLocal = isLocalSessionRef.current
     const parents = Array.from(new Set(targets.map((t) => parentDir(t.path))))
     setDeleteTargets([])
     setSelectedPaths(new Set())
@@ -2112,13 +2238,21 @@ export const SftpPane = React.memo(function SftpPane({
         hidden,
         parents,
         (bucket) => removeEntriesInBucket(bucket, targets.map((t) => t.path)),
-        () =>
-          targets.length === 1
-            ? backendApi.sftpDelete(sessionId, targets[0].path)
+        () => {
+          if (isLocal) {
+            return targets.length === 1
+              ? sftpExtApi.localFsDelete(toLocalFsPath(targets[0].rawPath ?? targets[0].path))
+              : sftpExtApi.localFsDeletePaths(
+                  targets.map((t) => toLocalFsPath(t.rawPath ?? t.path))
+                )
+          }
+          return targets.length === 1
+            ? backendApi.sftpDelete(sessionId, targets[0].rawPath ?? targets[0].path)
             : backendApi.sftpDeletePaths(
                 sessionId,
-                targets.map((t) => t.path)
+                targets.map((t) => t.rawPath ?? t.path)
               )
+        }
       )
       toast.success(
         targets.length === 1 ? `已删除 ${targets[0].name}` : `已批量删除 ${targets.length} 项`
@@ -2236,6 +2370,10 @@ export const SftpPane = React.memo(function SftpPane({
         toast.info('请先选择要下载的条目')
         return
       }
+      if (isLocalSessionRef.current) {
+        toast.info(isZhRef.current ? '文件已位于本机目录中' : 'Files are already stored locally')
+        return
+      }
       if (!isWailsRuntime()) {
         if (targets.some((t) => t.isDir)) {
           toast.info('移动端请先压缩为 .tar.gz 后下载')
@@ -2256,12 +2394,15 @@ export const SftpPane = React.memo(function SftpPane({
         const singleNoDefaultDir =
           targets.length === 1 && !targets[0].isDir && !defaultDownloadDir.trim()
         if (singleNoDefaultDir) {
-          const saved = await backendApi.sftpDownloadDialog(sessionId, targets[0].path)
+          const saved = await backendApi.sftpDownloadDialog(
+            sessionId,
+            targets[0].rawPath ?? targets[0].path
+          )
           if (saved) toast.success(`已开始下载 ${targets[0].name}`)
         } else {
           await backendApi.sftpDownloadPaths(
             sessionId,
-            targets.map((t) => t.path),
+            targets.map((t) => t.rawPath ?? t.path),
             ''
           )
           toast.success(
@@ -2349,22 +2490,42 @@ export const SftpPane = React.memo(function SftpPane({
   const cdInTerminal = useCallback(
     (dirPath: string) => {
       const trimmed = dirPath.trim()
-      if (/^[\/]?[A-Za-z]:/.test(trimmed)) {
-        // Windows 盘符路径：去掉前导 / 并将 / 转为 \，发送兼容 CMD 与 PowerShell 的双引号 cd 指令
-        let winPath = trimmed.replace(/^\/+/, '').replace(/\//g, '\\').replace(/\\+/g, '\\')
-        if (/^[A-Za-z]:$/.test(winPath)) winPath = `${winPath}\\`
-        else if (winPath.length > 3) winPath = winPath.replace(/\\+$/, '')
+      if (!trimmed) return
+
+      const curWsl = wslInfoRef.current
+      if (curWsl.isWsl) {
+        void convertWslDropPathBridge(trimmed, curWsl.distro).then((converted) => {
+          window.dispatchEvent(
+            new CustomEvent(SFTP_CD_TERMINAL_EVENT, {
+              detail: { sessionId, path: converted }
+            })
+          )
+        })
+        return
+      }
+
+      if (isUncRemotePath(trimmed) || isWindowsRemotePath(trimmed) || /^[\/]?[A-Za-z]:/.test(trimmed)) {
+        // 本地 Windows 终端盘符路径：先检验目标终端处于空闲提示符且绝不群发，不空闲则温和提示跳过
+        if (effectiveShellId) {
+          const idleCheck = probeTerminalIdleState(effectiveShellId)
+          if (!idleCheck.ok) {
+            toast.warning(isZhRef.current ? idleCheck.reasonZh : idleCheck.reasonEn)
+            return
+          }
+        }
+        const winPath = toLocalFsPath(trimmed)
         const safeWinPath = winPath.replace(/"/g, '')
         sendToActiveTerminal(`cd "${safeWinPath}"\r`, true)
         return
       }
+
       window.dispatchEvent(
         new CustomEvent(SFTP_CD_TERMINAL_EVENT, {
-          detail: { sessionId, path: normalizeRemotePath(dirPath) }
+          detail: { sessionId, path: trimmed }
         })
       )
     },
-    [sessionId, sendToActiveTerminal]
+    [effectiveShellId, sessionId, sendToActiveTerminal]
   )
 
   const copyPaths = useCallback((paths: string[]) => {
@@ -3424,9 +3585,17 @@ export const SftpPane = React.memo(function SftpPane({
         onClose={closeSftpContextMenu}
         onMenuPointerEnter={handleSftpMenuPointerEnter}
         onMenuPointerLeave={handleSftpMenuPointerLeave}
-        onOpenFile={(target) =>
+        onOpenFile={(target) => {
+          if (isLocalSessionRef.current) {
+            toast.info(
+              isZhRef.current
+                ? '本地/WSL 文件请直接在终端中查看或拖拽路径至终端'
+                : 'Open local/WSL files in terminal or drag path to insert'
+            )
+            return
+          }
           useUiStore.getState().openFileEditor(sessionId, target.path, target.name, { preview: false })
-        }
+        }}
         onOpenLargeFile={(target) =>
           void openEntry(target, { preview: false, viewerMode: 'large' })
         }
@@ -3454,7 +3623,16 @@ export const SftpPane = React.memo(function SftpPane({
         onNewFile={(targetDirEntry) => openPrompt('mkfile', targetDirEntry)}
         onNewDir={(targetDirEntry) => openPrompt('mkdir', targetDirEntry)}
         onCdTerminal={cdInTerminal}
-        onInsertPath={(p) => sendToActiveTerminal(`${quoteShellPath(p)} `, false, '已插入路径')}
+        onInsertPath={(p) => {
+          const curWsl = wslInfoRef.current
+          if (curWsl.isWsl) {
+            void convertWslDropPathBridge(p, curWsl.distro).then((converted) => {
+              sendToActiveTerminal(`${quoteShellPath(converted)} `, false, '已插入路径')
+            })
+            return
+          }
+          sendToActiveTerminal(`${quoteShellPath(p)} `, false, '已插入路径')
+        }}
         onChmod={(entries) => setChmodTargets(entries)}
         onCompress={openCompressPrompt}
         onRefresh={() => void loadDir(currentDir, { silent: true, force: true })}
@@ -3514,9 +3692,17 @@ export const SftpPane = React.memo(function SftpPane({
         }}
         sessionId={sessionId}
         entry={openerTarget}
-        onOpenBuiltin={(target) =>
+        onOpenBuiltin={(target) => {
+          if (isLocalSessionRef.current) {
+            toast.info(
+              isZhRef.current
+                ? '本地/WSL 文件请直接在终端中查看或拖拽路径至终端'
+                : 'Open local/WSL files in terminal or drag path to insert'
+            )
+            return
+          }
           useUiStore.getState().openFileEditor(sessionId, target.path, target.name, { preview: false })
-        }
+        }}
       />
 
       <ConfirmDialog

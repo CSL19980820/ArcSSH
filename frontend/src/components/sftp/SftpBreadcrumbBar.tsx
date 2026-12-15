@@ -4,10 +4,12 @@ import { ChevronRight, CornerLeftUp, Folder, History, Pencil, Search } from '@/c
 import { cn } from '@/lib/utils'
 import { SftpBookmarksPopover } from '@/components/sftp/SftpBookmarksPopover'
 import {
+  isUncRemotePath,
   isWindowsRemotePath,
   joinRemote,
   normalizeRemotePath,
-  parentDir
+  parentDir,
+  splitUncRemotePath
 } from '@/components/sftp/sftpCache'
 import {
   DropdownMenu,
@@ -45,12 +47,26 @@ export function resolveRemotePathInput(rawPath: string, homeDir: string, baseDir
     }
     return resolveSegmentsFromRoot('/', base === '/' ? '' : base.slice(1), rest, false)
   }
+  if (isUncRemotePath(trimmed)) {
+    const { root, restSegments } = splitUncRemotePath(trimmed)
+    return restSegments.length === 0 ? root : `${root}${restSegments.join('\\')}`
+  }
   if (isWindowsRemotePath(trimmed)) {
     const norm = normalizeRemotePath(trimmed)
     return resolveSegmentsFromRoot(norm.slice(0, 4), '', norm.slice(4), true)
   }
   if (trimmed.startsWith('/')) return normalizeRemotePath(trimmed)
   const base = normalizeRemotePath(baseDir || '/')
+  if (isUncRemotePath(base)) {
+    const { root, restSegments } = splitUncRemotePath(base)
+    const parts = [...restSegments]
+    for (const seg of trimmed.replace(/\\/g, '/').split('/')) {
+      if (!seg || seg === '.') continue
+      if (seg === '..') parts.pop()
+      else parts.push(seg)
+    }
+    return parts.length === 0 ? root : `${root}${parts.join('\\')}`
+  }
   if (isWindowsRemotePath(base)) {
     return resolveSegmentsFromRoot(base.slice(0, 4), base.slice(4), trimmed, true)
   }
@@ -103,12 +119,25 @@ export function SftpBreadcrumbBar({
   const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
 
   const normalizedDir = useMemo(() => normalizeRemotePath(currentDir), [currentDir])
-  const isWinPath = isWindowsRemotePath(normalizedDir)
-  const rootPath = isWinPath ? normalizedDir.slice(0, 4) : '/'
-  const rootLabel = isWinPath ? normalizedDir.slice(1, 3) : '/'
+  const isUncPath = isUncRemotePath(normalizedDir)
+  const uncMeta = isUncPath ? splitUncRemotePath(normalizedDir) : null
+  const isWinPath = !isUncPath && isWindowsRemotePath(normalizedDir)
+  const rootPath = uncMeta ? uncMeta.root : isWinPath ? normalizedDir.slice(0, 4) : '/'
+  const rootLabel = uncMeta
+    ? uncMeta.root.replace(/^\\\\|\\$/g, '').replace(/^wsl(?:\.localhost|\$)\\?/i, 'WSL · ')
+    : isWinPath
+      ? normalizedDir.slice(1, 3)
+      : '/'
   const isAtRoot = normalizedDir === rootPath
 
   const pathSegments = useMemo(() => {
+    if (uncMeta) {
+      if (uncMeta.restSegments.length === 0) return []
+      return uncMeta.restSegments.map((name, idx) => ({
+        name,
+        path: `${uncMeta.root}${uncMeta.restSegments.slice(0, idx + 1).join('\\')}`
+      }))
+    }
     if (isWinPath) {
       const rest = normalizedDir.slice(4)
       if (!rest) return []
@@ -125,7 +154,7 @@ export function SftpBreadcrumbBar({
       name,
       path: '/' + parts.slice(0, idx + 1).join('/')
     }))
-  }, [isWinPath, normalizedDir, rootPath])
+  }, [uncMeta, isWinPath, normalizedDir, rootPath])
 
   const maxVisibleTail = isBottom ? 4 : 3
   const collapsedSegments =

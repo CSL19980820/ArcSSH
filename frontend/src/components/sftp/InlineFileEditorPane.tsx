@@ -29,6 +29,7 @@ import {
   isValidatableOpsConfig,
   sftpExtApi
 } from '@/components/sftp/sftpApi'
+import { resolveCachedServerPath } from '@/components/sftp/sftpCache'
 import { copyTextCrossPlatform, isMacOS, modKeyLabel } from '@/lib/platform'
 import { focusTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
@@ -350,11 +351,12 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
       return
     }
     try {
+      const serverPath = resolveCachedServerPath(sessionId, activeTab.remotePath)
       if (!defaultDownloadDir.trim()) {
-        const saved = await backendApi.sftpDownloadDialog(sessionId, activeTab.remotePath)
+        const saved = await backendApi.sftpDownloadDialog(sessionId, serverPath)
         if (saved) toast.success(`已开始下载 ${activeTab.fileName}`)
       } else {
-        await backendApi.sftpDownloadPaths(sessionId, [activeTab.remotePath], '')
+        await backendApi.sftpDownloadPaths(sessionId, [serverPath], '')
         toast.success(`已开始下载 ${activeTab.fileName}`)
       }
     } catch (err) {
@@ -408,7 +410,10 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
     }
     setValidatingConfig(true)
     try {
-      const res = await sftpExtApi.sftpValidateRemoteConfig(sessionId, activeTab.remotePath)
+      const res = await sftpExtApi.sftpValidateRemoteConfig(
+        sessionId,
+        resolveCachedServerPath(sessionId, activeTab.remotePath)
+      )
       if (!res.supported) {
         toast.info('当前文件类型暂不支持自动语法预检')
         return
@@ -433,7 +438,10 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
     if (!validationFailure || rollingBack) return
     setRollingBack(true)
     try {
-      await sftpExtApi.sftpRestoreFromBackup(sessionId, validationFailure.remotePath)
+      await sftpExtApi.sftpRestoreFromBackup(
+        sessionId,
+        resolveCachedServerPath(sessionId, validationFailure.remotePath)
+      )
       toast.success(`已从 .bak 备份无损回滚 ${validationFailure.fileName}`)
       const targetHandle = docRefs.current.get(validationFailure.remotePath)
       setValidationFailure(null)

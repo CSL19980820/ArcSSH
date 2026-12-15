@@ -13,6 +13,7 @@ export const SFTP_CD_TERMINAL_EVENT = 'arcssh:sftp-cd-terminal'
 export const ASK_AI_EVENT = 'arcssh:ask-ai'
 export const OSC_7337_EVENT = 'arcssh:osc-7337'
 export const OPEN_SESSION_LOGS_EVENT = 'arcssh:open-session-logs'
+export const OPEN_MUX_MODAL_EVENT = 'arcssh:open-mux-modal'
 
 const DEFAULT_TERMINAL_FONT_FAMILY =
   "'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'Sarasa Mono SC', 'SF Mono', Menlo, Consolas, monospace"
@@ -439,7 +440,7 @@ export function isSupportedArchiveName(raw: string): boolean {
   return ARCHIVE_EXT_RE.test(cleaned)
 }
 
-function shellSingleQuote(value: string): string {
+export function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`
 }
 

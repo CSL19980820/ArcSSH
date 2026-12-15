@@ -143,12 +143,11 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
   tabVisible: boolean
   isMaximized: boolean
 }) {
-  const isLocal = useSessionsStore((s) => Boolean(s.sessionById[leaf.sessionId]?.isLocal))
   const showFilesPref = useSessionsStore((s) => s.panesBySession[leaf.sessionId]?.showFiles ?? true)
-  const showFiles = !isLocal && showFilesPref
+  const showFiles = showFilesPref
   const terminalMinHeight = useHostsStore((s) => s.prefs.terminalMinHeight) || 160
   const sessionEditor = useUiStore((s) => s.editorBySession[leaf.sessionId])
-  const showInlineEditor = !isLocal && Boolean(sessionEditor?.open && (sessionEditor?.tabs.length ?? 0) > 0)
+  const showInlineEditor = Boolean(sessionEditor?.open && (sessionEditor?.tabs.length ?? 0) > 0)
   const [dropSide, setDropSide] = useState<PaneDropSide | null>(null)
   const paneContainerRef = useRef<HTMLDivElement | null>(null)
   const [paneWidth, setPaneWidth] = useState<number>(0)
@@ -170,7 +169,7 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
 
   // 窄窗格保护（<680px）：首次进入窄分屏且未收起文件栏时默认收起，避免终端被挤爆；用户可随时手动再展开
   useEffect(() => {
-    if (isLocal || paneWidth <= 0) return
+    if (paneWidth <= 0) return
     if (paneWidth >= NARROW_PANE_WIDTH_PX) {
       narrowAutoProtectedRef.current = false
       return
@@ -179,7 +178,7 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
       narrowAutoProtectedRef.current = true
       useSessionsStore.getState().setPaneVisibility(leaf.sessionId, 'showFiles', false)
     }
-  }, [isLocal, paneWidth, showFilesPref, leaf.sessionId])
+  }, [paneWidth, showFilesPref, leaf.sessionId])
 
   const isUltraNarrowPane = paneWidth > 0 && paneWidth < ULTRA_NARROW_PANE_WIDTH_PX
   const isNarrowPane = paneWidth > 0 && paneWidth < NARROW_PANE_WIDTH_PX

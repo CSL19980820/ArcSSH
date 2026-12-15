@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FolderTree,
   History,
+  Layers,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -29,6 +30,7 @@ import {
 import { usePaneSlotMeta } from '@/components/terminal/TerminalPortalHost'
 import {
   getTerminalDimensions,
+  OPEN_MUX_MODAL_EVENT,
   OPEN_SNIPPETS_EVENT,
   TerminalShellInstance
 } from '@/components/terminal/TerminalShellInstance'
@@ -394,10 +396,22 @@ export const TerminalPane = React.memo(function TerminalPane({
                   <span>清空屏幕</span>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                {!sessionMeta?.isLocal && (
-                  <DropdownMenuItem onSelect={handleTogglePaneFiles}>
-                    <FolderTree className="size-3.5" />
-                    <span>{paneShowFiles ? '收起当前栏文件树' : '展开当前栏文件树'}</span>
+                <DropdownMenuItem onSelect={handleTogglePaneFiles}>
+                  <FolderTree className="size-3.5" />
+                  <span>{paneShowFiles ? '收起当前栏文件树' : '展开当前栏文件树'}</span>
+                </DropdownMenuItem>
+                {!sessionMeta?.isLocal && sessionMeta?.status === 'connected' && (
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      window.dispatchEvent(
+                        new CustomEvent(OPEN_MUX_MODAL_EVENT, {
+                          detail: { sessionId, shellId }
+                        })
+                      )
+                    }
+                  >
+                    <Layers className="size-3.5" />
+                    <span>远程复用器 (tmux/Zellij)</span>
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem onSelect={handleDetachPane}>

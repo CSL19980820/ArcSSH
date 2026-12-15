@@ -307,15 +307,16 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
     'data-sftp-drop-session': entry.isDir ? sessionId : undefined,
     'data-sftp-drop-dir': entry.isDir ? entry.path : undefined,
     onDragStart: (e: React.DragEvent) => {
+      const serverPath = entry.rawPath ?? entry.path
       const payload: RemoteDragPayload = {
         sessionId,
-        path: entry.path,
+        path: serverPath,
         name: entry.name,
         isDir: entry.isDir
       }
       setActiveRemoteDrag(payload)
       e.dataTransfer.setData(ARCSSH_REMOTE_DRAG_MIME, JSON.stringify(payload))
-      e.dataTransfer.setData('text/plain', entry.path)
+      e.dataTransfer.setData('text/plain', serverPath)
       e.dataTransfer.effectAllowed = 'copy'
     },
     onDragEnd: () => setActiveRemoteDrag(null),
@@ -358,7 +359,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
           title="在终端打开此目录"
           aria-label={`在终端打开目录 ${entry.name}`}
           className={compactBtnCls}
-          onClick={() => props.onCdTerminal(entry.path)}
+          onClick={() => props.onCdTerminal(entry.rawPath ?? entry.path)}
         >
           {ICON_QUICK_TERM}
         </button>

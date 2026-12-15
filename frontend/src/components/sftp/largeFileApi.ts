@@ -1,4 +1,5 @@
 import { backendApi } from '@/api/backend'
+import { resolveCachedServerPath } from '@/components/sftp/sftpCache'
 import type {
   FileChunkRequest,
   FileChunkResponse,
@@ -46,7 +47,7 @@ export function inspectLargeFile(
   remotePath: string,
   signal?: AbortSignal
 ): Promise<LargeFileMeta> {
-  return backendApi.sftpInspectFile(sessionId, remotePath, signal)
+  return backendApi.sftpInspectFile(sessionId, resolveCachedServerPath(sessionId, remotePath), signal)
 }
 
 export function openFileSmart(
@@ -58,7 +59,12 @@ export function openFileSmart(
   },
   signal?: AbortSignal
 ): Promise<SmartOpenFileResponse> {
-  return backendApi.sftpOpenFileSmart(sessionId, remotePath, req, signal)
+  return backendApi.sftpOpenFileSmart(
+    sessionId,
+    resolveCachedServerPath(sessionId, remotePath),
+    req,
+    signal
+  )
 }
 
 export function readLargeFileChunk(
@@ -67,7 +73,12 @@ export function readLargeFileChunk(
   req: FileChunkRequest,
   signal?: AbortSignal
 ): Promise<FileChunkResponse> {
-  return backendApi.sftpReadFileChunk(sessionId, remotePath, req, signal)
+  return backendApi.sftpReadFileChunk(
+    sessionId,
+    resolveCachedServerPath(sessionId, remotePath),
+    req,
+    signal
+  )
 }
 
 export function searchLargeFile(
@@ -76,7 +87,12 @@ export function searchLargeFile(
   req: LargeFileSearchRequest,
   signal?: AbortSignal
 ): Promise<LargeFileSearchResponse> {
-  return backendApi.sftpSearchLargeFile(sessionId, remotePath, req, signal)
+  return backendApi.sftpSearchLargeFile(
+    sessionId,
+    resolveCachedServerPath(sessionId, remotePath),
+    req,
+    signal
+  )
 }
 
 export function jumpLargeFileToLine(
@@ -89,7 +105,7 @@ export function jumpLargeFileToLine(
 ): Promise<FileChunkResponse> {
   return backendApi.sftpJumpToLine(
     sessionId,
-    remotePath,
+    resolveCachedServerPath(sessionId, remotePath),
     Math.max(1, Math.floor(lineNumber)),
     clampLargeWindowBytes(windowBytes),
     encoding,

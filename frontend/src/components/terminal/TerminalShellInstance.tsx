@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import { Check, FileUp, Loader2 } from '@/components/icons'
@@ -10,6 +10,18 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { backendApi, isWailsRuntime } from '@/api/backend'
 import { recordCommand, suggestPrefix } from '@/lib/commandHistory'
+import { useI18n } from '@/lib/i18n'
+import {
+  detectInputCompatIssues,
+  extractTypedPrefixFromPrompt,
+  getCursorLogicalLine,
+  inspectIdleShellPrompt,
+  isPlainScannableInput,
+  registerTerminalIdleProbe,
+  resolveWslDistroFromSession,
+  verifyTerminalCommandEcho,
+  type InputCompatIssue
+} from '@/lib/inputCompat'
 import {
   findMatchedShortcut,
   resolveKeybindings,
@@ -33,8 +45,17 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { collectLeafPanes, isPendingSessionId, useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { SessionStatus, ShellInfo, TerminalHighlightRule } from '@/types/arcssh'
+import type {
+  CommandCompletionItem,
+  SessionStatus,
+  ShellInfo,
+  TerminalHighlightRule
+} from '@/types/arcssh'
 import { consumeStickyModifiers, TERMINAL_PASTE_EVENT } from '@/components/terminal/MobileKeyBar'
+import {
+  convertWslDropPathBridge,
+  suggestCompletionsBridge
+} from '@/components/terminal/terminalBackendBridge'
 import { acquireWebgl, releaseWebgl, setVisible as setWebglVisible } from '@/components/terminal/webglPool'
 import {
   buildTerminalContextMenuEntries,
@@ -66,6 +87,7 @@ import {
   looksLikeRemoteFile,
   looksLikeSelectionPath,
   navigateSftpToDir,
+  OPEN_MUX_MODAL_EVENT,
   OPEN_SESSION_LOGS_EVENT,
   OPEN_SNIPPETS_EVENT,
   OSC_7337_EVENT,
@@ -81,10 +103,15 @@ import {
   type TerminalDimensions
 } from '@/components/terminal/terminalUtils'
 
+const LazyInputCompatDialog = lazy(() => import('@/components/terminal/InputCompatDialog'))
+const LazyCompletionPopup = lazy(() => import('@/components/terminal/CompletionPopup'))
+const LazyInbandTransferBar = lazy(() => import('@/components/terminal/InbandTransferBar'))
+
 export {
   ASK_AI_EVENT,
   EXPORT_TERMINAL_LOG_EVENT,
   getTerminalDimensions,
+  OPEN_MUX_MODAL_EVENT,
   OPEN_SESSION_LOGS_EVENT,
   OPEN_SNIPPETS_EVENT,
   OSC_7337_EVENT,
@@ -186,6 +213,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       copyOnSelect: s.prefs.copyOnSelect,
       rightClickAction: s.prefs.rightClickAction,
       confirmMultiLinePaste: s.prefs.confirmMultiLinePaste,
+      inputCompatGuard: s.prefs.inputCompatGuard,
       autoReconnect: s.prefs.autoReconnect,
       keybindings: s.prefs.keybindings
     }))
@@ -279,6 +307,9 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     onReconnectHost
   }
 
+  const { isZh } = useI18n()
+  const isZhRef = useRef(isZh)
+  isZhRef.current = isZh
   const zoomFontSizeRef = useRef<number | null>(null)
   const zoomBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const copyToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -287,6 +318,26 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   const passwordPromptRef = useRef(false)
   const ghostSuggestionRef = useRef('')
   const reconnectingRef = useRef(false)
+  const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const completionSeqRef = useRef(0)
+
+  const [compatDialog, setCompatDialog] = useState<{
+    rawText: string
+    fixedText: string
+    issues: InputCompatIssue[]
+    mode: 'type' | 'paste'
+  } | null>(null)
+  const compatOpenRef = useRef(false)
+  compatOpenRef.current = Boolean(compatDialog)
+
+  const [completionState, setCompletionState] = useState<{
+    items: CommandCompletionItem[]
+    selectedIndex: number
+    prefix: string
+    position: { x: number; y: number; flipUp?: boolean }
+  } | null>(null)
+  const completionStateRef = useRef(completionState)
+  completionStateRef.current = completionState
 
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -437,12 +488,118 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     showZoomToast(base)
   }, [performFit, showZoomToast])
 
+  const closeCompletionPopup = useCallback(() => {
+    completionSeqRef.current += 1
+    if (completionTimerRef.current) {
+      clearTimeout(completionTimerRef.current)
+      completionTimerRef.current = null
+    }
+    setCompletionState((prev) => (prev ? null : prev))
+  }, [])
+
   const clearGhostSuggestion = useCallback(() => {
     if (ghostSuggestionRef.current) {
       ghostSuggestionRef.current = ''
       setInlineGhost(null)
     }
   }, [])
+
+  const scheduleMultiSourceCompletion = useCallback(() => {
+    const term = termRef.current
+    const wrapper = wrapperRef.current
+    const { visible: isVis, sessionId: curSid, shellId: curShId, hostId: curHostId } =
+      latestRef.current
+
+    if (!isVis || !term || !wrapper || passwordPromptRef.current || term.buffer.active.type !== 'normal') {
+      closeCompletionPopup()
+      return
+    }
+
+    const tracked = inputLineRef.current
+    const { text: logicalText } = getCursorLogicalLine(term)
+    const activePrefix = extractTypedPrefixFromPrompt(logicalText, tracked)
+    if (!activePrefix || activePrefix.trim().length < 2 || /^\s/.test(activePrefix)) {
+      closeCompletionPopup()
+      return
+    }
+
+    if (completionTimerRef.current) {
+      clearTimeout(completionTimerRef.current)
+    }
+    const seq = ++completionSeqRef.current
+    completionTimerRef.current = setTimeout(() => {
+      completionTimerRef.current = null
+      const curTerm = termRef.current
+      const curWrap = wrapperRef.current
+      if (!curTerm || !curWrap || seq !== completionSeqRef.current) return
+      if (curTerm.buffer.active.type !== 'normal' || passwordPromptRef.current) {
+        setCompletionState(null)
+        return
+      }
+
+      const curCwd = getCurrentTrackedCwd(curSid, curShId)
+      const localItems: CommandCompletionItem[] = suggestPrefix(activePrefix, {
+        hostId: curHostId,
+        limit: 4
+      }).map((entry) => ({
+        label: entry.command,
+        insertText: entry.command,
+        kind: 'history',
+        detail: '',
+        score: entry.count
+      }))
+
+      void suggestCompletionsBridge(curSid, curHostId || '', activePrefix, curCwd).then(
+        (remoteItems) => {
+          if (seq !== completionSeqRef.current) return
+          const tNow = termRef.current
+          const wNow = wrapperRef.current
+          if (!tNow || !wNow || !latestRef.current.visible || tNow.buffer.active.type !== 'normal') {
+            return
+          }
+
+          const merged: CommandCompletionItem[] = []
+          const seen = new Set<string>()
+          for (const item of [...remoteItems, ...localItems]) {
+            const val = item.insertText || item.label
+            if (!val || val === activePrefix || seen.has(val)) continue
+            seen.add(val)
+            merged.push(item)
+            if (merged.length >= 10) break
+          }
+
+          if (merged.length === 0) {
+            setCompletionState(null)
+            return
+          }
+
+          const screenEl = tNow.element?.querySelector('.xterm-screen') as HTMLElement | null
+          if (!screenEl || tNow.cols <= 0 || tNow.rows <= 0) return
+          const screenRect = screenEl.getBoundingClientRect()
+          const wrapRect = wNow.getBoundingClientRect()
+          const cellW = screenRect.width / tNow.cols
+          const cellH = screenRect.height / tNow.rows
+          if (cellW <= 0 || cellH <= 0) return
+
+          const cursorRelX = screenRect.left - wrapRect.left + tNow.buffer.active.cursorX * cellW
+          const cursorRelY = screenRect.top - wrapRect.top + tNow.buffer.active.cursorY * cellH
+          const spaceBelow = wrapRect.height - (cursorRelY + cellH)
+          const flipUp = spaceBelow < 220 && cursorRelY > 180
+
+          setCompletionState({
+            items: merged,
+            selectedIndex: -1, // 绝不默认选中，绝不劫持 Enter
+            prefix: activePrefix,
+            position: {
+              x: Math.min(cursorRelX, Math.max(8, wrapRect.width - 428)),
+              y: flipUp ? Math.max(8, cursorRelY - 4) : cursorRelY + cellH + 4,
+              flipUp
+            }
+          })
+        }
+      )
+    }, 140)
+  }, [closeCompletionPopup])
 
   const updateGhostSuggestion = useCallback(() => {
     const term = termRef.current
@@ -501,6 +658,58 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     useSessionsStore.getState().sendBroadcastInput(payload, curShellId)
   }, [])
 
+  const commitCompletionItem = useCallback(
+    (item: CommandCompletionItem) => {
+      const state = completionStateRef.current
+      const prefix = state?.prefix ?? inputLineRef.current
+      const candidate = item.insertText || item.label || ''
+      closeCompletionPopup()
+      if (!candidate) return
+
+      let payloadToSend = ''
+      const lowerPrefix = prefix.toLowerCase()
+      const lowerCand = candidate.toLowerCase()
+
+      if (
+        typeof item.replaceStart === 'number' &&
+        typeof item.replaceEnd === 'number' &&
+        item.replaceEnd >= item.replaceStart &&
+        item.replaceEnd <= prefix.length
+      ) {
+        const tailLen = prefix.length - item.replaceStart
+        payloadToSend = `${tailLen > 0 ? '\x7f'.repeat(tailLen) : ''}${candidate}`
+        inputLineRef.current = `${prefix.slice(0, item.replaceStart)}${candidate}`.slice(0, 512)
+      } else if (prefix && lowerCand.startsWith(lowerPrefix)) {
+        payloadToSend = candidate.slice(prefix.length)
+        inputLineRef.current = `${inputLineRef.current}${payloadToSend}`.slice(0, 512)
+      } else {
+        const lastSpace = prefix.search(/\S+$/)
+        const lastToken = lastSpace >= 0 ? prefix.slice(lastSpace) : prefix
+        if (lastToken && lowerCand.startsWith(lastToken.toLowerCase())) {
+          payloadToSend = candidate.slice(lastToken.length)
+          inputLineRef.current = `${inputLineRef.current}${payloadToSend}`.slice(0, 512)
+        } else if (lastToken) {
+          payloadToSend = `${'\x7f'.repeat(lastToken.length)}${candidate}`
+          inputLineRef.current = `${prefix.slice(0, prefix.length - lastToken.length)}${candidate}`.slice(
+            0,
+            512
+          )
+        } else {
+          payloadToSend = candidate
+          inputLineRef.current = `${inputLineRef.current}${candidate}`.slice(0, 512)
+        }
+      }
+
+      if (payloadToSend) {
+        clearGhostSuggestion()
+        sendRawInput(payloadToSend)
+        broadcastIfNeeded(payloadToSend)
+      }
+      termRef.current?.focus()
+    },
+    [broadcastIfNeeded, clearGhostSuggestion, closeCompletionPopup, sendRawInput]
+  )
+
   const deliverPastePayload = useCallback(
     (text: string) => {
       if (!text) return
@@ -510,11 +719,41 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         : text.replace(/\r\n/g, '\r').replace(/\n/g, '\r')
       inputLineRef.current = ''
       clearGhostSuggestion()
+      closeCompletionPopup()
       sendRawInput(payload)
       broadcastIfNeeded(payload)
       term?.focus()
     },
-    [broadcastIfNeeded, clearGhostSuggestion, sendRawInput]
+    [broadcastIfNeeded, clearGhostSuggestion, closeCompletionPopup, sendRawInput]
+  )
+
+  const deliverSingleOrMultiPasteWithCompatGuard = useCallback(
+    (rawText: string) => {
+      const term = termRef.current
+      const { prefs: curPrefs } = latestRef.current
+      const compatEnabled = curPrefs.inputCompatGuard !== false
+      if (
+        compatEnabled &&
+        term &&
+        term.buffer.active.type === 'normal' &&
+        !passwordPromptRef.current &&
+        isPlainScannableInput(rawText.replace(/[\r\n]/g, ''))
+      ) {
+        const prefixCtx = rawText.includes('\n') || rawText.includes('\r') ? '' : inputLineRef.current
+        const scan = detectInputCompatIssues(rawText, prefixCtx)
+        if (scan.hasIssues) {
+          setCompatDialog({
+            rawText,
+            fixedText: scan.fixedText,
+            issues: scan.issues,
+            mode: 'paste'
+          })
+          return
+        }
+      }
+      deliverPastePayload(rawText)
+    },
+    [deliverPastePayload]
   )
 
   const pasteTextSafe = useCallback(
@@ -530,14 +769,14 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           lineCount,
           targetLabel: inBroadcast ? `${curHostName || '当前终端'} · 广播模式` : curHostName || undefined,
           isProduction: hasProductionPasteTarget(curHostId, inBroadcast),
-          onConfirm: deliverPastePayload,
+          onConfirm: deliverSingleOrMultiPasteWithCompatGuard,
           onCancel: () => termRef.current?.focus()
         })
         return
       }
-      deliverPastePayload(rawText)
+      deliverSingleOrMultiPasteWithCompatGuard(rawText)
     },
-    [deliverPastePayload]
+    [deliverSingleOrMultiPasteWithCompatGuard]
   )
 
   const triggerClipboardPaste = useCallback(() => {
@@ -698,6 +937,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     const unicode11Addon = new Unicode11Addon()
     const setHoverWithDelay = (hint: string | null) => {
       if (hoverHintTimerRef.current) clearTimeout(hoverHintTimerRef.current)
+      if (completionTimerRef.current) clearTimeout(completionTimerRef.current)
       if (hint) setLinkHoverHint(hint)
       else hoverHintTimerRef.current = setTimeout(() => setLinkHoverHint(null), 120)
     }
@@ -828,6 +1068,73 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         return false
       }
 
+      const completion = completionStateRef.current
+      if (completion && completion.items.length > 0 && cur.visible) {
+        if (ev.key === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          closeCompletionPopup()
+          return false
+        }
+        if (ev.key === 'ArrowDown' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          setCompletionState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  selectedIndex: (prev.selectedIndex + 1) % prev.items.length
+                }
+              : prev
+          )
+          return false
+        }
+        if (
+          ev.key === 'ArrowUp' &&
+          !ev.ctrlKey &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          !ev.metaKey &&
+          completion.selectedIndex >= 0
+        ) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          setCompletionState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  selectedIndex:
+                    prev.selectedIndex <= 0 ? prev.items.length - 1 : prev.selectedIndex - 1
+                }
+              : prev
+          )
+          return false
+        }
+        if (ev.key === 'Tab' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          const targetIdx = completion.selectedIndex >= 0 ? completion.selectedIndex : 0
+          const chosen = completion.items[targetIdx]
+          if (chosen) commitCompletionItem(chosen)
+          return false
+        }
+        if (
+          ev.key === 'Enter' &&
+          completion.selectedIndex >= 0 &&
+          !ev.ctrlKey &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          !ev.metaKey
+        ) {
+          // 仅在用户主动上下键高亮选中后按 Enter 时填入建议文本（绝不代发回车执行），默认 selected = -1 时绝不劫持 Enter
+          ev.preventDefault()
+          ev.stopPropagation()
+          const chosen = completion.items[completion.selectedIndex]
+          if (chosen) commitCompletionItem(chosen)
+          return false
+        }
+      }
+
       if (ghostSuggestionRef.current) {
         if (ev.key === 'ArrowRight' && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey) {
           ev.preventDefault()
@@ -904,30 +1211,59 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       setSelectionBar(null)
       const cur = latestRef.current
       const data = consumeStickyModifiers(cur.shellId, rawData)
+
+      // 输入法全角误触保护（常规非备用屏，非密码输入且非已弹窗阻塞时检测）
+      if (
+        cur.prefs.inputCompatGuard !== false &&
+        !compatOpenRef.current &&
+        term.buffer.active.type === 'normal' &&
+        !passwordPromptRef.current &&
+        isPlainScannableInput(data)
+      ) {
+        const scan = detectInputCompatIssues(data, inputLineRef.current)
+        if (scan.hasIssues) {
+          setCompatDialog({
+            rawText: data,
+            fixedText: scan.fixedText,
+            issues: scan.issues,
+            mode: 'type'
+          })
+          return
+        }
+      }
+
       sendRawInput(data)
       broadcastIfNeeded(data)
 
       if (term.buffer.active.type !== 'normal') {
         inputLineRef.current = ''
+        closeCompletionPopup()
         return clearGhostSuggestion()
       }
       if (data === '\r' || data === '\n') {
         const cmd = inputLineRef.current
         inputLineRef.current = ''
         clearGhostSuggestion()
-        if (!passwordPromptRef.current && cmd.trim().length >= 2) recordCommand(cmd, cur.hostId)
+        closeCompletionPopup()
+        // 回车提交前严格校验终端当前行是否真实回显用户输入，且排除密码框/子程序/分页提示符
+        if (verifyTerminalCommandEcho(term, cmd, passwordPromptRef.current)) {
+          recordCommand(cmd, cur.hostId)
+        }
         passwordPromptRef.current = false
       } else if (data === '\x7f' || data === '\x08') {
         if (inputLineRef.current.length > 0) inputLineRef.current = inputLineRef.current.slice(0, -1)
         updateGhostSuggestion()
-      } else if (data.length === 1 && data.charCodeAt(0) >= 0x20) {
+        scheduleMultiSourceCompletion()
+      } else if (isPlainScannableInput(data) && data !== '\t') {
         if (!passwordPromptRef.current && inputLineRef.current.length < 512) {
           inputLineRef.current += data
           updateGhostSuggestion()
+          scheduleMultiSourceCompletion()
         }
       } else {
         inputLineRef.current = ''
         clearGhostSuggestion()
+        closeCompletionPopup()
       }
     })
 
@@ -1001,10 +1337,34 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           : []
         if (sameSessionLeaves.length > 1) return
       }
-      const cmd = `cd '${detail.path.replace(/'/g, "'\\''")}'\r`
-      sendRawInput(cmd)
-      broadcastIfNeeded(cmd)
-      termRef.current?.focus()
+
+      const idleCheck = inspectIdleShellPrompt(term, inputLineRef.current, passwordPromptRef.current)
+      if (!idleCheck.ok) {
+        toast.warning(isZhRef.current ? idleCheck.reasonZh : idleCheck.reasonEn)
+        return
+      }
+
+      const sendCd = (targetPath: string) => {
+        const cmd = `cd '${targetPath.replace(/'/g, "'\\''")}'\r`
+        // 安全铁律：反向目录同步绝不调用 broadcastIfNeeded，永不群发到广播终端
+        sendRawInput(cmd)
+        termRef.current?.focus()
+      }
+
+      const sessionObj = useSessionsStore.getState().sessionById[cur.sessionId]
+      const wslInfo = resolveWslDistroFromSession(sessionObj)
+      if (wslInfo.isWsl && (detail.path.startsWith('\\\\') || /^[A-Za-z]:/.test(detail.path))) {
+        void convertWslDropPathBridge(detail.path, wslInfo.distro).then((converted) => {
+          const stillIdle = inspectIdleShellPrompt(term, inputLineRef.current, passwordPromptRef.current)
+          if (!stillIdle.ok) {
+            toast.warning(isZhRef.current ? stillIdle.reasonZh : stillIdle.reasonEn)
+            return
+          }
+          sendCd(converted)
+        })
+        return
+      }
+      sendCd(detail.path)
     }
 
     window.addEventListener(TERMINAL_PASTE_EVENT, onTerminalPasteEvent)
@@ -1028,6 +1388,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       if (zoomBadgeTimerRef.current) clearTimeout(zoomBadgeTimerRef.current)
       if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current)
       if (hoverHintTimerRef.current) clearTimeout(hoverHintTimerRef.current)
+      if (completionTimerRef.current) clearTimeout(completionTimerRef.current)
       el.removeEventListener('wheel', handleWheel)
       el.removeEventListener('paste', handleNativePaste, true)
       observer.disconnect()
@@ -1087,6 +1448,14 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         }
       }
       unregisterHandle = registerTerminal(shellId, handle)
+      const unregisterIdleProbe = registerTerminalIdleProbe(shellId, () =>
+        inspectIdleShellPrompt(termRef.current, inputLineRef.current, passwordPromptRef.current)
+      )
+      const prevUnregisterHandle = unregisterHandle
+      unregisterHandle = () => {
+        unregisterIdleProbe()
+        prevUnregisterHandle()
+      }
       if (term.cols > 0 && term.rows > 0) updateTerminalDimensions(shellId, term.cols, term.rows)
     }
 
@@ -1726,10 +2095,22 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       }
       if (!remotePath) remotePath = e.dataTransfer.getData('text/plain') || ''
       if (!remotePath) return
-      const snippet = `${quoteShellPath(remotePath)} `
-      sendRawInput(snippet)
-      broadcastIfNeeded(snippet)
-      termRef.current?.focus()
+
+      const insertQuotedPath = (targetPath: string) => {
+        const snippet = `${quoteShellPath(targetPath)} `
+        sendRawInput(snippet)
+        broadcastIfNeeded(snippet)
+        termRef.current?.focus()
+      }
+
+      const curSid = latestRef.current.sessionId
+      const sessionObj = useSessionsStore.getState().sessionById[curSid]
+      const wslInfo = resolveWslDistroFromSession(sessionObj)
+      if (wslInfo.isWsl) {
+        void convertWslDropPathBridge(remotePath, wslInfo.distro).then(insertQuotedPath)
+        return
+      }
+      insertQuotedPath(remotePath)
     },
     [broadcastIfNeeded, sendRawInput]
   )
@@ -2024,6 +2405,73 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       {contextMenu && <TerminalPopupMenu x={contextMenu.x} y={contextMenu.y} entries={contextMenuEntries} />}
       {pathMenu && (
         <TerminalPopupMenu x={pathMenu.x} y={pathMenu.y} header={pathMenu.path} entries={pathMenuEntries} />
+      )}
+
+      {visible && completionState && completionState.items.length > 0 && (
+        <Suspense fallback={null}>
+          <LazyCompletionPopup
+            visible
+            items={completionState.items}
+            selectedIndex={completionState.selectedIndex}
+            position={completionState.position}
+            onSelectIndex={(idx) =>
+              setCompletionState((prev) => (prev ? { ...prev, selectedIndex: idx } : prev))
+            }
+            onCommitItem={commitCompletionItem}
+            onDismiss={closeCompletionPopup}
+          />
+        </Suspense>
+      )}
+
+      {shellId && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-1 z-20">
+          <Suspense fallback={null}>
+            <LazyInbandTransferBar sessionId={sessionId} shellId={shellId} />
+          </Suspense>
+        </div>
+      )}
+
+      {compatDialog && (
+        <Suspense fallback={null}>
+          <LazyInputCompatDialog
+            open
+            rawText={compatDialog.rawText}
+            fixedText={compatDialog.fixedText}
+            issues={compatDialog.issues}
+            onUseAscii={() => {
+              const { fixedText, mode } = compatDialog
+              setCompatDialog(null)
+              if (mode === 'paste') {
+                deliverPastePayload(fixedText)
+              } else {
+                sendRawInput(fixedText)
+                broadcastIfNeeded(fixedText)
+                if (!passwordPromptRef.current && inputLineRef.current.length < 512) {
+                  inputLineRef.current += fixedText
+                }
+                termRef.current?.focus()
+              }
+            }}
+            onKeepOriginal={() => {
+              const { rawText, mode } = compatDialog
+              setCompatDialog(null)
+              if (mode === 'paste') {
+                deliverPastePayload(rawText)
+              } else {
+                sendRawInput(rawText)
+                broadcastIfNeeded(rawText)
+                if (!passwordPromptRef.current && inputLineRef.current.length < 512) {
+                  inputLineRef.current += rawText
+                }
+                termRef.current?.focus()
+              }
+            }}
+            onCancel={() => {
+              setCompatDialog(null)
+              termRef.current?.focus()
+            }}
+          />
+        </Suspense>
       )}
     </div>
   )

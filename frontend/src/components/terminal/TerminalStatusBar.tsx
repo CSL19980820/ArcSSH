@@ -18,6 +18,7 @@ import {
   FileCode2,
   FolderOpen,
   HardDrive,
+  Layers,
   List,
   MemoryStick,
   Palette,
@@ -33,7 +34,10 @@ import {
   X
 } from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
+import { useI18n } from '@/lib/i18n'
+import { isLegacyNonUtf8Encoding, probeTerminalIdleState } from '@/lib/inputCompat'
 import { copyTextCrossPlatform } from '@/lib/platform'
+import { sendInputToTerminal } from '@/lib/terminalRegistry'
 import {
   addTempHighlightRule,
   clearTempHighlightRules,
@@ -49,6 +53,7 @@ import { collectLeafPanes, resolveShellSeedCwd, useSessionsStore } from '@/store
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import {
   getTerminalDimensions,
+  OPEN_MUX_MODAL_EVENT,
   OPEN_SESSION_LOGS_EVENT,
   subscribeTerminalDimensions
 } from '@/components/terminal/TerminalShellInstance'
@@ -867,11 +872,60 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
       }
     })
   )
+  const { isZh } = useI18n()
   const displayEncoding = (sessionInfo?.encoding || hostMeta.encoding || 'utf-8').toUpperCase()
+  const isNonUtf8Session =
+    isLegacyNonUtf8Encoding(sessionInfo?.encoding || hostMeta.encoding) &&
+    sessionInfo?.status === 'connected'
   const [reconnecting, setReconnecting] = useState(false)
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false)
   const [templateName, setTemplateName] = useState('')
   const [savingTemplate, setSavingTemplate] = useState(false)
+  const [utf8ConfirmOpen, setUtf8ConfirmOpen] = useState(false)
+  const [utf8Applied, setUtf8Applied] = useState(false)
+
+  useEffect(() => {
+    setUtf8Applied(false)
+  }, [sessionId, shellId])
+
+  const handleRequestEnableUtf8 = useCallback(() => {
+    if (!shellId) return
+    const check = probeTerminalIdleState(shellId)
+    if (!check.ok) {
+      toast.warning(isZh ? check.reasonZh : check.reasonEn)
+      return
+    }
+    setUtf8ConfirmOpen(true)
+  }, [isZh, shellId])
+
+  const handleConfirmEnableUtf8 = useCallback(() => {
+    if (!shellId) return
+    const check = probeTerminalIdleState(shellId)
+    if (!check.ok) {
+      setUtf8ConfirmOpen(false)
+      toast.warning(isZh ? check.reasonZh : check.reasonEn)
+      return
+    }
+    const ok = sendInputToTerminal(shellId, 'export LANG=C.UTF-8 LC_ALL=C.UTF-8\r')
+    setUtf8ConfirmOpen(false)
+    if (ok) {
+      setUtf8Applied(true)
+      useSessionsStore.setState((s) => {
+        const target = s.sessionById[sessionId]
+        if (!target) return s
+        const updated = { ...target, encoding: 'utf-8' }
+        return {
+          sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
+          sessionById: { ...s.sessionById, [sessionId]: updated }
+        }
+      })
+      toast.success(
+        isZh
+          ? '已向空闲终端发送启用 UTF-8 环境变量指令'
+          : 'Sent UTF-8 locale command to idle shell'
+      )
+    }
+  }, [isZh, sessionId, shellId])
 
   const handleReconnectClick = useCallback(async () => {
     if (reconnecting || !sessionId) return
@@ -990,20 +1044,61 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
             tabId={tabId}
             shortcutBinding={resolvedBindings['broadcast.toggle']}
           />
+
+          {isNonUtf8Session && !utf8Applied && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={handleRequestEnableUtf8}
+                  className="h-5 gap-1 rounded px-1.5 text-[11px] font-medium text-warning hover:bg-warning/15 hover:text-warning"
+                >
+                  {isZh ? '启用 UTF-8' : 'Enable UTF-8'}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {isZh
+                  ? `当前编码为 ${displayEncoding}，在空闲提示符处点击切换为 UTF-8`
+                  : `Session encoding is ${displayEncoding}; switch locale to UTF-8 on idle prompt`}
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
 
         {/* 右侧：CPU/内存微进度条 + 快捷工具 + 面板开关 */}
         <div className="flex shrink-0 items-center gap-0.5">
-          {!sessionInfo?.isLocal && (
-            <>
-              <StatusBarMetrics
-                sessionId={sessionId}
-                showMonitor={showMonitor}
-                monitorTitle={withShortcutTitle('实时监控', resolvedBindings['workspace.toggleMonitor'])}
-                onToggleMonitor={onToggleMonitor}
-              />
-              <span className="mx-0.5 hidden h-3 w-px shrink-0 bg-line-subtle sm:inline-block" aria-hidden="true" />
-            </>
+          <StatusBarMetrics
+            sessionId={sessionId}
+            showMonitor={showMonitor}
+            monitorTitle={withShortcutTitle('实时监控', resolvedBindings['workspace.toggleMonitor'])}
+            onToggleMonitor={onToggleMonitor}
+          />
+          <span className="mx-0.5 hidden h-3 w-px shrink-0 bg-line-subtle sm:inline-block" aria-hidden="true" />
+
+          {!sessionInfo?.isLocal && sessionInfo?.status === 'connected' && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={isZh ? '远程复用器 (tmux/Zellij)' : 'Remote Multiplexer'}
+                  className="size-[22px]"
+                  onClick={() =>
+                    window.dispatchEvent(
+                      new CustomEvent(OPEN_MUX_MODAL_EVENT, {
+                        detail: { sessionId, shellId }
+                      })
+                    )
+                  }
+                >
+                  <Layers className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {isZh ? '远程终端复用器 (tmux / Zellij)' : 'Remote Multiplexer (tmux / Zellij)'}
+              </TooltipContent>
+            </Tooltip>
           )}
 
           <StatusBarTempHighlight hostId={sessionInfo?.hostId} sessionId={sessionId} />
@@ -1093,7 +1188,7 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
             </TooltipContent>
           </Tooltip>
 
-          {!sessionInfo?.isLocal && showFiles && (
+          {showFiles && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1116,86 +1211,84 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
             </Tooltip>
           )}
 
-          {!sessionInfo?.isLocal && (
-            <>
-              <div className="mx-0.5 h-3 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+          <>
+            <div className="mx-0.5 h-3 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
 
-              <div className="flex items-center gap-0.5">
-                <Tooltip>
-                  <TooltipTrigger asChild>
+            <div className="flex items-center gap-0.5">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="文件面板"
+                    aria-pressed={showFiles}
+                    className="size-[22px] aria-pressed:bg-brand/12 aria-pressed:text-brand"
+                    onClick={onToggleFiles}
+                  >
+                    <FolderOpen className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {filesShortcutText !== '未绑定'
+                    ? `${showFiles ? '收起文件面板' : '展开文件面板'} (${filesShortcutText})`
+                    : showFiles
+                      ? '收起文件面板'
+                      : '展开文件面板'}
+                </TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">
                     <Button
                       variant="ghost"
                       size="icon-xs"
-                      aria-label="文件面板"
-                      aria-pressed={showFiles}
+                      aria-label="编辑器面板"
+                      aria-pressed={showEditor}
+                      disabled={!hasEditorTabs}
                       className="size-[22px] aria-pressed:bg-brand/12 aria-pressed:text-brand"
-                      onClick={onToggleFiles}
+                      onClick={onToggleEditor}
                     >
-                      <FolderOpen className="size-3.5" />
+                      <FileCode2 className="size-3.5" />
                     </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {filesShortcutText !== '未绑定'
-                      ? `${showFiles ? '收起文件面板' : '展开文件面板'} (${filesShortcutText})`
-                      : showFiles
-                        ? '收起文件面板'
-                        : '展开文件面板'}
-                  </TooltipContent>
-                </Tooltip>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {hasEditorTabs
+                    ? focusShortcutText !== '未绑定'
+                      ? `${showEditor ? '收起编辑器' : '展开编辑器'} (${focusShortcutText} 切焦点)`
+                      : showEditor
+                        ? '收起编辑器'
+                        : '展开编辑器'
+                    : quickOpenShortcutText !== '未绑定'
+                      ? `编辑器（单击文件或按 ${quickOpenShortcutText} 打开）`
+                      : '编辑器（单击文件打开）'}
+                </TooltipContent>
+              </Tooltip>
 
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="inline-flex">
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="编辑器面板"
-                        aria-pressed={showEditor}
-                        disabled={!hasEditorTabs}
-                        className="size-[22px] aria-pressed:bg-brand/12 aria-pressed:text-brand"
-                        onClick={onToggleEditor}
-                      >
-                        <FileCode2 className="size-3.5" />
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {hasEditorTabs
-                      ? focusShortcutText !== '未绑定'
-                        ? `${showEditor ? '收起编辑器' : '展开编辑器'} (${focusShortcutText} 切焦点)`
-                        : showEditor
-                          ? '收起编辑器'
-                          : '展开编辑器'
-                      : quickOpenShortcutText !== '未绑定'
-                        ? `编辑器（单击文件或按 ${quickOpenShortcutText} 打开）`
-                        : '编辑器（单击文件打开）'}
-                  </TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label="监控面板"
-                      aria-pressed={showMonitor}
-                      className="size-[22px] aria-pressed:bg-brand/12 aria-pressed:text-brand"
-                      onClick={onToggleMonitor}
-                    >
-                      <Activity className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {monitorShortcutText !== '未绑定'
-                      ? `${showMonitor ? '收起实时监控' : '展开实时监控'} (${monitorShortcutText})`
-                      : showMonitor
-                        ? '收起实时监控'
-                        : '展开实时监控'}
-                  </TooltipContent>
-                </Tooltip>
-              </div>
-            </>
-          )}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="监控面板"
+                    aria-pressed={showMonitor}
+                    className="size-[22px] aria-pressed:bg-brand/12 aria-pressed:text-brand"
+                    onClick={onToggleMonitor}
+                  >
+                    <Activity className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {monitorShortcutText !== '未绑定'
+                    ? `${showMonitor ? '收起实时监控' : '展开实时监控'} (${monitorShortcutText})`
+                    : showMonitor
+                      ? '收起实时监控'
+                      : '展开实时监控'}
+                </TooltipContent>
+              </Tooltip>
+            </div>
+          </>
         </div>
       </div>
 
@@ -1210,6 +1303,20 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
         confirmText="保存模板"
         loading={savingTemplate}
         onSubmit={handleConfirmSaveWorkspaceTemplate}
+      />
+
+      <ConfirmDialog
+        open={utf8ConfirmOpen}
+        onOpenChange={setUtf8ConfirmOpen}
+        title={isZh ? '在空闲终端启用 UTF-8 字符集' : 'Enable UTF-8 Locale on Idle Shell'}
+        description={
+          isZh
+            ? '确认向当前空闲主 Shell 发送 export LANG=C.UTF-8 LC_ALL=C.UTF-8？仅会作用于当前会话，不会影响广播主机或未提交输入。'
+            : 'Send `export LANG=C.UTF-8 LC_ALL=C.UTF-8` to the current idle shell? This will only affect the active shell.'
+        }
+        confirmText={isZh ? '确认启用 UTF-8' : 'Enable UTF-8'}
+        tone="warning"
+        onConfirm={handleConfirmEnableUtf8}
       />
     </>
   )

@@ -7,10 +7,15 @@ import type {
   LargeFileSearchResponse,
   LocalFsEntry,
   SftpConflictItem,
+  SftpEntry,
   SmartOpenFileRequest,
   SmartOpenFileResponse,
   TransferRecord
 } from '@/types/arcssh'
+
+export function getSftpServerPath(entry: Pick<SftpEntry, 'path' | 'rawPath'>): string {
+  return entry.rawPath ?? entry.path
+}
 
 export interface DetectedEditor {
   id: string
@@ -77,6 +82,23 @@ async function invokeApp<T>(method: string, ...args: unknown[]): Promise<T> {
   const fn = app?.[method]
   if (typeof fn === 'function') {
     return (await fn(...args)) as T
+  }
+  if (typeof fetch === 'function') {
+    const resp = await fetch(`/api/${encodeURIComponent(method)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ args })
+    })
+    const text = await resp.text()
+    if (!text) {
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      return undefined as unknown as T
+    }
+    const parsed = JSON.parse(text) as { data?: T; error?: string }
+    if (!resp.ok || parsed.error) {
+      throw new Error(parsed.error || `HTTP ${resp.status}`)
+    }
+    return parsed.data as T
   }
   throw new Error(`后端接口 ${method} 尚未绑定`)
 }

@@ -1,8 +1,11 @@
+import { recordCommandHistoryBridge } from '@/components/terminal/terminalBackendBridge'
+
 /**
  * 轻量客户端命令历史索引（基于 localStorage，上限 2000 条）。
  * - 内存缓存 + 500ms 防抖异步落盘，避免每次回车阻塞主线程
  * - 按“当前主机权重 + 全局频次/近因权重”排序
  * - 自动过滤密码、密钥、令牌等敏感命令以及以空格开头的私密命令
+ * - 同步将有效命令异步持久化到后端命令历史库（RecordCommandHistory）
  */
 
 export interface HostHistoryStat {
@@ -166,10 +169,20 @@ function pruneIfNeeded(now: number): void {
   entriesCache.length = MAX_ENTRIES
 }
 
+export interface RecordCommandOptions {
+  syncBackend?: boolean
+  scope?: 'host' | 'global'
+}
+
 /**
  * 记录一条已执行的命令。命中敏感过滤或无意义短命令时忽略并返回 false。
+ * 默认在提供有效 hostId 时同步异步持久化到后端 RecordCommandHistory。
  */
-export function recordCommand(rawCommand: string, hostId?: string): boolean {
+export function recordCommand(
+  rawCommand: string,
+  hostId?: string,
+  options: RecordCommandOptions = {}
+): boolean {
   if (isSensitiveCommand(rawCommand)) return false
   const cmd = rawCommand.trim()
   if (cmd.length < 2) return false
@@ -203,6 +216,9 @@ export function recordCommand(rawCommand: string, hostId?: string): boolean {
   }
 
   scheduleSave()
+  if (options.syncBackend !== false && hostId) {
+    void recordCommandHistoryBridge(hostId, cmd, options.scope ?? 'host')
+  }
   return true
 }
 

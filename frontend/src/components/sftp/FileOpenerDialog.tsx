@@ -64,7 +64,7 @@ export function FileOpenerDialog({
     if (busy) return
     setBusy(true)
     try {
-      await sftpExtApi.sftpOpenExternal(sessionId, entry.path, appPath)
+      await sftpExtApi.sftpOpenExternal(sessionId, entry.rawPath ?? entry.path, appPath)
       if (remember && ext) {
         saveFileAssociation(ext, appPath ? { mode: 'custom', appPath } : { mode: 'system' })
       }
@@ -81,7 +81,7 @@ export function FileOpenerDialog({
     if (busy) return
     setBusy(true)
     try {
-      await sftpExtApi.sftpOpenInLocalIDE(sessionId, entry.path, editorId, entry.isDir)
+      await sftpExtApi.sftpOpenInLocalIDE(sessionId, entry.rawPath ?? entry.path, editorId, entry.isDir)
       if (remember && ext && !entry.isDir) {
         saveFileAssociation(ext, { mode: 'ide', editorId })
       }

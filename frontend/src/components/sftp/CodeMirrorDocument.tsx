@@ -48,6 +48,7 @@ import {
   Settings
 } from '@/components/icons'
 import { backendApi } from '@/api/backend'
+import { resolveCachedServerPath } from '@/components/sftp/sftpCache'
 import { useShallow } from 'zustand/react/shallow'
 import { resolveEffectiveShellTheme } from '@/lib/themes'
 import { cn } from '@/lib/utils'
@@ -1895,9 +1896,10 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           setLoadError('')
         }
         try {
+          const serverPath = resolveCachedServerPath(sessionId, remotePath)
           const file = await backendApi.sftpReadEditableFileWithEncoding(
             sessionId,
-            remotePath,
+            serverPath,
             force,
             explicitEncoding
           )
@@ -2090,17 +2092,18 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
         setSaving(true)
         try {
+          const serverPath = resolveCachedServerPath(sessionId, remotePath)
           if (
             useHostsStore.getState().prefs.editorBackupBeforeSave &&
             !remotePath.endsWith('.bak') &&
             savedTextRef.current.length > 0
           ) {
             try {
-              await backendApi.sftpSaveEditableFile(sessionId, `${remotePath}.bak`, savedTextRef.current, encoding, 0, -1)
+              await backendApi.sftpSaveEditableFile(sessionId, `${serverPath}.bak`, savedTextRef.current, encoding, 0, -1)
             } catch (bakErr) {
               if (isMissingSaveMethodError(bakErr)) {
                 await backendApi
-                  .sftpWriteEditableFile(sessionId, `${remotePath}.bak`, savedTextRef.current, encoding)
+                  .sftpWriteEditableFile(sessionId, `${serverPath}.bak`, savedTextRef.current, encoding)
                   .catch(() => {})
               } else {
                 toast.warning(`备份 ${fileName}.bak 失败，继续保存原文件`)
@@ -2112,7 +2115,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           try {
             saveRes = await backendApi.sftpSaveEditableFile(
               sessionId,
-              remotePath,
+              serverPath,
               finalText,
               encoding,
               expectedModTime,
@@ -2120,7 +2123,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
             )
           } catch (saveErr) {
             if (!isMissingSaveMethodError(saveErr)) throw saveErr
-            await backendApi.sftpWriteEditableFile(sessionId, remotePath, finalText, encoding)
+            await backendApi.sftpWriteEditableFile(sessionId, serverPath, finalText, encoding)
             saveRes = {
               saved: true,
               conflict: false,
@@ -2865,7 +2868,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       try {
         const latest = await backendApi.sftpReadEditableFileWithEncoding(
           sessionId,
-          remotePath,
+          resolveCachedServerPath(sessionId, remotePath),
           forcedBinaryRef.current,
           explicitEncodingRef.current || encoding
         )
