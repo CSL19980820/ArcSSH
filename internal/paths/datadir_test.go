@@ -1,8 +1,10 @@
 package paths
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -97,5 +99,66 @@ func TestSingleInstanceIDDeterministic(t *testing.T) {
 	}
 	if id1 == id3 {
 		t.Fatalf("distinct data dirs collided: %q", id1)
+	}
+	elevated := SingleInstanceIDWithOptions(dirA, true)
+	if elevated != id1+ElevatedInstanceSuffix {
+		t.Fatalf("expected elevated suffix %q, got %q", id1+ElevatedInstanceSuffix, elevated)
+	}
+	if SingleInstanceIDWithOptions(dirA, false) != id1 {
+		t.Fatalf("expected non-elevated ID to match SingleInstanceID")
+	}
+}
+
+func TestSingleInstanceIDCanonicalizesCaseAndSymlinks(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "MixedCaseDir")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		upper := filepath.Join(root, "MIXEDCASEDIR", "sub")
+		lower := filepath.Join(root, "mixedcasedir", "SUB")
+		if got1, got2 := SingleInstanceID(upper), SingleInstanceID(lower); got1 != got2 {
+			t.Fatalf("Windows case-insensitive paths produced different IDs: %q vs %q", got1, got2)
+		}
+	}
+
+	// Verify layer-by-layer symlink resolution even when tail directories do not exist yet.
+	aliasDir := filepath.Join(root, "symlink-alias")
+	got, err := canonicalPathWith(filepath.Join(aliasDir, "nested", "future"), func(p string) (string, error) {
+		if filepath.Clean(p) == filepath.Clean(aliasDir) {
+			return realDir, nil
+		}
+		if strings.HasPrefix(p, aliasDir) {
+			return "", os.ErrNotExist
+		}
+		return filepath.EvalSymlinks(p)
+	})
+	if err != nil {
+		t.Fatalf("canonicalPathWith symlink tail: %v", err)
+	}
+	wantReal, err := canonicalPathWith(filepath.Join(realDir, "nested", "future"), filepath.EvalSymlinks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != wantReal {
+		t.Fatalf("canonicalPathWith mismatch: got=%q want=%q", got, wantReal)
+	}
+
+	// A path whose existing ancestor is a regular file (not a directory) must fail canonicalPathWith.
+	regularFile := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canonicalPathWith(filepath.Join(regularFile, "child"), func(p string) (string, error) {
+		if filepath.Clean(p) == filepath.Clean(regularFile) {
+			return regularFile, nil
+		}
+		if strings.HasPrefix(p, regularFile+string(os.PathSeparator)) {
+			return "", os.ErrNotExist
+		}
+		return filepath.EvalSymlinks(p)
+	}); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected non-directory error below file, got %v", err)
 	}
 }

@@ -32,25 +32,42 @@ func readList[T any](file string) ([]T, error) {
 
 func (s *Store) initLists() error {
 	snippetsFile := filepath.Join(s.dir, "snippets.json")
-	snippets, err := readList[model.Snippet](snippetsFile)
+	snippets, envSnip, err := readListManaged[model.Snippet](s, snippetsFile)
 	if errors.Is(err, os.ErrNotExist) {
 		snippets = presets()
-		err = writeJSON(snippetsFile, snippets)
+		if !s.formatReadOnly {
+			s.mu.Lock()
+			err = s.writeListFileLocked(snippetsFile, snippets)
+			s.mu.Unlock()
+		} else {
+			err = nil
+		}
 	}
 	if err != nil {
 		return err
 	}
+	if s.listEnveloped == nil {
+		s.listEnveloped = make(map[string]bool)
+	}
+	s.listEnveloped["snippets.json"] = envSnip
 	s.snippets = snippets
 
 	servicesFile := filepath.Join(s.dir, "services.json")
-	services, err := readList[model.MountedService](servicesFile)
+	services, envSvc, err := readListManaged[model.MountedService](s, servicesFile)
 	if errors.Is(err, os.ErrNotExist) {
 		services = []model.MountedService{}
-		err = writeJSON(servicesFile, services)
+		if !s.formatReadOnly {
+			s.mu.Lock()
+			err = s.writeListFileLocked(servicesFile, services)
+			s.mu.Unlock()
+		} else {
+			err = nil
+		}
 	}
 	if err != nil {
 		return err
 	}
+	s.listEnveloped["services.json"] = envSvc
 	s.services = services
 	return nil
 }
@@ -109,8 +126,8 @@ func (s *Store) ListSnippets() ([]model.Snippet, error) {
 func (s *Store) SaveMountedService(v model.MountedService) (model.MountedService, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return v, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return v, err
 	}
 	if _, err := s.hostIndexLocked(v.HostID); err != nil {
 		return v, err
@@ -140,7 +157,7 @@ func (s *Store) SaveMountedService(v model.MountedService) (model.MountedService
 			return v, fmt.Errorf("MountedService %q not found", v.ID)
 		}
 	}
-	if err := writeJSON(filepath.Join(s.dir, "services.json"), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "services.json"), next); err != nil {
 		return v, err
 	}
 	s.services = next
@@ -150,26 +167,27 @@ func (s *Store) SaveMountedService(v model.MountedService) (model.MountedService
 func (s *Store) DeleteMountedService(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.services, func(v model.MountedService) bool { return v.ID == id })
 	if idx < 0 {
 		return fmt.Errorf("MountedService %q not found", id)
 	}
 	next := slices.Delete(slices.Clone(s.services), idx, idx+1)
-	if err := writeJSON(filepath.Join(s.dir, "services.json"), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "services.json"), next); err != nil {
 		return err
 	}
 	s.services = next
+	s.recordTombstoneLocked("service", id)
 	return nil
 }
 
 func (s *Store) SaveSnippet(v model.Snippet) (model.Snippet, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return v, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return v, err
 	}
 	if v.Tags == nil {
 		v.Tags = []string{}
@@ -196,7 +214,7 @@ func (s *Store) SaveSnippet(v model.Snippet) (model.Snippet, error) {
 			return v, fmt.Errorf("Snippet %q not found", v.ID)
 		}
 	}
-	if err := writeJSON(filepath.Join(s.dir, "snippets.json"), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "snippets.json"), next); err != nil {
 		return v, err
 	}
 	s.snippets = next
@@ -206,18 +224,19 @@ func (s *Store) SaveSnippet(v model.Snippet) (model.Snippet, error) {
 func (s *Store) DeleteSnippet(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.snippets, func(v model.Snippet) bool { return v.ID == id })
 	if idx < 0 {
 		return fmt.Errorf("Snippet %q not found", id)
 	}
 	next := slices.Delete(slices.Clone(s.snippets), idx, idx+1)
-	if err := writeJSON(filepath.Join(s.dir, "snippets.json"), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "snippets.json"), next); err != nil {
 		return err
 	}
 	s.snippets = next
+	s.recordTombstoneLocked("snippet", id)
 	return nil
 }
 
@@ -236,6 +255,7 @@ func (s *Store) HostConfigHash(id string) (string, error) {
 			return "", err
 		}
 		h := s.vault.Hosts[i]
+		cloneHostSlices(&h)
 		if err := seal(&h, crypto.UnprotectString); err != nil {
 			return "", err
 		}

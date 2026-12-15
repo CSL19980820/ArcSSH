@@ -49,70 +49,81 @@ func unprotectDPAPI(encoded string) (string, error) {
 	return string(result), nil
 }
 
-// loadOrCreatePlatformKey persists a DPAPI-wrapped recovery mirror of the 32-byte
-// AES-256-GCM master key on Windows so gcm:v1 ciphertexts work seamlessly alongside dpapi:v1.
-func loadOrCreatePlatformKey() ([]byte, error) {
-	dir, err := resolveKeyDir()
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	mirrorPath := filepath.Join(dir, ".master.key.dpapi")
-	if raw, err := os.ReadFile(mirrorPath); err == nil {
-		trimmed := strings.TrimSpace(string(raw))
-		if enc, ok := strings.CutPrefix(trimmed, prefixDPAPI); ok {
-			hexKey, err := unprotectDPAPI(enc)
-			if err != nil {
-				return nil, err
-			}
-			return decodeMasterKeyHex(hexKey)
-		}
-		return nil, errors.New("invalid Windows DPAPI master key mirror")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
+type windowsDPAPIBackend struct {
+	dir string
+}
 
-	key, err := generateMasterKey()
+func (w windowsDPAPIBackend) mirrorPath() string {
+	return filepath.Join(w.dir, ".master.key.dpapi")
+}
+
+func (w windowsDPAPIBackend) load() ([]byte, error) {
+	raw, err := os.ReadFile(w.mirrorPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrKeystoreNotFound
+	}
 	if err != nil {
 		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	enc, ok := strings.CutPrefix(trimmed, prefixDPAPI)
+	if !ok {
+		return nil, errors.New("invalid Windows DPAPI master key mirror")
+	}
+	hexKey, err := unprotectDPAPI(enc)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMasterKeyHex(hexKey)
+}
+
+func (w windowsDPAPIBackend) store(key []byte) error {
+	if err := os.MkdirAll(w.dir, 0700); err != nil {
+		return err
 	}
 	wrapped, err := protectDPAPI(hex.EncodeToString(key))
 	if err != nil {
-		clear(key)
-		return nil, err
+		return err
 	}
+	mirrorPath := w.mirrorPath()
 	f, err := os.OpenFile(mirrorPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
-		clear(key)
-		raw, readErr := os.ReadFile(mirrorPath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		enc, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), prefixDPAPI)
-		if !ok {
-			return nil, errors.New("invalid Windows DPAPI master key mirror")
-		}
-		hexKey, decErr := unprotectDPAPI(enc)
-		if decErr != nil {
-			return nil, decErr
-		}
-		return decodeMasterKeyHex(hexKey)
+		return errors.New("Windows DPAPI master key mirror already exists")
 	}
 	if err != nil {
-		clear(key)
-		return nil, err
+		return err
 	}
 	_, writeErr := f.WriteString(wrapped + "\n")
 	if writeErr == nil {
 		writeErr = f.Sync()
 	}
 	closeErr := f.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		clear(key)
+	if joinErr := errors.Join(writeErr, closeErr); joinErr != nil {
 		_ = os.Remove(mirrorPath)
+		return joinErr
+	}
+	return nil
+}
+
+func (w windowsDPAPIBackend) delete() error {
+	if err := os.Remove(w.mirrorPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func resolvePlatformMasterKey(allowCreate bool) ([]byte, error) {
+	dir, err := resolveKeyDir()
+	if err != nil {
 		return nil, err
 	}
-	return key, nil
+	return resolveKeyWithBackend(dir, allowCreate, false, windowsDPAPIBackend{dir: dir})
+}
+
+func resetPlatformMasterKey() error {
+	dir, err := resolveKeyDir()
+	if err != nil {
+		return err
+	}
+	return errors.Join(windowsDPAPIBackend{dir: dir}.delete(), fileKeyBackend{dir: dir}.delete())
 }

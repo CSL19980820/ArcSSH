@@ -4,21 +4,24 @@ package crypto
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const (
-	keychainService = "com.arcssh.desktop"
-	keychainAccount = "vault-master-key"
+	keychainService        = "com.arcssh.desktop"
+	keychainAccount        = "vault-master-key"
+	darwinKeychainTimeout  = 30 * time.Second
 )
 
 func protectPlatform(plain string) (string, error) {
-	key, _, err := activeMasterKey()
+	key, _, err := acquireMasterKey(true)
 	if err != nil {
 		return "", err
 	}
@@ -30,47 +33,68 @@ func unprotectDPAPI(string) (string, error) {
 	return "", errors.New("dpapi ciphertext can only be decrypted on Windows; please export JSON on Windows first")
 }
 
-func loadOrCreatePlatformKey() ([]byte, error) {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("ARCSSH_KEYSTORE")), "file") {
-		dir, err := resolveKeyDir()
-		if err != nil {
-			return nil, err
-		}
-		return loadOrCreateKeyFile(dir)
-	}
+type darwinKeychainBackend struct{}
 
-	if existing, ok, err := readMacKeychain(); err == nil && ok {
-		return existing, nil
-	}
+func (darwinKeychainBackend) load() ([]byte, error) {
+	return readMacKeychainStrict()
+}
 
-	key, err := generateMasterKey()
+func (darwinKeychainBackend) store(key []byte) error {
+	return writeMacKeychainStrict(key)
+}
+
+func (darwinKeychainBackend) delete() error {
+	return deleteMacKeychain()
+}
+
+func resolvePlatformMasterKey(allowCreate bool) ([]byte, error) {
+	dir, err := resolveKeyDir()
 	if err != nil {
 		return nil, err
 	}
-	if err := writeMacKeychain(key); err != nil {
-		clear(key)
-		return nil, fmt.Errorf("store master key in macOS Keychain: %w", err)
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ARCSSH_KEYSTORE")), "file") {
+		return resolveKeyWithBackend(dir, allowCreate, false, fileKeyBackend{dir: dir})
+	}
+	// Never overwrite or fall back to file key on Keychain denial/lock/timeout.
+	return resolveKeyWithBackend(dir, allowCreate, false, darwinKeychainBackend{})
+}
+
+func resetPlatformMasterKey() error {
+	dir, err := resolveKeyDir()
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ARCSSH_KEYSTORE")), "file") {
+		return fileKeyBackend{dir: dir}.delete()
+	}
+	return errors.Join(darwinKeychainBackend{}.delete(), fileKeyBackend{dir: dir}.delete())
+}
+
+func readMacKeychainStrict() ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinKeychainTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	defer clear(stdout.Bytes())
+
+	if err != nil {
+		return nil, classifyDarwinSecurityErr(err, stderr.String(), errors.Is(ctx.Err(), context.DeadlineExceeded))
+	}
+	key, decErr := decodeMasterKeyHex(stdout.String())
+	if decErr != nil {
+		// Corrupted entry in Keychain must NOT be misclassified as not-found and overwritten.
+		return nil, fmt.Errorf("%w: invalid key format in macOS Keychain: %v", ErrKeystoreDenied, decErr)
 	}
 	return key, nil
 }
 
-func readMacKeychain() ([]byte, bool, error) {
-	cmd := exec.Command("/usr/bin/security", "find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, false, err
-	}
-	defer clear(out)
-	key, err := decodeMasterKeyHex(string(out))
-	if err != nil {
-		return nil, false, err
-	}
-	return key, true, nil
-}
-
-// writeMacKeychain uses interactive `security -i` over stdin so the secret never
-// appears in process command-line arguments visible to `ps`.
-func writeMacKeychain(key []byte) error {
+// writeMacKeychainStrict writes the key via `security -i` without `-U` so an
+// existing entry is never silently overwritten.
+func writeMacKeychainStrict(key []byte) error {
 	hexBuf := make([]byte, hex.EncodedLen(len(key)))
 	hex.Encode(hexBuf, key)
 	defer clear(hexBuf)
@@ -82,16 +106,36 @@ func writeMacKeychain(key []byte) error {
 	stdin.WriteString(keychainAccount)
 	stdin.WriteString(" -w ")
 	stdin.Write(hexBuf)
-	stdin.WriteString(" -U\n")
+	stdin.WriteByte('\n')
 	payload := stdin.Bytes()
 	defer clear(payload)
 
-	cmd := exec.Command("/usr/bin/security", "-i")
+	ctx, cancel := context.WithTimeout(context.Background(), darwinKeychainTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/security", "-i")
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		return classifyDarwinSecurityErr(err, stderr.String(), errors.Is(ctx.Err(), context.DeadlineExceeded))
+	}
+	return nil
+}
+
+func deleteMacKeychain() error {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinKeychainTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/security", "delete-generic-password", "-s", keychainService, "-a", keychainAccount)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		classified := classifyDarwinSecurityErr(err, stderr.String(), errors.Is(ctx.Err(), context.DeadlineExceeded))
+		if errors.Is(classified, ErrKeystoreNotFound) {
+			return nil
+		}
+		return classified
 	}
 	return nil
 }

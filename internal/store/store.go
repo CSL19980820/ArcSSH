@@ -46,11 +46,18 @@ type Store struct {
 	proxyProfiles []model.ProxyProfile
 	tunnels       []model.TunnelRule
 	syncConfig    model.SyncConfig
-	tombstones    map[string]int64
-	dirtyVault    bool
-	flushTimer    *time.Timer
-	flushWg       sync.WaitGroup
-	closed        bool
+	tombstones     map[string]int64
+	dirtyVault     bool
+	flushTimer     *time.Timer
+	flushWg        sync.WaitGroup
+	closed         bool
+	formatReadOnly bool
+	formatErr      error
+	keptCorrupt    []string
+	loadedSchema   map[string]int
+	unknownTop     map[string]map[string]json.RawMessage
+	unknownItems   map[string]map[string]map[string]json.RawMessage
+	listEnveloped  map[string]bool
 }
 
 func defaultAppPrefs() model.AppPrefs {
@@ -125,7 +132,10 @@ func Open(dir string) (_ *Store, err error) {
 			}
 		}
 	}()
-	if err := readJSON(filepath.Join(dir, "vault.json"), &s.vault); err != nil {
+	if err := s.readObjectFile(filepath.Join(dir, "vault.json"), &s.vault, map[string]any{
+		"groups": model.Group{},
+		"hosts":  model.HostConfig{},
+	}); err != nil {
 		return nil, err
 	}
 	for i := range s.vault.Hosts {
@@ -134,7 +144,7 @@ func Open(dir string) (_ *Store, err error) {
 		}
 	}
 	s.rebuildHostIndexLocked()
-	if err := readJSON(filepath.Join(dir, "prefs.json"), &s.prefs); err != nil {
+	if err := s.readObjectFile(filepath.Join(dir, "prefs.json"), &s.prefs, nil); err != nil {
 		return nil, err
 	}
 	s.prefs = normalizePrefs(s.prefs)
@@ -226,32 +236,39 @@ func (s *Store) scheduleVaultFlushLocked() {
 		defer s.flushWg.Done()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.closed || s.lock == nil || !s.dirtyVault {
+		if s.closed || s.lock == nil || !s.dirtyVault || s.formatReadOnly {
 			return
 		}
-		if err := writeJSON(filepath.Join(s.dir, "vault.json"), s.vault); err == nil {
+		if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), s.vault, []string{"groups", "hosts"}); err == nil {
 			s.dirtyVault = false
 		}
 	})
 }
 
 func (s *Store) change(fn func(*vault) error) error {
+	return s.changeWithPost(fn, nil)
+}
+
+func (s *Store) changeWithPost(fn func(*vault) error, postLocked func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	next := vault{Groups: slices.Clone(s.vault.Groups), Hosts: slices.Clone(s.vault.Hosts)}
 	if err := fn(&next); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(s.dir, "vault.json"), next); err != nil {
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), next, []string{"groups", "hosts"}); err != nil {
 		return err
 	}
 	s.vault = next
 	s.dirtyVault = false
 	s.cancelFlushTimerLocked()
 	s.rebuildHostIndexLocked()
+	if postLocked != nil {
+		postLocked()
+	}
 	return nil
 }
 
@@ -451,10 +468,10 @@ func (s *Store) SaveAppPrefs(prefs model.AppPrefs) error {
 	prefs = normalizePrefs(prefs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
-	if err := writeJSON(filepath.Join(s.dir, "prefs.json"), prefs); err != nil {
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "prefs.json"), prefs, nil); err != nil {
 		return err
 	}
 	s.prefs = clonePrefs(prefs)
@@ -508,7 +525,7 @@ func (s *Store) SaveGroup(g model.Group) (model.Group, error) {
 }
 
 func (s *Store) DeleteGroup(id string) error {
-	return s.change(func(v *vault) error {
+	return s.changeWithPost(func(v *vault) error {
 		index := slices.IndexFunc(v.Groups, func(g model.Group) bool { return g.ID == id })
 		if index < 0 {
 			return fmt.Errorf("group %q not found", id)
@@ -527,6 +544,8 @@ func (s *Store) DeleteGroup(id string) error {
 			}
 		}
 		return nil
+	}, func() {
+		s.recordTombstoneLocked("group", id)
 	})
 }
 
@@ -543,12 +562,57 @@ func cloneHostSlices(h *model.HostConfig) {
 	}
 	h.Tags = slices.Clone(h.Tags)
 	h.Bookmarks = slices.Clone(h.Bookmarks)
+	h.CustomKex = slices.Clone(h.CustomKex)
+	h.CustomCiphers = slices.Clone(h.CustomCiphers)
+	h.CustomMACs = slices.Clone(h.CustomMACs)
+	h.CustomHostKeys = slices.Clone(h.CustomHostKeys)
+	h.AutoFillRules = slices.Clone(h.AutoFillRules)
 }
 
 func (s *Store) SaveHost(h model.HostConfig) (model.HostSummary, error) {
 	cloneHostSlices(&h)
-	if err := seal(&h, crypto.ProtectString); err != nil {
-		return model.HostSummary{}, err
+	// Preserve existing encrypted AutoFillRules secretRef when UI passes "[sealed]".
+	if h.ID != "" && len(h.AutoFillRules) > 0 {
+		s.mu.RLock()
+		if idx, err := s.hostIndexLocked(h.ID); err == nil {
+			prevRules := make(map[string]string, len(s.vault.Hosts[idx].AutoFillRules))
+			for _, pr := range s.vault.Hosts[idx].AutoFillRules {
+				if pr.ID != "" {
+					prevRules[pr.ID] = pr.SecretRef
+				}
+			}
+			for i := range h.AutoFillRules {
+				if h.AutoFillRules[i].SecretRef == "[sealed]" {
+					if oldRef, ok := prevRules[h.AutoFillRules[i].ID]; ok {
+						h.AutoFillRules[i].SecretRef = oldRef
+					}
+				}
+			}
+		}
+		s.mu.RUnlock()
+	}
+	sealedSkip := make([]bool, len(h.AutoFillRules))
+	for i := range h.AutoFillRules {
+		if strings.HasPrefix(h.AutoFillRules[i].SecretRef, "gcm:v1:") || strings.HasPrefix(h.AutoFillRules[i].SecretRef, "dpapi:v1:") {
+			sealedSkip[i] = true
+		}
+	}
+	for _, secret := range []*string{&h.Auth.Password, &h.Auth.PrivateKeyPem, &h.Auth.Passphrase, &h.Proxy.Password, &h.TOTPSecret} {
+		value, err := crypto.ProtectString(*secret)
+		if err != nil {
+			return model.HostSummary{}, fmt.Errorf("process saved credentials: %w", err)
+		}
+		*secret = value
+	}
+	for i := range h.AutoFillRules {
+		if sealedSkip[i] {
+			continue
+		}
+		value, err := crypto.ProtectString(h.AutoFillRules[i].SecretRef)
+		if err != nil {
+			return model.HostSummary{}, fmt.Errorf("process saved credentials: %w", err)
+		}
+		h.AutoFillRules[i].SecretRef = value
 	}
 	err := s.change(func(v *vault) error {
 		if h.GroupID != "" && !slices.ContainsFunc(v.Groups, func(g model.Group) bool { return g.ID == h.GroupID }) {
@@ -635,21 +699,23 @@ func (s *Store) GetHostForEdit(id string) (model.HostConfig, error) {
 	if err != nil {
 		return h, err
 	}
+	cloneHostSlices(&h)
 	if err := seal(&h, crypto.UnprotectString); err != nil {
 		return model.HostConfig{}, err
 	}
-	cloneHostSlices(&h)
 	return h, nil
 }
 
 func (s *Store) DeleteHost(id string) error {
-	return s.change(func(v *vault) error {
+	return s.changeWithPost(func(v *vault) error {
 		i, err := hostIndex(v.Hosts, id)
 		if err != nil {
 			return err
 		}
 		v.Hosts = slices.Delete(v.Hosts, i, i+1)
 		return nil
+	}, func() {
+		s.recordTombstoneLocked("host", id)
 	})
 }
 
@@ -721,6 +787,9 @@ func (s *Store) RecordUsage(id string) error {
 	if s.lock == nil || s.closed {
 		return os.ErrClosed
 	}
+	if s.formatReadOnly {
+		return s.checkWritableLocked()
+	}
 	i, err := s.hostIndexLocked(id)
 	if err != nil {
 		return err
@@ -750,6 +819,10 @@ func (s *Store) ExportVault(includeSecrets bool) ([]model.Group, []model.HostCon
 			h.Auth.PrivateKeyPem = ""
 			h.Auth.Passphrase = ""
 			h.Proxy.Password = ""
+			h.TOTPSecret = ""
+			for j := range h.AutoFillRules {
+				h.AutoFillRules[j].SecretRef = ""
+			}
 		}
 		out[i] = h
 	}
@@ -910,14 +983,35 @@ func (s *Store) ProbeEndpoint(id string) (string, error) {
 }
 
 func seal(h *model.HostConfig, transform func(string) (string, error)) error {
-	for _, secret := range []*string{&h.Auth.Password, &h.Auth.PrivateKeyPem, &h.Auth.Passphrase, &h.Proxy.Password} {
+	for _, secret := range []*string{&h.Auth.Password, &h.Auth.PrivateKeyPem, &h.Auth.Passphrase, &h.Proxy.Password, &h.TOTPSecret} {
 		value, err := transform(*secret)
 		if err != nil {
 			return fmt.Errorf("process saved credentials: %w", err)
 		}
 		*secret = value
 	}
+	for i := range h.AutoFillRules {
+		value, err := transform(h.AutoFillRules[i].SecretRef)
+		if err != nil {
+			return fmt.Errorf("process saved credentials: %w", err)
+		}
+		h.AutoFillRules[i].SecretRef = value
+	}
 	return nil
+}
+
+func sanitizeAutoFillRules(rules []model.AutoFillRule) []model.AutoFillRule {
+	if rules == nil {
+		return nil
+	}
+	out := make([]model.AutoFillRule, len(rules))
+	for i, r := range rules {
+		if r.SecretRef != "" {
+			r.SecretRef = "[sealed]"
+		}
+		out[i] = r
+	}
+	return out
 }
 
 func summary(h model.HostConfig) model.HostSummary {
@@ -930,19 +1024,19 @@ func summary(h model.HostConfig) model.HostSummary {
 		encoding = "utf-8"
 	}
 	return model.HostSummary{
-		ID:                   h.ID,
-		Name:                 h.Name,
-		GroupID:              h.GroupID,
-		Host:                 h.Host,
-		Port:                 h.Port,
-		Username:             h.Auth.Username,
-		AuthMethod:           h.Auth.Method,
-		Note:                 h.Note,
-		Favorite:             h.Favorite,
-		OSHint:               h.OSHint,
-		Color:                h.Color,
-		Tags:                 slices.Clone(h.Tags),
-		Bookmarks:            slices.Clone(h.Bookmarks),
+		ID:                     h.ID,
+		Name:                   h.Name,
+		GroupID:                h.GroupID,
+		Host:                   h.Host,
+		Port:                   h.Port,
+		Username:               h.Auth.Username,
+		AuthMethod:             h.Auth.Method,
+		Note:                   h.Note,
+		Favorite:               h.Favorite,
+		OSHint:                 h.OSHint,
+		Color:                  h.Color,
+		Tags:                   slices.Clone(h.Tags),
+		Bookmarks:              slices.Clone(h.Bookmarks),
 		ReadOnly:               h.ReadOnly,
 		IsProduction:           h.IsProduction,
 		CredentialKeyID:        h.CredentialKeyID,
@@ -954,19 +1048,35 @@ func summary(h model.HostConfig) model.HostSummary {
 		UseSSHAgent:            h.UseSSHAgent,
 		ForwardAgent:           h.ForwardAgent,
 		ProxyCommand:           h.ProxyCommand,
+		IdentitiesOnly:         h.IdentitiesOnly,
+		CertificatePath:        h.CertificatePath,
+		CertificateData:        h.CertificateData,
+		AlgorithmPolicy:        h.AlgorithmPolicy,
+		CustomKex:              slices.Clone(h.CustomKex),
+		CustomCiphers:          slices.Clone(h.CustomCiphers),
+		CustomMACs:             slices.Clone(h.CustomMACs),
+		CustomHostKeys:         slices.Clone(h.CustomHostKeys),
+		HasTOTP:                h.TOTPSecret != "",
+		InteractiveOnly:        h.InteractiveOnly,
+		UseSystemProxy:         h.UseSystemProxy,
+		ProxyBypass:            h.ProxyBypass,
+		X11Forwarding:          h.X11Forwarding,
+		SeparateFileConn:       h.SeparateFileConn,
+		AutoFillEnabled:        h.AutoFillEnabled,
+		AutoFillRules:          sanitizeAutoFillRules(h.AutoFillRules),
 		OpenFilesByDefault:     h.Prefs.OpenFilesByDefault,
-		OpenMonitorByDefault: h.Prefs.OpenMonitorByDefault,
-		FollowCwd:            h.Prefs.FollowCwd,
-		MonitorIntervalMs:    interval,
-		Encoding:             encoding,
-		JumpEnabled:          h.Jump.Enabled,
-		ProxyType:            h.Proxy.Type,
-		HasPassword:          h.Auth.Password != "",
-		HasPrivateKey:        h.Auth.PrivateKeyPath != "" || h.Auth.PrivateKeyPem != "",
-		UseCount:             h.UseCount,
-		LastConnectedAt:      h.LastConnectedAt,
-		CreatedAt:            h.CreatedAt,
-		UpdatedAt:            h.UpdatedAt,
+		OpenMonitorByDefault:   h.Prefs.OpenMonitorByDefault,
+		FollowCwd:              h.Prefs.FollowCwd,
+		MonitorIntervalMs:      interval,
+		Encoding:               encoding,
+		JumpEnabled:            h.Jump.Enabled,
+		ProxyType:              h.Proxy.Type,
+		HasPassword:            h.Auth.Password != "",
+		HasPrivateKey:          h.Auth.PrivateKeyPath != "" || h.Auth.PrivateKeyPem != "",
+		UseCount:               h.UseCount,
+		LastConnectedAt:        h.LastConnectedAt,
+		CreatedAt:              h.CreatedAt,
+		UpdatedAt:              h.UpdatedAt,
 	}
 }
 
@@ -1121,9 +1231,14 @@ func (s *Store) HostSecrets(hostID string) []string {
 		return nil
 	}
 	var out []string
-	for _, candidate := range []string{h.Auth.Password, h.Auth.Passphrase, h.Proxy.Password} {
+	for _, candidate := range []string{h.Auth.Password, h.Auth.Passphrase, h.Proxy.Password, h.TOTPSecret} {
 		if candidate != "" {
 			out = append(out, candidate)
+		}
+	}
+	for _, rule := range h.AutoFillRules {
+		if rule.SecretRef != "" {
+			out = append(out, rule.SecretRef)
 		}
 	}
 	return out

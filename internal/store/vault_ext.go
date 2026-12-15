@@ -4,6 +4,7 @@ import (
 	"arcssh/internal/crypto"
 	"arcssh/internal/model"
 	syncpkg "arcssh/internal/sync"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,13 +31,28 @@ type persistedKeychain struct {
 
 func (s *Store) initVaultExtensions() error {
 	s.tombstones = make(map[string]int64)
-	_ = readJSON(filepath.Join(s.dir, tombstonesFileName), &s.tombstones)
+	tombPath := filepath.Join(s.dir, tombstonesFileName)
+	if tombData, err := os.ReadFile(tombPath); err == nil {
+		if jsonErr := json.Unmarshal(tombData, &s.tombstones); jsonErr != nil {
+			if kept, kErr := quarantineCorruptFile(tombPath); kErr == nil && kept != "" {
+				s.keptCorrupt = append(s.keptCorrupt, kept)
+			}
+			s.tombstones = make(map[string]int64)
+		}
+	}
 	if s.tombstones == nil {
 		s.tombstones = make(map[string]int64)
 	}
+	if pruned := syncpkg.PruneTombstoneMap(s.tombstones, time.Now().UnixMilli(), syncpkg.DefaultTombstoneRetention); pruned > 0 && !s.formatReadOnly {
+		_ = writeJSON(tombPath, s.tombstones)
+	}
 
 	var kc persistedKeychain
-	if err := readJSON(filepath.Join(s.dir, keychainFileName), &kc); err != nil {
+	if err := s.readObjectFile(filepath.Join(s.dir, keychainFileName), &kc, map[string]any{
+		"keys":          model.CredentialKey{},
+		"identities":    model.Identity{},
+		"proxyProfiles": model.ProxyProfile{},
+	}); err != nil {
 		return err
 	}
 	if kc.Keys == nil {
@@ -52,16 +68,20 @@ func (s *Store) initVaultExtensions() error {
 	s.identities = kc.Identities
 	s.proxyProfiles = kc.ProxyProfiles
 
-	tunnels, err := readList[model.TunnelRule](filepath.Join(s.dir, tunnelsFileName))
+	tunnels, envTun, err := readListManaged[model.TunnelRule](s, filepath.Join(s.dir, tunnelsFileName))
 	if errors.Is(err, os.ErrNotExist) {
 		tunnels = []model.TunnelRule{}
 	} else if err != nil {
 		return err
 	}
+	if s.listEnveloped == nil {
+		s.listEnveloped = make(map[string]bool)
+	}
+	s.listEnveloped[tunnelsFileName] = envTun
 	s.tunnels = tunnels
 
 	s.syncConfig = model.SyncConfig{Provider: "none", IntervalSec: 300}
-	if err := readJSON(filepath.Join(s.dir, syncConfigFileName), &s.syncConfig); err != nil {
+	if err := s.readObjectFile(filepath.Join(s.dir, syncConfigFileName), &s.syncConfig, nil); err != nil {
 		return err
 	}
 	if s.syncConfig.Provider == "" {
@@ -71,15 +91,15 @@ func (s *Store) initVaultExtensions() error {
 }
 
 func (s *Store) saveKeychainLocked(keys []model.CredentialKey, ids []model.Identity, proxies []model.ProxyProfile) error {
-	return writeJSON(filepath.Join(s.dir, keychainFileName), persistedKeychain{
+	return s.writeObjectFileLocked(filepath.Join(s.dir, keychainFileName), persistedKeychain{
 		Keys:          keys,
 		Identities:    ids,
 		ProxyProfiles: proxies,
-	})
+	}, []string{"keys", "identities", "proxyProfiles"})
 }
 
 func (s *Store) recordTombstoneLocked(kind, id string) {
-	if id == "" {
+	if id == "" || s.formatReadOnly {
 		return
 	}
 	if s.tombstones == nil {
@@ -139,8 +159,8 @@ func (s *Store) SaveCredentialKey(k model.CredentialKey) (model.CredentialKey, e
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return model.CredentialKey{}, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return model.CredentialKey{}, err
 	}
 
 	var prev *model.CredentialKey
@@ -237,8 +257,8 @@ func (s *Store) GetCredentialKeyDecrypted(id string) (model.CredentialKey, error
 func (s *Store) DeleteCredentialKey(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.keys, func(k model.CredentialKey) bool { return k.ID == id })
 	if idx < 0 {
@@ -279,8 +299,8 @@ func (s *Store) SaveIdentity(item model.Identity) (model.Identity, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return model.Identity{}, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return model.Identity{}, err
 	}
 
 	var prev *model.Identity
@@ -331,8 +351,8 @@ func (s *Store) SaveIdentity(item model.Identity) (model.Identity, error) {
 func (s *Store) DeleteIdentity(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.identities, func(v model.Identity) bool { return v.ID == id })
 	if idx < 0 {
@@ -366,8 +386,8 @@ func (s *Store) SaveProxyProfile(item model.ProxyProfile) (model.ProxyProfile, e
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return model.ProxyProfile{}, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return model.ProxyProfile{}, err
 	}
 
 	var prev *model.ProxyProfile
@@ -417,8 +437,8 @@ func (s *Store) SaveProxyProfile(item model.ProxyProfile) (model.ProxyProfile, e
 func (s *Store) DeleteProxyProfile(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.proxyProfiles, func(v model.ProxyProfile) bool { return v.ID == id })
 	if idx < 0 {
@@ -605,8 +625,8 @@ func (s *Store) SaveTunnelRule(r model.TunnelRule) (model.TunnelRule, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return model.TunnelRule{}, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return model.TunnelRule{}, err
 	}
 
 	now := time.Now().UnixMilli()
@@ -631,7 +651,7 @@ func (s *Store) SaveTunnelRule(r model.TunnelRule) (model.TunnelRule, error) {
 			next = append(next, r)
 		}
 	}
-	if err := writeJSON(filepath.Join(s.dir, tunnelsFileName), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, tunnelsFileName), next); err != nil {
 		return model.TunnelRule{}, err
 	}
 	s.tunnels = next
@@ -641,15 +661,15 @@ func (s *Store) SaveTunnelRule(r model.TunnelRule) (model.TunnelRule, error) {
 func (s *Store) DeleteTunnelRule(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	idx := slices.IndexFunc(s.tunnels, func(r model.TunnelRule) bool { return r.ID == id })
 	if idx < 0 {
 		return fmt.Errorf("tunnel rule %q not found", id)
 	}
 	next := slices.Delete(slices.Clone(s.tunnels), idx, idx+1)
-	if err := writeJSON(filepath.Join(s.dir, tunnelsFileName), next); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, tunnelsFileName), next); err != nil {
 		return err
 	}
 	s.tunnels = next
@@ -698,8 +718,8 @@ func (s *Store) SaveSyncConfig(cfg model.SyncConfig) (model.SyncConfig, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return model.SyncConfig{}, os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return model.SyncConfig{}, err
 	}
 
 	if cfg.TokenRef == "[sealed]" {
@@ -712,7 +732,7 @@ func (s *Store) SaveSyncConfig(cfg model.SyncConfig) (model.SyncConfig, error) {
 		cfg.TokenRef = enc
 	}
 
-	if err := writeJSON(filepath.Join(s.dir, syncConfigFileName), cfg); err != nil {
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, syncConfigFileName), cfg, nil); err != nil {
 		return model.SyncConfig{}, err
 	}
 	s.syncConfig = cfg
@@ -727,8 +747,8 @@ func (s *Store) SaveSyncConfig(cfg model.SyncConfig) (model.SyncConfig, error) {
 func (s *Store) UpdateSyncMetadata(gistID string, lastSyncAt int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 	next := s.syncConfig
 	if gistID != "" {
@@ -737,7 +757,7 @@ func (s *Store) UpdateSyncMetadata(gistID string, lastSyncAt int64) error {
 	if lastSyncAt > 0 {
 		next.LastSyncAt = lastSyncAt
 	}
-	if err := writeJSON(filepath.Join(s.dir, syncConfigFileName), next); err != nil {
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, syncConfigFileName), next, nil); err != nil {
 		return err
 	}
 	s.syncConfig = next
@@ -762,6 +782,7 @@ func (s *Store) ExportSyncSnapshot() (syncpkg.VaultSnapshot, error) {
 	for k, v := range s.tombstones {
 		deleted[k] = v
 	}
+	syncpkg.PruneTombstoneMap(deleted, time.Now().UnixMilli(), syncpkg.DefaultTombstoneRetention)
 	s.mu.RUnlock()
 
 	plainHosts := make([]model.HostConfig, len(hosts))
@@ -898,27 +919,28 @@ func (s *Store) ApplySyncSnapshot(snap syncpkg.VaultSnapshot) error {
 	for k, v := range snap.Deleted {
 		deleted[k] = v
 	}
+	syncpkg.PruneTombstoneMap(deleted, time.Now().UnixMilli(), syncpkg.DefaultTombstoneRetention)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
-		return os.ErrClosed
+	if err := s.checkWritableLocked(); err != nil {
+		return err
 	}
 
 	nextVault := vault{Groups: groups, Hosts: sealedHosts}
-	if err := writeJSON(filepath.Join(s.dir, "vault.json"), nextVault); err != nil {
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), nextVault, []string{"groups", "hosts"}); err != nil {
 		return err
 	}
 	if err := s.saveKeychainLocked(sealedKeys, sealedIDs, sealedProxies); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(s.dir, "snippets.json"), snippets); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "snippets.json"), snippets); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(s.dir, "services.json"), services); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, "services.json"), services); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(s.dir, tunnelsFileName), tunnels); err != nil {
+	if err := s.writeListFileLocked(filepath.Join(s.dir, tunnelsFileName), tunnels); err != nil {
 		return err
 	}
 	_ = writeJSON(filepath.Join(s.dir, tombstonesFileName), deleted)
@@ -935,4 +957,88 @@ func (s *Store) ApplySyncSnapshot(snap syncpkg.VaultSnapshot) error {
 	s.cancelFlushTimerLocked()
 	s.rebuildHostIndexLocked()
 	return nil
+}
+
+// ResetLostMasterKeyAndSecrets explicitly resets the unreadable master key and
+// clears orphaned ciphertext fields after archiving the unrecoverable raw files.
+// It must only be called following explicit user confirmation on crypto.ErrKeyLost.
+func (s *Store) ResetLostMasterKeyAndSecrets() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkWritableLocked(); err != nil {
+		return err
+	}
+
+	// Archive raw encrypted files before clearing secrets so nothing is silently lost.
+	backupDir := filepath.Join(s.dir, "backups")
+	if err := os.MkdirAll(backupDir, 0700); err == nil {
+		stamp := time.Now().UTC().Format("20060102-150405.000")
+		archive := make(map[string]json.RawMessage)
+		for _, fname := range []string{"vault.json", keychainFileName, syncConfigFileName} {
+			if raw, err := os.ReadFile(filepath.Join(s.dir, fname)); err == nil && json.Valid(raw) {
+				archive[fname] = raw
+			}
+		}
+		if len(archive) > 0 {
+			if encoded, err := json.MarshalIndent(archive, "", "  "); err == nil {
+				_ = WriteAtomic(filepath.Join(backupDir, "lost-key-archive-"+stamp+".json"), encoded)
+			}
+		}
+	}
+
+	nextHosts := slices.Clone(s.vault.Hosts)
+	for i := range nextHosts {
+		nextHosts[i].Auth.Password = ""
+		nextHosts[i].Auth.PrivateKeyPem = ""
+		nextHosts[i].Auth.Passphrase = ""
+		nextHosts[i].Proxy.Password = ""
+		nextHosts[i].TOTPSecret = ""
+		rules := slices.Clone(nextHosts[i].AutoFillRules)
+		for j := range rules {
+			rules[j].SecretRef = ""
+		}
+		nextHosts[i].AutoFillRules = rules
+	}
+	nextVault := vault{Groups: slices.Clone(s.vault.Groups), Hosts: nextHosts}
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), nextVault, []string{"groups", "hosts"}); err != nil {
+		return err
+	}
+
+	nextKeys := []model.CredentialKey{}
+	nextIDs := slices.Clone(s.identities)
+	for i := range nextIDs {
+		nextIDs[i].PasswordRef = ""
+	}
+	nextProxies := slices.Clone(s.proxyProfiles)
+	for i := range nextProxies {
+		nextProxies[i].PasswordRef = ""
+	}
+	if err := s.saveKeychainLocked(nextKeys, nextIDs, nextProxies); err != nil {
+		return err
+	}
+
+	nextSync := s.syncConfig
+	nextSync.TokenRef = ""
+	if err := s.writeObjectFileLocked(filepath.Join(s.dir, syncConfigFileName), nextSync, nil); err != nil {
+		return err
+	}
+
+	if err := crypto.ResetMasterKey(); err != nil {
+		return err
+	}
+
+	s.vault = nextVault
+	s.keys = nextKeys
+	s.identities = nextIDs
+	s.proxyProfiles = nextProxies
+	s.syncConfig = nextSync
+	s.dirtyVault = false
+	s.cancelFlushTimerLocked()
+	s.rebuildHostIndexLocked()
+	return nil
+}
+
+// DataDir returns the store's backing directory path.
+func (s *Store) DataDir() string {
+	return s.dir
 }

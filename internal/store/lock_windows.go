@@ -29,8 +29,8 @@ func (s *Store) Close() error {
 	s.closed = true
 	s.cancelFlushTimerLocked()
 	var flushErr error
-	if s.dirtyVault {
-		flushErr = writeJSON(filepath.Join(s.dir, "vault.json"), s.vault)
+	if s.dirtyVault && !s.formatReadOnly {
+		flushErr = s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), s.vault, []string{"groups", "hosts"})
 		if flushErr == nil {
 			s.dirtyVault = false
 		}

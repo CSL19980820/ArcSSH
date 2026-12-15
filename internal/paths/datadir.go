@@ -17,8 +17,9 @@ const (
 	ModePortable = "portable"
 	ModeStandard = "standard"
 
-	portableMarkerFile = "portable.arcssh"
-	legacyPortableFlag = "portable.flag"
+	portableMarkerFile     = "portable.arcssh"
+	legacyPortableFlag     = "portable.flag"
+	ElevatedInstanceSuffix = ".elevated"
 )
 
 // Resolution describes the active user data directory and how it was selected.
@@ -177,15 +178,211 @@ func probeDirWritable(dir string) bool {
 // scoped to the canonical data directory so portable and standard installs
 // can coexist cleanly.
 func SingleInstanceID(dataDir string) string {
-	clean := filepath.Clean(strings.TrimSpace(dataDir))
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
+	return SingleInstanceIDWithOptions(dataDir, false)
+}
+
+// SingleInstanceIDWithOptions returns SingleInstanceID with an optional ".elevated"
+// suffix when elevated is true so an elevated process maintains its own single-instance
+// identity separate from standard-privilege windows.
+func SingleInstanceIDWithOptions(dataDir string, elevated bool) string {
+	clean := canonicalDataDir(dataDir)
+	sum := sha256.Sum256([]byte(clean))
+	id := "com.arcssh.desktop." + hex.EncodeToString(sum[:16])
+	if elevated {
+		return id + ElevatedInstanceSuffix
+	}
+	return id
+}
+
+func canonicalDataDir(dataDir string) string {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		trimmed = "."
+	}
+	resolved, err := canonicalPathWith(trimmed, filepath.EvalSymlinks)
+	if err != nil {
+		clean := filepath.Clean(trimmed)
+		if abs, absErr := filepath.Abs(clean); absErr == nil {
+			clean = abs
+		}
+		if runtime.GOOS == "windows" {
+			clean = strings.ToLower(clean)
+		}
+		return clean
 	}
 	if runtime.GOOS == "windows" {
-		clean = strings.ToLower(clean)
+		resolved = strings.ToLower(resolved)
 	}
-	sum := sha256.Sum256([]byte(clean))
-	return "com.arcssh.desktop." + hex.EncodeToString(sum[:16])
+	return filepath.Clean(resolved)
+}
+
+func canonicalPathWith(path string, evalSymlinks func(string) (string, error)) (string, error) {
+	absolute, err := absolutePath(path)
+	if err != nil {
+		return "", err
+	}
+
+	var missing []string
+	current := absolute
+	for {
+		resolved, err := evalSymlinks(current)
+		if err == nil {
+			if len(missing) > 0 {
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", fmt.Errorf("%s is not a directory", resolved)
+				}
+			}
+			if cased, caseErr := canonicalExistingCase(resolved); caseErr == nil {
+				resolved = cased
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				part := missing[i]
+				if part == "." {
+					continue
+				}
+				if part == ".." {
+					parent := filepath.Dir(resolved)
+					if parent != resolved {
+						resolved = parent
+					}
+					continue
+				}
+				resolved = appendPathPart(resolved, part)
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent, part, ok := splitLastPathPart(current)
+		if !ok {
+			return "", err
+		}
+		missing = append(missing, part)
+		current = parent
+	}
+}
+
+func absolutePath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if volume := filepath.VolumeName(path); volume != "" {
+		return "", fmt.Errorf("relative path with volume %q is ambiguous", volume)
+	}
+	if len(cwd) > 0 && os.IsPathSeparator(cwd[len(cwd)-1]) {
+		return cwd + path, nil
+	}
+	return cwd + string(os.PathSeparator) + path, nil
+}
+
+func canonicalExistingCase(path string) (string, error) {
+	volume := canonicalVolume(filepath.VolumeName(path))
+	current := volume
+	if current == "" {
+		current = string(os.PathSeparator)
+	} else if !os.IsPathSeparator(current[len(current)-1]) {
+		current += string(os.PathSeparator)
+	}
+	for _, part := range pathParts(path[len(volume):]) {
+		entries, err := os.ReadDir(current)
+		if err != nil {
+			return "", err
+		}
+		wanted, err := os.Stat(filepath.Join(current, part))
+		if err != nil {
+			return "", err
+		}
+		actual := ""
+		for _, entry := range entries {
+			if !strings.EqualFold(entry.Name(), part) {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return "", err
+			}
+			if os.SameFile(info, wanted) {
+				actual = entry.Name()
+				break
+			}
+			if target, statErr := os.Stat(filepath.Join(current, entry.Name())); statErr == nil && os.SameFile(target, wanted) {
+				actual = entry.Name()
+				break
+			}
+		}
+		if actual == "" {
+			return "", fmt.Errorf("cannot determine on-disk case for %s", filepath.Join(current, part))
+		}
+		current = filepath.Join(current, actual)
+	}
+	return current, nil
+}
+
+func canonicalVolume(volume string) string {
+	if volume == "" {
+		return ""
+	}
+	return strings.ToLower(volume)
+}
+
+func pathParts(path string) []string {
+	var parts []string
+	for start := 0; start < len(path); {
+		for start < len(path) && os.IsPathSeparator(path[start]) {
+			start++
+		}
+		end := start
+		for end < len(path) && !os.IsPathSeparator(path[end]) {
+			end++
+		}
+		if end > start {
+			parts = append(parts, path[start:end])
+		}
+		start = end
+	}
+	return parts
+}
+
+func splitLastPathPart(path string) (parent, part string, ok bool) {
+	end := len(path)
+	for end > 0 && os.IsPathSeparator(path[end-1]) {
+		end--
+	}
+	volume := filepath.VolumeName(path)
+	if end <= len(volume) {
+		return "", "", false
+	}
+	start := end - 1
+	for start >= len(volume) && !os.IsPathSeparator(path[start]) {
+		start--
+	}
+	if start < len(volume) {
+		return "", "", false
+	}
+	part = path[start+1 : end]
+	parent = path[:start]
+	if parent == "" {
+		parent = string(os.PathSeparator)
+	} else if parent == volume {
+		parent += string(os.PathSeparator)
+	}
+	return parent, part, true
+}
+
+func appendPathPart(path, part string) string {
+	if len(path) > 0 && os.IsPathSeparator(path[len(path)-1]) {
+		return path + part
+	}
+	return path + string(os.PathSeparator) + part
 }
 
 // OpenDir opens dir in the host OS file manager without blocking the caller.
