@@ -3,6 +3,7 @@
 package main
 
 import (
+	"arcssh/internal/buildinfo"
 	"encoding/binary"
 	"fmt"
 	goruntime "runtime"
@@ -31,12 +32,6 @@ const (
 
 	wmHotkey = 0x0312
 
-	hotkeyIDMain = 1
-
-	modAlt      = 0x0001
-	modControl  = 0x0002
-	modShift    = 0x0004
-	modWin      = 0x0008
 	modNoRepeat = 0x4000
 
 	smXVirtualScreen  = 76
@@ -88,27 +83,27 @@ type trayHostItem struct {
 }
 
 type traySnapshot struct {
-	WindowHidden  bool
-	ActiveCount   int
-	CloseToTray   bool
-	QuickHosts    []trayHostItem
-	Tooltip       string
+	WindowHidden bool
+	ActiveCount  int
+	CloseToTray  bool
+	QuickHosts   []trayHostItem
+	Tooltip      string
 }
 
 type trayCallbacks struct {
-	Snapshot         func() traySnapshot
-	ShowWindow       func()
-	HideWindow       func()
-	QuickConnect     func()
-	CommandPalette   func()
-	NewHost          func()
-	ConnectHost      func(hostID string)
-	DisconnectAll    func()
-	OpenSettings     func()
-	OpenDataDir      func()
-	ToggleCloseTray  func()
-	OnGlobalHotkey   func()
-	Quit             func()
+	Snapshot        func() traySnapshot
+	ShowWindow      func()
+	HideWindow      func()
+	QuickConnect    func()
+	CommandPalette  func()
+	NewHost         func()
+	ConnectHost     func(hostID string)
+	DisconnectAll   func()
+	OpenSettings    func()
+	OpenDataDir     func()
+	ToggleCloseTray func()
+	OnGlobalHotkey  func()
+	Quit            func()
 }
 
 type winRect struct {
@@ -176,50 +171,53 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
-	procRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW         = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow           = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW             = modUser32.NewProc("GetMessageW")
-	procTranslateMessage        = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW            = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
-	procRegisterWindowMessageW  = modUser32.NewProc("RegisterWindowMessageW")
-	procCreatePopupMenu         = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW             = modUser32.NewProc("AppendMenuW")
-	procDestroyMenu             = modUser32.NewProc("DestroyMenu")
-	procTrackPopupMenuEx        = modUser32.NewProc("TrackPopupMenuEx")
-	procSetMenuDefaultItem      = modUser32.NewProc("SetMenuDefaultItem")
-	procGetCursorPos            = modUser32.NewProc("GetCursorPos")
-	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
-	procGetSystemMetrics        = modUser32.NewProc("GetSystemMetrics")
+	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
+	procRegisterWindowMessageW   = modUser32.NewProc("RegisterWindowMessageW")
+	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
+	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
+	procTrackPopupMenuEx         = modUser32.NewProc("TrackPopupMenuEx")
+	procSetMenuDefaultItem       = modUser32.NewProc("SetMenuDefaultItem")
+	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procGetSystemMetrics         = modUser32.NewProc("GetSystemMetrics")
 	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
-	procLoadIconW               = modUser32.NewProc("LoadIconW")
-	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
-	procRegisterHotKey          = modUser32.NewProc("RegisterHotKey")
-	procUnregisterHotKey        = modUser32.NewProc("UnregisterHotKey")
-	procMonitorFromRect         = modUser32.NewProc("MonitorFromRect")
-	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
+	procLoadIconW                = modUser32.NewProc("LoadIconW")
+	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
+	procRegisterHotKey           = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey         = modUser32.NewProc("UnregisterHotKey")
+	procMonitorFromRect          = modUser32.NewProc("MonitorFromRect")
+	procShellNotifyIconW         = modShell32.NewProc("Shell_NotifyIconW")
 )
 
 type systemTray struct {
-	cb              trayCallbacks
-	icoData         []byte
-	mu              sync.Mutex
-	hwnd            uintptr
-	hIcon           uintptr
-	ownIcon         bool
-	tipText         string
-	taskbarMsg      uint32
-	hotkeyReg       bool
-	hotkeySpec      string
-	pendingHotkey   *hotkeyReq
-	closed          bool
-	closeOnce       sync.Once
-	done            chan struct{}
-	menuOpen        bool
+	cb            trayCallbacks
+	icoData       []byte
+	mu            sync.Mutex
+	hwnd          uintptr
+	hIcon         uintptr
+	ownIcon       bool
+	tipText       string
+	taskbarMsg    uint32
+	hotkeyReg     bool
+	hotkeyID      int
+	hotkeySpec    string
+	hotkeyMods    uint32
+	hotkeyVK      uint32
+	pendingHotkey *hotkeyReq
+	closed        bool
+	closeOnce     sync.Once
+	done          chan struct{}
+	menuOpen      bool
 }
 
 var (
@@ -231,7 +229,7 @@ func startSystemTray(icoData []byte, cb trayCallbacks) *systemTray {
 	t := &systemTray{
 		cb:      cb,
 		icoData: icoData,
-		tipText: "ArcSSH",
+		tipText: buildinfo.ProductName,
 		done:    make(chan struct{}),
 	}
 	ready := make(chan struct{})
@@ -248,7 +246,7 @@ func (t *systemTray) UpdateTooltip(tip string) {
 		return
 	}
 	if tip == "" {
-		tip = "ArcSSH"
+		tip = buildinfo.ProductName
 	}
 	t.mu.Lock()
 	if t.closed || t.hwnd == 0 {
@@ -292,150 +290,44 @@ func (t *systemTray) applyHotkeyOnThread(hwnd uintptr) {
 	t.mu.Lock()
 	req := t.pendingHotkey
 	t.pendingHotkey = nil
-	wasReg := t.hotkeyReg
+	state := winHotkeyState{
+		active: t.hotkeyReg,
+		id:     t.hotkeyID,
+		spec:   t.hotkeySpec,
+		mods:   t.hotkeyMods,
+		vk:     t.hotkeyVK,
+	}
 	t.mu.Unlock()
 
 	if req == nil {
 		return
 	}
-	if wasReg {
-		procUnregisterHotKey.Call(hwnd, hotkeyIDMain)
+
+	err := applyWinHotkeyState(&state, req.spec, winHotkeyOps{
+		register: func(id int, mods, vk uint32) error {
+			ret, _, callErr := procRegisterHotKey.Call(hwnd, uintptr(id), uintptr(mods|modNoRepeat), uintptr(vk))
+			if ret == 0 {
+				if callErr != nil && callErr != syscall.Errno(0) {
+					return fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）: %v", req.spec, callErr)
+				}
+				return fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）", req.spec)
+			}
+			return nil
+		},
+		unregister: func(id int) {
+			procUnregisterHotKey.Call(hwnd, uintptr(id))
+		},
+	})
+	if err == nil {
 		t.mu.Lock()
-		t.hotkeyReg = false
-		t.hotkeySpec = ""
+		t.hotkeyReg = state.active
+		t.hotkeyID = state.id
+		t.hotkeySpec = state.spec
+		t.hotkeyMods = state.mods
+		t.hotkeyVK = state.vk
 		t.mu.Unlock()
 	}
-	if req.spec == "" {
-		req.done <- nil
-		return
-	}
-	mods, vk, err := parseWinHotkey(req.spec)
-	if err != nil {
-		req.done <- err
-		return
-	}
-	ret, _, callErr := procRegisterHotKey.Call(hwnd, hotkeyIDMain, uintptr(mods|modNoRepeat), uintptr(vk))
-	if ret == 0 {
-		if callErr != nil && callErr != syscall.Errno(0) {
-			req.done <- fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）: %v", req.spec, callErr)
-		} else {
-			req.done <- fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）", req.spec)
-		}
-		return
-	}
-	t.mu.Lock()
-	t.hotkeyReg = true
-	t.hotkeySpec = req.spec
-	t.mu.Unlock()
-	req.done <- nil
-}
-
-func parseWinHotkey(spec string) (uint32, uint32, error) {
-	parts := strings.Split(strings.TrimSpace(spec), "+")
-	var mods uint32
-	var keyPart string
-	for _, raw := range parts {
-		tok := strings.TrimSpace(raw)
-		if tok == "" {
-			continue
-		}
-		switch strings.ToLower(tok) {
-		case "ctrl", "control", "cmdorctrl", "mod":
-			mods |= modControl
-		case "alt", "option":
-			mods |= modAlt
-		case "shift":
-			mods |= modShift
-		case "win", "meta", "super", "cmd":
-			mods |= modWin
-		default:
-			if keyPart != "" {
-				return 0, 0, fmt.Errorf("全局热键 %q 包含多个主键", spec)
-			}
-			keyPart = tok
-		}
-	}
-	if mods == 0 || keyPart == "" {
-		return 0, 0, fmt.Errorf("全局热键 %q 需要至少一个修饰键（Ctrl/Alt/Shift/Win）和一个主键", spec)
-	}
-	vk, ok := lookupWinVK(keyPart)
-	if !ok {
-		return 0, 0, fmt.Errorf("不支持的全局热键主键 %q", keyPart)
-	}
-	return mods, vk, nil
-}
-
-func lookupWinVK(key string) (uint32, bool) {
-	upper := strings.ToUpper(strings.TrimSpace(key))
-	if len(upper) == 1 {
-		ch := upper[0]
-		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
-			return uint32(ch), true
-		}
-		switch ch {
-		case '`', '~':
-			return 0xC0, true
-		case '-':
-			return 0xBD, true
-		case '=':
-			return 0xBB, true
-		case '[':
-			return 0xDB, true
-		case ']':
-			return 0xDD, true
-		case '\\':
-			return 0xDC, true
-		case ';':
-			return 0xBA, true
-		case '\'':
-			return 0xDE, true
-		case ',':
-			return 0xBC, true
-		case '.':
-			return 0xBE, true
-		case '/':
-			return 0xBF, true
-		}
-	}
-	switch upper {
-	case "SPACE", "SPACEBAR":
-		return 0x20, true
-	case "BACKQUOTE", "GRAVE", "TILDE":
-		return 0xC0, true
-	case "TAB":
-		return 0x09, true
-	case "ENTER", "RETURN":
-		return 0x0D, true
-	case "ESC", "ESCAPE":
-		return 0x1B, true
-	case "UP", "ARROWUP":
-		return 0x26, true
-	case "DOWN", "ARROWDOWN":
-		return 0x28, true
-	case "LEFT", "ARROWLEFT":
-		return 0x25, true
-	case "RIGHT", "ARROWRIGHT":
-		return 0x27, true
-	case "HOME":
-		return 0x24, true
-	case "END":
-		return 0x23, true
-	case "PAGEUP":
-		return 0x21, true
-	case "PAGEDOWN":
-		return 0x22, true
-	case "INSERT":
-		return 0x2D, true
-	case "DELETE":
-		return 0x2E, true
-	}
-	if strings.HasPrefix(upper, "F") && len(upper) >= 2 {
-		var fn int
-		if _, err := fmt.Sscanf(upper[1:], "%d", &fn); err == nil && fn >= 1 && fn <= 24 {
-			return uint32(0x70 + fn - 1), true
-		}
-	}
-	return 0, false
+	req.done <- err
 }
 
 // isWindowRectVisible checks whether a saved window rectangle still intersects an active monitor
@@ -597,14 +489,25 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			t.applyHotkeyOnThread(hwnd)
 			return 0
 		case wmHotkey:
-			if int(wParam) == hotkeyIDMain && t.cb.OnGlobalHotkey != nil {
+			t.mu.Lock()
+			match := t.hotkeyReg && t.hotkeyID != 0 && int(wParam) == t.hotkeyID
+			t.mu.Unlock()
+			if match && t.cb.OnGlobalHotkey != nil {
 				go t.cb.OnGlobalHotkey()
 			}
 			return 0
 		case wmTrayClose:
-			if t.hotkeyReg {
-				procUnregisterHotKey.Call(hwnd, hotkeyIDMain)
-				t.hotkeyReg = false
+			t.mu.Lock()
+			wasReg := t.hotkeyReg
+			id := t.hotkeyID
+			t.hotkeyReg = false
+			t.hotkeyID = 0
+			t.hotkeySpec = ""
+			t.hotkeyMods = 0
+			t.hotkeyVK = 0
+			t.mu.Unlock()
+			if wasReg && id != 0 {
+				procUnregisterHotKey.Call(hwnd, uintptr(id))
 			}
 			t.deleteIcon()
 			procDestroyWindow.Call(hwnd)
@@ -733,7 +636,7 @@ func (t *systemTray) showContextMenu() {
 	appendMenuString(hMenu, closeFlags, cmdToggleClose, "关闭窗口时最小化到托盘")
 
 	appendMenuSeparator(hMenu)
-	appendMenuString(hMenu, mfString, cmdQuit, "退出 ArcSSH")
+	appendMenuString(hMenu, mfString, cmdQuit, "退出 "+buildinfo.ProductName)
 
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))

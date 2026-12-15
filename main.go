@@ -2,6 +2,9 @@ package main
 
 import (
 	"arcssh/internal/app"
+	"arcssh/internal/buildinfo"
+	"arcssh/internal/crashlog"
+	"arcssh/internal/memlimit"
 	"arcssh/internal/model"
 	"arcssh/internal/paths"
 	"arcssh/internal/store"
@@ -264,18 +267,18 @@ func (ap bootAppearance) cssVarsMap(accentColor string) map[string]string {
 		}
 	}
 	return map[string]string{
-		"--surface-0":         ap.surface0,
-		"--surface-1":         ap.surface1,
-		"--surface-2":         ap.surface2,
-		"--surface-3":         ap.surface3,
-		"--foreground":        ap.foreground,
-		"--muted-foreground":  ap.mutedForeground,
-		"--subtle-foreground": ap.subtleForeground,
-		"--primary":           brand,
+		"--surface-0":          ap.surface0,
+		"--surface-1":          ap.surface1,
+		"--surface-2":          ap.surface2,
+		"--surface-3":          ap.surface3,
+		"--foreground":         ap.foreground,
+		"--muted-foreground":   ap.mutedForeground,
+		"--subtle-foreground":  ap.subtleForeground,
+		"--primary":            brand,
 		"--primary-foreground": brandFg,
-		"--brand":             brand,
-		"--brand-foreground":  brandFg,
-		"--terminal-bg":       ap.terminalBg,
+		"--brand":              brand,
+		"--brand-foreground":   brandFg,
+		"--terminal-bg":        ap.terminalBg,
 	}
 }
 
@@ -490,9 +493,37 @@ func saveWindowState(dataDir string, ctx context.Context) {
 }
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
+	if handled, code := maybeRunSubcommand(os.Args[1:]); handled {
+		os.Exit(code)
 	}
+	if checkAsyncPreemptHooks() {
+		return
+	}
+	if logDir, err := run(); err != nil {
+		reportFatalStartupError(err, logDir)
+		os.Exit(1)
+	}
+}
+
+func formatFatalStartupMessage(productName string, err error, logDir string) (title, body string) {
+	if strings.TrimSpace(productName) == "" {
+		productName = "ArcSSH"
+	}
+	title = productName + " 无法启动"
+	body = fmt.Sprintf("%v", err)
+	if cleanDir := strings.TrimSpace(logDir); cleanDir != "" {
+		body += "\n\n日志目录：\n" + filepath.ToSlash(cleanDir) + "\n反馈问题时请附上其中的 arcssh.log（如存在 crash.log 请一并附上）。"
+	}
+	return title, body
+}
+
+func reportFatalStartupError(err error, logDir string) {
+	if err == nil {
+		return
+	}
+	log.Print(err)
+	title, body := formatFatalStartupMessage(buildinfo.ProductName, err, logDir)
+	showNativeErrorDialog(title, body)
 }
 
 func buildQuickTrayHosts(hosts []model.HostSummary) []trayHostItem {
@@ -542,21 +573,303 @@ func countActiveSessions(sessions []model.SessionInfo) int {
 	return n
 }
 
-func run() error {
+func countActiveTransfers(records []model.TransferRecord) int {
+	n := 0
+	for _, r := range records {
+		if r.Paused {
+			continue
+		}
+		switch r.Status {
+		case "running", "transferring", "planning", "pending", "connecting":
+			n++
+		}
+	}
+	return n
+}
+
+type toggleWindowAction uint8
+
+const (
+	toggleActionIgnore toggleWindowAction = iota
+	toggleActionShowAndFocus
+	toggleActionHide
+)
+
+func resolveToggleWindowAction(locked, windowHidden, minimised, foreground bool) toggleWindowAction {
+	if locked {
+		return toggleActionIgnore
+	}
+	if windowHidden || minimised || !foreground {
+		return toggleActionShowAndFocus
+	}
+	return toggleActionHide
+}
+
+const (
+	hotkeyIDMain = 1
+	hotkeyIDAlt  = 2
+
+	modAlt     = 0x0001
+	modControl = 0x0002
+	modShift   = 0x0004
+	modWin     = 0x0008
+)
+
+type winHotkeyState struct {
+	active bool
+	id     int
+	spec   string
+	mods   uint32
+	vk     uint32
+}
+
+type winHotkeyOps struct {
+	register   func(id int, mods, vk uint32) error
+	unregister func(id int)
+}
+
+// applyWinHotkeyState updates the registered global hotkey atomically:
+//  1. Validates and parses the new spec before touching any existing registration.
+//  2. If the new spec maps to the same (mods, vk) already registered, preserves it in place.
+//  3. Registers the new spec under an alternate hotkey ID first; only if that succeeds is
+//     the previous hotkey unregistered, ensuring a conflicting hotkey never drops the old one.
+func applyWinHotkeyState(st *winHotkeyState, spec string, ops winHotkeyOps) error {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		if st.active && st.id != 0 && ops.unregister != nil {
+			ops.unregister(st.id)
+		}
+		*st = winHotkeyState{}
+		return nil
+	}
+
+	mods, vk, err := parseWinHotkey(spec)
+	if err != nil {
+		return err
+	}
+	if st.active && st.mods == mods && st.vk == vk {
+		st.spec = spec
+		return nil
+	}
+
+	nextID := hotkeyIDMain
+	if st.active && st.id == hotkeyIDMain {
+		nextID = hotkeyIDAlt
+	}
+	if err := ops.register(nextID, mods, vk); err != nil {
+		return err
+	}
+
+	oldActive, oldID := st.active, st.id
+	*st = winHotkeyState{
+		active: true,
+		id:     nextID,
+		spec:   spec,
+		mods:   mods,
+		vk:     vk,
+	}
+	if oldActive && oldID != 0 && oldID != nextID && ops.unregister != nil {
+		ops.unregister(oldID)
+	}
+	return nil
+}
+
+func parseWinHotkey(spec string) (uint32, uint32, error) {
+	parts := strings.Split(strings.TrimSpace(spec), "+")
+	var mods uint32
+	var keyPart string
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		switch strings.ToLower(tok) {
+		case "ctrl", "control", "cmdorctrl", "mod":
+			mods |= modControl
+		case "alt", "option":
+			mods |= modAlt
+		case "shift":
+			mods |= modShift
+		case "win", "meta", "super", "cmd":
+			mods |= modWin
+		default:
+			if keyPart != "" {
+				return 0, 0, fmt.Errorf("全局热键 %q 包含多个主键", spec)
+			}
+			keyPart = tok
+		}
+	}
+	if mods == 0 || keyPart == "" {
+		return 0, 0, fmt.Errorf("全局热键 %q 需要至少一个修饰键（Ctrl/Alt/Shift/Win）和一个主键", spec)
+	}
+	vk, ok := lookupWinVK(keyPart)
+	if !ok {
+		return 0, 0, fmt.Errorf("不支持的全局热键主键 %q", keyPart)
+	}
+	return mods, vk, nil
+}
+
+func lookupWinVK(key string) (uint32, bool) {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if len(upper) == 1 {
+		ch := upper[0]
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			return uint32(ch), true
+		}
+		switch ch {
+		case '`', '~':
+			return 0xC0, true
+		case '-':
+			return 0xBD, true
+		case '=':
+			return 0xBB, true
+		case '[':
+			return 0xDB, true
+		case ']':
+			return 0xDD, true
+		case '\\':
+			return 0xDC, true
+		case ';':
+			return 0xBA, true
+		case '\'':
+			return 0xDE, true
+		case ',':
+			return 0xBC, true
+		case '.':
+			return 0xBE, true
+		case '/':
+			return 0xBF, true
+		}
+	}
+	switch upper {
+	case "SPACE", "SPACEBAR":
+		return 0x20, true
+	case "BACKQUOTE", "GRAVE", "TILDE":
+		return 0xC0, true
+	case "TAB":
+		return 0x09, true
+	case "ENTER", "RETURN":
+		return 0x0D, true
+	case "ESC", "ESCAPE":
+		return 0x1B, true
+	case "UP", "ARROWUP":
+		return 0x26, true
+	case "DOWN", "ARROWDOWN":
+		return 0x28, true
+	case "LEFT", "ARROWLEFT":
+		return 0x25, true
+	case "RIGHT", "ARROWRIGHT":
+		return 0x27, true
+	case "HOME":
+		return 0x24, true
+	case "END":
+		return 0x23, true
+	case "PAGEUP":
+		return 0x21, true
+	case "PAGEDOWN":
+		return 0x22, true
+	case "INSERT":
+		return 0x2D, true
+	case "DELETE":
+		return 0x2E, true
+	}
+	if strings.HasPrefix(upper, "F") && len(upper) >= 2 {
+		var fn int
+		if _, err := fmt.Sscanf(upper[1:], "%d", &fn); err == nil && fn >= 1 && fn <= 24 {
+			return uint32(0x70 + fn - 1), true
+		}
+	}
+	return 0, false
+}
+
+func run() (string, error) {
 	resolved, err := paths.ResolveDataDir()
 	if err != nil {
-		return fmt.Errorf("resolve ArcSSH data directory: %w", err)
+		return "", fmt.Errorf("resolve ArcSSH data directory: %w", err)
 	}
+
+	elevated := isProcessElevated()
+	instanceID := resolveSingleInstanceID(resolved.Dir, elevated)
+	logDir := crashlog.Dir(resolved.Dir)
+	if elevated {
+		logDir = filepath.Join(logDir, "elevated")
+	}
+
+	var crashSessMu sync.Mutex
+	var crashSess *crashlog.Session
+	activeLogDir := ""
+	startCrashLog := func() {
+		crashSessMu.Lock()
+		defer crashSessMu.Unlock()
+		if crashSess != nil {
+			return
+		}
+		sess, cerr := crashlog.Start(logDir)
+		if cerr != nil {
+			log.SetOutput(crashlog.NewSafeMultiWriter(os.Stderr))
+			log.Printf("arcssh: initialize crashlog: %v", cerr)
+			return
+		}
+		crashSess = sess
+		activeLogDir = logDir
+		log.SetOutput(crashlog.NewSafeMultiWriter(os.Stderr, sess))
+		if sess.PreviousCrash != "" {
+			log.Printf("arcssh: previous run ended unexpectedly; archived crash report: %s", sess.PreviousCrash)
+		}
+	}
+	stopCrashLog := func() {
+		crashSessMu.Lock()
+		sess := crashSess
+		crashSess = nil
+		crashSessMu.Unlock()
+		if sess != nil {
+			sess.Close()
+		}
+	}
+
+	if !hasExistingSingleInstance(instanceID) {
+		startCrashLog()
+	}
+	defer stopCrashLog()
+
+	initIntent := parseDesktopLaunchArgs(os.Args[1:])
 
 	var runtimeCtx atomic.Pointer[context.Context]
 	var forceQuit atomic.Bool
 	var windowHidden atomic.Bool
 	var lastNativeQuitReqNano atomic.Int64
+	var lastMemLimitRefreshNano atomic.Int64
 	var trayPtr atomic.Pointer[systemTray]
+	var pendingLocalShell atomic.Pointer[localShellIntent]
 	var started, stopped, quitOnce, initialRevealOnce sync.Once
 	ready, shutdown := make(chan struct{}), make(chan struct{})
 
+	if initIntent.Background {
+		windowHidden.Store(true)
+	}
+	if initIntent.LocalShell != nil && initIntent.OpenDir == "" {
+		pendingLocalShell.Store(initIntent.LocalShell)
+	}
+
 	var backend *app.App
+
+	isAppLocked := func() bool {
+		if backend == nil {
+			return false
+		}
+		st, lerr := backend.GetAppLockStatus()
+		return lerr == nil && st.Enabled && st.Locked
+	}
+
+	flushPendingLocalShell := func() {
+		ls := pendingLocalShell.Swap(nil)
+		if ls == nil || isAppLocked() {
+			return
+		}
+		if ctx := runtimeCtx.Load(); ctx != nil {
+			runtime.EventsEmit(*ctx, "os:open-local-shell", ls)
+		}
+	}
 
 	revealInitialWindow := func() {
 		initialRevealOnce.Do(func() {
@@ -565,6 +878,7 @@ func run() error {
 			}
 			if ctx := runtimeCtx.Load(); ctx != nil {
 				runtime.WindowShow(*ctx)
+				focusMainWindowNative(*ctx)
 			}
 		})
 	}
@@ -575,20 +889,44 @@ func run() error {
 		}
 	}
 
+	refreshMemoryLimit := func(force bool) {
+		if backend == nil {
+			return
+		}
+		now := time.Now().UnixNano()
+		if !force {
+			prev := lastMemLimitRefreshNano.Load()
+			if now-prev < int64(2*time.Second) {
+				return
+			}
+		}
+		lastMemLimitRefreshNano.Store(now)
+
+		activeSessions := 0
+		if sessions, serr := backend.ListSessions(); serr == nil {
+			activeSessions = countActiveSessions(sessions)
+		}
+		activeTransfers := 0
+		if transfers, terr := backend.SftpListTransfers(); terr == nil {
+			activeTransfers = countActiveTransfers(transfers)
+		}
+		memlimit.ApplyCounts(activeSessions, activeTransfers, 0)
+	}
+
 	refreshTrayTooltip := func() {
 		t := trayPtr.Load()
 		if t == nil || backend == nil {
 			return
 		}
-		sessions, err := backend.ListSessions()
-		if err != nil {
+		sessions, serr := backend.ListSessions()
+		if serr != nil {
 			return
 		}
 		active := countActiveSessions(sessions)
 		if active > 0 {
-			t.UpdateTooltip(fmt.Sprintf("ArcSSH — %d 个活跃会话", active))
+			t.UpdateTooltip(fmt.Sprintf("%s — %d 个活跃会话", buildinfo.ProductName, active))
 		} else {
-			t.UpdateTooltip("ArcSSH")
+			t.UpdateTooltip(buildinfo.ProductName)
 		}
 	}
 
@@ -597,6 +935,7 @@ func run() error {
 			windowHidden.Store(false)
 			runtime.WindowUnminimise(*ctx)
 			runtime.WindowShow(*ctx)
+			focusMainWindowNative(*ctx)
 		}
 	}
 
@@ -608,32 +947,58 @@ func run() error {
 	}
 
 	toggleMainWindow := func() {
-		if ctx := runtimeCtx.Load(); ctx != nil {
-			if windowHidden.Load() || runtime.WindowIsMinimised(*ctx) {
-				showMainWindow()
-			} else {
-				hideMainWindow()
-			}
+		ctx := runtimeCtx.Load()
+		if ctx == nil {
+			return
+		}
+		switch resolveToggleWindowAction(
+			isAppLocked(),
+			windowHidden.Load(),
+			runtime.WindowIsMinimised(*ctx),
+			isMainWindowForeground(*ctx),
+		) {
+		case toggleActionShowAndFocus:
+			showMainWindow()
+		case toggleActionHide:
+			hideMainWindow()
+		case toggleActionIgnore:
 		}
 	}
 
-	forwardLaunchArgs := func(args []string) {
-		openDir, sshReq := app.ParseLaunchArgs(args)
-		if openDir == "" && sshReq == nil {
+	deliverLaunchIntent := func(intent desktopLaunchIntent) {
+		if intent.OpenDir == "" && intent.SSHReq == nil && intent.LocalShell == nil {
 			return
 		}
 		if ctx := runtimeCtx.Load(); ctx != nil {
-			if openDir != "" {
-				runtime.EventsEmit(*ctx, "os:open-dir", openDir)
+			if isAppLocked() {
+				return
 			}
-			if sshReq != nil {
-				runtime.EventsEmit(*ctx, "os:ssh-deeplink", sshReq)
+			if intent.LocalShell != nil && intent.LocalShell.Profile != "" {
+				runtime.EventsEmit(*ctx, "os:open-local-shell", intent.LocalShell)
+			} else if intent.OpenDir != "" {
+				runtime.EventsEmit(*ctx, "os:open-dir", intent.OpenDir)
+			} else if intent.LocalShell != nil {
+				runtime.EventsEmit(*ctx, "os:open-local-shell", intent.LocalShell)
+			}
+			if intent.SSHReq != nil {
+				runtime.EventsEmit(*ctx, "os:ssh-deeplink", intent.SSHReq)
 			}
 			return
 		}
 		if backend != nil {
-			backend.SetPendingLaunchIntent(openDir, sshReq)
+			backend.SetPendingLaunchIntent(intent.OpenDir, intent.SSHReq)
+			if intent.LocalShell != nil && intent.OpenDir == "" {
+				pendingLocalShell.Store(intent.LocalShell)
+			}
 		}
+	}
+
+	forwardLaunchArgs := func(args []string, workDir string) {
+		intent := parseDesktopLaunchArgsWithWorkDir(args, workDir)
+		if !intent.Background {
+			showMainWindow()
+		}
+		deliverLaunchIntent(intent)
 	}
 
 	var shutdownErr error
@@ -705,8 +1070,12 @@ func run() error {
 		if ctx := runtimeCtx.Load(); ctx != nil {
 			runtime.EventsEmit(*ctx, name, value)
 		}
-		if name == "session:status" || name == "session:closed" {
+		switch name {
+		case "session:status", "session:closed":
 			go refreshTrayTooltip()
+			go refreshMemoryLimit(false)
+		case "transfer:progress":
+			go refreshMemoryLimit(false)
 		}
 	}), app.Dialogs{
 		SelectPrivateKey: func() (string, error) {
@@ -755,10 +1124,12 @@ func run() error {
 		HideToTray: hideMainWindow,
 	})
 	if err != nil {
-		return fmt.Errorf("initialize ArcSSH: %w", err)
+		initErr := fmt.Errorf("initialize ArcSSH: %w", err)
+		log.Printf("arcssh: %v", initErr)
+		return activeLogDir, initErr
 	}
-	if initOpenDir, initSSHReq := app.ParseLaunchArgs(os.Args[1:]); initOpenDir != "" || initSSHReq != nil {
-		backend.SetPendingLaunchIntent(initOpenDir, initSSHReq)
+	if initIntent.OpenDir != "" || initIntent.SSHReq != nil {
+		backend.SetPendingLaunchIntent(initIntent.OpenDir, initIntent.SSHReq)
 	}
 	backend.SetGlobalHotkeyHook(func(spec string) error {
 		if t := trayPtr.Load(); t != nil {
@@ -770,6 +1141,9 @@ func run() error {
 
 	emitTrayAction := func(action string) {
 		showMainWindow()
+		if isAppLocked() {
+			return
+		}
 		if ctx := runtimeCtx.Load(); ctx != nil {
 			runtime.EventsEmit(*ctx, "tray:action", action)
 		}
@@ -787,17 +1161,17 @@ func run() error {
 		}
 	}
 	appOpts := &options.App{
-		Title:              "ArcSSH",
-		Width:              initWidth,
-		Height:             initHeight,
-		MinWidth:           800,
-		MinHeight:          550,
-		StartHidden:        true,
-		WindowStartState:   windowStartState,
-		CSSDragProperty:    "--wails-draggable",
-		CSSDragValue:       "drag",
-		DragAndDrop:        &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: false, CSSDropProperty: "--wails-drop-target", CSSDropValue: "drop"},
-		BackgroundColour:   appearance.bg,
+		Title:            buildinfo.ProductName,
+		Width:            initWidth,
+		Height:           initHeight,
+		MinWidth:         800,
+		MinHeight:        550,
+		StartHidden:      true,
+		WindowStartState: windowStartState,
+		CSSDragProperty:  "--wails-draggable",
+		CSSDragValue:     "drag",
+		DragAndDrop:      &options.DragAndDrop{EnableFileDrop: true, DisableWebViewDrop: false, CSSDropProperty: "--wails-drop-target", CSSDropValue: "drop"},
+		BackgroundColour: appearance.bg,
 		AssetServer: &assetserver.Options{
 			Assets:     assets,
 			Middleware: bootHTMLMiddleware(backend.GetAppPrefs),
@@ -806,16 +1180,29 @@ func run() error {
 		LogLevel:           logger.WARNING,
 		LogLevelProduction: logger.WARNING,
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId: paths.SingleInstanceID(resolved.Dir),
+			UniqueId: instanceID,
 			OnSecondInstanceLaunch: func(data options.SecondInstanceData) {
-				showMainWindow()
-				forwardLaunchArgs(data.Args)
+				forwardLaunchArgs(data.Args, data.WorkingDirectory)
 			},
 		},
 		OnStartup: func(ctx context.Context) {
 			started.Do(func() {
+				startCrashLog()
 				runtimeCtx.Store(&ctx)
 				close(ready)
+				refreshMemoryLimit(true)
+				go func() {
+					ticker := time.NewTicker(30 * time.Second)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ticker.C:
+							refreshMemoryLimit(true)
+						case <-shutdown:
+							return
+						}
+					}
+				}()
 				if hasSavedWin {
 					if isWindowRectVisible(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height) {
 						runtime.WindowSetPosition(ctx, savedWin.X, savedWin.Y)
@@ -841,17 +1228,35 @@ func run() error {
 					NewHost:        func() { emitTrayAction("new-host") },
 					ConnectHost: func(hostID string) {
 						showMainWindow()
+						if isAppLocked() {
+							return
+						}
 						if c := runtimeCtx.Load(); c != nil {
 							runtime.EventsEmit(*c, "tray:connect-host", hostID)
 						}
 					},
 					DisconnectAll: func() {
+						if isAppLocked() {
+							showMainWindow()
+							return
+						}
 						_ = backend.CloseAllSessions()
 						refreshTrayTooltip()
+						go refreshMemoryLimit(true)
 					},
 					OpenSettings: func() { emitTrayAction("settings") },
-					OpenDataDir:  func() { _ = backend.OpenDataDir() },
+					OpenDataDir: func() {
+						if isAppLocked() {
+							showMainWindow()
+							return
+						}
+						_ = backend.OpenDataDir()
+					},
 					ToggleCloseTray: func() {
+						if isAppLocked() {
+							showMainWindow()
+							return
+						}
 						prefs := backend.GetAppPrefs()
 						prefs.CloseToTray = !prefs.CloseToTray
 						if err := backend.SaveAppPrefs(prefs); err == nil {
@@ -874,6 +1279,7 @@ func run() error {
 				select {
 				case <-time.After(450 * time.Millisecond):
 					revealInitialWindow()
+					flushPendingLocalShell()
 				case <-shutdown:
 				}
 			}()
@@ -908,16 +1314,21 @@ func run() error {
 			return false
 		},
 		OnShutdown: func(context.Context) { closeApp() },
-		Bind:       []interface{}{&App{App: backend, onUIReady: revealInitialWindow}},
+		Bind: []interface{}{&App{App: backend, onUIReady: func() {
+			revealInitialWindow()
+			flushPendingLocalShell()
+		}}},
 	}
 	applyPlatformOptions(appOpts, appearance, appIcon)
 
 	err = wails.Run(appOpts)
 	if err != nil {
 		closeApp()
-		return errors.Join(err, shutdownErr)
+		joined := errors.Join(err, shutdownErr)
+		log.Printf("arcssh: runtime failure: %v", joined)
+		return activeLogDir, joined
 	}
-	return shutdownErr
+	return activeLogDir, shutdownErr
 }
 
 // Wails can include serialized requests and responses in any log message.
@@ -929,4 +1340,8 @@ func (privateLogger) Debug(string)   {}
 func (privateLogger) Info(string)    {}
 func (privateLogger) Warning(string) { log.Print("Wails warning (details withheld)") }
 func (privateLogger) Error(string)   { log.Print("Wails error (details withheld)") }
-func (privateLogger) Fatal(string)   { log.Fatal("Wails fatal error (details withheld)") }
+func (privateLogger) Fatal(string) {
+	err := errors.New("Wails fatal error (details withheld)")
+	reportFatalStartupError(err, "")
+	os.Exit(1)
+}
