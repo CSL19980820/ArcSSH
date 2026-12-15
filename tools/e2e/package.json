@@ -1,0 +1,15 @@
+{
+  "name": "arcssh-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Playwright UI E2E suite for ArcSSH devserver + demo-sshd",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:smoke": "go test -v -count=1 ./"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "@types/node": "^22.0.0"
+  }
+}

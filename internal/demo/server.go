@@ -43,9 +43,15 @@ type Server struct {
 	wg             sync.WaitGroup
 	samples        atomic.Uint64
 	serviceSamples atomic.Uint64
+	opts           Options
+	faults         *faultState
 }
 
 func Start(root string) (*Server, error) {
+	return StartWithOptions(root, optionsFromEnv())
+}
+
+func StartWithOptions(root string, opts Options) (*Server, error) {
 	files, err := newFilesystem(root)
 	if err != nil {
 		return nil, err
@@ -66,13 +72,16 @@ func Start(root string) (*Server, error) {
 		}
 		return nil, nil
 	}}
+	if opts.KBI {
+		configureKBIAuth(config)
+	}
 	config.AddHostKey(signer)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		files.root.Close()
 		return nil, err
 	}
-	s := &Server{listener: listener, files: files, sshConfig: config, Port: listener.Addr().(*net.TCPAddr).Port, clients: make(map[net.Conn]struct{})}
+	s := &Server{listener: listener, files: files, sshConfig: config, Port: listener.Addr().(*net.TCPAddr).Port, clients: make(map[net.Conn]struct{}), opts: opts, faults: newFaultState()}
 	if err := s.startHealth(); err != nil {
 		return nil, errors.Join(err, listener.Close(), files.root.Close())
 	}
@@ -147,10 +156,16 @@ func (s *Server) serve(conn net.Conn) {
 			}
 		}
 	})
+	guard := s.newConnSessionGuard()
 	for incoming := range channels {
+		if incoming.ChannelType() == "session" && !guard.tryAcquire() {
+			_ = incoming.Reject(ssh.Prohibited, "only one session channel permitted")
+			continue
+		}
 		handlers.Go(func() {
 			switch incoming.ChannelType() {
 			case "session":
+				defer guard.release()
 				s.session(incoming, conn)
 			case "direct-tcpip":
 				s.forward(incoming)
@@ -217,7 +232,7 @@ func (s *Server) session(incoming ssh.NewChannel, conn net.Conn) {
 			if req.Type != "shell" && ssh.Unmarshal(req.Payload, &payload) != nil {
 				break
 			}
-			if req.Type == "subsystem" && payload.Value != "sftp" {
+			if req.Type == "subsystem" && (payload.Value != "sftp" || s.opts.SCPOnly) {
 				break
 			}
 			accepted = true
@@ -233,6 +248,10 @@ func (s *Server) session(incoming ssh.NewChannel, conn net.Conn) {
 				case "shell":
 					s.shell(channel, conn)
 				case "subsystem":
+					if s.opts.SFTPStall {
+						s.stallChannel(channel)
+						break
+					}
 					h := s.files
 					server := sftp.NewRequestServer(channel, sftp.Handlers{FileGet: h, FilePut: h, FileCmd: h, FileList: h}, sftp.WithStartDirectory(Home))
 					defer server.Close()
@@ -298,6 +317,9 @@ func (s *Server) exec(channel ssh.Channel, command string) {
 			exit(channel, 0)
 		}
 	default:
+		if s.execFileOp(channel, command) {
+			return
+		}
 		if _, err := fmt.Fprintln(channel.Stderr(), "demo: unsupported command"); err == nil {
 			exit(channel, 127)
 		}
