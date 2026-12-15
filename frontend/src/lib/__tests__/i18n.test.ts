@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { en } from '@/lib/i18n/en'
 import { zhCN, type I18nKey } from '@/lib/i18n/zh-CN'
-import { resolveLocale, translate } from '@/lib/i18n'
+import { detectSystemLocale, resolveLocale, translate } from '@/lib/i18n'
 
 function extractPlaceholders(template: string): string[] {
   const tokens = new Set<string>()
@@ -55,7 +55,23 @@ describe('i18n dictionaries and translate()', () => {
   it('resolves explicit locales and defaults cleanly in node environment', () => {
     expect(resolveLocale('zh-CN')).toBe('zh-CN')
     expect(resolveLocale('en')).toBe('en')
-    expect(resolveLocale('')).toBe('zh-CN')
-    expect(resolveLocale(undefined)).toBe('zh-CN')
+    expect(resolveLocale('')).toBe(detectSystemLocale())
+    expect(resolveLocale(undefined)).toBe(detectSystemLocale())
+
+    try {
+      vi.stubGlobal('navigator', { language: 'zh-CN', languages: ['zh-CN'] })
+      expect(detectSystemLocale()).toBe('zh-CN')
+      expect(resolveLocale('')).toBe('zh-CN')
+
+      vi.stubGlobal('navigator', { language: 'en-US', languages: ['en-US'] })
+      expect(detectSystemLocale()).toBe('en')
+      expect(resolveLocale(undefined)).toBe('en')
+
+      vi.stubGlobal('navigator', undefined)
+      expect(detectSystemLocale()).toBe('zh-CN')
+      expect(resolveLocale('')).toBe('zh-CN')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

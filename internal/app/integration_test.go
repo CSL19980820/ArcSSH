@@ -280,7 +280,7 @@ func terminal(t *testing.T, endpoint string) *websocket.Conn {
 		t.Fatal("dial terminal:", err)
 	}
 	t.Cleanup(func() { ws.Close() })
-	check(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)))
+	check(t, ws.SetReadDeadline(time.Now().Add(15*time.Second)))
 	return ws
 }
 

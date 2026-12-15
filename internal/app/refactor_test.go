@@ -253,6 +253,7 @@ func TestDemoStressCommandsSftpBatchAndConfigImportExport(t *testing.T) {
 		check(t, h.app.SftpDeletePaths(sess.SessionID, []string{demo.Home + "/bigtest"}))
 
 		// 5) drop closes underlying TCP connection cleanly, then ReconnectSession restores the same sessionId in place.
+		check(t, ws.SetReadDeadline(time.Now().Add(15*time.Second)))
 		check(t, ws.WriteMessage(websocket.BinaryMessage, append([]byte{0}, []byte("drop\r")...)))
 		readPTY(t, ws, "Simulating network drop")
 		ws.Close()

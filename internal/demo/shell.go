@@ -188,6 +188,8 @@ func (s *Server) runShellCommand(channel ssh.Channel, conn net.Conn, command str
 		return false
 	case "drop":
 		_, _ = io.WriteString(channel, "\x1b[33mSimulating network drop...\x1b[0m\r\n")
+		// Allow SSH channel data packet to flush to the peer before closing TCP under -race timing.
+		time.Sleep(40 * time.Millisecond)
 		if conn != nil {
 			_ = conn.Close()
 		}

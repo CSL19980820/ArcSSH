@@ -25,6 +25,10 @@ func NormalizeOpenDirArg(raw string) string {
 			s = candidate
 		}
 	}
+	// Strip non-root trailing Windows backslash so Linux hosts normalize Windows paths identically to Windows filepath.Clean.
+	if strings.HasSuffix(s, `\`) && !(len(s) == 3 && s[1] == ':') {
+		s = strings.TrimRight(s, `\`)
+	}
 	return filepath.Clean(s)
 }
 

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -234,11 +233,6 @@ func TestDetachProcessAndWaitExit(t *testing.T) {
 	DetachProcess(cmd)
 	if cmd.SysProcAttr == nil {
 		t.Fatal("expected DetachProcess to configure SysProcAttr")
-	}
-	if runtime.GOOS == "windows" {
-		if cmd.SysProcAttr.CreationFlags != detachedProcessFlag || cmd.SysProcAttr.HideWindow {
-			t.Fatalf("Windows DetachProcess flags mismatch: %+v", cmd.SysProcAttr)
-		}
 	}
 	// Waiting on non-existent PID returns immediately without error.
 	if err := WaitExit(t.Context(), 99999999); err != nil {

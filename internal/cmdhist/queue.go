@@ -16,6 +16,7 @@ type Queue struct {
 
 	mu       sync.Mutex
 	pending  []batchItem
+	inFlight int
 	lastErr  error
 	closed   bool
 	closeErr error
@@ -86,6 +87,7 @@ func (q *Queue) Flush() error {
 	q.mu.Lock()
 	batch := q.pending
 	q.pending = nil
+	q.inFlight += len(batch)
 	q.mu.Unlock()
 
 	if len(batch) == 0 {
@@ -96,12 +98,14 @@ func (q *Queue) Flush() error {
 	}
 	if err := q.store.recordBatch(batch); err != nil {
 		q.mu.Lock()
+		q.inFlight -= len(batch)
 		q.pending = append(batch, q.pending...)
 		q.lastErr = err
 		q.mu.Unlock()
 		return err
 	}
 	q.mu.Lock()
+	q.inFlight -= len(batch)
 	q.lastErr = nil
 	q.mu.Unlock()
 	return nil
@@ -111,7 +115,7 @@ func (q *Queue) Flush() error {
 func (q *Queue) PendingCount() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.pending)
+	return len(q.pending) + q.inFlight
 }
 
 // Suggest flushes any queued commands before returning ranked prefix matches.

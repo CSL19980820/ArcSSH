@@ -124,10 +124,14 @@ func TestSingleInstanceIDCanonicalizesCaseAndSymlinks(t *testing.T) {
 	}
 
 	// Verify layer-by-layer symlink resolution even when tail directories do not exist yet.
+	resolvedRealDir := realDir
+	if evaled, evalErr := filepath.EvalSymlinks(realDir); evalErr == nil {
+		resolvedRealDir = evaled
+	}
 	aliasDir := filepath.Join(root, "symlink-alias")
 	got, err := canonicalPathWith(filepath.Join(aliasDir, "nested", "future"), func(p string) (string, error) {
 		if filepath.Clean(p) == filepath.Clean(aliasDir) {
-			return realDir, nil
+			return resolvedRealDir, nil
 		}
 		if strings.HasPrefix(p, aliasDir) {
 			return "", os.ErrNotExist
