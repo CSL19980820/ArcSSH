@@ -1,47 +1,48 @@
 package sftp
 
 import (
+	"arcssh/internal/charset"
 	"arcssh/internal/model"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/pkg/sftp"
-	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // NormalizeFilenameEncoding normalizes a remote filename encoding preference.
+// Supports UTF-8 and all 11 legacy encodings from internal/charset, falling back to "utf-8".
 func NormalizeFilenameEncoding(enc string) string {
-	switch strings.ToLower(strings.TrimSpace(enc)) {
-	case "gbk", "gb18030", "gb2312":
-		return "gb18030"
-	default:
+	norm, ok := charset.Normalize(enc)
+	if !ok || norm == charset.UTF8 {
 		return "utf-8"
 	}
+	return strings.ToLower(norm)
 }
 
-// DecodeRemoteFilename converts a raw remote filename/path encoded in GB18030 into UTF-8.
-// Valid UTF-8 or non-GB18030 settings are returned unchanged.
+// DecodeRemoteFilename decodes a raw remote filename/path into UTF-8 using segment-by-segment
+// round-trip verification so unrepresentable or mixed UTF-8 segments keep their exact raw bytes.
 func DecodeRemoteFilename(raw, encoding string) string {
-	if raw == "" || NormalizeFilenameEncoding(encoding) != "gb18030" {
+	if raw == "" {
 		return raw
 	}
-	if utf8.ValidString(raw) {
+	norm := NormalizeFilenameEncoding(encoding)
+	if norm == "utf-8" {
 		return raw
 	}
-	decoded, err := simplifiedchinese.GB18030.NewDecoder().String(raw)
-	if err != nil {
-		return strings.ToValidUTF8(raw, "\uFFFD")
-	}
-	return decoded
+	return charset.DecodeFilename(raw, norm)
 }
 
-// EncodeRemoteFilename converts a UTF-8 display path/name back to raw GB18030 bytes
-// when communicating with legacy GBK/GB18030 remote servers.
+// EncodeRemoteFilename converts a UTF-8 display path/name back to raw server bytes
+// for legacy encodings. If displayPath already holds non-UTF-8 raw bytes (such as RawPath)
+// or contains characters unrepresentable in encoding, it returns displayPath unchanged.
 func EncodeRemoteFilename(displayPath, encoding string) string {
-	if displayPath == "" || NormalizeFilenameEncoding(encoding) != "gb18030" {
+	if displayPath == "" {
 		return displayPath
 	}
-	// Pure ASCII paths are identical in UTF-8 and GB18030.
+	norm := NormalizeFilenameEncoding(encoding)
+	if norm == "utf-8" || !utf8.ValidString(displayPath) {
+		return displayPath
+	}
 	asciiOnly := true
 	for i := 0; i < len(displayPath); i++ {
 		if displayPath[i] >= 0x80 {
@@ -52,19 +53,35 @@ func EncodeRemoteFilename(displayPath, encoding string) string {
 	if asciiOnly {
 		return displayPath
 	}
-	encoded, err := simplifiedchinese.GB18030.NewEncoder().String(displayPath)
+	encoded, err := charset.EncodeFilename(displayPath, norm)
 	if err != nil {
 		return displayPath
 	}
 	return encoded
 }
 
-// ListAllWithEncoding lists all entries (including dot-files) while applying optional GB18030 filename decoding.
+// EncodeRemoteFilenameStrict encodes a UTF-8 display name/path to the configured server
+// encoding and returns an error when any character cannot round-trip faithfully.
+// Raw non-UTF-8 server paths (RawPath) pass through unchanged.
+func EncodeRemoteFilenameStrict(displayPath, encoding string) (string, error) {
+	if displayPath == "" {
+		return displayPath, nil
+	}
+	norm := NormalizeFilenameEncoding(encoding)
+	if norm == "utf-8" || !utf8.ValidString(displayPath) {
+		return displayPath, nil
+	}
+	return charset.EncodeFilename(displayPath, norm)
+}
+
+// ListAllWithEncoding lists all entries (including dot-files) while applying optional filename decoding
+// and populating RawPath with the exact raw server byte path.
 func ListAllWithEncoding(c *sftp.Client, dir, filenameEncoding string) ([]model.SftpEntry, error) {
 	return ListWithEncoding(c, dir, true, filenameEncoding)
 }
 
-// ListWithEncoding lists a remote directory while applying optional GB18030 filename decoding.
+// ListWithEncoding lists a remote directory while applying optional filename decoding
+// and populating RawPath with the exact raw server byte path.
 func ListWithEncoding(c *sftp.Client, dir string, showHidden bool, filenameEncoding string) ([]model.SftpEntry, error) {
 	enc := NormalizeFilenameEncoding(filenameEncoding)
 	return listWithEncodingCore(c, dir, showHidden, enc)

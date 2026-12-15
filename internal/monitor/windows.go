@@ -1038,11 +1038,16 @@ func listWindowsContainers(ctx context.Context, client *ssh.Client) ([]Container
 $rt = ''
 if (Get-Command docker -ErrorAction SilentlyContinue) { $rt = 'docker' }
 elseif (Get-Command podman -ErrorAction SilentlyContinue) { $rt = 'podman' }
+elseif (Get-Command nerdctl -ErrorAction SilentlyContinue) { $rt = 'nerdctl' }
 if ($rt -ne '') {
   Write-Output '@@rt'
   Write-Output $rt
   Write-Output '@@ps'
-  & $rt ps -a --format "{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.State}}|{{.Ports}}" 2>$null
+  if ($rt -eq 'nerdctl') {
+    & $rt ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "nerdctl/networks"}}' 2>$null
+  } else {
+    & $rt ps -a --format "{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.State}}|{{.Ports}}" 2>$null
+  }
 }
 `
 	out, err := run(ctx, client, encodePowerShellCommand(script))

@@ -184,10 +184,16 @@ func (c *ScpClient) List(ctx context.Context, dir string, showHidden bool) ([]mo
 		return nil, fmt.Errorf("SCP fallback list %q: %s", dir, msg)
 	}
 	entries := ParseLsOutput(dir, stdout, showHidden)
-	if c.FilenameEncoding != "" && !strings.EqualFold(c.FilenameEncoding, "utf-8") && !strings.EqualFold(c.FilenameEncoding, "utf8") {
-		for i := range entries {
-			entries[i].Name = DecodeRemoteFilename(entries[i].Name, c.FilenameEncoding)
+	enc := NormalizeFilenameEncoding(c.FilenameEncoding)
+	for i := range entries {
+		rawPath := path.Join(dir, entries[i].Name)
+		entries[i].RawPath = rawPath
+		if enc != "utf-8" {
+			entries[i].Name = DecodeRemoteFilename(entries[i].Name, enc)
 			entries[i].Path = path.Join(dir, entries[i].Name)
+			if entries[i].LinkTarget != "" {
+				entries[i].LinkTarget = DecodeRemoteFilename(entries[i].LinkTarget, enc)
+			}
 		}
 	}
 	return entries, nil

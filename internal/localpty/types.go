@@ -131,13 +131,21 @@ func normalizeSize(cols, rows int) (int, int) {
 func resolveWorkingDir(raw string) string {
 	dir := strings.TrimSpace(raw)
 	if dir != "" {
+		// Never run os.Stat on UNC or WSL paths on the caller thread to avoid cold-starting
+		// a distro or hanging on unreachable SMB shares.
+		if IsUNCPath(dir) || IsWSLUNC(dir) {
+			if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+				return home
+			}
+			return "."
+		}
 		dir = filepath.Clean(dir)
-		if info, err := os.Stat(dir); err == nil {
+		if info, err := SafeStatNonBlocking(dir); err == nil {
 			if info.IsDir() {
 				return dir
 			}
 			parent := filepath.Dir(dir)
-			if pinfo, perr := os.Stat(parent); perr == nil && pinfo.IsDir() {
+			if pinfo, perr := SafeStatNonBlocking(parent); perr == nil && pinfo.IsDir() {
 				return parent
 			}
 		}

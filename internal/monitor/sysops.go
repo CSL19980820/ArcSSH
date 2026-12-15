@@ -258,15 +258,18 @@ type SystemdUnit struct {
 	Description string `json:"description"`
 }
 
-// ContainerInfo represents a Docker/Podman container entry.
+// ContainerInfo represents a Docker, Podman, or nerdctl container entry.
 type ContainerInfo struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Image   string `json:"image"`
-	Status  string `json:"status"`
-	State   string `json:"state"`
-	Ports   string `json:"ports"`
-	Runtime string `json:"runtime"` // "docker" | "podman"
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Image          string `json:"image"`
+	Status         string `json:"status"`
+	State          string `json:"state"`
+	Ports          string `json:"ports"`
+	Networks       string `json:"networks,omitempty"`
+	ComposeProject string `json:"composeProject,omitempty"`
+	ComposeService string `json:"composeService,omitempty"`
+	Runtime        string `json:"runtime"` // "docker" | "podman" | "nerdctl"
 }
 
 func isWindowsTarget(client *ssh.Client, host model.HostConfig) bool {
@@ -281,7 +284,7 @@ func ListProcesses(ctx context.Context, client *ssh.Client, limit int) ([]SysPro
 	if IsWindowsServer(client) {
 		return listWindowsProcesses(ctx, client, limit)
 	}
-	cmd := fmt.Sprintf("LC_ALL=C ps -eo pid=,user=,pcpu=,pmem=,stat=,args= --sort=-%%cpu 2>/dev/null | head -n %d || LC_ALL=C ps -eo pid=,user=,pcpu=,pmem=,stat=,comm= 2>/dev/null | head -n %d", limit, limit)
+	cmd := fmt.Sprintf("arcssh_probe=arcssh-ps-probe; LC_ALL=C ps -eo pid=,user=,pcpu=,pmem=,stat=,args= --sort=-%%cpu 2>/dev/null | head -n %d || LC_ALL=C ps -eo pid=,user=,pcpu=,pmem=,stat=,comm= 2>/dev/null | head -n %d", limit, limit)
 	out, err := run(ctx, client, cmd)
 	if err != nil {
 		if wList, wErr := listWindowsProcesses(ctx, client, limit); wErr == nil {
@@ -310,7 +313,7 @@ func ParseProcessesOutput(raw string) []SysProcess {
 		memTok, rest := nextField(rest)
 		stat, rest := nextField(rest)
 		cmd := strings.TrimSpace(rest)
-		if user == "" || cmd == "" {
+		if user == "" || cmd == "" || ownProcessPipeline(cmd) {
 			continue
 		}
 		cpuPct, _ := strconv.ParseFloat(cpuTok, 64)
@@ -505,66 +508,34 @@ func ControlSystemdUnit(ctx context.Context, client *ssh.Client, host model.Host
 	return err
 }
 
-// ListContainers discovers Docker or Podman containers on the remote host.
+// ListContainers discovers Docker, Podman, or nerdctl containers on the remote host
+// with progressive template fallback for older daemon/CLI versions.
 func ListContainers(ctx context.Context, client *ssh.Client) ([]ContainerInfo, error) {
 	if IsWindowsServer(client) {
 		return listWindowsContainers(ctx, client)
 	}
-	cmd := `if command -v docker >/dev/null 2>&1; then printf '@@rt\ndocker\n@@ps\n'; docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.State}}|{{.Ports}}' 2>/dev/null || :; elif command -v podman >/dev/null 2>&1; then printf '@@rt\npodman\n@@ps\n'; podman ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.State}}|{{.Ports}}' 2>/dev/null || :; fi`
-	out, err := run(ctx, client, cmd)
+	list, err := ListContainersWithRunner(ctx, sshOpsRunner{client: client})
 	if err != nil {
 		if wList, wErr := listWindowsContainers(ctx, client); wErr == nil {
 			return wList, nil
 		}
 		return nil, err
 	}
-	parts := parseSections(string(out))
-	rt := strings.TrimSpace(parts["rt"])
-	if rt == "" {
-		return []ContainerInfo{}, nil
-	}
-	return ParseContainersOutput(parts["ps"], rt), nil
+	return list, nil
 }
 
-// ParseContainersOutput parses pipe-delimited docker/podman ps output.
+// ParseContainersOutput parses pipe-delimited docker/podman/nerdctl ps output (8, 7, 6, 5, or 4 columns).
 func ParseContainersOutput(raw, runtimeName string) []ContainerInfo {
-	var out []ContainerInfo
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		cols := strings.SplitN(line, "|", 6)
-		if len(cols) < 5 {
-			continue
-		}
-		ports := ""
-		if len(cols) >= 6 {
-			ports = strings.TrimSpace(cols[5])
-		}
-		out = append(out, ContainerInfo{
-			ID:      strings.TrimSpace(cols[0]),
-			Name:    strings.TrimSpace(cols[1]),
-			Image:   strings.TrimSpace(cols[2]),
-			Status:  strings.TrimSpace(cols[3]),
-			State:   strings.TrimSpace(cols[4]),
-			Ports:   ports,
-			Runtime: runtimeName,
-		})
-	}
-	return out
+	return parseContainersWithMode(raw, runtimeName, "")
 }
 
-// ControlContainer runs start/stop/restart on a validated Docker/Podman container
+// ControlContainer runs start/stop/restart on a validated Docker/Podman/nerdctl container
 // after enforcing readOnly and production confirmation guards.
 func ControlContainer(ctx context.Context, client *ssh.Client, host model.HostConfig, runtimeName, containerID, action string, confirmProduction bool) error {
 	if err := GuardMutation(host, confirmProduction); err != nil {
 		return err
 	}
-	rt := strings.ToLower(strings.TrimSpace(runtimeName))
-	if rt != "docker" && rt != "podman" {
-		rt = "docker"
-	}
+	rt := normalizeContainerRuntime(runtimeName)
 	containerID = strings.TrimSpace(containerID)
 	action = strings.ToLower(strings.TrimSpace(action))
 	if !safeContainerIDRe.MatchString(containerID) {
@@ -582,10 +553,7 @@ func ControlContainer(ctx context.Context, client *ssh.Client, host model.HostCo
 
 // FetchContainerLogs fetches the last tailLines lines of logs for a container (read-only).
 func FetchContainerLogs(ctx context.Context, client *ssh.Client, runtimeName, containerID string, tailLines int) (string, error) {
-	rt := strings.ToLower(strings.TrimSpace(runtimeName))
-	if rt != "docker" && rt != "podman" {
-		rt = "docker"
-	}
+	rt := normalizeContainerRuntime(runtimeName)
 	containerID = strings.TrimSpace(containerID)
 	if !safeContainerIDRe.MatchString(containerID) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidContainerID, containerID)

@@ -18,7 +18,34 @@ import (
 var (
 	kernel32DLL                 = windows.NewLazySystemDLL("kernel32.dll")
 	procUpdateProcThreadAttrWin = kernel32DLL.NewProc("UpdateProcThreadAttribute")
+	procSetConsoleCtrlHandler   = kernel32DLL.NewProc("SetConsoleCtrlHandler")
 )
+
+// RestoreCtrlC clears any inherited Ctrl+C-ignored console state (such as after
+// an auto-update restart or CREATE_NEW_PROCESS_GROUP) so child ConPTY shells receive Ctrl+C.
+func RestoreCtrlC() error {
+	if r, _, err := procSetConsoleCtrlHandler.Call(0, 0); r == 0 {
+		return fmt.Errorf("localpty: SetConsoleCtrlHandler(0, 0): %w", err)
+	}
+	return nil
+}
+
+// UserRegistryEnviron rebuilds the current user's system + user environment block
+// directly from the process user token so newly updated registry PATH entries
+// take effect immediately in new shell tabs without restarting the app.
+func UserRegistryEnviron() ([]string, error) {
+	var token windows.Token
+	err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_IMPERSONATE,
+		&token,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer token.Close()
+	return token.Environ(false)
+}
 
 type winConPTY struct {
 	mu           sync.Mutex
@@ -39,8 +66,7 @@ func buildCommandLine(exe string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-func buildUnicodeEnvBlock(extra []string) ([]uint16, error) {
-	base := os.Environ()
+func buildEnvEntries(base, extra []string) []string {
 	merged := make([]string, 0, len(base)+len(extra)+4)
 	seen := make(map[string]int, len(base))
 
@@ -67,7 +93,11 @@ func buildUnicodeEnvBlock(extra []string) ([]uint16, error) {
 	for _, kv := range extra {
 		put(kv)
 	}
+	return merged
+}
 
+func buildUnicodeEnvBlock(base, extra []string) ([]uint16, error) {
+	merged := buildEnvEntries(base, extra)
 	var block []uint16
 	for _, kv := range merged {
 		u16, err := windows.UTF16FromString(kv)
@@ -81,6 +111,29 @@ func buildUnicodeEnvBlock(extra []string) ([]uint16, error) {
 }
 
 func startPTYProcess(exe string, args []string, cwd string, cols, rows int, extraEnv []string) (ptyProcess, error) {
+	// Clear any inherited Ctrl+C-ignored flag before creating the child ConPTY process.
+	_ = RestoreCtrlC()
+
+	baseEnv, err := UserRegistryEnviron()
+	if err != nil || len(baseEnv) == 0 {
+		baseEnv = os.Environ()
+	}
+
+	// Preserve inherited PROMPT when hooking cmd.exe unless caller explicitly disabled hooks.
+	launchArgs := args
+	launchExtra := extraEnv
+	if !envDisablesHooks(extraEnv) {
+		combinedForHook := buildEnvEntries(baseEnv, extraEnv)
+		var hookedEnv []string
+		launchArgs, hookedEnv, _ = PrepareShellLaunch(exe, args, combinedForHook, "arcssh")
+		// Carry any newly injected or modified PROMPT in launchExtra without dropping baseEnv priority.
+		for _, kv := range hookedEnv {
+			if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PROMPT") {
+				launchExtra = append(append([]string(nil), extraEnv...), kv)
+			}
+		}
+	}
+
 	var inRead, inWrite windows.Handle
 	var outRead, outWrite windows.Handle
 	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
@@ -94,7 +147,7 @@ func startPTYProcess(exe string, args []string, cwd string, cols, rows int, extr
 
 	var hpc windows.Handle
 	coord := windows.Coord{X: int16(cols), Y: int16(rows)}
-	err := windows.CreatePseudoConsole(coord, inRead, outWrite, 0, &hpc)
+	err = windows.CreatePseudoConsole(coord, inRead, outWrite, 0, &hpc)
 	// ConPTY duplicates the handles it needs; close our copies of child ends so EOF works cleanly.
 	_ = windows.CloseHandle(inRead)
 	_ = windows.CloseHandle(outWrite)
@@ -131,7 +184,7 @@ func startPTYProcess(exe string, args []string, cwd string, cols, rows int, extr
 		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", uerr)
 	}
 
-	cmdLine, err := windows.UTF16PtrFromString(buildCommandLine(exe, args))
+	cmdLine, err := windows.UTF16PtrFromString(buildCommandLine(exe, launchArgs))
 	if err != nil {
 		windows.ClosePseudoConsole(hpc)
 		_ = windows.CloseHandle(inWrite)
@@ -148,7 +201,7 @@ func startPTYProcess(exe string, args []string, cwd string, cols, rows int, extr
 			return nil, err
 		}
 	}
-	envBlock, err := buildUnicodeEnvBlock(extraEnv)
+	envBlock, err := buildUnicodeEnvBlock(baseEnv, launchExtra)
 	if err != nil {
 		windows.ClosePseudoConsole(hpc)
 		_ = windows.CloseHandle(inWrite)
