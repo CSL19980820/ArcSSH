@@ -352,7 +352,26 @@ func (a *App) ListPendingMcpApprovals() ([]model.McpApprovalRequest, error) {
 	return a.engine.Approvals.ListPending(), nil
 }
 func (a *App) RespondMcpApproval(id, decision string) error {
-	return a.engine.Approvals.Respond(id, decision)
+	return a.McpApprove(id, decision, "")
+}
+
+// McpApprove 审批挂起的 MCP 高危操作请求；当请求设有 RequireConfirmWord 且决定放行时强制校验确认词。
+func (a *App) McpApprove(id, decision, confirmWord string) error {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return errors.New("审批请求 ID 不能为空")
+	}
+	if decision == "once" || decision == "hour" {
+		for _, req := range a.engine.Approvals.ListPending() {
+			if req.RequestID == cleanID && strings.TrimSpace(req.RequireConfirmWord) != "" {
+				if strings.TrimSpace(confirmWord) != strings.TrimSpace(req.RequireConfirmWord) {
+					return errors.New("高危操作确认词不匹配，已拒绝放行")
+				}
+				break
+			}
+		}
+	}
+	return a.engine.Approvals.Respond(cleanID, decision)
 }
 func (a *App) ListMcpAudit(limit int) ([]model.McpAuditEntry, error) {
 	return a.engine.Audit.List(limit)

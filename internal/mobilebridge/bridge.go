@@ -430,7 +430,7 @@ func apiHandler(a *app.App) http.HandlerFunc {
 		}
 		limit := 64 << 20
 		switch methodName {
-		case "SftpWriteText", "SftpWriteEditableFile":
+		case "SftpWriteText", "SftpWriteEditableFile", "SftpSaveEditableFile":
 			limit = model.EditRequestBytes(model.MaxEditFileSizeMB)
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, int64(limit))
@@ -460,19 +460,27 @@ func apiHandler(a *app.App) http.HandlerFunc {
 			args[i] = value.Elem()
 		}
 		out := method.Call(args)
-		if len(out) > 0 {
-			if err, ok := out[len(out)-1].Interface().(error); ok && err != nil {
-				writeErr(http.StatusBadRequest, err)
+		errType := reflect.TypeOf((*error)(nil)).Elem()
+		nonErrCount := len(out)
+		if nonErrCount > 0 && method.Type().Out(nonErrCount-1).Implements(errType) {
+			if !out[nonErrCount-1].IsNil() {
+				writeErr(http.StatusBadRequest, out[nonErrCount-1].Interface().(error))
 				return
 			}
+			nonErrCount--
 		}
 		var data any
-		if len(out) == 2 {
+		switch nonErrCount {
+		case 0:
+			data = nil
+		case 1:
 			data = out[0].Interface()
-		} else if len(out) == 1 {
-			if _, isErr := out[0].Interface().(error); !isErr {
-				data = out[0].Interface()
+		default:
+			vals := make([]any, nonErrCount)
+			for i := 0; i < nonErrCount; i++ {
+				vals[i] = out[i].Interface()
 			}
+			data = vals
 		}
 		payload, err := json.Marshal(apiResponse{Data: data})
 		if err != nil {

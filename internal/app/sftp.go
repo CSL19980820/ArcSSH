@@ -336,6 +336,69 @@ func parseOctalMode(modeOctal string) (os.FileMode, error) {
 	return perm, nil
 }
 
+func (a *App) resolveRemoteRawPath(sessionID, remotePath string) string {
+	enc := a.effectiveFilenameEncoding(sessionID)
+	if a != nil && a.dirCache != nil {
+		if raw, ok := a.dirCache.lookupRawPath(sessionID, enc, remotePath); ok && raw != "" {
+			return raw
+		}
+	}
+	return fileops.EncodeRemoteFilename(remotePath, enc)
+}
+
+func (a *App) startAsyncSymlinkFollowUp(sessionID string, session *sshclient.Session, normDir, displayPath, enc string, showHidden bool) {
+	if a == nil || a.dirCache == nil || session == nil {
+		return
+	}
+	rootCtx := a.ctx
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
+	asyncCtx, asyncCancel := context.WithTimeout(rootCtx, 60*time.Second)
+	a.dirCache.registerAsyncCancel(sessionID, normDir, asyncCancel)
+
+	runAsync := func(c *sftp.Client) {
+		_, err := fileops.ListWithEncodingAsync(asyncCtx, c, normDir, true, enc, func(updated []model.SftpEntry) {
+			if asyncCtx.Err() != nil {
+				return
+			}
+			a.dirCache.storeEntry(sessionID, makeCacheKey(enc, normDir), normDir, updated)
+			a.emitEvent("sftp:entries-updated", map[string]any{
+				"sessionId": sessionID,
+				"path":      displayPath,
+				"entries":   fileops.FilterHiddenEntries(updated, showHidden),
+			})
+		})
+		if err != nil {
+			asyncCancel()
+		}
+	}
+
+	if h, ok := a.sessionHostConfig(sessionID); ok && h.SudoSftp {
+		if c, err := a.openSudoClient(asyncCtx, sessionID, h); err == nil {
+			runAsync(c)
+			return
+		}
+	}
+	if files, err := session.SFTP(); err == nil {
+		runAsync(files)
+		return
+	}
+	asyncCancel()
+}
+
+func countUnresolvedSymlinks(entries []model.SftpEntry) (symlinks int, unresolved int) {
+	for i := range entries {
+		if entries[i].IsSymlink {
+			symlinks++
+			if entries[i].LinkTarget == "" && !entries[i].IsDir {
+				unresolved++
+			}
+		}
+	}
+	return symlinks, unresolved
+}
+
 func (a *App) SftpList(sessionId, remotePath string, showHidden bool) ([]model.SftpEntry, error) {
 	if err := validRemote(remotePath); err != nil {
 		return nil, err
@@ -347,9 +410,12 @@ func (a *App) SftpList(sessionId, remotePath string, showHidden bool) ([]model.S
 		defer a.dirCache.beginForeground(sessionId)()
 	}
 	enc := a.effectiveFilenameEncoding(sessionId)
-	normPath := normalizeRemoteCachePath(remotePath)
+	rawDir := a.resolveRemoteRawPath(sessionId, remotePath)
+	normPath := normalizeRemoteCachePath(rawDir)
 	var allEntries []model.SftpEntry
+	var activeSess *sshclient.Session
 	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		activeSess = session
 		loader := func() ([]model.SftpEntry, error) {
 			var entries []model.SftpEntry
 			lErr := a.runFilesIdempotentOnSession(ctx, sessionId, session, func(c *sftp.Client) error {
@@ -379,6 +445,68 @@ func (a *App) SftpList(sessionId, remotePath string, showHidden bool) ([]model.S
 		var fErr error
 		allEntries, fErr = a.dirCache.fetchSingleflight(ctx, sessionId, enc, normPath, false, 0, loader)
 		return fErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if totalLinks, unresolved := countUnresolvedSymlinks(allEntries); totalLinks > 64 && unresolved > 0 && activeSess != nil {
+		a.startAsyncSymlinkFollowUp(sessionId, activeSess, normPath, remotePath, enc, showHidden)
+	}
+	return fileops.FilterHiddenEntries(allEntries, showHidden), nil
+}
+
+// SftpListAsync 立即返回基础目录列表（不阻塞等待软链接探测），并通过 "sftp:entries-updated" 事件增量补齐所有软链接目标。
+func (a *App) SftpListAsync(sessionId, remotePath string, showHidden bool) ([]model.SftpEntry, error) {
+	if err := validRemote(remotePath); err != nil {
+		return nil, err
+	}
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	if a.dirCache != nil {
+		defer a.dirCache.beginForeground(sessionId)()
+	}
+	enc := a.effectiveFilenameEncoding(sessionId)
+	rawDir := a.resolveRemoteRawPath(sessionId, remotePath)
+	normPath := normalizeRemoteCachePath(rawDir)
+
+	var allEntries []model.SftpEntry
+	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		rootCtx := a.ctx
+		if rootCtx == nil {
+			rootCtx = context.Background()
+		}
+		asyncCtx, asyncCancel := context.WithTimeout(rootCtx, 60*time.Second)
+		if a.dirCache != nil {
+			a.dirCache.registerAsyncCancel(sessionId, normPath, asyncCancel)
+		} else {
+			defer asyncCancel()
+		}
+		lErr := a.runFilesIdempotentOnSession(ctx, sessionId, session, func(c *sftp.Client) error {
+			var e error
+			allEntries, e = fileops.ListWithEncodingAsync(asyncCtx, c, normPath, true, enc, func(updated []model.SftpEntry) {
+				if asyncCtx.Err() != nil {
+					return
+				}
+				if a.dirCache != nil {
+					a.dirCache.storeEntry(sessionId, makeCacheKey(enc, normPath), normPath, updated)
+				}
+				a.emitEvent("sftp:entries-updated", map[string]any{
+					"sessionId": sessionId,
+					"path":      remotePath,
+					"entries":   fileops.FilterHiddenEntries(updated, showHidden),
+				})
+			})
+			return e
+		})
+		if lErr != nil {
+			asyncCancel()
+			return lErr
+		}
+		if a.dirCache != nil {
+			a.dirCache.storeEntry(sessionId, makeCacheKey(enc, normPath), normPath, allEntries)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -500,16 +628,11 @@ func (a *App) SftpStat(sessionId, remotePath string) (model.SftpEntry, error) {
 		return model.SftpEntry{}, err
 	}
 	enc := a.effectiveFilenameEncoding(sessionId)
-	rawPath := fileops.EncodeRemoteFilename(remotePath, enc)
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	var result model.SftpEntry
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
-		result, err = fileops.Stat(c, rawPath)
-		if err == nil && enc != "utf-8" {
-			result.Name = fileops.DecodeRemoteFilename(result.Name, enc)
-			result.Path = remotePath
-			result.LinkTarget = fileops.DecodeRemoteFilename(result.LinkTarget, enc)
-		}
+		result, err = fileops.StatWithEncoding(c, rawPath, enc)
 		return err
 	})
 	return result, err
@@ -519,7 +642,7 @@ func (a *App) SftpMkdir(sessionId, remotePath string) error {
 	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error { return c.Mkdir(rawPath) })
 	if err != nil && fileops.IsSftpSubsystemDenied(err) {
 		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
@@ -536,7 +659,7 @@ func (a *App) SftpCreateFile(sessionId, remotePath string) error {
 	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		return fileops.CreateFile(c, rawPath)
 	})
@@ -554,7 +677,7 @@ func (a *App) SftpRename(sessionId, oldPath, newPath string) error {
 		return err
 	}
 	enc := a.effectiveFilenameEncoding(sessionId)
-	rawOld := fileops.EncodeRemoteFilename(oldPath, enc)
+	rawOld := a.resolveRemoteRawPath(sessionId, oldPath)
 	rawNew := fileops.EncodeRemoteFilename(newPath, enc)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		fileops.InvalidateLargeFileHandle(c, rawOld)
@@ -638,7 +761,7 @@ func (a *App) SftpDelete(sessionId, target string) error {
 	if err := validRemote(target); err != nil {
 		return err
 	}
-	raw := fileops.EncodeRemoteFilename(target, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, target)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		fileops.InvalidateLargeFileHandle(c, raw)
 		return fileops.Delete(c, raw)
@@ -658,13 +781,12 @@ func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
 	if len(remotePaths) == 0 {
 		return nil
 	}
-	enc := a.effectiveFilenameEncoding(sessionId)
 	encoded := make([]string, len(remotePaths))
 	for i, p := range remotePaths {
 		if err := validRemote(p); err != nil {
 			return err
 		}
-		encoded[i] = fileops.EncodeRemoteFilename(p, enc)
+		encoded[i] = a.resolveRemoteRawPath(sessionId, p)
 	}
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		for _, p := range encoded {
@@ -702,7 +824,7 @@ func (a *App) SftpChmodRecursive(sessionId, remotePath, permOctal string, recurs
 	if err != nil {
 		return err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	err = a.withFiles(sessionId, func(c *sftp.Client) error {
 		return fileops.ChmodRecursive(c, raw, perm, recursive)
 	})
@@ -725,7 +847,7 @@ func (a *App) SftpReadText(sessionId, remotePath string) (string, error) {
 	if err := validRemote(remotePath); err != nil {
 		return "", err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	var content string
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
@@ -739,7 +861,7 @@ func (a *App) SftpWriteText(sessionId, remotePath, content string) error {
 	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		fileops.InvalidateLargeFileHandle(c, raw)
 		return fileops.WriteText(c, raw, content, a.store.AppPrefs().MaxEditFileSizeMB)
@@ -759,7 +881,7 @@ func (a *App) SftpReadEditableFileWithEncoding(sessionId, remotePath string, for
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
 		result, err = fileops.ReadEditableWithEncoding(c, raw, force, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
@@ -773,7 +895,7 @@ func (a *App) SftpWriteEditableFile(sessionId, remotePath, content, encoding str
 	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		fileops.InvalidateLargeFileHandle(c, raw)
 		return fileops.WriteEditable(c, raw, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
@@ -789,7 +911,7 @@ func (a *App) SftpSaveEditableFile(sessionId, remotePath, content, encoding stri
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	raw := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
 		fileops.InvalidateLargeFileHandle(c, raw)
 		var err error
@@ -947,9 +1069,10 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 	if err != nil || target == "" {
 		return "", err
 	}
+	rawRemote := a.resolveRemoteRawPath(sessionId, remotePath)
 	a.syncFileServicePrefs()
 	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
-		dErr := a.files.DownloadToPathWithPolicy(ctx, session.TransferFiles, sessionId, remotePath, target, a.store.AppPrefs().SftpDefaultConflict)
+		dErr := a.files.DownloadToPathWithPolicy(ctx, session.TransferFiles, sessionId, rawRemote, target, a.store.AppPrefs().SftpDefaultConflict)
 		if dErr != nil && fileops.IsSftpSubsystemDenied(dErr) {
 			client, release, ok := a.sessions.HostClient(session.Info().HostID)
 			if !ok {
@@ -957,7 +1080,7 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 			}
 			defer release()
 			scp := &fileops.ScpClient{Client: client}
-			return scp.DownloadFile(ctx, remotePath, target, nil)
+			return scp.DownloadFile(ctx, rawRemote, target, nil)
 		}
 		return dErr
 	})
@@ -999,10 +1122,12 @@ func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir
 	if len(remotePaths) == 0 {
 		return nil
 	}
-	for _, p := range remotePaths {
+	rawPaths := make([]string, len(remotePaths))
+	for i, p := range remotePaths {
 		if err := validRemote(p); err != nil {
 			return err
 		}
+		rawPaths[i] = a.resolveRemoteRawPath(sessionId, p)
 	}
 	destDir, err := a.resolveDownloadDestDir(localDir, remotePaths[0])
 	if err != nil || destDir == "" {
@@ -1010,7 +1135,7 @@ func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir
 	}
 	a.syncFileServicePrefs()
 	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
-		return a.files.DownloadPathsWithPolicy(ctx, session.TransferFiles, sessionId, remotePaths, destDir, a.store.AppPrefs().SftpDefaultConflict)
+		return a.files.DownloadPathsWithPolicy(ctx, session.TransferFiles, sessionId, rawPaths, destDir, a.store.AppPrefs().SftpDefaultConflict)
 	})
 }
 

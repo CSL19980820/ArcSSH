@@ -1,6 +1,7 @@
 package sshclient
 
 import (
+	"arcssh/internal/charset"
 	"arcssh/internal/model"
 	"arcssh/internal/monitor"
 	"arcssh/internal/x11fwd"
@@ -48,11 +49,16 @@ type PTYDimensions struct {
 
 // ShellStreamMeta describes the active shell stream passed to Output/Input wrappers.
 type ShellStreamMeta struct {
-	SessionID string
-	ShellID   string
-	Encoding  string
-	TermType  string
-	IsWindows bool
+	SessionID    string
+	ShellID      string
+	HostID       string
+	HostName     string
+	Encoding     string
+	TermType     string
+	IsWindows    bool
+	RawInput     io.Writer
+	EncodedInput io.Writer
+	OnNotify     func(event string, payload any)
 }
 
 // ShellOutputWrapper wraps downstream PTY output before ring buffering (e.g.
@@ -70,9 +76,12 @@ type EncodingCodecFactory func(encoding string) (decodeOutput transform.Transfor
 // ShellHooks reserves clean extension points for Wave 2 integrations
 // (charset, trzsz/Zmodem, autofill) without introducing build-time dependencies.
 type ShellHooks struct {
-	WrapOutput   []ShellOutputWrapper
-	WrapInput    []ShellInputWrapper
-	CodecFactory EncodingCodecFactory
+	WrapRawOutput []ShellOutputWrapper
+	WrapRawInput  []ShellInputWrapper
+	WrapOutput    []ShellOutputWrapper
+	WrapInput     []ShellInputWrapper
+	CodecFactory  EncodingCodecFactory
+	OnNotify      func(event string, payload any)
 }
 
 type ptyRequestMsg struct {
@@ -154,6 +163,105 @@ func windowChange(session *ssh.Session, dim PTYDimensions) error {
 		Height:  ph,
 	}))
 	return err
+}
+
+type charsetDecodeWriter struct {
+	mu      sync.Mutex
+	next    io.Writer
+	decoder *charset.Decoder
+	buf     []byte
+	closed  bool
+}
+
+func newCharsetDecodeWriter(next io.Writer, encoding string) *charsetDecodeWriter {
+	return &charsetDecodeWriter{
+		next:    next,
+		decoder: charset.NewDecoder(encoding),
+	}
+}
+
+func (w *charsetDecodeWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	w.buf = w.decoder.Append(w.buf[:0], p)
+	if len(w.buf) > 0 {
+		if _, err := w.next.Write(w.buf); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (w *charsetDecodeWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	w.buf = w.decoder.Flush(w.buf[:0])
+	if len(w.buf) > 0 {
+		_, err := w.next.Write(w.buf)
+		return err
+	}
+	return nil
+}
+
+type charsetEncodeWriter struct {
+	mu       sync.Mutex
+	next     io.Writer
+	encoding string
+}
+
+func newCharsetEncodeWriter(next io.Writer, encoding string) *charsetEncodeWriter {
+	return &charsetEncodeWriter{
+		next:     next,
+		encoding: encoding,
+	}
+}
+
+func (w *charsetEncodeWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	encoded := charset.EncodeInput(p, w.encoding)
+	if len(encoded) == 0 {
+		return len(p), nil
+	}
+	n, err := w.next.Write(encoded)
+	if err != nil {
+		return 0, err
+	}
+	if n != len(encoded) {
+		return 0, io.ErrShortWrite
+	}
+	return len(p), nil
+}
+
+type syncWriter struct {
+	mu   sync.Mutex
+	next io.Writer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.next.Write(p)
+}
+
+func (w *syncWriter) Close() error {
+	if c, ok := w.next.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 type encodedInput struct {
@@ -585,6 +693,7 @@ type Shell struct {
 	x11          *x11fwd.Grant
 	x11Err       error
 	extraClosers []io.Closer
+	extrasOnce   sync.Once
 }
 
 func (s *Shell) setCwd(next string) bool {
@@ -663,6 +772,16 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 }
 
 func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, error) {
+	return s.openShell(dim, "", nil)
+}
+
+// OpenShellWithInit opens a new interactive PTY shell with an optional tab title
+// and extra initial commands executed after the host defaults.
+func (s *Session) OpenShellWithInit(dim PTYDimensions, title string, initCommands []string) (model.ShellInfo, error) {
+	return s.openShell(dim, title, initCommands)
+}
+
+func (s *Session) openShell(dim PTYDimensions, customTitle string, extraInitCommands []string) (model.ShellInfo, error) {
 	cols, rows := normalizePTYSize(dim.Cols, dim.Rows)
 	dim.Cols, dim.Rows = cols, rows
 	ctx, done, err := s.Work()
@@ -685,6 +804,9 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 	shellCtx, cancel := context.WithCancel(context.Background())
 	shellID := uuid.NewString()
 	shellInfo := s.shellInfo(s.info.SessionID, shellID, time.Now().UnixMilli())
+	if strings.TrimSpace(customTitle) != "" {
+		shellInfo.Title = strings.TrimSpace(customTitle)
+	}
 	s.mu.Lock()
 	isWin := (s.conn != nil && !s.conn.InteractiveOnlySession() && monitor.IsWindowsServer(s.conn.Client)) ||
 		strings.Contains(strings.ToLower(s.info.OSName), "windows")
@@ -720,12 +842,9 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 	out.tracker.verifyDir = s.verifyRemoteDir
 	shell.outPipe = out
 
-	meta := ShellStreamMeta{
-		SessionID: s.info.SessionID,
-		ShellID:   shellID,
-		Encoding:  s.prefs.Encoding,
-		TermType:  s.prefs.TermType,
-		IsWindows: isWin,
+	normEnc, validEnc := charset.Normalize(s.prefs.Encoding)
+	if !validEnc {
+		normEnc = charset.UTF8
 	}
 
 	var decodeOut, encodeIn transform.Transformer
@@ -735,7 +854,41 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 		}
 	}
 
-	var termOutput io.Writer = out
+	meta := ShellStreamMeta{
+		SessionID: s.info.SessionID,
+		ShellID:   shellID,
+		HostID:    s.info.HostID,
+		HostName:  s.info.HostName,
+		Encoding:  normEnc,
+		TermType:  s.prefs.TermType,
+		IsWindows: isWin,
+		RawInput:  stdin,
+		OnNotify:  hooks.OnNotify,
+	}
+
+	var rawInput io.Writer = &syncWriter{next: stdin}
+	meta.RawInput = rawInput
+	for _, wrap := range hooks.WrapRawInput {
+		if wrap == nil {
+			continue
+		}
+		if wrapped := wrap(rawInput, meta); wrapped != nil {
+			shell.extraClosers = append(shell.extraClosers, wrapped)
+			rawInput = wrapped
+		}
+	}
+
+	var baseInput io.Writer = rawInput
+	if encodeIn != nil {
+		baseInput = newEncodedInput(rawInput, encodeIn)
+	} else if normEnc == "GBK" {
+		baseInput = newGBKInput(rawInput)
+	} else if normEnc != charset.UTF8 {
+		baseInput = newCharsetEncodeWriter(rawInput, normEnc)
+	}
+	meta.EncodedInput = baseInput
+
+	var termOutput io.Writer = &syncWriter{next: out}
 	for _, wrap := range hooks.WrapOutput {
 		if wrap == nil {
 			continue
@@ -746,27 +899,32 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 		}
 	}
 
-	var textOutputs []*transform.Writer
+	var textOutputs []io.Closer
+	var stdoutTarget io.Writer = termOutput
+	var stderrTarget io.Writer = termOutput
 	if decodeOut != nil {
 		stdOut := transform.NewWriter(termOutput, decodeOut)
 		stdErr := transform.NewWriter(termOutput, decodeOut)
-		remote.Stdout, remote.Stderr = stdOut, stdErr
-		textOutputs = []*transform.Writer{stdOut, stdErr}
-	} else if s.prefs.Encoding == "gbk" {
-		stdOut := transform.NewWriter(termOutput, simplifiedchinese.GBK.NewDecoder())
-		stdErr := transform.NewWriter(termOutput, simplifiedchinese.GBK.NewDecoder())
-		remote.Stdout, remote.Stderr = stdOut, stdErr
-		textOutputs = []*transform.Writer{stdOut, stdErr}
-	} else {
-		remote.Stdout, remote.Stderr = termOutput, termOutput
+		stdoutTarget, stderrTarget = stdOut, stdErr
+		textOutputs = []io.Closer{stdOut, stdErr}
+	} else if normEnc != charset.UTF8 {
+		stdOut := newCharsetDecodeWriter(termOutput, normEnc)
+		stdErr := newCharsetDecodeWriter(termOutput, normEnc)
+		stdoutTarget, stderrTarget = stdOut, stdErr
+		textOutputs = []io.Closer{stdOut, stdErr}
 	}
 
-	var baseInput io.Writer = stdin
-	if encodeIn != nil {
-		baseInput = newEncodedInput(stdin, encodeIn)
-	} else if s.prefs.Encoding == "gbk" {
-		baseInput = newGBKInput(stdin)
+	for _, wrap := range hooks.WrapRawOutput {
+		if wrap == nil {
+			continue
+		}
+		if wrapped := wrap(stdoutTarget, meta); wrapped != nil {
+			shell.extraClosers = append(shell.extraClosers, wrapped)
+			stdoutTarget = wrapped
+		}
 	}
+	remote.Stdout, remote.Stderr = stdoutTarget, stderrTarget
+
 	var shellInput io.Writer = newTrackedInput(baseInput, &out.tracker)
 	for _, wrap := range hooks.WrapInput {
 		if wrap == nil {
@@ -791,6 +949,14 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 		grant, x11Err := s.conn.requestX11(remote, x11fwd.CurrentEnviron())
 		if x11Err != nil {
 			shell.x11Err = x11Err
+			if hooks.OnNotify != nil {
+				hooks.OnNotify("session:warning", map[string]any{
+					"sessionId": s.info.SessionID,
+					"shellId":   shellID,
+					"source":    "x11",
+					"message":   x11Err.Error(),
+				})
+			}
 		} else {
 			shell.x11 = grant
 		}
@@ -861,7 +1027,7 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 			shell.readyDone.Store(true)
 			close(shell.ready)
 		}()
-		if err := shell.initialize(s.prefs); err != nil && shell.ctx.Err() == nil {
+		if err := shell.initializeWithCommands(s.prefs, extraInitCommands); err != nil && shell.ctx.Err() == nil {
 			shell.Output.CloseWrite(fmt.Errorf("initialize shell: %w", err))
 			shell.remote.Close()
 		}
@@ -870,6 +1036,10 @@ func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, e
 }
 
 func (s *Shell) initialize(prefs model.HostPrefs) error {
+	return s.initializeWithCommands(prefs, nil)
+}
+
+func (s *Shell) initializeWithCommands(prefs model.HostPrefs, extraInitCommands []string) error {
 	if dir := strings.TrimSpace(prefs.DefaultRemoteDir); dir != "" {
 		if s.isWindows || isWindowsDrivePath(dir) {
 			winDir := strings.ReplaceAll(toWindowsNativePath(dir), `"`, "")
@@ -891,14 +1061,33 @@ func (s *Shell) initialize(prefs model.HostPrefs) error {
 			return err
 		}
 	}
+	for _, command := range extraInitCommands {
+		if strings.TrimSpace(command) == "" {
+			continue
+		}
+		if _, err := io.WriteString(s.Input, command+"\r"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (s *Shell) wait(textOutputs []*transform.Writer) {
+func (s *Shell) closeExtras() {
+	s.extrasOnce.Do(func() {
+		for i := len(s.extraClosers) - 1; i >= 0; i-- {
+			if c := s.extraClosers[i]; c != nil {
+				_ = c.Close()
+			}
+		}
+	})
+}
+
+func (s *Shell) wait(textOutputs []io.Closer) {
 	err := s.remote.Wait()
 	for _, output := range textOutputs {
 		err = errors.Join(err, output.Close())
 	}
+	s.closeExtras()
 	if err != nil {
 		var exit *ssh.ExitError
 		s.exitCode = 1
@@ -913,11 +1102,7 @@ func (s *Shell) Close() {
 	s.once.Do(func() {
 		s.cancel()
 		s.releaseX11()
-		for i := len(s.extraClosers) - 1; i >= 0; i-- {
-			if c := s.extraClosers[i]; c != nil {
-				_ = c.Close()
-			}
-		}
+		s.closeExtras()
 		if s.outPipe != nil {
 			s.outPipe.close()
 		}

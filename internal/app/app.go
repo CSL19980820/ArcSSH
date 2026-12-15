@@ -1,6 +1,7 @@
 package app
 
 import (
+	"arcssh/internal/charset"
 	"arcssh/internal/mcpbridge"
 	"arcssh/internal/mcpcore"
 	"arcssh/internal/model"
@@ -129,6 +130,14 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 		sessionHostIDs: make(map[string]string),
 		shutdownDone:   make(chan struct{}),
 		emit:           emit,
+	}
+	if basePrompt := dialer.PromptAuth; basePrompt != nil {
+		dialer.PromptAuth = func(pCtx context.Context, ch model.AuthPromptChallenge) ([]string, bool, error) {
+			if ch.Title == "security-key" {
+				return a.promptFidoChallenge(pCtx, ch)
+			}
+			return basePrompt(pCtx, ch)
+		}
 	}
 	if err := a.startMCP(dataDir); err != nil {
 		cancel()
@@ -378,11 +387,13 @@ func normalizeHostWithOptions(h *model.HostConfig, requireName bool, allowInheri
 	default:
 		return fmt.Errorf("unsupported proxy type %q", h.Proxy.Type)
 	}
-	h.RemoteFilenameEncoding = strings.ToLower(strings.TrimSpace(h.RemoteFilenameEncoding))
-	switch h.RemoteFilenameEncoding {
-	case "", "utf-8", "gb18030", "gbk":
-	default:
-		return fmt.Errorf("unsupported remote filename encoding %q", h.RemoteFilenameEncoding)
+	h.RemoteFilenameEncoding = strings.TrimSpace(h.RemoteFilenameEncoding)
+	if h.RemoteFilenameEncoding != "" {
+		norm, ok := charset.Normalize(h.RemoteFilenameEncoding)
+		if !ok {
+			return fmt.Errorf("unsupported remote filename encoding %q", h.RemoteFilenameEncoding)
+		}
+		h.RemoteFilenameEncoding = strings.ToLower(norm)
 	}
 	p := &h.Prefs
 	if p.TimeoutMs == 0 {
@@ -402,13 +413,15 @@ func normalizeHostWithOptions(h *model.HostConfig, requireName bool, allowInheri
 	if p.TermType == "" {
 		p.TermType = "xterm-256color"
 	}
-	p.Encoding = strings.ToLower(strings.TrimSpace(p.Encoding))
-	switch p.Encoding {
-	case "":
+	p.Encoding = strings.TrimSpace(p.Encoding)
+	if p.Encoding == "" {
 		p.Encoding = "utf-8"
-	case "utf-8", "gbk", "gb18030":
-	default:
-		return fmt.Errorf("unsupported terminal encoding %q", p.Encoding)
+	} else {
+		norm, ok := charset.Normalize(p.Encoding)
+		if !ok {
+			return fmt.Errorf("unsupported terminal encoding %q", p.Encoding)
+		}
+		p.Encoding = strings.ToLower(norm)
 	}
 	return nil
 }
@@ -691,6 +704,13 @@ func (a *App) RespondHostKey(challengeId string, accept bool) error {
 }
 
 func (a *App) RespondAuthPrompt(challengeId string, answers []string, accept bool) error {
+	secret := ""
+	if len(answers) > 0 {
+		secret = answers[0]
+	}
+	if a.resolveFidoChallenge(challengeId, secret, !accept) {
+		return nil
+	}
 	return a.sessions.RespondAuthPrompt(challengeId, answers, accept)
 }
 
@@ -860,7 +880,14 @@ func (a *App) CloseShell(sessionId, shellId string) error {
 }
 
 func (a *App) CloseSession(sessionId string) error {
+	a.stopStreamMonitorByKey(sessionId)
 	a.dirCache.clearSession(sessionId)
+	cmdCompMu.Lock()
+	st := cmdCompByApp[a]
+	cmdCompMu.Unlock()
+	if st != nil && st.pathCache != nil {
+		st.pathCache.clearSession(sessionId)
+	}
 	a.ephemeralMu.Lock()
 	delete(a.ephemeralHosts, sessionId)
 	delete(a.sessionHostIDs, sessionId)

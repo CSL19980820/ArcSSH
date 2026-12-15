@@ -1,6 +1,7 @@
 package app
 
 import (
+	"archive/zip"
 	"arcssh/internal/model"
 	"bytes"
 	"crypto/des"
@@ -13,11 +14,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+)
+
+const (
+	importMaxFileSize    = 16 << 20
+	importMaxArchiveSize = 64 << 20
+	importMaxEntries     = 5000
+	importMaxGroupDepth  = 32
 )
 
 // ImportCandidateItem describes a single host parsed from a third-party export.
@@ -57,17 +74,20 @@ type ThirdPartyImportResult struct {
 }
 
 type parsedThirdPartyHost struct {
-	Name       string
-	Host       string
-	Port       int
-	Username   string
-	Password   string
-	KeyPath    string
-	Passphrase string
-	GroupPath  string
-	ProxyJump  string
-	Note       string
-	Tags       []string
+	Name         string
+	Host         string
+	Port         int
+	Username     string
+	Password     string
+	KeyPath      string
+	Passphrase   string
+	GroupPath    string
+	ProxyJump    string
+	ProxyCommand string
+	Proxy        *model.ProxyConfig
+	InitCommands []string
+	Note         string
+	Tags         []string
 }
 
 type parsedThirdPartyBatch struct {
@@ -86,7 +106,7 @@ func (a *App) GetCSVImportTemplate() string {
 	}, "\n") + "\n"
 }
 
-// PreviewThirdPartyImport parses MobaXterm / FinalShell / PuTTY / SecureCRT / CSV / ssh_config
+// PreviewThirdPartyImport parses MobaXterm / FinalShell / PuTTY / SecureCRT / CSV / Xshell / Tabby / WindTerm / WinSCP
 // without modifying the vault, flagging endpoints that already exist.
 func (a *App) PreviewThirdPartyImport(format, content, fileName string) (ThirdPartyImportPreview, error) {
 	if err := a.AppLockGuard(); err != nil {
@@ -96,6 +116,23 @@ func (a *App) PreviewThirdPartyImport(format, content, fileName string) (ThirdPa
 	if err != nil {
 		return ThirdPartyImportPreview{}, err
 	}
+	return a.buildImportPreview(batch, normFmt), nil
+}
+
+// PreviewThirdPartyImportFile reads a third-party session file, .xts archive, or directory
+// directly from disk (supporting UTF-16, GB18030, and 16 MiB / 5000 entries / 32 depth limits).
+func (a *App) PreviewThirdPartyImportFile(format, filePath string) (ThirdPartyImportPreview, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return ThirdPartyImportPreview{}, err
+	}
+	batch, normFmt, err := parseThirdPartyPath(format, filePath)
+	if err != nil {
+		return ThirdPartyImportPreview{}, err
+	}
+	return a.buildImportPreview(batch, normFmt), nil
+}
+
+func (a *App) buildImportPreview(batch parsedThirdPartyBatch, normFmt string) ThirdPartyImportPreview {
 	existingSet := make(map[string]struct{})
 	if a != nil && a.store != nil {
 		for _, h := range a.store.ListHosts().Hosts {
@@ -151,7 +188,7 @@ func (a *App) PreviewThirdPartyImport(format, content, fileName string) (ThirdPa
 		Valid:      len(items),
 		Skipped:    batch.Skipped,
 		Duplicates: dups,
-	}, nil
+	}
 }
 
 // ImportThirdPartyHosts parses a third-party export, creates nested groups if needed,
@@ -164,6 +201,22 @@ func (a *App) ImportThirdPartyHosts(format, content, fileName, targetGroupId str
 	if err != nil {
 		return ThirdPartyImportResult{}, err
 	}
+	return a.commitThirdPartyBatch(batch, normFmt, targetGroupId)
+}
+
+// ImportThirdPartyHostsFromFile imports hosts directly from a file, .xts archive, or Xshell directory.
+func (a *App) ImportThirdPartyHostsFromFile(format, filePath, targetGroupId string) (ThirdPartyImportResult, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return ThirdPartyImportResult{}, err
+	}
+	batch, normFmt, err := parseThirdPartyPath(format, filePath)
+	if err != nil {
+		return ThirdPartyImportResult{}, err
+	}
+	return a.commitThirdPartyBatch(batch, normFmt, targetGroupId)
+}
+
+func (a *App) commitThirdPartyBatch(batch parsedThirdPartyBatch, normFmt, targetGroupId string) (ThirdPartyImportResult, error) {
 	if len(batch.Hosts) == 0 {
 		return ThirdPartyImportResult{
 			Format:   normFmt,
@@ -185,7 +238,7 @@ func (a *App) ImportThirdPartyHosts(format, content, fileName, targetGroupId str
 			var segs []string
 			cur := g
 			guard := 0
-			for guard < 16 {
+			for guard < importMaxGroupDepth {
 				segs = append([]string{cur.Name}, segs...)
 				if cur.ParentID == "" {
 					break
@@ -240,13 +293,22 @@ func (a *App) ImportThirdPartyHosts(format, content, fileName, targetGroupId str
 		if item.KeyPath != "" {
 			method = "key"
 		}
+		prefs := a.defaultHostPrefs()
+		if len(item.InitCommands) > 0 {
+			prefs.InitCommands = append([]string(nil), item.InitCommands...)
+		}
+		proxyCfg := model.ProxyConfig{Type: "none"}
+		if item.Proxy != nil && item.Proxy.Type != "" {
+			proxyCfg = *item.Proxy
+		}
 		cfg := model.HostConfig{
-			Name:    item.Name,
-			GroupID: gid,
-			Host:    item.Host,
-			Port:    item.Port,
-			Note:    item.Note,
-			Tags:    item.Tags,
+			Name:         item.Name,
+			GroupID:      gid,
+			Host:         item.Host,
+			Port:         item.Port,
+			Note:         item.Note,
+			Tags:         item.Tags,
+			ProxyCommand: item.ProxyCommand,
 			Auth: model.AuthConfig{
 				Method:         method,
 				Username:       item.Username,
@@ -254,8 +316,8 @@ func (a *App) ImportThirdPartyHosts(format, content, fileName, targetGroupId str
 				PrivateKeyPath: item.KeyPath,
 				Passphrase:     item.Passphrase,
 			},
-			Proxy: model.ProxyConfig{Type: "none"},
-			Prefs: a.defaultHostPrefs(),
+			Proxy: proxyCfg,
+			Prefs: prefs,
 		}
 		if err := normalizeHost(&cfg, true); err != nil {
 			batch.Skipped++
@@ -494,8 +556,29 @@ func normalizeImportGroupPath(raw string) string {
 	return strings.Join(cleaned, "/")
 }
 
+func normalizeImportGroupPathCapped(raw string) (string, bool) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	parts := strings.Split(s, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, p)
+		}
+	}
+	cut := len(cleaned) > importMaxGroupDepth
+	if cut {
+		cleaned = cleaned[len(cleaned)-importMaxGroupDepth:]
+	}
+	return strings.Join(cleaned, "/"), cut
+}
+
 func parseThirdPartyContent(format, content, fileName string) (parsedThirdPartyBatch, string, error) {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(content, "\uFEFF"))
+	if len(content) > importMaxFileSize {
+		return parsedThirdPartyBatch{}, "", fmt.Errorf("导入内容超过 %d MiB 单文件上限", importMaxFileSize>>20)
+	}
+	decoded := decodeImportBytes([]byte(content))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(decoded, "\uFEFF"))
 	if trimmed == "" {
 		return parsedThirdPartyBatch{}, "", errors.New("导入内容为空")
 	}
@@ -503,36 +586,60 @@ func parseThirdPartyContent(format, content, fileName string) (parsedThirdPartyB
 	if f == "" || f == "auto" {
 		f = detectImportFormat(trimmed, fileName)
 	}
+	var batch parsedThirdPartyBatch
+	var err error
 	switch f {
 	case "mobaxterm":
-		return parseMobaXterm(trimmed), "mobaxterm", nil
+		batch = parseMobaXterm(trimmed)
 	case "finalshell":
-		b, err := parseFinalShell(trimmed)
-		return b, "finalshell", err
+		batch, err = parseFinalShell(trimmed)
 	case "putty":
-		return parsePuTTYReg(trimmed), "putty", nil
+		batch = parsePuTTYReg(trimmed)
 	case "securecrt":
-		return parseSecureCRT(trimmed, fileName), "securecrt", nil
+		batch = parseSecureCRT(trimmed, fileName)
+	case "xshell":
+		batch, err = parseXshellContent(trimmed, fileName)
+	case "tabby":
+		batch, err = parseTabbyContent(trimmed, fileName)
+	case "windterm":
+		batch, err = parseWindTermContent(trimmed, fileName)
+	case "winscp":
+		batch, err = parseWinSCPContent(trimmed, fileName)
 	case "csv":
-		b, err := parseCSVImport(trimmed)
-		return b, "csv", err
+		batch, err = parseCSVImport(trimmed)
 	default:
 		return parsedThirdPartyBatch{}, f, fmt.Errorf("不支持的导入格式 %q", format)
 	}
+	if err != nil {
+		return parsedThirdPartyBatch{}, f, err
+	}
+	finalizeImportBatch(&batch, fileName)
+	return batch, f, nil
 }
 
 func detectImportFormat(content, fileName string) string {
-	lowerName := strings.ToLower(fileName)
+	lowerName := strings.ToLower(strings.TrimSpace(fileName))
 	switch {
 	case strings.HasSuffix(lowerName, ".mxtsessions"):
 		return "mobaxterm"
+	case strings.HasSuffix(lowerName, ".xsh"), strings.HasSuffix(lowerName, ".xts"):
+		return "xshell"
+	case strings.HasSuffix(lowerName, ".yaml"), strings.HasSuffix(lowerName, ".yml"):
+		return "tabby"
+	case strings.HasSuffix(lowerName, ".sessions"), strings.EqualFold(filepath.Base(lowerName), "user.sessions"):
+		return "windterm"
 	case strings.HasSuffix(lowerName, ".reg"):
 		return "putty"
 	case strings.HasSuffix(lowerName, ".csv"):
 		return "csv"
 	case strings.HasSuffix(lowerName, ".xml"):
 		return "securecrt"
+	case strings.HasSuffix(lowerName, ".ini") && (strings.Contains(content, `[Sessions\`) || strings.Contains(content, "HostName=")):
+		return "winscp"
 	case strings.HasSuffix(lowerName, ".json"):
+		if strings.Contains(content, `"session.target"`) || strings.Contains(content, `"session.label"`) {
+			return "windterm"
+		}
 		return "finalshell"
 	}
 	if strings.Contains(content, `Software\SimonTatham\PuTTY\Sessions`) {
@@ -541,8 +648,20 @@ func detectImportFormat(content, fileName string) string {
 	if strings.Contains(content, "[Bookmarks") && strings.Contains(content, "#109#") {
 		return "mobaxterm"
 	}
+	if strings.Contains(content, "[CONNECTION]") && (strings.Contains(content, "[SessionInfo]") || strings.Contains(content, "[CONNECTION:AUTHENTICATION]") || strings.Contains(content, "Protocol=")) {
+		return "xshell"
+	}
+	if strings.Contains(content, `[Sessions\`) && strings.Contains(content, "HostName=") {
+		return "winscp"
+	}
 	if strings.Contains(content, `S:"Hostname"=`) || strings.Contains(content, "<VanDyke") {
 		return "securecrt"
+	}
+	if strings.Contains(content, `"session.target"`) || strings.Contains(content, `"session.label"`) {
+		return "windterm"
+	}
+	if strings.Contains(content, "profiles:") && (strings.Contains(content, "type: ssh") || strings.Contains(content, "profileDefaults:") || strings.Contains(content, "version:")) {
+		return "tabby"
 	}
 	if strings.HasPrefix(content, "{") || strings.HasPrefix(content, "[") {
 		return "finalshell"
@@ -1267,4 +1386,988 @@ func parseCSVImport(text string) (parsedThirdPartyBatch, error) {
 		})
 	}
 	return res, nil
+}
+
+// ----------------------------------------------------------------------------
+// 文件读取、硬上限保护、UTF-16/GB18030 解码与 Xshell / Tabby / WindTerm / WinSCP
+// ----------------------------------------------------------------------------
+
+func decodeImportBytes(data []byte) string {
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+		return decodeImportUTF16(data[2:], false)
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		return decodeImportUTF16(data[2:], true)
+	case bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}):
+		data = data[3:]
+	}
+	if utf8.Valid(data) {
+		return string(data)
+	}
+	if decoded, ok := decodeGB18030Verified(data); ok {
+		return decoded
+	}
+	return strings.ToValidUTF8(string(data), "")
+}
+
+func decodeImportUTF16(data []byte, bigEndian bool) string {
+	units := make([]uint16, 0, len(data)/2)
+	for i := 0; i+1 < len(data); i += 2 {
+		if bigEndian {
+			units = append(units, uint16(data[i])<<8|uint16(data[i+1]))
+		} else {
+			units = append(units, uint16(data[i+1])<<8|uint16(data[i]))
+		}
+	}
+	return string(utf16.Decode(units))
+}
+
+func decodeGB18030Verified(data []byte) (string, bool) {
+	decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(data)
+	if err != nil {
+		return "", false
+	}
+	encoded, err := simplifiedchinese.GB18030.NewEncoder().Bytes(decoded)
+	if err == nil && bytes.Equal(data, encoded) {
+		return string(decoded), true
+	}
+	return "", false
+}
+
+func readLimitedImportFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s 不是常规文件", filepath.Base(path))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, importMaxFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > importMaxFileSize {
+		return nil, fmt.Errorf("%s 超过 %d MiB 单文件上限", filepath.Base(path), importMaxFileSize>>20)
+	}
+	return data, nil
+}
+
+func finalizeImportBatch(batch *parsedThirdPartyBatch, source string) {
+	if batch == nil {
+		return
+	}
+	src := filepath.Base(strings.TrimSpace(source))
+	if src == "" {
+		src = "import"
+	}
+	if len(batch.Hosts) > importMaxEntries {
+		batch.Hosts = batch.Hosts[:importMaxEntries]
+		batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断剩余条目", src, importMaxEntries))
+	}
+	shortened := false
+	for i := range batch.Hosts {
+		gp, cut := normalizeImportGroupPathCapped(batch.Hosts[i].GroupPath)
+		batch.Hosts[i].GroupPath = gp
+		if cut {
+			shortened = true
+		}
+	}
+	if shortened {
+		batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 分组目录嵌套超过 %d 层，已保留最内层目录", src, importMaxGroupDepth))
+	}
+}
+
+func parseThirdPartyPath(format, filePath string) (parsedThirdPartyBatch, string, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(filePath))
+	if cleanPath == "" || cleanPath == "." {
+		return parsedThirdPartyBatch{}, "", errors.New("导入路径为空")
+	}
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return parsedThirdPartyBatch{}, "", err
+	}
+	f := strings.ToLower(strings.TrimSpace(format))
+	if info.IsDir() {
+		if f != "" && f != "auto" && f != "xshell" {
+			return parsedThirdPartyBatch{}, f, fmt.Errorf("格式 %q 不支持目录导入", format)
+		}
+		batch, err := parseXshellFolder(cleanPath)
+		if err != nil {
+			return parsedThirdPartyBatch{}, "xshell", err
+		}
+		finalizeImportBatch(&batch, filepath.Base(cleanPath))
+		return batch, "xshell", nil
+	}
+	if strings.EqualFold(filepath.Ext(cleanPath), ".xts") && (f == "" || f == "auto" || f == "xshell") {
+		batch, err := parseXshellArchive(cleanPath)
+		if err != nil {
+			return parsedThirdPartyBatch{}, "xshell", err
+		}
+		finalizeImportBatch(&batch, filepath.Base(cleanPath))
+		return batch, "xshell", nil
+	}
+	raw, err := readLimitedImportFile(cleanPath)
+	if err != nil {
+		return parsedThirdPartyBatch{}, f, err
+	}
+	text := decodeImportBytes(raw)
+	return parseThirdPartyContent(format, text, filepath.Base(cleanPath))
+}
+
+func isPlaceholderImportKey(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return true
+	}
+	lower := strings.ToLower(name)
+	return lower == "fake_rsa" || strings.HasPrefix(lower, "fake_")
+}
+
+// ----------------------------------------------------------------------------
+// 6. Xshell (.xsh / .xts / Sessions 目录)
+// ----------------------------------------------------------------------------
+
+func parseXshellContent(text, fileName string) (parsedThirdPartyBatch, error) {
+	var batch parsedThirdPartyBatch
+	name := strings.TrimSuffix(filepath.Base(strings.TrimSpace(fileName)), filepath.Ext(strings.TrimSpace(fileName)))
+	if name == "" {
+		name = "xshell-session"
+	}
+	if err := parseXshellSession(&batch, text, name, "", filepath.Base(fileName)); err != nil {
+		return parsedThirdPartyBatch{}, err
+	}
+	return batch, nil
+}
+
+func parseXshellSession(batch *parsedThirdPartyBatch, text, name, group, source string) error {
+	sections := parseSimpleINI(text)
+	conn, ok := sections["connection"]
+	if !ok || (strings.TrimSpace(conn["host"]) == "" && strings.TrimSpace(conn["protocol"]) == "") {
+		return errors.New("不是有效的 Xshell 会话：缺少 [CONNECTION] 段")
+	}
+	batch.Parsed++
+	proto := strings.ToUpper(strings.TrimSpace(conn["protocol"]))
+	switch proto {
+	case "", "SSH", "SSH2":
+	default:
+		batch.Skipped++
+		batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 跳过非 SSH 协议 %q", source, conn["protocol"]))
+		return nil
+	}
+	host := strings.TrimSpace(conn["host"])
+	if host == "" {
+		batch.Skipped++
+		return nil
+	}
+	port := 22
+	if p, err := strconv.Atoi(strings.TrimSpace(conn["port"])); err == nil && p >= 1 && p <= 65535 {
+		port = p
+	}
+	user := "root"
+	var keyPath, note string
+	if auth, ok := sections["connection:authentication"]; ok {
+		if u := strings.TrimSpace(auth["username"]); u != "" {
+			user = u
+		}
+		if uk := strings.TrimSpace(auth["userkey"]); uk != "" && !isPlaceholderImportKey(uk) {
+			if filepath.IsAbs(uk) {
+				keyPath = uk
+			} else {
+				note = fmt.Sprintf("Xshell 引用私钥名称: %s（请在主机设置中绑定私钥文件）", uk)
+				batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 引用了 Xshell 命名私钥 %q", source, uk))
+			}
+		}
+		if strings.TrimSpace(auth["password"]) != "" {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: Xshell 加密密码未自动解密导入，请在连接后保存", source))
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		name = host
+	}
+	groupPath := normalizeImportGroupPath(group)
+	batch.Hosts = append(batch.Hosts, parsedThirdPartyHost{
+		Name:      name,
+		Host:      host,
+		Port:      port,
+		Username:  user,
+		KeyPath:   keyPath,
+		GroupPath: groupPath,
+		Note:      note,
+		Tags:      []string{"xshell"},
+	})
+	return nil
+}
+
+func parseXshellArchive(path string) (parsedThirdPartyBatch, error) {
+	var batch parsedThirdPartyBatch
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return batch, fmt.Errorf("无法打开 Xshell .xts 压缩包: %w", err)
+	}
+	defer zr.Close()
+	baseArchive := filepath.Base(path)
+	var totalBytes uint64
+	var xshCount int
+	for _, member := range zr.File {
+		if member.FileInfo().IsDir() || !strings.EqualFold(filepath.Ext(member.Name), ".xsh") {
+			continue
+		}
+		if len(batch.Hosts) >= importMaxEntries {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断", baseArchive, importMaxEntries))
+			break
+		}
+		memberName := member.Name
+		if !utf8.ValidString(memberName) {
+			decoded, ok := decodeGB18030Verified([]byte(memberName))
+			if !ok {
+				batch.Skipped++
+				batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 压缩包成员文件名编码不受支持", baseArchive))
+				continue
+			}
+			memberName = decoded
+		}
+		totalBytes += member.UncompressedSize64
+		if member.UncompressedSize64 > importMaxFileSize || totalBytes > importMaxArchiveSize {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 归档体积超过限制，剩余文件未读取", baseArchive))
+			break
+		}
+		rc, err := member.Open()
+		if err != nil {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: %v", memberName, err))
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, importMaxFileSize+1))
+		rc.Close()
+		if readErr != nil || len(data) > importMaxFileSize {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 读取失败或超过单文件大小上限", memberName))
+			continue
+		}
+		xshCount++
+		slashed := strings.Trim(strings.ReplaceAll(memberName, `\`, "/"), "/")
+		group, base := "", slashed
+		if idx := strings.LastIndexByte(slashed, '/'); idx >= 0 {
+			group, base = slashed[:idx], slashed[idx+1:]
+		}
+		sessName := strings.TrimSuffix(base, filepath.Ext(base))
+		if err := parseXshellSession(&batch, decodeImportBytes(data), sessName, group, memberName); err != nil {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: %v", memberName, err))
+		}
+	}
+	if xshCount == 0 && len(batch.Warnings) == 0 {
+		return batch, errors.New("Xshell 导出包中未找到 .xsh 会话文件")
+	}
+	return batch, nil
+}
+
+func parseXshellFolder(root string) (parsedThirdPartyBatch, error) {
+	var batch parsedThirdPartyBatch
+	var totalBytes uint64
+	var files int
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root {
+				return err
+			}
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
+			return nil
+		}
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(d.Name()), ".xsh") {
+			return nil
+		}
+		if len(batch.Hosts) >= importMaxEntries {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断", filepath.Base(root), importMaxEntries))
+			return filepath.SkipAll
+		}
+		if info, iErr := d.Info(); iErr == nil {
+			if info.Size() > importMaxFileSize {
+				batch.Skipped++
+				batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 超过 16 MiB 单文件上限，已跳过", d.Name()))
+				return nil
+			}
+			totalBytes += uint64(info.Size())
+			if totalBytes > importMaxArchiveSize {
+				batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 目录总体积超过限制，剩余文件未读取", filepath.Base(root)))
+				return filepath.SkipAll
+			}
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			rel = d.Name()
+		}
+		rel = filepath.ToSlash(rel)
+		raw, rErr := readLimitedImportFile(p)
+		if rErr != nil {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: %v", rel, rErr))
+			return nil
+		}
+		files++
+		groupDir := filepath.ToSlash(filepath.Dir(rel))
+		if groupDir == "." {
+			groupDir = ""
+		}
+		sessName := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
+		if pErr := parseXshellSession(&batch, decodeImportBytes(raw), sessName, groupDir, rel); pErr != nil {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: %v", rel, pErr))
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return batch, walkErr
+	}
+	if files == 0 {
+		return batch, errors.New("Xshell 目录中未找到任何 .xsh 会话文件")
+	}
+	return batch, nil
+}
+
+func parseSimpleINI(text string) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	curSection := ""
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	for _, rawLine := range strings.Split(normalized, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			curSection = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			if out[curSection] == nil {
+				out[curSection] = make(map[string]string)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || curSection == "" {
+			continue
+		}
+		out[curSection][strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+// ----------------------------------------------------------------------------
+// 7. Tabby (config.yaml)
+// ----------------------------------------------------------------------------
+
+type tabbyGroupMeta struct {
+	ID       string
+	Name     string
+	ParentID string
+	Options  map[string]*tabbyYAMLNode
+}
+
+func parseTabbyContent(text, fileName string) (parsedThirdPartyBatch, error) {
+	root, err := parseTabbyYAML(text)
+	if err != nil {
+		return parsedThirdPartyBatch{}, err
+	}
+	source := filepath.Base(strings.TrimSpace(fileName))
+	if source == "" {
+		source = "config.yaml"
+	}
+	if encNode := root.get("encrypted"); encNode != nil && encNode.asBool() {
+		return parsedThirdPartyBatch{}, errors.New("Tabby 配置处于加密状态，请先关闭加密或提供未加密的 config.yaml")
+	}
+	profilesNode := root.get("profiles")
+	if profilesNode == nil || profilesNode.Kind != tabbyYAMLSeq {
+		return parsedThirdPartyBatch{}, errors.New("不是有效的 Tabby 配置文件：缺少 profiles 列表")
+	}
+
+	var batch parsedThirdPartyBatch
+	if vaultNode := root.get("vault"); vaultNode != nil && !vaultNode.IsNull && vaultNode.Kind != tabbyYAMLNull {
+		batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 检测到 Tabby Vault 加密区，其中保存的凭据未自动解密", source))
+	}
+
+	globalOpts := extractTabbySSHOptions(root.get("profileDefaults"))
+	groups := make(map[string]tabbyGroupMeta)
+	if groupsNode := root.get("groups"); groupsNode != nil && groupsNode.Kind == tabbyYAMLSeq {
+		for _, gn := range groupsNode.Seq {
+			id, _ := gn.get("id").asString()
+			if id == "" {
+				continue
+			}
+			name, _ := gn.get("name").asString()
+			parent, _ := gn.get("parentGroupId").asString()
+			groups[id] = tabbyGroupMeta{
+				ID:       id,
+				Name:     name,
+				ParentID: parent,
+				Options:  extractTabbySSHOptions(gn.get("defaults")),
+			}
+		}
+	}
+
+	for idx, pn := range profilesNode.Seq {
+		if len(batch.Hosts) >= importMaxEntries {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断", source, importMaxEntries))
+			break
+		}
+		if pn == nil || pn.Kind != tabbyYAMLMap {
+			batch.Skipped++
+			continue
+		}
+		ptype, _ := pn.get("type").asString()
+		if !strings.EqualFold(strings.TrimSpace(ptype), "ssh") {
+			batch.Skipped++
+			continue
+		}
+		batch.Parsed++
+		name, _ := pn.get("name").asString()
+		groupID, _ := pn.get("group").asString()
+		var groupOpts map[string]*tabbyYAMLNode
+		if gm, ok := groups[groupID]; ok {
+			groupOpts = gm.Options
+		}
+		var profileOpts map[string]*tabbyYAMLNode
+		if optNode := pn.get("options"); optNode != nil && optNode.Kind == tabbyYAMLMap {
+			profileOpts = optNode.Map
+		}
+		merged := mergeTabbyOptionLayers(globalOpts, groupOpts, profileOpts)
+
+		host, _ := merged["host"].asString()
+		host = strings.TrimSpace(host)
+		port := 22
+		if pNode := merged["port"]; pNode != nil {
+			if p, ok := pNode.asInt(); ok {
+				port = p
+			}
+		}
+		user := "root"
+		if uNode, hasUser := merged["user"]; hasUser {
+			if uNode == nil || uNode.IsNull || uNode.Kind == tabbyYAMLNull {
+				user = ""
+			} else if u, ok := uNode.asString(); ok {
+				user = strings.TrimSpace(u)
+			}
+		}
+		if port < 1 || port > 65535 || host == "" || !isSafeImportHost(host) || user == "" || !isSafeImportUser(user) {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 第 %d 个 Tabby SSH 配置地址、端口或用户名无效，已跳过", source, idx+1))
+			continue
+		}
+
+		authMode, _ := merged["auth"].asString()
+		var password string
+		if pwNode := merged["password"]; pwNode != nil && pwNode.isStringScalar() {
+			if pw, ok := pwNode.asString(); ok && pw != "" {
+				switch authMode {
+				case "", "password", "keyboardInteractive":
+					password = pw
+				}
+			}
+		}
+
+		var keyPath string
+		var extraKeys []string
+		if pkNode := merged["privatekeys"]; pkNode != nil && pkNode.Kind == tabbyYAMLSeq {
+			for _, kn := range pkNode.Seq {
+				rawKey, ok := kn.asString()
+				if !ok {
+					continue
+				}
+				cleaned, valid := normalizeTabbyKeyPath(rawKey)
+				if !valid {
+					batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 第 %d 个配置中的私钥路径 %q 无效或为远程引用，已忽略", source, idx+1, rawKey))
+					continue
+				}
+				if keyPath == "" {
+					keyPath = cleaned
+				} else if !slices.Contains(extraKeys, cleaned) && cleaned != keyPath {
+					extraKeys = append(extraKeys, cleaned)
+				}
+			}
+		}
+
+		jumpHost, _ := merged["jumphost"].asString()
+		proxyCmd, _ := merged["proxycommand"].asString()
+		socksHost, _ := merged["socksproxyhost"].asString()
+		httpHost, _ := merged["httpproxyhost"].asString()
+
+		var proxyCfg *model.ProxyConfig
+		if p := parseTabbyProxy(socksHost, httpHost); p != nil {
+			proxyCfg = p
+		}
+
+		groupPath, cut := resolveTabbyGroupPath(groups, groupID)
+		if cut {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: Tabby 分组嵌套超过 %d 层，已截断", source, importMaxGroupDepth))
+		}
+		if strings.TrimSpace(name) == "" {
+			name = host
+		}
+		var noteParts []string
+		if len(extraKeys) > 0 {
+			noteParts = append(noteParts, "额外私钥: "+strings.Join(extraKeys, ", "))
+		}
+		batch.Hosts = append(batch.Hosts, parsedThirdPartyHost{
+			Name:         name,
+			Host:         host,
+			Port:         port,
+			Username:     user,
+			Password:     password,
+			KeyPath:      keyPath,
+			GroupPath:    groupPath,
+			ProxyJump:    strings.TrimSpace(jumpHost),
+			ProxyCommand: strings.TrimSpace(proxyCmd),
+			Proxy:        proxyCfg,
+			Note:         strings.Join(noteParts, "; "),
+			Tags:         []string{"tabby"},
+		})
+	}
+	return batch, nil
+}
+
+func extractTabbySSHOptions(defaultsNode *tabbyYAMLNode) map[string]*tabbyYAMLNode {
+	if defaultsNode == nil {
+		return nil
+	}
+	sshNode := defaultsNode.get("ssh")
+	if sshNode == nil {
+		return nil
+	}
+	optNode := sshNode.get("options")
+	if optNode == nil || optNode.Kind != tabbyYAMLMap {
+		return nil
+	}
+	return optNode.Map
+}
+
+func mergeTabbyOptionLayers(layers ...map[string]*tabbyYAMLNode) map[string]*tabbyYAMLNode {
+	merged := make(map[string]*tabbyYAMLNode)
+	for _, layer := range layers {
+		for k, v := range layer {
+			merged[strings.ToLower(k)] = v
+		}
+	}
+	return merged
+}
+
+func resolveTabbyGroupPath(groups map[string]tabbyGroupMeta, id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	var names []string
+	visited := make(map[string]bool)
+	cut := false
+	for id != "" && !visited[id] {
+		if len(visited) >= importMaxGroupDepth {
+			cut = true
+			break
+		}
+		visited[id] = true
+		g, ok := groups[id]
+		if !ok {
+			names = append(names, id)
+			break
+		}
+		if strings.TrimSpace(g.Name) != "" {
+			names = append(names, strings.TrimSpace(g.Name))
+		}
+		id = g.ParentID
+	}
+	slices.Reverse(names)
+	return strings.Join(names, "/"), cut
+}
+
+func normalizeTabbyKeyPath(raw string) (string, bool) {
+	p := strings.TrimSpace(raw)
+	p = strings.TrimPrefix(p, "file://")
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if p == "" || !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") ||
+		strings.HasPrefix(p, "//") || strings.HasPrefix(p, `\\`) {
+		return "", false
+	}
+	return filepath.Clean(p), true
+}
+
+func parseTabbyProxy(socksRaw, httpRaw string) *model.ProxyConfig {
+	parseHostPort := func(raw string, defPort int) (string, int) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", 0
+		}
+		if h, pStr, err := net.SplitHostPort(raw); err == nil {
+			if p, err := strconv.Atoi(pStr); err == nil && p >= 1 && p <= 65535 {
+				return h, p
+			}
+		}
+		return strings.Trim(raw, "[]"), defPort
+	}
+	if h, p := parseHostPort(socksRaw, 1080); h != "" {
+		return &model.ProxyConfig{Type: "socks5", Host: h, Port: p}
+	}
+	if h, p := parseHostPort(httpRaw, 8080); h != "" {
+		return &model.ProxyConfig{Type: "http", Host: h, Port: p}
+	}
+	return nil
+}
+
+func isSafeImportHost(host string) bool {
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t/\\\r\n\x00") {
+		return false
+	}
+	return !strings.ContainsFunc(host, unicode.IsControl)
+}
+
+func isSafeImportUser(user string) bool {
+	if user == "" || len(user) > 128 || strings.HasPrefix(user, "$") || strings.ContainsAny(user, "\r\n\x00") {
+		return false
+	}
+	return !strings.ContainsFunc(user, unicode.IsControl)
+}
+
+// ----------------------------------------------------------------------------
+// 8. WindTerm (user.sessions JSON)
+// ----------------------------------------------------------------------------
+
+type windTermSessionEntry struct {
+	Label         string `json:"session.label"`
+	Group         string `json:"session.group"`
+	Target        string `json:"session.target"`
+	Port          int    `json:"session.port"`
+	Protocol      string `json:"session.protocol"`
+	User          string `json:"session.user"`
+	Identity      string `json:"session.identityFile"`
+	AutoExecution string `json:"session.autoExecution"`
+}
+
+func parseWindTermContent(text, fileName string) (parsedThirdPartyBatch, error) {
+	var sessions []windTermSessionEntry
+	if err := json.Unmarshal([]byte(text), &sessions); err != nil {
+		return parsedThirdPartyBatch{}, errors.New("不是有效的 WindTerm 会话文件：需要 JSON 会话数组")
+	}
+	source := filepath.Base(strings.TrimSpace(fileName))
+	if source == "" {
+		source = "user.sessions"
+	}
+	var batch parsedThirdPartyBatch
+	shortened := false
+	for _, s := range sessions {
+		if len(batch.Hosts) >= importMaxEntries {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断", source, importMaxEntries))
+			break
+		}
+		if strings.TrimSpace(s.Target) == "" && strings.TrimSpace(s.Protocol) == "" && strings.TrimSpace(s.Label) == "" {
+			continue
+		}
+		batch.Parsed++
+		switch strings.ToUpper(strings.TrimSpace(s.Protocol)) {
+		case "", "SSH", "SSH2":
+		default:
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 跳过非 SSH 协议 %q", source, s.Protocol))
+			continue
+		}
+		host := strings.TrimSpace(s.Target)
+		user := strings.TrimSpace(s.User)
+		if at := strings.LastIndexByte(host, '@'); at >= 0 {
+			if user == "" {
+				user = strings.TrimSpace(host[:at])
+			}
+			host = strings.TrimSpace(host[at+1:])
+		}
+		if user == "" {
+			user = "root"
+		}
+		if host == "" {
+			batch.Skipped++
+			continue
+		}
+		port := s.Port
+		if port < 1 || port > 65535 {
+			port = 22
+		}
+		name := strings.TrimSpace(s.Label)
+		if name == "" {
+			name = host
+		}
+		groupRaw := strings.ReplaceAll(s.Group, ">", "/")
+		gp := normalizeImportGroupPath(groupRaw)
+		var initCmds []string
+		if cmd := strings.TrimSpace(s.AutoExecution); cmd != "" {
+			initCmds = []string{cmd}
+		}
+		batch.Hosts = append(batch.Hosts, parsedThirdPartyHost{
+			Name:         name,
+			Host:         host,
+			Port:         port,
+			Username:     user,
+			KeyPath:      strings.TrimSpace(s.Identity),
+			GroupPath:    gp,
+			InitCommands: initCmds,
+			Tags:         []string{"windterm"},
+		})
+	}
+	_ = shortened
+	return batch, nil
+}
+
+// ----------------------------------------------------------------------------
+// 9. WinSCP (WinSCP.ini)
+// ----------------------------------------------------------------------------
+
+func parseWinSCPContent(text, fileName string) (parsedThirdPartyBatch, error) {
+	source := filepath.Base(strings.TrimSpace(fileName))
+	if source == "" {
+		source = "WinSCP.ini"
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), "\n")
+	type winSCPRawSection struct {
+		name string
+		safe bool
+		kv   map[string]string
+		dup  bool
+	}
+	const prefix = `sessions\`
+	var sections []winSCPRawSection
+	var cur *winSCPRawSection
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if len(line) >= 2 && line[0] == '[' && line[len(line)-1] == ']' {
+			title := line[1 : len(line)-1]
+			if len(title) >= len(prefix) && strings.EqualFold(title[:len(prefix)], prefix) {
+				rawName := title[len(prefix):]
+				decodedName, ok := decodeWinSCPField(rawName)
+				sec := winSCPRawSection{
+					name: decodedName,
+					safe: ok && validWinSCPText(decodedName) && !strings.Contains(rawName, `\`),
+					kv:   make(map[string]string),
+				}
+				sections = append(sections, sec)
+				cur = &sections[len(sections)-1]
+			} else {
+				cur = nil
+			}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		if _, exists := cur.kv[key]; exists {
+			cur.dup = true
+			continue
+		}
+		cur.kv[key] = strings.TrimSpace(v)
+	}
+
+	nameCount := make(map[string]int, len(sections))
+	for _, sec := range sections {
+		nameCount[strings.ToLower(sec.name)]++
+	}
+
+	var batch parsedThirdPartyBatch
+	for _, sec := range sections {
+		if len(batch.Hosts) >= importMaxEntries {
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 条目超过 %d 条上限，已截断", source, importMaxEntries))
+			break
+		}
+		if strings.EqualFold(sec.name, "Default Settings") {
+			continue
+		}
+		batch.Parsed++
+		if !sec.safe || sec.dup || nameCount[strings.ToLower(sec.name)] != 1 {
+			batch.Skipped++
+			continue
+		}
+		if ws := strings.TrimSpace(sec.kv["isworkspace"]); ws != "" && ws != "0" && !strings.EqualFold(ws, "false") {
+			batch.Skipped++
+			continue
+		}
+		if protoRaw := strings.TrimSpace(sec.kv["fsprotocol"]); protoRaw != "" {
+			proto, err := strconv.Atoi(protoRaw)
+			if err != nil || proto < 0 || proto > 2 {
+				batch.Skipped++
+				continue
+			}
+		}
+
+		host, okH := decodeWinSCPField(sec.kv["hostname"])
+		user, okU := decodeWinSCPField(sec.kv["username"])
+		keyPath, okK := decodeWinSCPField(sec.kv["publickeyfile"])
+		if !okH || !okU || !okK || !validWinSCPText(host) || !validWinSCPText(user) || !validWinSCPText(keyPath) {
+			batch.Skipped++
+			continue
+		}
+		if at := strings.LastIndexByte(host, '@'); at >= 0 {
+			if user == "" {
+				user = host[:at]
+			}
+			host = host[at+1:]
+		}
+		host = strings.TrimSpace(host)
+		user = strings.TrimSpace(user)
+		if host == "" {
+			batch.Skipped++
+			continue
+		}
+		if user == "" {
+			user = "root"
+		}
+		port := 22
+		if pr := strings.TrimSpace(sec.kv["portnumber"]); pr != "" {
+			p, err := strconv.ParseUint(pr, 10, 16)
+			if err != nil || p == 0 {
+				batch.Skipped++
+				continue
+			}
+			port = int(p)
+		}
+
+		proxyCfg, okP := parseWinSCPProxy(sec.kv)
+		if !okP {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 站点 %q 代理配置不受支持或无效，已跳过", source, sec.name))
+			continue
+		}
+		jumpSpec, jumpNote, okJ := parseWinSCPTunnel(sec.kv)
+		if !okJ {
+			batch.Skipped++
+			batch.Warnings = append(batch.Warnings, fmt.Sprintf("%s: 站点 %q 隧道跳板配置无效，已跳过", source, sec.name))
+			continue
+		}
+
+		group, itemName := "", sec.name
+		if idx := strings.LastIndexByte(sec.name, '/'); idx >= 0 {
+			group, itemName = sec.name[:idx], sec.name[idx+1:]
+		}
+		gp := normalizeImportGroupPath(group)
+		if strings.TrimSpace(itemName) == "" {
+			itemName = host
+		}
+		batch.Hosts = append(batch.Hosts, parsedThirdPartyHost{
+			Name:      itemName,
+			Host:      host,
+			Port:      port,
+			Username:  user,
+			KeyPath:   strings.TrimSpace(keyPath),
+			GroupPath: gp,
+			ProxyJump: jumpSpec,
+			Proxy:     proxyCfg,
+			Note:      jumpNote,
+			Tags:      []string{"winscp"},
+		})
+	}
+	return batch, nil
+}
+
+func parseWinSCPProxy(kv map[string]string) (*model.ProxyConfig, bool) {
+	method := strings.TrimSpace(kv["proxymethod"])
+	switch method {
+	case "", "0":
+		return nil, true
+	case "2", "3":
+		host, okH := decodeWinSCPField(kv["proxyhost"])
+		user, okU := decodeWinSCPField(kv["proxyusername"])
+		if !okH || !okU || !isSafeImportHost(host) || !validWinSCPText(user) {
+			return nil, false
+		}
+		port := 80
+		if pr := strings.TrimSpace(kv["proxyport"]); pr != "" {
+			p, err := strconv.ParseUint(pr, 10, 16)
+			if err != nil || p == 0 {
+				return nil, false
+			}
+			port = int(p)
+		}
+		ptype := "socks5"
+		if method == "3" {
+			ptype = "http"
+		}
+		return &model.ProxyConfig{
+			Type:     ptype,
+			Host:     strings.Trim(host, "[]"),
+			Port:     port,
+			Username: strings.TrimSpace(user),
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func parseWinSCPTunnel(kv map[string]string) (string, string, bool) {
+	tunnel := strings.ToLower(strings.TrimSpace(kv["tunnel"]))
+	switch tunnel {
+	case "", "0", "false":
+		return "", "", true
+	case "1", "true":
+		host, okH := decodeWinSCPField(kv["tunnelhostname"])
+		user, okU := decodeWinSCPField(kv["tunnelusername"])
+		key, okK := decodeWinSCPField(kv["tunnelpublickeyfile"])
+		if !okH || !okU || !okK || !validWinSCPText(user) || !validWinSCPText(key) {
+			return "", "", false
+		}
+		if at := strings.LastIndexByte(host, '@'); at >= 0 {
+			if user == "" {
+				user = host[:at]
+			}
+			host = host[at+1:]
+		}
+		host = strings.TrimSpace(host)
+		if !isSafeImportHost(host) {
+			return "", "", false
+		}
+		port := 22
+		if pr := strings.TrimSpace(kv["tunnelportnumber"]); pr != "" {
+			p, err := strconv.ParseUint(pr, 10, 16)
+			if err != nil || p == 0 {
+				return "", "", false
+			}
+			port = int(p)
+		}
+		spec := host
+		if user != "" {
+			spec = user + "@" + spec
+		}
+		if port != 22 {
+			spec = fmt.Sprintf("%s:%d", spec, port)
+		}
+		var note string
+		if strings.TrimSpace(key) != "" {
+			note = "WinSCP 隧道跳板私钥: " + strings.TrimSpace(key)
+		}
+		return spec, note, true
+	default:
+		return "", "", false
+	}
+}
+
+func decodeWinSCPField(raw string) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return raw, false
+	}
+	decoded = strings.TrimPrefix(decoded, "\uFEFF")
+	return decoded, utf8.ValidString(decoded)
+}
+
+func validWinSCPText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl)
 }

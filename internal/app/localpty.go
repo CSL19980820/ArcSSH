@@ -47,11 +47,18 @@ func (a *App) localPTYManager() *localpty.Manager {
 func (a *App) InitTerminalExtensions() {
 	_ = a.localPTYManager()
 	_ = a.sessionLogManager()
+	a.configureTerminalHooks()
 }
 
 // ShutdownTerminalExtensions gracefully stops local PTYs and flushes active session logs.
 // Intended to be called by integrator during App Shutdown in app.go.
 func (a *App) ShutdownTerminalExtensions() {
+	a.stopAllStreamMonitors()
+	a.shutdownFidoState()
+	a.shutdownTerminalHooks()
+	a.shutdownCmdHist()
+	a.releaseDiagLog()
+	a.releaseUpdaterState()
 	localPTYMu.Lock()
 	mgr := localPTYByAp[a]
 	delete(localPTYByAp, a)

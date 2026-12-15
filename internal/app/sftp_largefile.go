@@ -62,7 +62,7 @@ func (a *App) SftpInspectFile(sessionId, remotePath string) (fileops.LargeFileMe
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	editableLimitBytes := int64(a.store.AppPrefs().MaxEditFileSizeMB) << 20
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		meta, err := fileops.InspectLargeFile(c, rawPath, editableLimitBytes)
@@ -84,7 +84,7 @@ func (a *App) SftpOpenFileSmart(sessionId, remotePath string, req fileops.SmartO
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	editableLimitBytes := int64(a.store.AppPrefs().MaxEditFileSizeMB) << 20
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		resp, openErr := fileops.OpenFileSmart(c, rawPath, editableLimitBytes, req)
@@ -112,7 +112,7 @@ func (a *App) SftpReadFileChunk(sessionId, remotePath string, req fileops.FileCh
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		chunk, err := fileops.ReadLargeFileChunk(c, rawPath, req)
 		if err != nil {
@@ -339,7 +339,7 @@ func (a *App) SftpSearchLargeFile(sessionId, remotePath string, req fileops.Larg
 	maxHits := fileops.ClampSearchMaxHits(req.MaxHits)
 	timeoutMs := fileops.ClampSearchTimeoutMs(req.TimeoutMs)
 	totalBudget := time.Duration(timeoutMs) * time.Millisecond
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 
 	canTryFastPath := explicitEnc != "gbk" && !a.isSudoSftpSession(sessionId) && !strings.ContainsAny(req.Query, "\r\n")
 	if canTryFastPath {
@@ -457,7 +457,7 @@ func (a *App) SftpJumpToLine(sessionId, remotePath string, lineNumber int64, win
 	if err != nil {
 		return result, err
 	}
-	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	rawPath := a.resolveRemoteRawPath(sessionId, remotePath)
 
 	if lineNumber > 1 && explicitEnc != "gbk" && !a.isSudoSftpSession(sessionId) {
 		if cmd, cmdErr := buildRemoteJumpLineOffsetCommand(rawPath, lineNumber); cmdErr == nil {

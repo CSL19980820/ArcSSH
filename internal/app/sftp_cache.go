@@ -2,6 +2,7 @@ package app
 
 import (
 	"arcssh/internal/model"
+	"container/list"
 	"context"
 	"path"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 const (
 	sftpDirCacheLimitPerSession = 256
+	sftpDirCacheMaxBytes        = int64(32 << 20) // 32 MiB 全局目录缓存上限
 	sftpDirCacheTTL             = 8 * time.Second
 	sftpBatchMaxDirs            = 24
 	sftpBatchWorkers            = 6
@@ -85,12 +87,23 @@ func isSameOrSubCachePath(candidate, parent string) bool {
 	return strings.HasPrefix(candidate, parent+"/")
 }
 
+func estimateSftpDirBytes(key, normDir string, entries []model.SftpEntry) int64 {
+	total := int64(128 + len(key) + len(normDir))
+	for i := range entries {
+		e := &entries[i]
+		total += int64(160 + len(e.Name) + len(e.Path) + len(e.RawPath) + len(e.LinkTarget) + len(e.Mode) + len(e.PermOctal))
+	}
+	return total
+}
+
 type cachedSftpDir struct {
+	sessionID  string
 	key        string
 	normDir    string
 	allEntries []model.SftpEntry
 	fetchedAt  time.Time
-	lastUsed   int64
+	sizeBytes  int64
+	lruElem    *list.Element
 }
 
 type sftpDirFlight struct {
@@ -102,34 +115,67 @@ type sftpDirFlight struct {
 }
 
 type sftpSessionDirBucket struct {
-	mu        sync.Mutex
-	entries   map[string]*cachedSftpDir
-	inflight  map[string]*sftpDirFlight
-	useSeq    int64
-	fgActive  int
-	fgClearCh chan struct{}
+	mu           sync.Mutex
+	entries      map[string]*cachedSftpDir // 受外层 sftpDirCache.mu 保护
+	inflight     map[string]*sftpDirFlight
+	asyncCancels map[string]context.CancelFunc // 受 b.mu 保护
+	fgActive     int
+	fgClearCh    chan struct{}
 }
 
 func newSftpSessionDirBucket() *sftpSessionDirBucket {
 	return &sftpSessionDirBucket{
-		entries:  make(map[string]*cachedSftpDir),
-		inflight: make(map[string]*sftpDirFlight),
+		entries:      make(map[string]*cachedSftpDir),
+		inflight:     make(map[string]*sftpDirFlight),
+		asyncCancels: make(map[string]context.CancelFunc),
 	}
 }
 
 type sftpDirCache struct {
-	mu       sync.Mutex
-	sessions map[string]*sftpSessionDirBucket
+	mu         sync.Mutex
+	sessions   map[string]*sftpSessionDirBucket
+	lru        *list.List // 前端最近使用，后端最久未用
+	totalBytes int64
+	maxBytes   int64
 }
 
 func newSftpDirCache() *sftpDirCache {
+	return newSftpDirCacheWithMaxBytes(sftpDirCacheMaxBytes)
+}
+
+func newSftpDirCacheWithMaxBytes(maxBytes int64) *sftpDirCache {
+	if maxBytes <= 0 {
+		maxBytes = sftpDirCacheMaxBytes
+	}
 	return &sftpDirCache{
 		sessions: make(map[string]*sftpSessionDirBucket),
+		lru:      list.New(),
+		maxBytes: maxBytes,
 	}
 }
 
 func makeCacheKey(enc, normDir string) string {
 	return enc + "\x00" + normDir
+}
+
+func (c *sftpDirCache) TotalBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := c.totalBytes
+	c.mu.Unlock()
+	return n
+}
+
+func (c *sftpDirCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := c.lru.Len()
+	c.mu.Unlock()
+	return n
 }
 
 func (c *sftpDirCache) getBucket(sessionID string, create bool) *sftpSessionDirBucket {
@@ -146,12 +192,104 @@ func (c *sftpDirCache) getBucket(sessionID string, create bool) *sftpSessionDirB
 	return b
 }
 
-func (c *sftpDirCache) clearBucketLocked(b *sftpSessionDirBucket) {
+func (c *sftpDirCache) removeCachedRecordLocked(b *sftpSessionDirBucket, rec *cachedSftpDir) {
+	if rec == nil {
+		return
+	}
+	if rec.lruElem != nil {
+		c.lru.Remove(rec.lruElem)
+		rec.lruElem = nil
+	}
+	c.totalBytes -= rec.sizeBytes
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	if b != nil {
+		delete(b.entries, rec.key)
+	}
+}
+
+func (c *sftpDirCache) evictIfNeededLocked(b *sftpSessionDirBucket, protected *cachedSftpDir) {
+	for b != nil && len(b.entries) > sftpDirCacheLimitPerSession {
+		var oldest *cachedSftpDir
+		for elem := c.lru.Back(); elem != nil; elem = elem.Prev() {
+			rec := elem.Value.(*cachedSftpDir)
+			if rec != protected && rec.sessionID == protected.sessionID {
+				oldest = rec
+				break
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		c.removeCachedRecordLocked(b, oldest)
+	}
+	for c.totalBytes > c.maxBytes && c.lru.Len() > 1 {
+		elem := c.lru.Back()
+		if elem == nil {
+			break
+		}
+		rec := elem.Value.(*cachedSftpDir)
+		if rec == protected {
+			if elem.Prev() == nil {
+				break
+			}
+			rec = elem.Prev().Value.(*cachedSftpDir)
+		}
+		c.removeCachedRecordLocked(c.sessions[rec.sessionID], rec)
+	}
+}
+
+func (c *sftpDirCache) storeEntry(sessionID, key, normDir string, entries []model.SftpEntry) {
+	if c == nil || sessionID == "" {
+		return
+	}
+	sizeBytes := estimateSftpDirBytes(key, normDir, entries)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := c.sessions[sessionID]
+	if b == nil {
+		b = newSftpSessionDirBucket()
+		c.sessions[sessionID] = b
+	}
+	if existing, ok := b.entries[key]; ok {
+		c.totalBytes -= existing.sizeBytes
+		existing.allEntries = entries
+		existing.fetchedAt = time.Now()
+		existing.sizeBytes = sizeBytes
+		c.totalBytes += sizeBytes
+		c.lru.MoveToFront(existing.lruElem)
+		c.evictIfNeededLocked(b, existing)
+		return
+	}
+	rec := &cachedSftpDir{
+		sessionID:  sessionID,
+		key:        key,
+		normDir:    normDir,
+		allEntries: entries,
+		fetchedAt:  time.Now(),
+		sizeBytes:  sizeBytes,
+	}
+	rec.lruElem = c.lru.PushFront(rec)
+	b.entries[key] = rec
+	c.totalBytes += sizeBytes
+	c.evictIfNeededLocked(b, rec)
+}
+
+func (c *sftpDirCache) cancelFlightBucket(b *sftpSessionDirBucket) {
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
-	clear(b.entries)
 	for k, f := range b.inflight {
 		f.invalidated = true
 		delete(b.inflight, k)
+	}
+	for k, cancel := range b.asyncCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(b.asyncCancels, k)
 	}
 	if b.fgClearCh != nil {
 		close(b.fgClearCh)
@@ -167,11 +305,22 @@ func (c *sftpDirCache) clearSession(sessionID string) {
 	}
 	c.mu.Lock()
 	b := c.sessions[sessionID]
-	delete(c.sessions, sessionID)
-	c.mu.Unlock()
 	if b != nil {
-		c.clearBucketLocked(b)
+		for _, rec := range b.entries {
+			if rec.lruElem != nil {
+				c.lru.Remove(rec.lruElem)
+				rec.lruElem = nil
+			}
+			c.totalBytes -= rec.sizeBytes
+		}
+		clear(b.entries)
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
+		delete(c.sessions, sessionID)
 	}
+	c.mu.Unlock()
+	c.cancelFlightBucket(b)
 }
 
 func (c *sftpDirCache) clearAll() {
@@ -182,12 +331,45 @@ func (c *sftpDirCache) clearAll() {
 	buckets := make([]*sftpSessionDirBucket, 0, len(c.sessions))
 	for id, b := range c.sessions {
 		buckets = append(buckets, b)
+		clear(b.entries)
 		delete(c.sessions, id)
 	}
+	c.lru.Init()
+	c.totalBytes = 0
 	c.mu.Unlock()
 	for _, b := range buckets {
-		c.clearBucketLocked(b)
+		c.cancelFlightBucket(b)
 	}
+}
+
+func (c *sftpDirCache) registerAsyncCancel(sessionID, normDir string, cancel context.CancelFunc) {
+	b := c.getBucket(sessionID, true)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if prev := b.asyncCancels[normDir]; prev != nil {
+		prev()
+	}
+	if cancel != nil {
+		b.asyncCancels[normDir] = cancel
+	} else {
+		delete(b.asyncCancels, normDir)
+	}
+	b.mu.Unlock()
+}
+
+func (c *sftpDirCache) cancelAsyncDir(sessionID, normDir string) {
+	b := c.getBucket(sessionID, false)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if prev := b.asyncCancels[normDir]; prev != nil {
+		prev()
+		delete(b.asyncCancels, normDir)
+	}
+	b.mu.Unlock()
 }
 
 func (c *sftpDirCache) beginForeground(sessionID string) func() {
@@ -235,13 +417,16 @@ func (c *sftpDirCache) waitForegroundYield(ctx context.Context, sessionID string
 }
 
 func (c *sftpDirCache) lookupFresh(sessionID, enc, normDir string, ttl time.Duration) ([]model.SftpEntry, bool) {
-	b := c.getBucket(sessionID, false)
-	if b == nil {
+	if c == nil || sessionID == "" {
 		return nil, false
 	}
 	key := makeCacheKey(enc, normDir)
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := c.sessions[sessionID]
+	if b == nil {
+		return nil, false
+	}
 	rec, ok := b.entries[key]
 	if !ok {
 		return nil, false
@@ -249,39 +434,42 @@ func (c *sftpDirCache) lookupFresh(sessionID, enc, normDir string, ttl time.Dura
 	if ttl > 0 && time.Since(rec.fetchedAt) > ttl {
 		return nil, false
 	}
-	b.useSeq++
-	rec.lastUsed = b.useSeq
+	c.lru.MoveToFront(rec.lruElem)
 	return rec.allEntries, true
 }
 
-func (b *sftpSessionDirBucket) storeLocked(key, normDir string, entries []model.SftpEntry) {
-	b.useSeq++
-	b.entries[key] = &cachedSftpDir{
-		key:        key,
-		normDir:    normDir,
-		allEntries: entries,
-		fetchedAt:  time.Now(),
-		lastUsed:   b.useSeq,
+func (c *sftpDirCache) lookupRawPath(sessionID, enc, remotePath string) (string, bool) {
+	if c == nil || sessionID == "" || remotePath == "" {
+		return "", false
 	}
-	for len(b.entries) > sftpDirCacheLimitPerSession {
-		var oldestKey string
-		var oldestUse int64
-		first := true
-		for k, v := range b.entries {
-			if k == key {
-				continue
-			}
-			if first || v.lastUsed < oldestUse {
-				oldestKey = k
-				oldestUse = v.lastUsed
-				first = false
+	norm := normalizeRemoteCachePath(remotePath)
+	parent := parentRemoteCachePath(norm)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := c.sessions[sessionID]
+	if b == nil {
+		return "", false
+	}
+	matchInEntries := func(entries []model.SftpEntry) (string, bool) {
+		for i := range entries {
+			e := &entries[i]
+			if e.RawPath != "" && (e.RawPath == remotePath || e.Path == remotePath || normalizeRemoteCachePath(e.Path) == norm) {
+				return e.RawPath, true
 			}
 		}
-		if oldestKey == "" {
-			break
-		}
-		delete(b.entries, oldestKey)
+		return "", false
 	}
+	if rec, ok := b.entries[makeCacheKey(enc, parent)]; ok {
+		if raw, found := matchInEntries(rec.allEntries); found {
+			return raw, true
+		}
+	}
+	for _, rec := range b.entries {
+		if raw, found := matchInEntries(rec.allEntries); found {
+			return raw, true
+		}
+	}
+	return "", false
 }
 
 func (c *sftpDirCache) fetchSingleflight(
@@ -297,16 +485,13 @@ func (c *sftpDirCache) fetchSingleflight(
 	}
 	key := makeCacheKey(enc, normDir)
 
-	b.mu.Lock()
 	if allowCache {
-		if rec, ok := b.entries[key]; ok && (ttl <= 0 || time.Since(rec.fetchedAt) <= ttl) {
-			b.useSeq++
-			rec.lastUsed = b.useSeq
-			cached := rec.allEntries
-			b.mu.Unlock()
+		if cached, ok := c.lookupFresh(sessionID, enc, normDir, ttl); ok {
 			return cached, nil
 		}
 	}
+
+	b.mu.Lock()
 	if existing := b.inflight[key]; existing != nil && !existing.invalidated {
 		b.mu.Unlock()
 		select {
@@ -345,56 +530,87 @@ func (c *sftpDirCache) fetchSingleflight(
 	b.mu.Lock()
 	flight.allEntries = entries
 	flight.err = err
-	if !flight.invalidated && err == nil {
-		b.storeLocked(key, normDir, entries)
-	}
+	shouldStore := !flight.invalidated && err == nil
 	if b.inflight[key] == flight {
 		delete(b.inflight, key)
 	}
 	b.mu.Unlock()
+	if shouldStore {
+		c.storeEntry(sessionID, key, normDir, entries)
+	}
 	close(flight.done)
 
 	return entries, err
 }
 
 func (c *sftpDirCache) invalidateDir(sessionID, remotePath string) {
-	b := c.getBucket(sessionID, false)
-	if b == nil {
+	if c == nil || sessionID == "" {
 		return
 	}
 	normDir := normalizeRemoteCachePath(remotePath)
-	b.mu.Lock()
-	for k, v := range b.entries {
-		if v.normDir == normDir {
-			delete(b.entries, k)
+	var b *sftpSessionDirBucket
+	c.mu.Lock()
+	b = c.sessions[sessionID]
+	if b != nil {
+		for k, v := range b.entries {
+			if v.normDir == normDir {
+				c.removeCachedRecordLocked(b, v)
+				delete(b.entries, k)
+			}
 		}
 	}
+	c.mu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
 	for k, f := range b.inflight {
 		if f.normDir == normDir {
 			f.invalidated = true
 			delete(b.inflight, k)
 		}
 	}
+	if prev := b.asyncCancels[normDir]; prev != nil {
+		prev()
+		delete(b.asyncCancels, normDir)
+	}
 	b.mu.Unlock()
 }
 
 func (c *sftpDirCache) invalidateTree(sessionID, remotePath string) {
-	b := c.getBucket(sessionID, false)
-	if b == nil {
+	if c == nil || sessionID == "" {
 		return
 	}
 	norm := normalizeRemoteCachePath(remotePath)
 	parent := parentRemoteCachePath(norm)
-	b.mu.Lock()
-	for k, v := range b.entries {
-		if v.normDir == parent || isSameOrSubCachePath(v.normDir, norm) {
-			delete(b.entries, k)
+	var b *sftpSessionDirBucket
+	c.mu.Lock()
+	b = c.sessions[sessionID]
+	if b != nil {
+		for k, v := range b.entries {
+			if v.normDir == parent || isSameOrSubCachePath(v.normDir, norm) {
+				c.removeCachedRecordLocked(b, v)
+				delete(b.entries, k)
+			}
 		}
 	}
+	c.mu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
 	for k, f := range b.inflight {
 		if f.normDir == parent || isSameOrSubCachePath(f.normDir, norm) {
 			f.invalidated = true
 			delete(b.inflight, k)
+		}
+	}
+	for dir, cancel := range b.asyncCancels {
+		if dir == parent || isSameOrSubCachePath(dir, norm) {
+			if cancel != nil {
+				cancel()
+			}
+			delete(b.asyncCancels, dir)
 		}
 	}
 	b.mu.Unlock()
