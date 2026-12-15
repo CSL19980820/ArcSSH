@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/net/proxy"
 )
 
@@ -31,19 +33,36 @@ var errAuthCancelled = errors.New("SSH authentication cancelled")
 // private key passphrase, or keyboard-interactive / OTP challenges).
 type AuthPromptFunc func(ctx context.Context, ch model.AuthPromptChallenge) ([]string, bool, error)
 
+// HopProgress reports per-hop progress while traversing ProxyJump chains.
+type HopProgress struct {
+	HostID   string `json:"hostId"`
+	HopIndex int    `json:"hopIndex"`
+	HopTotal int    `json:"hopTotal"`
+	HopName  string `json:"hopName"`
+	HopAddr  string `json:"hopAddr"`
+	Status   string `json:"status"` // connecting | connected | error
+	Error    string `json:"error,omitempty"`
+}
+
 type Dialer struct {
-	Store      *store.Store
-	Keys       *KnownHosts
-	PromptAuth AuthPromptFunc
+	Store         *store.Store
+	Keys          *KnownHosts
+	PromptAuth    AuthPromptFunc
+	OnHopProgress func(HopProgress)
+	DialAgent     func() (agent.ExtendedAgent, io.Closer, error)
 }
 
 type Connection struct {
-	binding  string
-	Client   *ssh.Client
-	jumps    []*ssh.Client
-	rootConn net.Conn
-	Latency  time.Duration
-	shared   atomic.Bool
+	binding          string
+	Client           *ssh.Client
+	jumps            []*ssh.Client
+	rootConn         net.Conn
+	Latency          time.Duration
+	shared           atomic.Bool
+	agentClient      agent.ExtendedAgent
+	agentConn        io.Closer
+	forwardAgent     bool
+	forwardAgentOnce sync.Once
 }
 
 // MarkShared marks the transport as owned by an interactive Session so borrowed
@@ -59,6 +78,10 @@ func (c *Connection) IsShared() bool {
 }
 
 func (c *Connection) Close() {
+	if c.agentConn != nil {
+		_ = c.agentConn.Close()
+		c.agentConn = nil
+	}
 	if c.rootConn != nil {
 		c.rootConn.Close()
 	}
@@ -120,17 +143,54 @@ func (d *Dialer) connectBound(ctx context.Context, h model.HostConfig, prompt, w
 	if expected != "" && binding != expected {
 		return nil, errors.New("approval drift: SSH route changed")
 	}
-	result := &Connection{binding: binding}
+	result := &Connection{binding: binding, forwardAgent: h.ForwardAgent}
+	totalHops := len(chain)
 	for i := len(chain) - 1; i >= 0; i-- {
 		cfg := chain[i]
+		hopIndex := totalHops - i
+		hopName := strings.TrimSpace(cfg.Name)
+		if hopName == "" {
+			hopName = Address(cfg)
+		}
+		if d.OnHopProgress != nil && totalHops > 1 {
+			d.OnHopProgress(HopProgress{
+				HostID:   h.ID,
+				HopIndex: hopIndex,
+				HopTotal: totalHops,
+				HopName:  hopName,
+				HopAddr:  Address(cfg),
+				Status:   "connecting",
+			})
+		}
 		var hop *ssh.Client
 		if len(result.jumps) > 0 {
 			hop = result.jumps[len(result.jumps)-1]
 		}
-		client, latency, err := d.dial(ctx, cfg, hop, mode, result)
+		client, latency, err := d.dial(ctx, cfg, hop, mode, result, i == 0)
 		if err != nil {
+			if d.OnHopProgress != nil && totalHops > 1 {
+				d.OnHopProgress(HopProgress{
+					HostID:   h.ID,
+					HopIndex: hopIndex,
+					HopTotal: totalHops,
+					HopName:  hopName,
+					HopAddr:  Address(cfg),
+					Status:   "error",
+					Error:    err.Error(),
+				})
+			}
 			result.Close()
 			return nil, fmt.Errorf("connect %s: %w", Address(cfg), err)
+		}
+		if d.OnHopProgress != nil && totalHops > 1 {
+			d.OnHopProgress(HopProgress{
+				HostID:   h.ID,
+				HopIndex: hopIndex,
+				HopTotal: totalHops,
+				HopName:  hopName,
+				HopAddr:  Address(cfg),
+				Status:   "connected",
+			})
 		}
 		result.Latency += latency
 		if i == 0 {
@@ -243,7 +303,26 @@ func (g *deadlineGuard) cleanup() {
 	g.finish()
 }
 
-func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, mode trustMode, result *Connection) (*ssh.Client, time.Duration, error) {
+func (d *Dialer) openAgent() (agent.ExtendedAgent, io.Closer, error) {
+	if d != nil && d.DialAgent != nil {
+		return d.DialAgent()
+	}
+	return dialSystemSSHAgent()
+}
+
+func wantsSSHAgent(h model.HostConfig) bool {
+	if h.UseSSHAgent || h.ForwardAgent || h.Auth.Method == "agent" {
+		return true
+	}
+	for _, m := range h.Auth.AuthOrder {
+		if m == "agent" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, mode trustMode, result *Connection, isTarget bool) (*ssh.Client, time.Duration, error) {
 	var cancelled atomic.Bool
 	var promptErrMu sync.Mutex
 	var promptErr error
@@ -299,15 +378,38 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 		}
 	}
 
-	methods, keyErr := authMethods(ctx, h, prePrompt, handshakePrompt, &cancelled)
+	var (
+		agentClient agent.ExtendedAgent
+		agentCloser io.Closer
+		agentErr    error
+	)
+	if wantsSSHAgent(h) {
+		agentClient, agentCloser, agentErr = d.openAgent()
+		if agentCloser != nil {
+			if isTarget && h.ForwardAgent {
+				result.agentClient = agentClient
+				result.agentConn = agentCloser
+				result.forwardAgent = true
+			} else {
+				defer agentCloser.Close()
+			}
+		}
+	}
+
+	methods, keyErr := authMethods(ctx, h, prePrompt, handshakePrompt, &cancelled, agentClient)
 	if cancelled.Load() {
 		return nil, 0, errAuthCancelled
 	}
 	if errors.Is(keyErr, context.Canceled) || errors.Is(keyErr, context.DeadlineExceeded) {
 		return nil, 0, keyErr
 	}
-	if len(methods) == 0 && keyErr != nil {
-		return nil, 0, keyErr
+	if len(methods) == 0 {
+		if keyErr != nil {
+			return nil, 0, keyErr
+		}
+		if agentErr != nil {
+			return nil, 0, agentErr
+		}
 	}
 	addr := Address(h)
 	start := time.Now()
@@ -342,7 +444,20 @@ func (d *Dialer) dial(ctx context.Context, h model.HostConfig, hop *ssh.Client, 
 	if hop != nil {
 		dial = hop.DialContext
 	}
-	raw, err := dialThrough(netCtx, dial, addr, h.Proxy, root)
+	var raw net.Conn
+	var err error
+	proxyCmd := strings.TrimSpace(h.ProxyCommand)
+	if proxyCmd == "" && h.Proxy.Type == "command" {
+		proxyCmd = strings.TrimSpace(h.Proxy.Host)
+	}
+	if proxyCmd != "" && hop == nil {
+		raw, err = dialProxyCommand(netCtx, proxyCmd, h.Host, h.Port, h.Auth.Username)
+		if err == nil {
+			result.rootConn = raw
+		}
+	} else {
+		raw, err = dialThrough(netCtx, dial, addr, h.Proxy, root)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -422,17 +537,36 @@ func authMethods(
 	prePrompt AuthPromptFunc,
 	handshakePrompt AuthPromptFunc,
 	cancelled *atomic.Bool,
+	agentClient agent.ExtendedAgent,
 ) ([]ssh.AuthMethod, error) {
 	cfg := h.Auth
-	order := cfg.AuthOrder
+	order := append([]string(nil), cfg.AuthOrder...)
 	if len(order) == 0 {
-		order = []string{cfg.Method}
+		if cfg.Method != "" {
+			order = []string{cfg.Method}
+		}
+	}
+	if (h.UseSSHAgent || h.ForwardAgent) && agentClient != nil {
+		hasAgent := false
+		for _, m := range order {
+			if m == "agent" {
+				hasAgent = true
+				break
+			}
+		}
+		if !hasAgent {
+			order = append([]string{"agent"}, order...)
+		}
 	}
 	var methods []ssh.AuthMethod
 	var keyErr error
 	var staticPasswordUsed atomic.Bool
 	for _, method := range order {
 		switch method {
+		case "agent":
+			if agentClient != nil {
+				methods = append(methods, ssh.PublicKeysCallback(agentClient.Signers))
+			}
 		case "password":
 			if cfg.Password != "" {
 				methods = append(methods, ssh.Password(cfg.Password))

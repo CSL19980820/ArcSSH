@@ -72,7 +72,11 @@ const TOOL_GROUPS: Array<{ id: string; label: string; tools: ToolCatalogItem[] }
     label: 'SSH 命令',
     tools: [
       { name: 'arcssh_exec_readonly', title: '执行只读诊断命令', risk: 'read', paramsSummary: 'hostId / hostName, command' },
-      { name: 'arcssh_exec', title: '执行远端命令', risk: 'high_risk', paramsSummary: 'hostId / hostName, command, timeoutSec' }
+      { name: 'arcssh_exec', title: '执行远端命令', risk: 'high_risk', paramsSummary: 'hostId / hostName, command, timeoutSec' },
+      { name: 'arcssh_exec_start', title: '后台启动长耗时命令', risk: 'high_risk', paramsSummary: 'hostId / hostName, command, timeoutSec（支持 1–1800 秒）' },
+      { name: 'arcssh_exec_poll', title: '轮询异步命令输出', risk: 'read', paramsSummary: 'jobId, offset' },
+      { name: 'arcssh_exec_stop', title: '中止异步远端命令', risk: 'write', paramsSummary: 'jobId' },
+      { name: 'arcssh_exec_batch_readonly', title: '多机并发只读巡检', risk: 'read', paramsSummary: 'hostIds（2–20 台）, command, timeoutSec' }
     ]
   },
   {
@@ -183,7 +187,7 @@ function ClientTemplateCard({
           <span className="truncate font-mono">{configHint}</span>
           {formatLabel && <span className="shrink-0 font-mono uppercase">{formatLabel}</span>}
         </div>
-        <pre className="selectable max-h-48 overflow-auto rounded-md bg-terminal p-3 font-mono text-sm leading-relaxed text-foreground">{content}</pre>
+        <pre className="selectable max-h-48 overflow-auto rounded-md border border-line-subtle bg-terminal p-3 font-mono text-sm leading-relaxed text-foreground">{content}</pre>
         {footer}
       </div>
     </SectionCard>
@@ -191,7 +195,14 @@ function ClientTemplateCard({
 }
 
 export function McpSettingsPanel() {
-  const { groups, hosts } = useHostsStore(useShallow((s) => ({ groups: s.groups, hosts: s.hosts })))
+  const { groups, hosts, mcpPseudonymize } = useHostsStore(
+    useShallow((s) => ({
+      groups: s.groups,
+      hosts: s.hosts,
+      mcpPseudonymize: Boolean(s.prefs.mcpPseudonymize)
+    }))
+  )
+  const [pseudonymBusy, setPseudonymBusy] = useState(false)
   const {
     policy, status, effectiveAccess, audit, diagnostics, clientTargets, lastTemplateClient, loading, saving, checking, installingBinary
   } = useMcpStore(
@@ -394,7 +405,7 @@ export function McpSettingsPanel() {
   const httpEndpointDisplay = status?.httpEndpoint || `http://${draft.http.host}:${draft.http.port}${draft.http.path || '/mcp'}`
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-5">
+    <div className="flex h-full min-h-0 flex-col gap-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle pb-3">
         <div className="flex min-w-0 items-center gap-2">
           <StatusBadge dot tone={emergencyReadOnly ? 'danger' : status?.bridgeRunning || status?.httpRunning ? 'success' : 'neutral'}>
@@ -446,7 +457,7 @@ export function McpSettingsPanel() {
       </div>
 
       {viewMode === 'settings' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-5">
+        <div className="flex min-h-0 flex-1 flex-col gap-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <SegmentedTabs size="sm" items={MAIN_TABS} value={mainTab} onChange={setMainTab} />
@@ -456,20 +467,21 @@ export function McpSettingsPanel() {
           </div>
 
           {mainTab === 'connect' && transportTab === 'stdio' && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               <SectionCard
-                title="本地原生服务 (arcssh-mcp)"
+                title="本地原生服务"
                 padding="none"
                 action={
-                  <div className="flex items-center gap-1.5">
-                    <StatusBadge tone={modeMeta.tone}>{modeMeta.text}</StatusBadge>
-                    <Button type="button" size="sm" variant="secondary" onClick={() => void handleCopyText(resolvedBinPath, '程序路径')}>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <StatusBadge tone={modeMeta.tone} className="whitespace-nowrap">{modeMeta.text}</StatusBadge>
+                    <Button type="button" size="sm" variant="secondary" className="whitespace-nowrap" onClick={() => void handleCopyText(resolvedBinPath, '程序路径')}>
                       <Copy className="size-3.5" />
                       <span>复制路径</span>
                     </Button>
                     <Button
                       type="button"
                       size="sm"
+                      className="whitespace-nowrap"
                       disabled={installingBinary}
                       onClick={() =>
                         void useMcpStore
@@ -485,7 +497,7 @@ export function McpSettingsPanel() {
                   </div>
                 }
               >
-                <div className="selectable bg-surface-1 px-4 py-2.5 font-mono text-sm break-all text-success">
+                <div className="selectable border-b border-line-subtle bg-surface-1 px-3.5 py-2 font-mono text-sm break-all text-foreground">
                   {resolvedBinPath}
                 </div>
                 <SettingRow label="默认命令超时">
@@ -504,7 +516,7 @@ export function McpSettingsPanel() {
                   {stdioTargets.map((target) => {
                     const busy = previewLoadingId === `${target.id}:stdio`
                     return (
-                      <div key={target.id} className="flex min-h-11 items-center justify-between gap-4 px-4 py-2">
+                      <div key={target.id} className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span className="truncate text-base font-medium text-foreground">{target.name}</span>
@@ -540,7 +552,7 @@ export function McpSettingsPanel() {
           )}
 
           {mainTab === 'connect' && transportTab === 'http' && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               <SectionCard
                 title="HTTP 服务"
                 padding="none"
@@ -588,8 +600,8 @@ export function McpSettingsPanel() {
 
                 {(status?.httpEndpoint || status?.httpToken) && (
                   <>
-                    <div className="flex min-h-11 items-center justify-between gap-4 px-4 py-2">
-                      <span className="w-35 shrink-0 text-base text-muted-foreground">服务地址</span>
+                    <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                      <span className="w-32 shrink-0 text-base text-muted-foreground">服务地址</span>
                       <span className="selectable min-w-0 flex-1 truncate font-mono text-sm text-foreground">
                         {httpEndpointDisplay}
                       </span>
@@ -598,16 +610,16 @@ export function McpSettingsPanel() {
                       </Button>
                     </div>
                     {status?.httpToken && (
-                      <div className="flex min-h-11 items-center justify-between gap-4 px-4 py-2">
-                        <span className="w-35 shrink-0 text-base text-muted-foreground">访问密钥</span>
+                      <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                        <span className="w-32 shrink-0 text-base text-muted-foreground">访问密钥</span>
                         <span className="selectable min-w-0 flex-1 truncate font-mono text-sm text-muted-foreground">
                           {showToken ? status.httpToken : '••••••••••••••••••••'}
                         </span>
                         <div className="flex shrink-0 items-center gap-1">
-                          <Button type="button" size="icon-sm" variant="ghost" title={showToken ? '隐藏密钥' : '显示密钥'} onClick={() => setShowToken((v) => !v)}>
+                          <Button type="button" size="icon-sm" variant="secondary" title={showToken ? '隐藏密钥' : '显示密钥'} onClick={() => setShowToken((v) => !v)}>
                             {showToken ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                           </Button>
-                          <Button type="button" size="icon-sm" variant="ghost" title="复制密钥" onClick={() => void handleCopyText(status.httpToken, '访问密钥')}>
+                          <Button type="button" size="icon-sm" variant="secondary" title="复制密钥" onClick={() => void handleCopyText(status.httpToken, '访问密钥')}>
                             <Copy className="size-3.5" />
                           </Button>
                           <Button
@@ -707,7 +719,7 @@ export function McpSettingsPanel() {
                     {diagnostics.length === 0 ? (
                       <div className="py-3 text-center text-sm text-muted-foreground">暂无诊断日志</div>
                     ) : (
-                      <pre className="selectable max-h-40 overflow-auto rounded-md bg-terminal p-2.5 font-mono text-xs leading-relaxed text-foreground">
+                      <pre className="selectable max-h-40 overflow-auto rounded-md border border-line-subtle bg-terminal p-2.5 font-mono text-xs leading-relaxed text-foreground">
                         {diagnostics.join('\n')}
                       </pre>
                     )}
@@ -718,7 +730,7 @@ export function McpSettingsPanel() {
           )}
 
           {mainTab === 'tools' && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               {TOOL_GROUPS.map((group) => (
                 <SectionCard key={group.id} title={group.label} padding="none">
                   {group.tools.map((tool) => {
@@ -734,12 +746,10 @@ export function McpSettingsPanel() {
                             className="flex min-w-0 flex-1 items-center gap-2 text-left"
                           >
                             {expanded ? <ChevronDown className="size-3 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3 shrink-0 text-muted-foreground" />}
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-base font-medium text-foreground">{tool.title}</span>
-                                <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
-                              </div>
-                              <div className="truncate font-mono text-xs text-muted-foreground">{tool.name}</div>
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span className="shrink-0 truncate text-base font-medium text-foreground">{tool.title}</span>
+                              <StatusBadge tone={badge.tone} className="shrink-0 whitespace-nowrap">{badge.label}</StatusBadge>
+                              <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{tool.name}</span>
                             </div>
                           </button>
                           <Switch
@@ -762,7 +772,7 @@ export function McpSettingsPanel() {
           )}
 
           {mainTab === 'access' && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               {emergencyReadOnly && (
                 <div className="flex items-center justify-between gap-3 rounded-lg bg-[var(--status-danger-bg)] px-4 py-2.5 text-base text-danger">
                   <div className="flex items-center gap-2 font-medium">
@@ -825,7 +835,9 @@ export function McpSettingsPanel() {
                       >
                         <div className="flex w-full items-center justify-between gap-2">
                           <span className="text-base font-medium text-foreground">{card.title}</span>
-                          <StatusBadge tone={card.tone}>{card.value}</StatusBadge>
+                          <StatusBadge tone={card.tone} className="shrink-0 whitespace-nowrap">
+                            {card.value === 'read' ? '只读' : card.value === 'write' ? '读写' : '完全'}
+                          </StatusBadge>
                         </div>
                         <span className="text-sm leading-snug text-muted-foreground">{card.summary}</span>
                       </button>
@@ -847,6 +859,33 @@ export function McpSettingsPanel() {
                     void useMcpStore.getState().refreshAudit(200)
                   }}
                 />
+              </SectionCard>
+
+              <SectionCard title="传输数据脱敏" padding="none">
+                <SettingRow
+                  label="会话级双向 IP 假名脱敏"
+                  description="输出返回给外部 AI 前自动替换为临时假名，执行命令前在本地内存精准还原"
+                >
+                  <Switch
+                    checked={mcpPseudonymize}
+                    disabled={pseudonymBusy}
+                    onCheckedChange={(checked) => {
+                      setPseudonymBusy(true)
+                      void useMcpStore
+                        .getState()
+                        .setPseudonymize(checked)
+                        .then(() =>
+                          toast.success(
+                            checked ? '已开启双向 IP 假名脱敏' : '已关闭双向 IP 假名脱敏'
+                          )
+                        )
+                        .catch((err) =>
+                          toast.error(err instanceof Error ? err.message : String(err))
+                        )
+                        .finally(() => setPseudonymBusy(false))
+                    }}
+                  />
+                </SettingRow>
               </SectionCard>
 
               <SectionCard padding="none">
@@ -893,83 +932,76 @@ export function McpSettingsPanel() {
                       />
                     </SettingRow>
 
-                    <SettingRow label="自定义拦截规则" wide>
-                      <div className="space-y-3">
-                        <div className="space-y-2">
-                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
-                            <Input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="规则名称" className="sm:col-span-2" />
-                            <Input
-                              value={rulePattern}
-                              onChange={(e) => setRulePattern(e.target.value)}
-                              placeholder="关键词或正则，如 systemctl restart"
-                              className="font-mono sm:col-span-3"
-                            />
-                          </div>
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-3">
-                              <Select value={ruleAction} onValueChange={(v) => setRuleAction(v as 'require_approval' | 'deny')}>
-                                <SelectTrigger className="w-36">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="require_approval">人工审核</SelectItem>
-                                  <SelectItem value="deny">直接禁止</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <label className="inline-flex cursor-pointer items-center gap-1.5 text-sm text-foreground select-none">
-                                <Checkbox checked={ruleRegex} onCheckedChange={(v) => setRuleRegex(Boolean(v))} />
-                                <span>使用正则</span>
-                              </label>
-                            </div>
-                            <Button type="button" size="md" variant="secondary" onClick={handleAddCustomRule}>
-                              <Plus className="size-4" />
-                              <span>添加规则</span>
-                            </Button>
-                          </div>
-                        </div>
-
-                        {(draft.customRules ?? []).length > 0 && (
-                          <div className="divide-y divide-line-subtle rounded-md bg-surface-1">
-                            {(draft.customRules ?? []).map((rule) => (
-                              <div key={rule.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                                <div className="flex min-w-0 items-center gap-2">
-                                  <Switch
-                                    size="sm"
-                                    checked={rule.enabled}
-                                    onCheckedChange={(checked) =>
-                                      updateDraft((next) => {
-                                        next.customRules = (next.customRules ?? []).map((r) => (r.id === rule.id ? { ...r, enabled: checked } : r))
-                                      })
-                                    }
-                                  />
-                                  <span className="truncate text-base font-medium text-foreground">{rule.name}</span>
-                                  <code className="max-w-48 truncate rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs text-warning">
-                                    {rule.pattern}
-                                  </code>
-                                  <StatusBadge tone="neutral">{rule.isRegex ? '正则' : '关键词'}</StatusBadge>
-                                  <StatusBadge tone={rule.action === 'deny' ? 'danger' : 'warning'}>
-                                    {rule.action === 'deny' ? '禁止' : '需审核'}
-                                  </StatusBadge>
-                                </div>
-                                <Button
-                                  type="button"
-                                  variant="destructive-ghost"
-                                  size="icon-sm"
-                                  title="删除规则"
-                                  onClick={() =>
-                                    updateDraft((next) => {
-                                      next.customRules = (next.customRules ?? []).filter((r) => r.id !== rule.id)
-                                    })
-                                  }
-                                >
-                                  <Trash2 className="size-3.5" />
-                                </Button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                    <SettingRow label="自定义拦截规则" controlClassName="max-w-[78%] flex-1">
+                      <div className="flex w-full flex-wrap items-center justify-end gap-2">
+                        <Input value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="规则名称" className="w-28 shrink-0" />
+                        <Input
+                          value={rulePattern}
+                          onChange={(e) => setRulePattern(e.target.value)}
+                          placeholder="关键词或正则，如 systemctl restart"
+                          className="min-w-36 flex-1 font-mono"
+                        />
+                        <Select value={ruleAction} onValueChange={(v) => setRuleAction(v as 'require_approval' | 'deny')}>
+                          <SelectTrigger className="w-auto min-w-28 shrink-0">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="require_approval">人工审核</SelectItem>
+                            <SelectItem value="deny">直接禁止</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-sm whitespace-nowrap text-foreground select-none">
+                          <Checkbox checked={ruleRegex} onCheckedChange={(v) => setRuleRegex(Boolean(v))} />
+                          <span>正则</span>
+                        </label>
+                        <Button type="button" size="md" variant="secondary" className="shrink-0" onClick={handleAddCustomRule}>
+                          <Plus className="size-4" />
+                          <span>添加规则</span>
+                        </Button>
                       </div>
                     </SettingRow>
+
+                    {(draft.customRules ?? []).length > 0 && (
+                      <div className="divide-y divide-line-subtle bg-surface-1/50">
+                        {(draft.customRules ?? []).map((rule) => (
+                          <div key={rule.id} className="flex items-center justify-between gap-3 px-4 py-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <Switch
+                                size="sm"
+                                className="shrink-0"
+                                checked={rule.enabled}
+                                onCheckedChange={(checked) =>
+                                  updateDraft((next) => {
+                                    next.customRules = (next.customRules ?? []).map((r) => (r.id === rule.id ? { ...r, enabled: checked } : r))
+                                  })
+                                }
+                              />
+                              <span className="shrink-0 truncate text-base font-medium text-foreground">{rule.name}</span>
+                              <StatusBadge tone="neutral" className="shrink-0 whitespace-nowrap">{rule.isRegex ? '正则' : '关键词'}</StatusBadge>
+                              <StatusBadge tone={rule.action === 'deny' ? 'danger' : 'warning'} className="shrink-0 whitespace-nowrap">
+                                {rule.action === 'deny' ? '禁止' : '需审核'}
+                              </StatusBadge>
+                              <code className="min-w-0 flex-1 truncate rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs text-warning" title={rule.pattern}>
+                                {rule.pattern}
+                              </code>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="destructive-ghost"
+                              size="icon-sm"
+                              title="删除规则"
+                              onClick={() =>
+                                updateDraft((next) => {
+                                  next.customRules = (next.customRules ?? []).filter((r) => r.id !== rule.id)
+                                })
+                              }
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </>
                 )}
               </SectionCard>
@@ -977,7 +1009,7 @@ export function McpSettingsPanel() {
           )}
 
           {isDirty && (
-            <div className="sticky bottom-0 z-10 flex items-center justify-between gap-3 rounded-lg bg-surface-3 px-4 py-2.5 shadow-[var(--shadow-popover)]">
+            <div className="sticky bottom-0 z-10 flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-3 px-4 py-2.5 shadow-[var(--shadow-popover)]">
               <div className="flex items-center gap-2 text-base text-foreground">
                 <FolderCog className="size-4 text-warning" />
                 <span>有未应用的配置更改</span>
@@ -1010,9 +1042,9 @@ export function McpSettingsPanel() {
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {[
-              { value: auditHostFilter, onChange: setAuditHostFilter, placeholder: '全部主机', width: 'w-36', options: [{ value: '__all', label: '全部主机' }, ...hosts.map((h) => ({ value: h.id, label: h.name }))] },
-              { value: auditTransportFilter, onChange: setAuditTransportFilter, placeholder: '方式', width: 'w-28', options: [{ value: '__all', label: '全部方式' }, { value: 'stdio', label: 'stdio' }, { value: 'http', label: 'HTTP' }, { value: 'pi', label: 'Pi 助手' }] },
-              { value: auditDecisionFilter, onChange: setAuditDecisionFilter, placeholder: '结果', width: 'w-28', options: [{ value: '__all', label: '全部结果' }, { value: 'allowed', label: '允许' }, { value: 'approved', label: '人工放行' }, { value: 'denied', label: '人工拒绝' }, { value: 'policy_denied', label: '策略拒绝' }, { value: 'timeout', label: '审批超时' }, { value: 'error', label: '执行错误' }] }
+              { value: auditHostFilter, onChange: setAuditHostFilter, placeholder: '全部主机', width: 'w-auto min-w-32 max-w-52', options: [{ value: '__all', label: '全部主机' }, ...hosts.map((h) => ({ value: h.id, label: h.name }))] },
+              { value: auditTransportFilter, onChange: setAuditTransportFilter, placeholder: '方式', width: 'w-auto min-w-28', options: [{ value: '__all', label: '全部方式' }, { value: 'stdio', label: 'stdio' }, { value: 'http', label: 'HTTP' }, { value: 'pi', label: 'Pi 助手' }] },
+              { value: auditDecisionFilter, onChange: setAuditDecisionFilter, placeholder: '结果', width: 'w-auto min-w-28', options: [{ value: '__all', label: '全部结果' }, { value: 'allowed', label: '允许' }, { value: 'approved', label: '人工放行' }, { value: 'denied', label: '人工拒绝' }, { value: 'policy_denied', label: '策略拒绝' }, { value: 'timeout', label: '审批超时' }, { value: 'error', label: '执行错误' }] }
             ].map((f, idx) => (
               <Select key={idx} value={f.value} onValueChange={f.onChange}>
                 <SelectTrigger className={f.width}><SelectValue placeholder={f.placeholder} /></SelectTrigger>
@@ -1020,29 +1052,42 @@ export function McpSettingsPanel() {
               </Select>
             ))}
 
-            <div className="relative min-w-36 flex-1">
+            <div className="relative min-w-32 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input value={auditKeyword} onChange={(e) => setAuditKeyword(e.target.value)} placeholder="搜索工具、命令或客户端" className="pl-8" />
             </div>
 
-            <Button type="button" size="md" variant="secondary" onClick={() => void useMcpStore.getState().refreshAudit(200)}>
-              <RefreshCw className="size-3.5" /><span>刷新记录</span>
-            </Button>
-            <Button type="button" size="md" variant="destructive-outline" disabled={audit.length === 0} onClick={() => setConfirmClearAudit(true)}>
-              <Trash2 className="size-3.5" /><span>清空记录</span>
-            </Button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button type="button" size="md" variant="secondary" className="whitespace-nowrap" onClick={() => void useMcpStore.getState().refreshAudit(200)}>
+                <RefreshCw className="size-3.5" /><span>刷新</span>
+              </Button>
+              <Button type="button" size="md" variant="destructive-outline" className="whitespace-nowrap" disabled={audit.length === 0} onClick={() => setConfirmClearAudit(true)}>
+                <Trash2 className="size-3.5" /><span>清空</span>
+              </Button>
+            </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto rounded-lg bg-surface-2">
+          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden rounded-lg border border-line-subtle bg-surface-2">
             {filteredAudit.length === 0 ? (
               <EmptyState compact icon={Terminal} title={audit.length === 0 ? '暂无调用审计记录' : '没有符合条件的记录'} />
             ) : (
-              <table className="w-full border-collapse text-center">
+              <table className="w-full table-fixed border-collapse text-left">
+                <colgroup>
+                  <col className="w-[106px]" />
+                  <col className="w-[116px]" />
+                  <col className="w-[104px]" />
+                  <col />
+                  <col className="w-[74px]" />
+                  <col className="w-[68px]" />
+                </colgroup>
                 <thead className="sticky top-0 z-10 border-b border-line-subtle bg-surface-2 text-sm font-medium text-muted-foreground">
                   <tr className="h-8">
-                    {['时间', '客户端 / 方式', '目标主机', '工具与命令', '判定', '耗时'].map((h, i) => (
-                      <th key={h} className={cn('font-medium text-center', i === 0 || i === 5 ? 'px-3' : 'px-2')}>{h}</th>
-                    ))}
+                    <th className="px-2.5 font-medium whitespace-nowrap text-center">时间</th>
+                    <th className="px-2 font-medium whitespace-nowrap text-center">客户端</th>
+                    <th className="px-2 font-medium whitespace-nowrap text-center">目标主机</th>
+                    <th className="px-2 font-medium whitespace-nowrap text-left">工具与命令</th>
+                    <th className="px-2 font-medium whitespace-nowrap text-center">判定</th>
+                    <th className="px-2.5 font-medium whitespace-nowrap text-center">耗时</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line-subtle">
@@ -1107,7 +1152,7 @@ export function McpSettingsPanel() {
             ].map((pane) => (
               <div key={pane.label} className="space-y-1.5">
                 <div className={cn('text-sm font-medium', pane.labelCls)}>{pane.label}</div>
-                <pre className={cn('selectable max-h-64 overflow-auto rounded-md bg-terminal p-2.5 font-mono text-xs leading-relaxed', pane.cls)}>{pane.text}</pre>
+                <pre className={cn('selectable max-h-64 overflow-auto rounded-md border border-line-subtle bg-terminal p-2.5 font-mono text-xs leading-relaxed', pane.cls)}>{pane.text}</pre>
               </div>
             ))}
           </div>
@@ -1117,31 +1162,46 @@ export function McpSettingsPanel() {
   )
 }
 
+function formatAuditShortTime(ts: number | string): string {
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return '—'
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
 function AuditRow({ entry, expanded, decision, transportLabel, clientLabel, onToggle }: {
   entry: McpAuditEntry; expanded: boolean; decision: { label: string; tone: StatusTone }; transportLabel: string; clientLabel: string; onToggle: () => void
 }) {
   return (
     <>
       <tr onClick={onToggle} className="cursor-pointer transition-colors hover:bg-hover">
-        <td className="px-3 py-2 text-center font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">{new Date(entry.timestamp).toLocaleString()}</td>
+        <td className="px-2.5 py-2 text-center font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums" title={new Date(entry.timestamp).toLocaleString()}>
+          {formatAuditShortTime(entry.timestamp)}
+        </td>
         <td className="px-2 py-2 text-center whitespace-nowrap">
-          <div className="flex items-center justify-center gap-1.5">
-            <StatusBadge tone="neutral">{transportLabel}</StatusBadge>
-            <span className="max-w-28 truncate text-sm text-foreground" title={clientLabel}>{clientLabel}</span>
+          <div className="flex min-w-0 items-center justify-center gap-1">
+            <StatusBadge tone="neutral" className="shrink-0 whitespace-nowrap">{transportLabel}</StatusBadge>
+            <span className="min-w-0 truncate text-xs text-foreground" title={clientLabel}>{clientLabel}</span>
           </div>
         </td>
-        <td className="max-w-28 truncate px-2 py-2 text-center text-sm text-foreground">
-          <span className="inline-flex items-center justify-center gap-1">
+        <td className="px-2 py-2 text-center text-sm text-foreground">
+          <span className="inline-flex max-w-full min-w-0 items-center justify-center gap-1" title={entry.hostName || entry.hostId || '—'}>
             <Server className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate">{entry.hostName || entry.hostId || '—'}</span>
+            <span className="min-w-0 truncate">{entry.hostName || entry.hostId || '—'}</span>
           </span>
         </td>
-        <td className="max-w-60 px-2 py-2 text-left">
-          <div className="truncate font-mono text-sm text-info">{entry.tool}</div>
-          {(entry.command || entry.summary) && <div className="truncate font-mono text-xs text-muted-foreground">{entry.command || entry.summary}</div>}
+        <td className="px-2 py-2 text-left">
+          <div className="truncate font-mono text-sm text-info" title={entry.tool}>{entry.tool}</div>
+          {(entry.command || entry.summary) && (
+            <div className="truncate font-mono text-xs text-muted-foreground" title={entry.command || entry.summary}>
+              {entry.command || entry.summary}
+            </div>
+          )}
         </td>
-        <td className="px-2 py-2 text-center whitespace-nowrap"><StatusBadge tone={decision.tone}>{decision.label}</StatusBadge></td>
-        <td className="px-3 py-2 text-center font-mono text-xs text-muted-foreground tabular-nums">{entry.durationMs} ms</td>
+        <td className="px-2 py-2 text-center whitespace-nowrap">
+          <StatusBadge tone={decision.tone} className="whitespace-nowrap">{decision.label}</StatusBadge>
+        </td>
+        <td className="px-2.5 py-2 text-center font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">{entry.durationMs} ms</td>
       </tr>
       {expanded && (
         <tr className="bg-surface-1">
@@ -1160,7 +1220,7 @@ function AuditRow({ entry, expanded, decision, transportLabel, clientLabel, onTo
               ].map((blk) => blk.text && (
                 <div key={blk.label} className="space-y-1">
                   <div className="text-xs font-medium text-muted-foreground">{blk.label}</div>
-                  <pre className="selectable max-h-36 overflow-auto rounded-md bg-terminal p-2.5 font-mono text-xs whitespace-pre-wrap break-all text-foreground">{blk.text}</pre>
+                  <pre className="selectable max-h-36 overflow-auto rounded-md border border-line-subtle bg-terminal p-2.5 font-mono text-xs whitespace-pre-wrap break-all text-foreground">{blk.text}</pre>
                 </div>
               ))}
               {entry.error && (

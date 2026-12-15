@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -26,6 +27,24 @@ const (
 	wmTrayCallback = wmApp + 1
 	wmTrayClose    = wmApp + 2
 	wmTrayTooltip  = wmApp + 3
+	wmTrayHotkey   = wmApp + 4
+
+	wmHotkey = 0x0312
+
+	hotkeyIDMain = 1
+
+	modAlt      = 0x0001
+	modControl  = 0x0002
+	modShift    = 0x0004
+	modWin      = 0x0008
+	modNoRepeat = 0x4000
+
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCxVirtualScreen = 78
+	smCyVirtualScreen = 79
+
+	monitorDefaultToNull = 0x00000000
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -88,7 +107,20 @@ type trayCallbacks struct {
 	OpenSettings     func()
 	OpenDataDir      func()
 	ToggleCloseTray  func()
+	OnGlobalHotkey   func()
 	Quit             func()
+}
+
+type winRect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+type hotkeyReq struct {
+	spec string
+	done chan error
 }
 
 type wndClassExW struct {
@@ -166,22 +198,28 @@ var (
 	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
 	procLoadIconW               = modUser32.NewProc("LoadIconW")
 	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
+	procRegisterHotKey          = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey        = modUser32.NewProc("UnregisterHotKey")
+	procMonitorFromRect         = modUser32.NewProc("MonitorFromRect")
 	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
 )
 
 type systemTray struct {
-	cb            trayCallbacks
-	icoData       []byte
-	mu            sync.Mutex
-	hwnd          uintptr
-	hIcon         uintptr
-	ownIcon       bool
-	tipText       string
-	taskbarMsg    uint32
-	closed        bool
-	closeOnce     sync.Once
-	done          chan struct{}
-	menuOpen      bool
+	cb              trayCallbacks
+	icoData         []byte
+	mu              sync.Mutex
+	hwnd            uintptr
+	hIcon           uintptr
+	ownIcon         bool
+	tipText         string
+	taskbarMsg      uint32
+	hotkeyReg       bool
+	hotkeySpec      string
+	pendingHotkey   *hotkeyReq
+	closed          bool
+	closeOnce       sync.Once
+	done            chan struct{}
+	menuOpen        bool
 }
 
 var (
@@ -221,6 +259,217 @@ func (t *systemTray) UpdateTooltip(tip string) {
 	hwnd := t.hwnd
 	t.mu.Unlock()
 	procPostMessageW.Call(hwnd, wmTrayTooltip, 0, 0)
+}
+
+func (t *systemTray) SetGlobalHotkey(spec string) error {
+	if t == nil {
+		return nil
+	}
+	spec = strings.TrimSpace(spec)
+	t.mu.Lock()
+	if t.closed || t.hwnd == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	req := &hotkeyReq{
+		spec: spec,
+		done: make(chan error, 1),
+	}
+	t.pendingHotkey = req
+	hwnd := t.hwnd
+	t.mu.Unlock()
+
+	procPostMessageW.Call(hwnd, wmTrayHotkey, 0, 0)
+	select {
+	case err := <-req.done:
+		return err
+	case <-time.After(1500 * time.Millisecond):
+		return fmt.Errorf("注册全局热键超时")
+	}
+}
+
+func (t *systemTray) applyHotkeyOnThread(hwnd uintptr) {
+	t.mu.Lock()
+	req := t.pendingHotkey
+	t.pendingHotkey = nil
+	wasReg := t.hotkeyReg
+	t.mu.Unlock()
+
+	if req == nil {
+		return
+	}
+	if wasReg {
+		procUnregisterHotKey.Call(hwnd, hotkeyIDMain)
+		t.mu.Lock()
+		t.hotkeyReg = false
+		t.hotkeySpec = ""
+		t.mu.Unlock()
+	}
+	if req.spec == "" {
+		req.done <- nil
+		return
+	}
+	mods, vk, err := parseWinHotkey(req.spec)
+	if err != nil {
+		req.done <- err
+		return
+	}
+	ret, _, callErr := procRegisterHotKey.Call(hwnd, hotkeyIDMain, uintptr(mods|modNoRepeat), uintptr(vk))
+	if ret == 0 {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			req.done <- fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）: %v", req.spec, callErr)
+		} else {
+			req.done <- fmt.Errorf("全局热键 %q 注册失败（可能已被其他程序占用）", req.spec)
+		}
+		return
+	}
+	t.mu.Lock()
+	t.hotkeyReg = true
+	t.hotkeySpec = req.spec
+	t.mu.Unlock()
+	req.done <- nil
+}
+
+func parseWinHotkey(spec string) (uint32, uint32, error) {
+	parts := strings.Split(strings.TrimSpace(spec), "+")
+	var mods uint32
+	var keyPart string
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		switch strings.ToLower(tok) {
+		case "ctrl", "control", "cmdorctrl", "mod":
+			mods |= modControl
+		case "alt", "option":
+			mods |= modAlt
+		case "shift":
+			mods |= modShift
+		case "win", "meta", "super", "cmd":
+			mods |= modWin
+		default:
+			if keyPart != "" {
+				return 0, 0, fmt.Errorf("全局热键 %q 包含多个主键", spec)
+			}
+			keyPart = tok
+		}
+	}
+	if mods == 0 || keyPart == "" {
+		return 0, 0, fmt.Errorf("全局热键 %q 需要至少一个修饰键（Ctrl/Alt/Shift/Win）和一个主键", spec)
+	}
+	vk, ok := lookupWinVK(keyPart)
+	if !ok {
+		return 0, 0, fmt.Errorf("不支持的全局热键主键 %q", keyPart)
+	}
+	return mods, vk, nil
+}
+
+func lookupWinVK(key string) (uint32, bool) {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if len(upper) == 1 {
+		ch := upper[0]
+		if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			return uint32(ch), true
+		}
+		switch ch {
+		case '`', '~':
+			return 0xC0, true
+		case '-':
+			return 0xBD, true
+		case '=':
+			return 0xBB, true
+		case '[':
+			return 0xDB, true
+		case ']':
+			return 0xDD, true
+		case '\\':
+			return 0xDC, true
+		case ';':
+			return 0xBA, true
+		case '\'':
+			return 0xDE, true
+		case ',':
+			return 0xBC, true
+		case '.':
+			return 0xBE, true
+		case '/':
+			return 0xBF, true
+		}
+	}
+	switch upper {
+	case "SPACE", "SPACEBAR":
+		return 0x20, true
+	case "BACKQUOTE", "GRAVE", "TILDE":
+		return 0xC0, true
+	case "TAB":
+		return 0x09, true
+	case "ENTER", "RETURN":
+		return 0x0D, true
+	case "ESC", "ESCAPE":
+		return 0x1B, true
+	case "UP", "ARROWUP":
+		return 0x26, true
+	case "DOWN", "ARROWDOWN":
+		return 0x28, true
+	case "LEFT", "ARROWLEFT":
+		return 0x25, true
+	case "RIGHT", "ARROWRIGHT":
+		return 0x27, true
+	case "HOME":
+		return 0x24, true
+	case "END":
+		return 0x23, true
+	case "PAGEUP":
+		return 0x21, true
+	case "PAGEDOWN":
+		return 0x22, true
+	case "INSERT":
+		return 0x2D, true
+	case "DELETE":
+		return 0x2E, true
+	}
+	if strings.HasPrefix(upper, "F") && len(upper) >= 2 {
+		var fn int
+		if _, err := fmt.Sscanf(upper[1:], "%d", &fn); err == nil && fn >= 1 && fn <= 24 {
+			return uint32(0x70 + fn - 1), true
+		}
+	}
+	return 0, false
+}
+
+// isWindowRectVisible checks whether a saved window rectangle still intersects an active monitor
+// (e.g. guards against restoring onto a disconnected secondary display).
+func isWindowRectVisible(x, y, width, height int) bool {
+	if width < 400 || height < 300 {
+		return false
+	}
+	// Check a title-bar grab strip (top 48px, inset 40px) so the user can always drag the window.
+	inset := min(40, width/4)
+	r := winRect{
+		left:   int32(x + inset),
+		top:    int32(y + 8),
+		right:  int32(x + width - inset),
+		bottom: int32(y + 48),
+	}
+	if r.right <= r.left {
+		r.right = r.left + 1
+	}
+	if hMon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&r)), monitorDefaultToNull); hMon != 0 {
+		return true
+	}
+	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCxVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCyVirtualScreen)
+	minX := int(int32(vx))
+	minY := int(int32(vy))
+	maxX := minX + int(int32(vw))
+	maxY := minY + int(int32(vh))
+	if maxX <= minX || maxY <= minY {
+		return false
+	}
+	return x+width-120 >= minX && x+120 <= maxX && y+48 >= minY && y <= maxY-60
 }
 
 func (t *systemTray) Close() {
@@ -344,7 +593,19 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		case wmTrayTooltip:
 			t.modifyTooltip()
 			return 0
+		case wmTrayHotkey:
+			t.applyHotkeyOnThread(hwnd)
+			return 0
+		case wmHotkey:
+			if int(wParam) == hotkeyIDMain && t.cb.OnGlobalHotkey != nil {
+				go t.cb.OnGlobalHotkey()
+			}
+			return 0
 		case wmTrayClose:
+			if t.hotkeyReg {
+				procUnregisterHotKey.Call(hwnd, hotkeyIDMain)
+				t.hotkeyReg = false
+			}
 			t.deleteIcon()
 			procDestroyWindow.Call(hwnd)
 			return 0

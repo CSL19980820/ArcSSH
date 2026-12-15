@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 func validCleanAbsPath(target string) error {
@@ -37,6 +38,8 @@ func (a *App) startMCP(dir string) error {
 	engine.Groups = func() []model.Group { return a.store.ListHosts().Groups }
 	engine.Secrets = a.store.HostSecrets
 	engine.Run = a.diagnostic
+	engine.StartExec = a.startStreamingExecMCP
+	engine.PseudonymizeEnabled = func() bool { return a.store.AppPrefs().McpPseudonymize }
 	a.engine = engine
 	b, err := mcpbridge.New(a.ctx, dir, engine, func() int { return a.store.AppPrefs().MaxEditFileSizeMB })
 	if err != nil {
@@ -59,11 +62,11 @@ func (a *App) relayMCP(ctx context.Context, v mcpcore.Args) (any, error) {
 	if base == "." || base == ".." || base == "/" {
 		return nil, errors.New("destination must name a file or directory")
 	}
-	srcHost, err := a.store.GetHostForEdit(v.SrcHostID)
+	srcHost, err := a.store.ResolveHostForConnect(v.SrcHostID)
 	if err != nil {
 		return nil, err
 	}
-	dstHost, err := a.store.GetHostForEdit(v.DstHostID)
+	dstHost, err := a.store.ResolveHostForConnect(v.DstHostID)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +136,9 @@ func (a *App) relayMCP(ctx context.Context, v mcpcore.Args) (any, error) {
 }
 
 func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
 	if tool == "arcssh_list_services" {
 		return a.store.ListMountedServices(v.HostID)
 	}
@@ -158,7 +164,7 @@ func (a *App) diagnostic(ctx context.Context, tool string, v mcpcore.Args) (any,
 			"remoteDir": v.RemoteDir,
 		}, nil
 	}
-	h, err := a.store.GetHostForEdit(v.HostID)
+	h, err := a.store.ResolveHostForConnect(v.HostID)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +266,76 @@ func (a *App) SetMcpEmergencyReadOnly(enabled bool) (model.McpPolicy, error) {
 	p.EmergencyReadOnly = enabled
 	return a.engine.Policy.Save(p)
 }
+
+func (a *App) SetMcpPseudonymize(enabled bool) (model.AppPrefs, error) {
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.AppPrefs{}, err
+	}
+	defer done()
+	prefs := a.store.AppPrefs()
+	prefs.McpPseudonymize = enabled
+	if err := a.store.SaveAppPrefs(prefs); err != nil {
+		return model.AppPrefs{}, err
+	}
+	saved := a.store.AppPrefs()
+	if a.engine != nil && a.engine.Pseudonyms != nil {
+		a.engine.Pseudonyms.ResetAll()
+	}
+	a.emit("app:prefs-updated", saved)
+	return saved, nil
+}
+
+type chunkCallbackWriter struct {
+	emit func(string)
+}
+
+func (w chunkCallbackWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && w.emit != nil {
+		w.emit(string(p))
+	}
+	return len(p), nil
+}
+
+func (a *App) startStreamingExecMCP(ctx context.Context, v mcpcore.Args, onChunk func(chunk string)) (int, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return 1, err
+	}
+	h, err := a.store.ResolveHostForConnect(v.HostID)
+	if err != nil {
+		return 1, err
+	}
+	exitCode := 0
+	err = a.sessions.WithBoundHost(ctx, h, false, v.Binding, func(ctx context.Context, c *sshclient.Connection) error {
+		stop := c.InterruptStalled(ctx)
+		defer stop()
+		sess, sErr := c.Client.NewSession()
+		if sErr != nil {
+			return sErr
+		}
+		defer sess.Close()
+		abort := context.AfterFunc(ctx, func() {
+			_ = sess.Signal(ssh.SIGTERM)
+			_ = sess.Close()
+		})
+		defer abort()
+		w := chunkCallbackWriter{emit: onChunk}
+		sess.Stdout = w
+		sess.Stderr = w
+		runErr := sess.Run(v.Command)
+		if runErr != nil {
+			var ee *ssh.ExitError
+			if errors.As(runErr, &ee) {
+				exitCode = ee.ExitStatus()
+				return nil
+			}
+			exitCode = 1
+			return runErr
+		}
+		return nil
+	})
+	return exitCode, err
+}
 func (a *App) GetMcpDiagnostics() ([]string, error) {
 	return a.bridge.Diagnostics(), nil
 }
@@ -283,6 +359,9 @@ func (a *App) ListMcpAudit(limit int) ([]model.McpAuditEntry, error) {
 }
 func (a *App) GetPiConfig() (model.PiConfigView, error) { return a.pi.Config.Get() }
 func (a *App) SavePiConfig(req model.PiConfigSaveRequest) (model.PiConfigView, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.PiConfigView{}, err
+	}
 	_, done, err := a.backgroundWork()
 	if err != nil {
 		return model.PiConfigView{}, err
@@ -291,11 +370,7 @@ func (a *App) SavePiConfig(req model.PiConfigSaveRequest) (model.PiConfigView, e
 	return a.pi.Config.Save(req)
 }
 func (a *App) CheckPiStatus() (model.PiStatus, error) {
-	v, err := a.pi.Config.Get()
-	if err != nil {
-		return model.PiStatus{}, err
-	}
-	return piagent.Resolve(v.CLIPath)
+	return a.pi.ActiveDriverStatus(), nil
 }
 func (a *App) ListPiModels() ([]model.PiModelInfo, error) {
 	ctx, done, err := a.backgroundWork()
@@ -306,6 +381,9 @@ func (a *App) ListPiModels() ([]model.PiModelInfo, error) {
 	return a.pi.Models(ctx)
 }
 func (a *App) StartPiRun(req model.PiRunRequest) (string, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return "", err
+	}
 	return a.pi.Start(req, a.store.ListHosts().Hosts)
 }
 func (a *App) AbortPiRun(id string) error                  { return a.pi.Abort(id) }

@@ -3,6 +3,8 @@ import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   BookMarked,
+  Download,
+  Folder,
   Layers,
   Pencil,
   Pin,
@@ -11,7 +13,9 @@ import {
   Plus,
   Send,
   ShieldAlert,
-  Trash2
+  Trash2,
+  Upload,
+  X
 } from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { modKeyLabel } from '@/lib/platform'
@@ -35,7 +39,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { SectionCard, SettingRow, FormField } from '@/components/ui/surface'
+import { SectionCard, SETTING_CONTROL_WIDTH, SettingRow } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
@@ -55,6 +59,41 @@ export interface RunSnippetEventDetail {
 
 const VAR_STORAGE_KEY = 'arcssh.snippetVars.v1'
 const TEMPLATE_VAR_RE = /\{\{\s*([^{}:]+?)(?::([^{}]*))?\s*\}\}/g
+const VALID_TEMPLATE_VAR_NAME_RE = /^[\p{L}_][\p{L}\p{N}_-]*$/u
+const GO_TEMPLATE_KEYWORDS = new Set([
+  'if',
+  'else',
+  'end',
+  'range',
+  'with',
+  'define',
+  'template',
+  'block',
+  'nil',
+  'true',
+  'false',
+  'and',
+  'or',
+  'not',
+  'len',
+  'index',
+  'print',
+  'printf',
+  'println',
+  'json'
+])
+
+function isValidSnippetVarName(rawName: string): boolean {
+  const name = rawName.trim()
+  if (!name) return false
+  // 排除 Go Template 字段与动作语法（如 {{.Names}}、{{$v}}、{{range .X}}、{{end}}）
+  if (name.startsWith('.') || name.startsWith('$') || name.startsWith('-') || name.startsWith('#') || name.startsWith('/')) {
+    return false
+  }
+  if (!VALID_TEMPLATE_VAR_NAME_RE.test(name)) return false
+  if (GO_TEMPLATE_KEYWORDS.has(name.toLowerCase())) return false
+  return true
+}
 
 export interface TemplateVarDef {
   name: string
@@ -115,7 +154,7 @@ export function extractTemplateVars(body: string): TemplateVarDef[] {
   let m: RegExpExecArray | null
   while ((m = re.exec(body)) !== null) {
     const name = m[1].trim()
-    if (!name) continue
+    if (!isValidSnippetVarName(name)) continue
     const defVal = (m[2] ?? '').trim()
     const existing = byName.get(name)
     if (!existing) {
@@ -131,8 +170,9 @@ export function extractTemplateVars(body: string): TemplateVarDef[] {
 
 export function renderTemplateCommand(body: string, values: Record<string, string>): string {
   const re = new RegExp(TEMPLATE_VAR_RE.source, 'g')
-  return body.replace(re, (_full, rawName: string, rawDefault?: string) => {
+  return body.replace(re, (full, rawName: string, rawDefault?: string) => {
     const name = rawName.trim()
+    if (!isValidSnippetVarName(name)) return full
     const provided = values[name]
     if (provided !== undefined && provided !== '') return provided
     return (rawDefault ?? '').trim()
@@ -187,6 +227,24 @@ export function dispatchSnippetCommand(options: {
     }
     if (!target.shellId) {
       toast.warning('当前没有活动的终端')
+      return
+    }
+    const delayMs = Number(snippet.lineDelayMs) || 0
+    const lines = command.split(/\r?\n/)
+    if (delayMs > 0 && lines.length > 1) {
+      lines.forEach((line, idx) => {
+        window.setTimeout(() => {
+          const isLast = idx === lines.length - 1
+          const chunk = isLast ? (execute ? `${line}\r` : line) : `${line}\r`
+          if (sendInputToTerminal(target.shellId, chunk)) {
+            const state = useSessionsStore.getState()
+            if (state.broadcast.enabled && state.broadcast.inputMode === 'realtime') {
+              state.sendBroadcastInput(chunk, target.shellId)
+            }
+          }
+          if (isLast) focusTerminal(target.shellId)
+        }, idx * delayMs)
+      })
       return
     }
     const payload =
@@ -317,12 +375,12 @@ function SnippetVariablesDialogBody({
         if (!open) onClose()
       }}
       title={
-        <span className="inline-flex items-center gap-2">
-          <span>填写参数 · {snippet.name}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 truncate">填写参数 · {snippet.name}</span>
           {snippet.dangerous && (
             <Badge
               variant="secondary"
-              className="bg-[var(--status-danger-bg)] text-danger"
+              className="shrink-0 whitespace-nowrap bg-[var(--status-danger-bg)] text-danger"
             >
               高危
             </Badge>
@@ -363,14 +421,17 @@ function SnippetVariablesDialogBody({
       }
     >
       <div className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <SectionCard padding="none">
           {vars.map((v, idx) => (
-            <FormField key={v.name} label={v.name} required={!v.defaultValue}>
+            <SettingRow
+              key={v.name}
+              label={v.defaultValue ? v.name : `${v.name} *`}
+            >
               <Input
                 autoFocus={idx === 0}
                 value={values[v.name] ?? ''}
                 placeholder={v.defaultValue || `输入 ${v.name}`}
-                className="font-mono text-sm"
+                className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono text-sm')}
                 onChange={(e) =>
                   setValues((prev) => ({
                     ...prev,
@@ -384,13 +445,13 @@ function SnippetVariablesDialogBody({
                   }
                 }}
               />
-            </FormField>
+            </SettingRow>
           ))}
-        </div>
+        </SectionCard>
 
         <div className="space-y-1.5">
           <div className="text-sm font-medium text-muted-foreground">命令预览</div>
-          <pre className="max-h-36 overflow-auto rounded-lg bg-terminal p-2.5 font-mono text-sm text-foreground whitespace-pre-wrap break-all">
+          <pre className="max-h-36 overflow-auto rounded-lg border border-line-subtle bg-terminal p-2.5 font-mono text-sm text-foreground whitespace-pre-wrap break-all">
             {renderedCommand}
           </pre>
         </div>
@@ -548,7 +609,7 @@ function BatchSendModalBody({
       }
     >
       <div className="space-y-3">
-        <pre className="max-h-28 overflow-auto rounded-lg bg-terminal p-2.5 font-mono text-sm text-foreground whitespace-pre-wrap break-all">
+        <pre className="max-h-28 overflow-auto rounded-lg border border-line-subtle bg-terminal p-2.5 font-mono text-sm text-foreground whitespace-pre-wrap break-all">
           {command}
         </pre>
 
@@ -592,7 +653,10 @@ function BatchSendModalBody({
                       />
                       <span className="truncate font-medium">{sess.hostName || sess.host}</span>
                     </span>
-                    <span className="shrink-0 font-mono text-sm text-muted-foreground">
+                    <span
+                      title={`${sess.username}@${sess.host}:${sess.port}`}
+                      className="max-w-[50%] shrink-0 truncate font-mono text-sm text-muted-foreground"
+                    >
                       {sess.username}@{sess.host}:{sess.port}
                     </span>
                   </label>
@@ -672,9 +736,11 @@ export function SnippetsPopover({
 
   const [query, setQuery] = useState('')
   const [selectedTag, setSelectedTag] = useState('全部')
+  const [selectedFolder, setSelectedFolder] = useState('全部')
   const [activeIndex, setActiveIndex] = useState(0)
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const importFileRef = useRef<HTMLInputElement | null>(null)
   const itemRefs = useRef<Array<HTMLDivElement | null>>([])
 
   // 片段编辑弹窗状态
@@ -682,6 +748,9 @@ export function SnippetsPopover({
   const [draftId, setDraftId] = useState('')
   const [draftName, setDraftName] = useState('')
   const [draftShell, setDraftShell] = useState<'linux' | 'powershell'>('linux')
+  const [draftFolder, setDraftFolder] = useState('')
+  const [draftShortkey, setDraftShortkey] = useState('')
+  const [draftLineDelayMs, setDraftLineDelayMs] = useState(0)
   const [draftTags, setDraftTags] = useState('')
   const [draftBody, setDraftBody] = useState('')
   const [draftPinned, setDraftPinned] = useState(false)
@@ -772,6 +841,15 @@ export function SnippetsPopover({
     return () => cancelAnimationFrame(id)
   }, [open, loaded, loadSnippets])
 
+  const allFolders = useMemo(() => {
+    const set = new Set<string>(['全部'])
+    for (const s of snippets) {
+      const f = (s.folder ?? '').trim()
+      if (f) set.add(f)
+    }
+    return Array.from(set)
+  }, [snippets])
+
   const allTags = useMemo(() => {
     const set = new Set<string>(['全部'])
     for (const s of snippets) {
@@ -782,14 +860,17 @@ export function SnippetsPopover({
     return Array.from(set)
   }, [snippets])
 
-  const filtered = useMemo(
-    () =>
-      selectFilteredSnippets(snippets, {
-        query,
-        tag: selectedTag === '全部' ? '' : selectedTag
-      }),
-    [snippets, query, selectedTag]
-  )
+  const filtered = useMemo(() => {
+    const base = selectFilteredSnippets(snippets, {
+      query,
+      tag: selectedTag === '全部' ? '' : selectedTag
+    })
+    if (selectedFolder === '全部') return base
+    return base.filter((s) => {
+      const f = (s.folder ?? '').trim()
+      return f === selectedFolder || f.startsWith(`${selectedFolder}/`)
+    })
+  }, [snippets, query, selectedTag, selectedFolder])
 
   useEffect(() => {
     setActiveIndex((prev) => {
@@ -841,11 +922,70 @@ export function SnippetsPopover({
     setDraftId(item?.id ?? '')
     setDraftName(item?.name ?? '')
     setDraftShell(item?.shell ?? 'linux')
+    setDraftFolder(item?.folder ?? '')
+    setDraftShortkey(item?.shortkey ?? '')
+    setDraftLineDelayMs(item?.lineDelayMs ?? 0)
     setDraftTags((item?.tags ?? []).join(', '))
     setDraftBody(item?.body ?? '')
     setDraftPinned(Boolean(item?.pinned))
     setDraftDangerous(Boolean(item?.dangerous))
     setEditOpen(true)
+  }
+
+  const handleExportSnippets = () => {
+    const blob = new Blob([JSON.stringify(snippets, null, 2)], {
+      type: 'application/json;charset=utf-8'
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `arcssh-snippets-${new Date().toISOString().slice(0, 10)}.json`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast.success(`已导出 ${snippets.length} 条命令片段`)
+  }
+
+  const handleImportSnippetsFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result ?? '')) as unknown
+        if (!Array.isArray(parsed)) {
+          toast.error('片段 JSON 必须是数组格式')
+          return
+        }
+        let imported = 0
+        for (const raw of parsed) {
+          if (!raw || typeof raw !== 'object') continue
+          const obj = raw as Partial<Snippet>
+          if (!obj.name?.trim() || !obj.body?.trim()) continue
+          await saveSnippet({
+            id: '',
+            name: obj.name.trim(),
+            body: obj.body,
+            shell: obj.shell === 'powershell' ? 'powershell' : 'linux',
+            tags: Array.isArray(obj.tags) ? obj.tags.map(String) : [],
+            folder: typeof obj.folder === 'string' ? obj.folder.trim() : '',
+            shortkey: typeof obj.shortkey === 'string' ? obj.shortkey.trim() : '',
+            lineDelayMs: typeof obj.lineDelayMs === 'number' ? obj.lineDelayMs : 0,
+            pinned: Boolean(obj.pinned),
+            dangerous: Boolean(obj.dangerous),
+            createdAt: 0,
+            updatedAt: 0
+          })
+          imported++
+        }
+        toast.success(`成功导入 ${imported} 条命令片段`)
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '导入片段失败')
+      }
+    }
+    reader.readAsText(file, 'utf-8')
   }
 
   const handleSave = async () => {
@@ -860,6 +1000,9 @@ export function SnippetsPopover({
         name: draftName.trim(),
         body: draftBody,
         shell: draftShell,
+        folder: draftFolder.trim() || undefined,
+        shortkey: draftShortkey.trim() || undefined,
+        lineDelayMs: draftLineDelayMs > 0 ? draftLineDelayMs : undefined,
         tags: draftTags
           .split(',')
           .map((t) => t.trim())
@@ -953,37 +1096,104 @@ export function SnippetsPopover({
           align={align}
           sideOffset={6}
           collisionPadding={12}
-          className="flex h-[min(480px,68vh)] w-[432px] max-w-[92vw] flex-col overflow-hidden rounded-lg border border-line bg-surface-3 p-0 shadow-[var(--shadow-popover)]"
+          className="flex h-[min(520px,72vh)] w-[496px] max-w-[92vw] flex-col overflow-hidden rounded-lg border border-line bg-surface-3 p-0 shadow-[var(--shadow-popover)]"
           onKeyDown={handleListKeyDown}
         >
-          <div className="flex shrink-0 items-center justify-between border-b border-line-subtle px-3 py-2">
-            <div className="flex items-center gap-2">
-              <span className="text-base font-semibold text-foreground">快捷命令</span>
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 whitespace-nowrap text-base font-semibold text-foreground">
+                快捷命令
+              </span>
               {snippetsShortcutLabel && (
-                <span className="rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
+                <span className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
                   {snippetsShortcutLabel}
                 </span>
               )}
-              <span className="font-mono text-xs text-subtle-foreground">
-                Enter 填入（不执行）· {modKeyLabel()}+Enter 执行
-              </span>
             </div>
-            <Button size="xs" variant="secondary" onClick={() => openEditor()}>
-              <Plus className="size-3.5" />
-              <span>新增</span>
-            </Button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <input
+                ref={importFileRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={handleImportSnippetsFile}
+              />
+              <Button
+                size="xs"
+                variant="secondary"
+                title="导入片段 JSON"
+                onClick={() => importFileRef.current?.click()}
+              >
+                <Upload className="size-3.5" />
+                <span>导入</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="secondary"
+                title="导出全部片段 JSON"
+                onClick={handleExportSnippets}
+              >
+                <Download className="size-3.5" />
+                <span>导出</span>
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openEditor()}>
+                <Plus className="size-3.5" />
+                <span>新增</span>
+              </Button>
+            </div>
           </div>
 
           <div className="shrink-0 space-y-2 p-2.5 pb-2">
-            <Input
-              ref={searchInputRef}
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value)
-                setActiveIndex(0)
-              }}
-              placeholder="搜索命令名称、标签或内容..."
-            />
+            <div className="relative flex items-center">
+              <Input
+                ref={searchInputRef}
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value)
+                  setActiveIndex(0)
+                }}
+                placeholder="搜索命令名称、文件夹、标签或内容..."
+                className={cn(query && 'pr-7')}
+              />
+              {query && (
+                <button
+                  type="button"
+                  title="清空搜索"
+                  aria-label="清空搜索"
+                  onClick={() => {
+                    setQuery('')
+                    setActiveIndex(0)
+                    searchInputRef.current?.focus()
+                  }}
+                  className="absolute right-2 inline-flex size-4 items-center justify-center rounded text-subtle-foreground hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+            {allFolders.length > 1 && (
+              <div className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto">
+                <Folder className="mr-0.5 size-3.5 shrink-0 text-subtle-foreground" />
+                {allFolders.map((folder) => (
+                  <button
+                    key={folder}
+                    type="button"
+                    onClick={() => {
+                      setSelectedFolder(folder)
+                      setActiveIndex(0)
+                    }}
+                    className={cn(
+                      'h-6 shrink-0 rounded-md px-2 text-xs whitespace-nowrap transition-colors duration-150',
+                      selectedFolder === folder
+                        ? 'bg-selected font-medium text-foreground'
+                        : 'text-muted-foreground hover:bg-hover hover:text-foreground'
+                    )}
+                  >
+                    {folder}
+                  </button>
+                ))}
+              </div>
+            )}
             {allTags.length > 1 && (
               <div className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto">
                 {allTags.map((tag) => (
@@ -1024,112 +1234,139 @@ export function SnippetsPopover({
                     }}
                     onMouseEnter={() => setActiveIndex(idx)}
                     className={cn(
-                      'group space-y-1.5 rounded-md px-2 py-2 transition-colors',
+                      'space-y-1.5 rounded-md px-2.5 py-2 transition-colors',
                       isSelected ? 'bg-selected' : 'hover:bg-hover'
                     )}
                   >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         {item.pinned && (
                           <Pin className="size-3.5 shrink-0 text-muted-foreground" />
                         )}
                         <span className="truncate text-base font-medium text-foreground">
                           {item.name}
                         </span>
-                        {item.dangerous && (
-                          <span
-                            title="高危命令，执行前二次确认"
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-danger"
-                          >
-                            <ShieldAlert className="size-3" />
-                            <span>高危</span>
-                          </span>
-                        )}
-                        {hasVars && (
-                          <span className="shrink-0 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
-                            参数
-                          </span>
-                        )}
-                        {item.shell === 'powershell' && (
-                          <span className="shrink-0 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
-                            PS
-                          </span>
-                        )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <div className="mr-0.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            title="批量发送到多台会话"
-                            onClick={() => triggerBatchForSnippet(item)}
-                          >
-                            <Layers className="size-3.5" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            title={item.pinned ? '取消置顶快捷栏' : '置顶到底部快捷栏'}
-                            aria-pressed={Boolean(item.pinned)}
-                            onClick={() => void handleTogglePin(item)}
-                          >
-                            {item.pinned ? (
-                              <PinOff className="size-3.5" />
-                            ) : (
-                              <Pin className="size-3.5" />
-                            )}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            title="编辑"
-                            onClick={() => openEditor(item)}
-                          >
-                            <Pencil className="size-3.5" />
-                          </Button>
-                          <Button
-                            variant="destructive-ghost"
-                            size="icon-xs"
-                            title="删除"
-                            onClick={() => void handleDelete(item)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
+                      {(item.dangerous || item.folder || item.shortkey || hasVars || item.shell === 'powershell') && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          {item.dangerous && (
+                            <span
+                              title="高危命令，执行前二次确认"
+                              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-danger"
+                            >
+                              <ShieldAlert className="size-3" />
+                              <span>高危</span>
+                            </span>
+                          )}
+                          {item.folder && (
+                            <span
+                              title={item.folder}
+                              className="max-w-20 shrink-0 truncate rounded-sm bg-hover px-1.5 py-0.5 text-xs leading-none text-muted-foreground"
+                            >
+                              {item.folder}
+                            </span>
+                          )}
+                          {item.shortkey && (
+                            <span
+                              title={item.shortkey}
+                              className="max-w-20 shrink-0 truncate rounded-sm bg-brand/15 px-1.5 py-0.5 font-mono text-xs leading-none text-brand"
+                            >
+                              {item.shortkey}
+                            </span>
+                          )}
+                          {hasVars && (
+                            <span className="max-w-20 shrink-0 truncate rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
+                              参数
+                            </span>
+                          )}
+                          {item.shell === 'powershell' && (
+                            <span
+                              title="PowerShell"
+                              className="max-w-20 shrink-0 truncate rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground"
+                            >
+                              PS
+                            </span>
+                          )}
                         </div>
-
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          title="填入终端（不自动回车）"
-                          onClick={() => triggerSnippet(item, false)}
-                        >
-                          <Send className="size-3.5" />
-                          <span>填入</span>
-                        </Button>
-
-                        <Button
-                          variant={item.dangerous ? 'destructive-ghost' : 'ghost'}
-                          size="xs"
-                          className={!item.dangerous ? 'text-foreground' : undefined}
-                          title={
-                            item.dangerous
-                              ? '执行高危命令（需二次确认）'
-                              : `立即执行 (${modKeyLabel()}+Enter)`
-                          }
-                          onClick={() => triggerSnippet(item, true)}
-                        >
-                          <Play className="size-3.5" />
-                          <span>执行</span>
-                        </Button>
-                      </div>
+                      )}
                     </div>
 
                     <div
                       title={item.body}
-                      className="truncate rounded-md bg-terminal px-2 py-1 font-mono text-xs leading-relaxed text-muted-foreground"
+                      className="truncate rounded-md border border-line-subtle bg-terminal px-2 py-1 font-mono text-xs leading-relaxed text-muted-foreground"
                     >
                       {previewLine}
+                    </div>
+
+                    <div className="flex flex-nowrap items-center justify-end gap-1.5 pt-0.5">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title={item.pinned ? '取消置顶快捷栏' : '置顶到底部快捷栏'}
+                        onClick={() => void handleTogglePin(item)}
+                      >
+                        {item.pinned ? (
+                          <>
+                            <PinOff className="size-3.5" />
+                            <span>取消置顶</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pin className="size-3.5" />
+                            <span>置顶</span>
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="批量发送到多台会话"
+                        onClick={() => triggerBatchForSnippet(item)}
+                      >
+                        <Layers className="size-3.5" />
+                        <span>批量</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="编辑片段"
+                        onClick={() => openEditor(item)}
+                      >
+                        <Pencil className="size-3.5" />
+                        <span>编辑</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="删除片段"
+                        onClick={() => void handleDelete(item)}
+                      >
+                        <Trash2 className="size-3.5" />
+                        <span>删除</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="填入终端（不自动回车）"
+                        onClick={() => triggerSnippet(item, false)}
+                      >
+                        <Send className="size-3.5" />
+                        <span>填入</span>
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title={
+                          item.dangerous
+                            ? '执行高危命令（需二次确认）'
+                            : `立即执行 (${modKeyLabel()}+Enter)`
+                        }
+                        onClick={() => triggerSnippet(item, true)}
+                      >
+                        <Play className="size-3.5" />
+                        <span>执行</span>
+                      </Button>
                     </div>
                   </div>
                 )
@@ -1164,7 +1401,7 @@ export function SnippetsPopover({
                   value={draftName}
                   onChange={(e) => setDraftName(e.target.value)}
                   placeholder="例如：查看监听端口"
-                  className="w-60"
+                  className="w-full max-w-60"
                 />
               </SettingRow>
               <SettingRow label="目标环境">
@@ -1172,7 +1409,7 @@ export function SnippetsPopover({
                   value={draftShell}
                   onValueChange={(v) => setDraftShell(v as 'linux' | 'powershell')}
                 >
-                  <SelectTrigger className="w-60">
+                  <SelectTrigger className="w-full max-w-60">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1181,12 +1418,39 @@ export function SnippetsPopover({
                   </SelectContent>
                 </Select>
               </SettingRow>
+              <SettingRow label="文件夹分组（可选）">
+                <Input
+                  value={draftFolder}
+                  onChange={(e) => setDraftFolder(e.target.value)}
+                  placeholder="例如：Docker/排障"
+                  className="w-full max-w-60"
+                />
+              </SettingRow>
+              <SettingRow label="单条快捷键（可选）">
+                <Input
+                  value={draftShortkey}
+                  onChange={(e) => setDraftShortkey(e.target.value)}
+                  placeholder="例如：Alt+1 或 Ctrl+Shift+9"
+                  className="w-full max-w-60 font-mono text-xs"
+                />
+              </SettingRow>
+              <SettingRow label="多行逐行延迟（毫秒）">
+                <Input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  value={draftLineDelayMs}
+                  onChange={(e) => setDraftLineDelayMs(Number(e.target.value) || 0)}
+                  placeholder="0 表示整段发送"
+                  className="w-full max-w-60 font-mono text-xs"
+                />
+              </SettingRow>
               <SettingRow label="标签">
                 <Input
                   value={draftTags}
                   onChange={(e) => setDraftTags(e.target.value)}
                   placeholder="端口, 日志, 排查（逗号分隔）"
-                  className="w-60"
+                  className="w-full max-w-60"
                 />
               </SettingRow>
               <SettingRow label="命令内容" wide>

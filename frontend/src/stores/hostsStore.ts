@@ -1,9 +1,12 @@
 import { create } from 'zustand'
 import { backendApi, onEvent } from '@/api/backend'
-import { UI_FONT_PRESETS } from '@/lib/themes'
+import { readBootSnapshot, UI_FONT_PRESETS } from '@/lib/themes'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import type {
+  AppLanguage,
   AppPrefs,
+  CredentialKey,
+  CustomTerminalTheme,
   EditorOpenMode,
   EditorSplitLayout,
   EditorTabSize,
@@ -12,11 +15,16 @@ import type {
   HostConfig,
   HostKeyChallenge,
   HostSummary,
+  HostViewMode,
+  Identity,
+  ProxyProfile,
   RightClickAction,
+  SftpConflictStrategy,
   SftpDockMode,
   SshConfigCandidate,
   TerminalFontWeight,
-  TerminalHighlightRule
+  TerminalHighlightRule,
+  ThemeMode
 } from '@/types/arcssh'
 
 export type NavKey = 'all' | 'favorites' | 'recent' | 'frequent' | string
@@ -31,6 +39,23 @@ export interface GroupTreeNode {
 }
 
 export const DEFAULT_PREFS: AppPrefs = {
+  language: '',
+  themeMode: 'dark',
+  darkTheme: 'obsidian',
+  lightTheme: 'paper-light',
+  eyeCareTheme: 'eye-care-green',
+  terminalThemeId: '',
+  hostViewMode: 'grid',
+  customTerminalThemes: [],
+  globalHotkey: '',
+  explorerContextMenu: false,
+  sessionLogEnabled: false,
+  sessionLogMaxMB: 50,
+  sessionLogRetentionDays: 30,
+  packedTransferEnabled: true,
+  sftpDefaultConflict: 'ask',
+  bridgeReadOnly: false,
+  mcpPseudonymize: false,
   theme: 'obsidian',
   accentColor: '',
   uiFontFamily: UI_FONT_PRESETS[0].value,
@@ -58,8 +83,16 @@ export const DEFAULT_PREFS: AppPrefs = {
   autoReconnect: true,
   sftpDockMode: 'left',
   sftpSidebarWidth: 260,
+  vaultSidebarWidth: 212,
+  sftpBottomHeight: 240,
+  monitorSidebarWidth: 280,
+  aiDrawerWidth: 420,
+  focusSidebarWidth: 208,
+  editorRightWidth: 480,
+  editorBottomTerminalHeight: 260,
+  terminalMinHeight: 160,
   defaultDownloadDir: '',
-  showExtensions: false,
+  showExtensions: true,
   showSnippetBar: false,
   sftpShowHidden: true,
   editorOpenMode: 'split',
@@ -82,6 +115,17 @@ export const DEFAULT_PREFS: AppPrefs = {
   terminalHighlightEnabled: true,
   terminalHighlightRules: []
 }
+
+const VALID_LANGUAGES = new Set<AppLanguage>(['', 'zh-CN', 'en'])
+const VALID_THEME_MODES = new Set<ThemeMode>(['dark', 'light', 'eye-care', 'system'])
+const VALID_HOST_VIEW_MODES = new Set<HostViewMode>(['grid', 'list', 'tree', 'monitor'])
+const VALID_SFTP_CONFLICTS = new Set<SftpConflictStrategy>([
+  'ask',
+  'skip',
+  'keep-both',
+  'merge',
+  'overwrite'
+])
 
 const VALID_DENSITIES = new Set<AppPrefs['uiDensity']>(['compact', 'default', 'comfortable'])
 const VALID_CURSORS = new Set<AppPrefs['terminalCursorStyle']>(['block', 'underline', 'bar'])
@@ -163,6 +207,49 @@ function normalizeHighlightRules(raw: unknown): TerminalHighlightRule[] {
   return out
 }
 
+function normalizeCustomTerminalThemes(raw: unknown): CustomTerminalTheme[] {
+  if (!Array.isArray(raw)) return []
+  const out: CustomTerminalTheme[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Partial<CustomTerminalTheme>
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `custom-term-${out.length + 1}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : id
+    const pick = (v: unknown, fallback: string) =>
+      typeof v === 'string' && v.trim() ? v.trim() : fallback
+    out.push({
+      id,
+      name,
+      mode: rec.mode === 'light' ? 'light' : 'dark',
+      foreground: pick(rec.foreground, '#e5e7eb'),
+      background: pick(rec.background, '#121212'),
+      cursor: pick(rec.cursor, '#f3f4f6'),
+      cursorAccent: typeof rec.cursorAccent === 'string' && rec.cursorAccent.trim() ? rec.cursorAccent.trim() : undefined,
+      selectionBackground: pick(rec.selectionBackground, '#264f78'),
+      black: pick(rec.black, '#1f2430'),
+      red: pick(rec.red, '#f87171'),
+      green: pick(rec.green, '#4ade80'),
+      yellow: pick(rec.yellow, '#facc15'),
+      blue: pick(rec.blue, '#60a5fa'),
+      magenta: pick(rec.magenta, '#c084fc'),
+      cyan: pick(rec.cyan, '#22d3ee'),
+      white: pick(rec.white, '#e5e7eb'),
+      brightBlack: pick(rec.brightBlack, '#6b7280'),
+      brightRed: pick(rec.brightRed, '#fca5a5'),
+      brightGreen: pick(rec.brightGreen, '#86efac'),
+      brightYellow: pick(rec.brightYellow, '#fde047'),
+      brightBlue: pick(rec.brightBlue, '#93c5fd'),
+      brightMagenta: pick(rec.brightMagenta, '#d8b4fe'),
+      brightCyan: pick(rec.brightCyan, '#67e8f9'),
+      brightWhite: pick(rec.brightWhite, '#ffffff')
+    })
+  }
+  return out
+}
+
 /**
  * 合并后端下发的 AppPrefs 与默认值，对旧配置缺省字段及零值做安全补全。
  */
@@ -170,6 +257,7 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
   if (!raw) {
     return {
       ...DEFAULT_PREFS,
+      customTerminalThemes: [],
       visibleColumns: [...DEFAULT_PREFS.visibleColumns],
       keybindings: {},
       bookmarks: [],
@@ -180,8 +268,65 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
     const s = typeof v === 'string' ? v.trim().toLowerCase() : ''
     return VALID_FONT_WEIGHTS.has(s as TerminalFontWeight) ? (s as TerminalFontWeight) : fallback
   }
+  const resolvedTheme = raw.theme?.trim() || DEFAULT_PREFS.theme
   return {
-    theme: raw.theme?.trim() || DEFAULT_PREFS.theme,
+    language: VALID_LANGUAGES.has(raw.language as AppLanguage)
+      ? (raw.language as AppLanguage)
+      : DEFAULT_PREFS.language,
+    themeMode: VALID_THEME_MODES.has(raw.themeMode as ThemeMode)
+      ? (raw.themeMode as ThemeMode)
+      : DEFAULT_PREFS.themeMode,
+    darkTheme: raw.darkTheme?.trim() || DEFAULT_PREFS.darkTheme,
+    lightTheme: raw.lightTheme?.trim() || DEFAULT_PREFS.lightTheme,
+    eyeCareTheme: raw.eyeCareTheme?.trim() || DEFAULT_PREFS.eyeCareTheme,
+    terminalThemeId:
+      typeof raw.terminalThemeId === 'string'
+        ? raw.terminalThemeId.trim()
+        : DEFAULT_PREFS.terminalThemeId,
+    hostViewMode: VALID_HOST_VIEW_MODES.has(raw.hostViewMode as HostViewMode)
+      ? (raw.hostViewMode as HostViewMode)
+      : DEFAULT_PREFS.hostViewMode,
+    customTerminalThemes: normalizeCustomTerminalThemes(raw.customTerminalThemes),
+    globalHotkey:
+      typeof raw.globalHotkey === 'string' ? raw.globalHotkey.trim() : DEFAULT_PREFS.globalHotkey,
+    explorerContextMenu:
+      typeof raw.explorerContextMenu === 'boolean'
+        ? raw.explorerContextMenu
+        : DEFAULT_PREFS.explorerContextMenu,
+    sessionLogEnabled:
+      typeof raw.sessionLogEnabled === 'boolean'
+        ? raw.sessionLogEnabled
+        : DEFAULT_PREFS.sessionLogEnabled,
+    sessionLogMaxMB: clampInt(
+      raw.sessionLogMaxMB && raw.sessionLogMaxMB > 0 ? raw.sessionLogMaxMB : undefined,
+      1,
+      2048,
+      DEFAULT_PREFS.sessionLogMaxMB ?? 50
+    ),
+    sessionLogRetentionDays: clampInt(
+      raw.sessionLogRetentionDays && raw.sessionLogRetentionDays > 0
+        ? raw.sessionLogRetentionDays
+        : undefined,
+      1,
+      365,
+      DEFAULT_PREFS.sessionLogRetentionDays ?? 30
+    ),
+    packedTransferEnabled:
+      typeof raw.packedTransferEnabled === 'boolean'
+        ? raw.packedTransferEnabled
+        : DEFAULT_PREFS.packedTransferEnabled,
+    sftpDefaultConflict: VALID_SFTP_CONFLICTS.has(raw.sftpDefaultConflict as SftpConflictStrategy)
+      ? (raw.sftpDefaultConflict as SftpConflictStrategy)
+      : DEFAULT_PREFS.sftpDefaultConflict,
+    bridgeReadOnly:
+      typeof raw.bridgeReadOnly === 'boolean'
+        ? raw.bridgeReadOnly
+        : DEFAULT_PREFS.bridgeReadOnly,
+    mcpPseudonymize:
+      typeof raw.mcpPseudonymize === 'boolean'
+        ? raw.mcpPseudonymize
+        : DEFAULT_PREFS.mcpPseudonymize,
+    theme: resolvedTheme,
     accentColor: typeof raw.accentColor === 'string' ? raw.accentColor : DEFAULT_PREFS.accentColor,
     uiFontFamily: raw.uiFontFamily?.trim() || DEFAULT_PREFS.uiFontFamily,
     uiFontSize:
@@ -263,9 +408,59 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
       : DEFAULT_PREFS.sftpDockMode,
     sftpSidebarWidth: clampInt(
       raw.sftpSidebarWidth && raw.sftpSidebarWidth > 0 ? raw.sftpSidebarWidth : undefined,
-      200,
-      480,
+      180,
+      720,
       DEFAULT_PREFS.sftpSidebarWidth
+    ),
+    vaultSidebarWidth: clampInt(
+      raw.vaultSidebarWidth && raw.vaultSidebarWidth > 0 ? raw.vaultSidebarWidth : undefined,
+      180,
+      420,
+      DEFAULT_PREFS.vaultSidebarWidth
+    ),
+    sftpBottomHeight: clampInt(
+      raw.sftpBottomHeight && raw.sftpBottomHeight > 0 ? raw.sftpBottomHeight : undefined,
+      140,
+      560,
+      DEFAULT_PREFS.sftpBottomHeight
+    ),
+    monitorSidebarWidth: clampInt(
+      raw.monitorSidebarWidth && raw.monitorSidebarWidth > 0 ? raw.monitorSidebarWidth : undefined,
+      220,
+      680,
+      DEFAULT_PREFS.monitorSidebarWidth
+    ),
+    aiDrawerWidth: clampInt(
+      raw.aiDrawerWidth && raw.aiDrawerWidth > 0 ? raw.aiDrawerWidth : undefined,
+      320,
+      900,
+      DEFAULT_PREFS.aiDrawerWidth
+    ),
+    focusSidebarWidth: clampInt(
+      raw.focusSidebarWidth && raw.focusSidebarWidth > 0 ? raw.focusSidebarWidth : undefined,
+      160,
+      420,
+      DEFAULT_PREFS.focusSidebarWidth
+    ),
+    editorRightWidth: clampInt(
+      raw.editorRightWidth && raw.editorRightWidth > 0 ? raw.editorRightWidth : undefined,
+      300,
+      900,
+      DEFAULT_PREFS.editorRightWidth
+    ),
+    editorBottomTerminalHeight: clampInt(
+      raw.editorBottomTerminalHeight && raw.editorBottomTerminalHeight > 0
+        ? raw.editorBottomTerminalHeight
+        : undefined,
+      140,
+      600,
+      DEFAULT_PREFS.editorBottomTerminalHeight
+    ),
+    terminalMinHeight: clampInt(
+      raw.terminalMinHeight && raw.terminalMinHeight > 0 ? raw.terminalMinHeight : undefined,
+      120,
+      360,
+      DEFAULT_PREFS.terminalMinHeight
     ),
     defaultDownloadDir:
       typeof raw.defaultDownloadDir === 'string'
@@ -433,7 +628,12 @@ export function collectDescendantGroupIds(groups: Group[], rootGroupId: string):
 export interface HostsState {
   groups: Group[]
   hosts: HostSummary[]
+  keychains: CredentialKey[]
+  identities: Identity[]
+  proxyProfiles: ProxyProfile[]
   prefs: AppPrefs
+  hasLoaded: boolean
+  prefsHydrated: boolean
   loading: boolean
   selectedNav: NavKey
   searchQuery: string
@@ -442,6 +642,9 @@ export interface HostsState {
   setSelectedNav: (nav: NavKey) => void
   setSearchQuery: (q: string) => void
   setSearchScope: (scope: SearchScope) => void
+  setKeychains: (items: CredentialKey[]) => void
+  setIdentities: (items: Identity[]) => void
+  setProxyProfiles: (items: ProxyProfile[]) => void
   initEvents: () => void
   disposeEvents: () => void
   refreshList: () => Promise<void>
@@ -465,13 +668,30 @@ export interface HostsState {
   resolveChallenge: (challengeId: string, accept: boolean) => Promise<void>
 }
 
+function createInitialPrefs(): AppPrefs {
+  const snapPrefs = readBootSnapshot()?.prefs
+  if (!snapPrefs) {
+    return normalizeAppPrefs(DEFAULT_PREFS)
+  }
+  return normalizeAppPrefs({
+    ...DEFAULT_PREFS,
+    ...snapPrefs
+  })
+}
+
 let unsubEvents: Array<() => void> = []
 let initialNavApplied = false
+let inFlightRefresh: Promise<void> | null = null
 
 export const useHostsStore = create<HostsState>((set, get) => ({
   groups: [],
   hosts: [],
-  prefs: normalizeAppPrefs(DEFAULT_PREFS),
+  keychains: [],
+  identities: [],
+  proxyProfiles: [],
+  prefs: createInitialPrefs(),
+  hasLoaded: false,
+  prefsHydrated: false,
   loading: false,
   selectedNav: 'all',
   searchQuery: '',
@@ -481,6 +701,9 @@ export const useHostsStore = create<HostsState>((set, get) => ({
   setSelectedNav: (selectedNav) => set({ selectedNav }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setSearchScope: (searchScope) => set({ searchScope }),
+  setKeychains: (keychains) => set({ keychains }),
+  setIdentities: (identities) => set({ identities }),
+  setProxyProfiles: (proxyProfiles) => set({ proxyProfiles }),
 
   initEvents: () => {
     if (unsubEvents.length > 0) return
@@ -500,34 +723,50 @@ export const useHostsStore = create<HostsState>((set, get) => ({
   },
 
   refreshList: async () => {
-    set({ loading: true })
-    try {
-      const payload = await backendApi.listHosts()
-      const groups = payload.groups ?? []
-      const hosts = payload.hosts ?? []
-      const prefs = normalizeAppPrefs(payload.prefs)
-      set((s) => {
-        let nav = s.selectedNav
-        // First load after startup opens the first group instead of "all hosts".
-        if (!initialNavApplied) {
-          initialNavApplied = true
-          if (nav === 'all') nav = buildGroupTree(groups, hosts)[0]?.group.id ?? 'all'
-        }
-        if (
-          nav !== 'all' &&
-          nav !== 'favorites' &&
-          nav !== 'recent' &&
-          nav !== 'frequent' &&
-          !groups.some((g) => g.id === nav)
-        ) {
-          nav = 'all'
-        }
-        return { groups, hosts, prefs, selectedNav: nav, loading: false }
-      })
-    } catch (err) {
-      set({ loading: false })
-      throw err
+    if (inFlightRefresh) {
+      return inFlightRefresh
     }
+    inFlightRefresh = (async () => {
+      set({ loading: true })
+      try {
+        const payload = await backendApi.listHosts()
+        const groups = payload.groups ?? []
+        const hosts = payload.hosts ?? []
+        const prefs = normalizeAppPrefs(payload.prefs)
+        set((s) => {
+          let nav = s.selectedNav
+          // First load after startup opens the first group instead of "all hosts".
+          if (!initialNavApplied) {
+            initialNavApplied = true
+            if (nav === 'all') nav = buildGroupTree(groups, hosts)[0]?.group.id ?? 'all'
+          }
+          if (
+            nav !== 'all' &&
+            nav !== 'favorites' &&
+            nav !== 'recent' &&
+            nav !== 'frequent' &&
+            !groups.some((g) => g.id === nav)
+          ) {
+            nav = 'all'
+          }
+          return {
+            groups,
+            hosts,
+            prefs,
+            selectedNav: nav,
+            loading: false,
+            hasLoaded: true,
+            prefsHydrated: true
+          }
+        })
+      } catch (err) {
+        set({ loading: false })
+        throw err
+      } finally {
+        inFlightRefresh = null
+      }
+    })()
+    return inFlightRefresh
   },
 
   saveGroup: async (group) => {
@@ -619,7 +858,7 @@ export const useHostsStore = create<HostsState>((set, get) => ({
 
   updatePrefs: async (patch) => {
     const next = normalizeAppPrefs({ ...get().prefs, ...patch })
-    set({ prefs: next })
+    set({ prefs: next, prefsHydrated: true })
     await backendApi.saveAppPrefs(next)
   },
 

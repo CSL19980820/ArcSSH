@@ -287,6 +287,7 @@ function QuickOpenRemoteFileDialogBody({
       <DialogContent
         showCloseButton={false}
         instant
+        placement="top"
         onKeyDown={handleKeyDown}
         className="flex h-[min(520px,70vh)] w-[min(600px,92vw)] max-w-none flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
       >

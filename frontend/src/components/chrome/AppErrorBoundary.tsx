@@ -97,7 +97,7 @@ export class AppErrorBoundary extends Component<Props, State> {
           )}
         </header>
 
-        <div className="flex flex-1 items-center justify-center p-6">
+        <div className="flex flex-1 items-center justify-center p-4">
           <div className="w-full max-w-md space-y-4 rounded-xl border border-line bg-surface-3 p-5 shadow-[var(--shadow-card)]">
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="size-4 shrink-0 text-warning" />

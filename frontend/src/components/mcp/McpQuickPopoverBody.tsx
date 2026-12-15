@@ -148,20 +148,23 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
   return (
     <div className="space-y-3">
       {/* 头部状态概览 */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Plug className="size-4 shrink-0 text-muted-foreground" />
-          <span className="text-base font-semibold text-foreground">SSH MCP</span>
-          <StatusBadge
-            dot
-            tone={emergencyReadOnly ? 'danger' : bridgeReady ? 'success' : 'neutral'}
-          >
-            {emergencyReadOnly ? '急停锁定' : bridgeReady ? '就绪' : '未启用'}
-          </StatusBadge>
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Plug className="size-4 shrink-0 text-muted-foreground" />
+            <span className="whitespace-nowrap text-base font-semibold text-foreground">SSH MCP</span>
+            <StatusBadge
+              dot
+              className="shrink-0 whitespace-nowrap"
+              tone={emergencyReadOnly ? 'danger' : bridgeReady ? 'success' : 'neutral'}
+            >
+              {emergencyReadOnly ? '急停锁定' : bridgeReady ? '就绪' : '未启用'}
+            </StatusBadge>
+          </div>
+          <span className="shrink-0 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+            {openHostCount}/{totalHostCount} 台 · {accessLevelShortLabel(policy?.defaultAccess)}
+          </span>
         </div>
-        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-          {accessLevelShortLabel(policy?.defaultAccess)} {openHostCount}/{totalHostCount}
-        </span>
       </div>
 
       {approvalCount > 0 && (
@@ -222,7 +225,7 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
           </div>
 
           {httpEnabled && (
-            <div className="space-y-1.5 rounded-md bg-surface-1 px-2.5 py-1.5">
+            <div className="space-y-1.5 rounded-md border border-line-subtle bg-surface-1 px-2.5 py-1.5">
               <div className="flex items-center justify-between gap-1.5">
                 <span className="selectable min-w-0 flex-1 truncate font-mono text-xs text-foreground">
                   {endpointUrl}
@@ -278,9 +281,9 @@ export function McpQuickPopoverBody({ onClose }: { onClose: () => void }) {
             ))}
           </SelectContent>
         </Select>
-        <Button size="md" variant="secondary" onClick={() => void handleCopyConfig()}>
+        <Button size="md" variant="secondary" className="shrink-0 whitespace-nowrap" onClick={() => void handleCopyConfig()}>
           <Copy className="size-3.5" />
-          <span>复制配置</span>
+          <span>复制</span>
         </Button>
       </div>
 

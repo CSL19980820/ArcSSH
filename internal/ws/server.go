@@ -62,10 +62,31 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+// StreamBuffer is the minimal elastic buffer interface required by the WS PTY streamer.
+type StreamBuffer interface {
+	Write(p []byte) (int, error)
+	CloseWrite(err error)
+	Read(dst []byte) (int, error)
+	TryRead(dst []byte) (int, error)
+	ReadWait(dst []byte, wait <-chan time.Time) (int, error)
+}
+
+// StreamEndpoint exposes a generic terminal endpoint (remote SSH PTY or local ConPTY/Unix PTY).
+type StreamEndpoint struct {
+	Ctx        context.Context
+	Input      io.Writer
+	Output     StreamBuffer
+	AwaitReady func() error
+	Resize     func(cols, rows int) error
+	Exit       func() (int, string)
+	Close      func()
+}
+
 type Server struct {
 	BaseURL     string
 	Token       string
 	Sessions    *sshclient.Manager
+	AttachExtra func(sessionID, shellID string) (StreamEndpoint, func(), error)
 	listener    net.Listener
 	http        *http.Server
 	mu          sync.Mutex
@@ -213,19 +234,51 @@ func (s *Server) ServePTY(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
-	session, err := s.Sessions.Session(sessionID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
+	var (
+		ep      ptyEndpoint
+		release func()
+	)
+	if s.Sessions != nil {
+		if session, serr := s.Sessions.Session(sessionID); serr == nil {
+			shell, rel, aerr := session.AttachShell(shellID)
+			if aerr != nil {
+				http.Error(w, aerr.Error(), http.StatusConflict)
+				return
+			}
+			release = rel
+			ep = ptyEndpoint{
+				ctx:        shell.Context(),
+				input:      shell.Input,
+				output:     shell.Output,
+				awaitReady: shell.AwaitReady,
+				resize:     shell.Resize,
+				exit:       shell.Exit,
+				close:      shell.Close,
+			}
+		}
 	}
-	shell, release, err := session.AttachShell(shellID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+	if release == nil && s.AttachExtra != nil {
+		extra, rel, aerr := s.AttachExtra(sessionID, shellID)
+		if aerr == nil {
+			release = rel
+			ep = ptyEndpoint{
+				ctx:        extra.Ctx,
+				input:      extra.Input,
+				output:     extra.Output,
+				awaitReady: extra.AwaitReady,
+				resize:     extra.Resize,
+				exit:       extra.Exit,
+				close:      extra.Close,
+			}
+		}
+	}
+	if release == nil {
+		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
 	defer func() {
 		release()
-		if shell.Context().Err() != nil {
+		if ep.ctx.Err() != nil {
 			s.mu.Lock()
 			delete(s.shellTokens, shellTokenKey(sessionID, shellID))
 			s.mu.Unlock()
@@ -235,7 +288,7 @@ func (s *Server) ServePTY(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s.stream(conn, shell)
+	s.streamEndpoint(conn, ep)
 }
 
 type control struct {
@@ -331,7 +384,7 @@ func (f *flowWindow) close() {
 type ptyEndpoint struct {
 	ctx        context.Context
 	input      io.Writer
-	output     *sshclient.OutputBuffer
+	output     StreamBuffer
 	awaitReady func() error
 	resize     func(cols, rows int) error
 	exit       func() (int, string)

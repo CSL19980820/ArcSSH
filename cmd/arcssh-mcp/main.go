@@ -8,6 +8,7 @@ import (
 	"arcssh/internal/paths"
 	"arcssh/internal/service"
 	files "arcssh/internal/sftp"
+	"arcssh/internal/sshbridge"
 	"arcssh/internal/sshclient"
 	"arcssh/internal/store"
 	"arcssh/internal/version"
@@ -630,7 +631,26 @@ func run(in io.Reader, out io.Writer) error {
 	return runDualMode(in, out)
 }
 
+func runProxySubcommand(args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: arcssh-mcp proxy <alias>.arcssh")
+	}
+	res, err := paths.ResolveDataDir()
+	if err != nil {
+		return err
+	}
+	return sshbridge.RunProxy(res.Dir, args[0], in, out)
+}
+
 func main() {
+	// Ultra-fast (<8ms) OpenSSH ProxyCommand fast-path: skip vault/MCP initialization completely.
+	if len(os.Args) >= 2 && os.Args[1] == "proxy" {
+		if err := runProxySubcommand(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

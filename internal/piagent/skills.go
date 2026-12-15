@@ -168,12 +168,16 @@ func defaultSystemSkillRoots() []skillRoot {
 		add("pi", filepath.Join(home, ".pi", "agent", "skills"))
 		add("claude", filepath.Join(home, ".claude", "skills"))
 		add("codex", filepath.Join(home, ".codex", "skills"))
+		add("gemini", filepath.Join(home, ".gemini", "skills"))
+		add("agy", filepath.Join(home, ".antigravity", "skills"))
+		add("opencode", filepath.Join(home, ".config", "opencode", "skills"))
 		add("agents", filepath.Join(home, ".agents", "skills"))
 	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		add("pi", filepath.Join(xdg, "pi", "agent", "skills"))
 		add("claude", filepath.Join(xdg, "claude", "skills"))
 		add("codex", filepath.Join(xdg, "codex", "skills"))
+		add("opencode", filepath.Join(xdg, "opencode", "skills"))
 		add("agents", filepath.Join(xdg, "agents", "skills"))
 	}
 	if runtime.GOOS == "windows" {

@@ -1,8 +1,11 @@
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import { backendApi, onEvent } from '@/api/backend'
+import { normalizeAppPrefs, useHostsStore } from '@/stores/hostsStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import type {
+  AppPrefs,
+  HostSummary,
   McpAccessLevel,
   McpApprovalRequest,
   McpApprovalResolvedEvent,
@@ -21,6 +24,54 @@ import type {
   McpStatus,
   McpVisibility
 } from '@/types/arcssh'
+
+interface WailsBridgeWindow {
+  go?: {
+    main?: {
+      App?: Record<string, (...args: unknown[]) => Promise<unknown>>
+    }
+  }
+}
+
+async function invokeBackend<T>(method: string, ...args: unknown[]): Promise<T> {
+  const app = (window as unknown as WailsBridgeWindow).go?.main?.App
+  if (app && typeof app[method] === 'function') {
+    return (await app[method](...args)) as T
+  }
+  const resp = await fetch(`/api/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ args })
+  })
+  const rawText = await resp.text()
+  let parsed: { data?: T; error?: string } = {}
+  if (rawText) {
+    parsed = JSON.parse(rawText) as { data?: T; error?: string }
+  }
+  if (!resp.ok || parsed.error) {
+    throw new Error(parsed.error || `请求失败 (${resp.status})`)
+  }
+  return parsed.data as T
+}
+
+/**
+ * 风险分层审批路由判定：
+ * 仅当请求来自内置 AI 抽屉、非高危、非生产主机且 AI 抽屉正处于打开态时，
+ * 交由抽屉消息流内的紧凑审批卡片承接；
+ * 生产主机、高危命令、外部 MCP 调用或抽屉关闭态一律保持红色强阻断弹窗，绝不降级。
+ */
+export function isInlineDrawerApproval(
+  req: McpApprovalRequest,
+  hosts: HostSummary[],
+  piDrawerOpen: boolean
+): boolean {
+  if (!piDrawerOpen) return false
+  if (req.callerSource !== 'pi-agent') return false
+  if (req.risk === 'high_risk') return false
+  const matchedHost = hosts.find((h) => h.id === req.hostId)
+  if (req.isProduction || matchedHost?.isProduction) return false
+  return true
+}
 
 const LAST_CLIENT_STORAGE_KEY = 'arcssh:mcp:lastTemplateClient'
 const DEFAULT_TEMPLATE_CLIENT = 'claude-code'
@@ -228,6 +279,7 @@ interface McpState {
   recheckStatus: () => Promise<void>
   savePolicy: (policy: McpPolicy) => Promise<McpPolicy>
   setEmergencyReadOnly: (enabled: boolean) => Promise<McpPolicy>
+  setPseudonymize: (enabled: boolean) => Promise<AppPrefs>
   rotateToken: () => Promise<McpStatus>
   refreshAudit: (limit?: number) => Promise<void>
   clearAudit: () => Promise<void>
@@ -468,6 +520,13 @@ export const useMcpStore = create<McpState>((set, get) => ({
       set({ saving: false })
       throw err
     }
+  },
+
+  setPseudonymize: async (enabled) => {
+    const saved = await invokeBackend<AppPrefs>('SetMcpPseudonymize', enabled)
+    const normalized = normalizeAppPrefs(saved)
+    useHostsStore.setState({ prefs: normalized })
+    return normalized
   },
 
   rotateToken: async () => {

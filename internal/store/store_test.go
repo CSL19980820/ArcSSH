@@ -172,7 +172,7 @@ func TestAppearanceDefaultsAndLegacyPrefs(t *testing.T) {
 	if p.UIFontSize != 18 || p.TerminalLineHeight != 1 || p.MaxEditFileSizeMB != 1 || p.TerminalCursorStyle != "block" || p.UIDensity != "compact" ||
 		p.TerminalFontWeight != "400" || p.TerminalFontWeightBold != "600" || p.TerminalLetterSpacing != 6 ||
 		p.EditorOpenMode != "split" || p.EditorSplitLayout != "top" || p.EditorTabSize != 2 || p.EditorFontSize != 20 ||
-		p.SftpSidebarWidth != 480 || p.DefaultHostTimeoutMs != 1000 || p.DefaultHostKeepaliveMs != 0 || p.DefaultHostKeepaliveMaxCount != 30 {
+		p.SftpSidebarWidth != 720 || p.DefaultHostTimeoutMs != 1000 || p.DefaultHostKeepaliveMs != 0 || p.DefaultHostKeepaliveMaxCount != 30 {
 		t.Fatal(p)
 	}
 	p.TerminalLetterSpacing = -8
@@ -184,7 +184,7 @@ func TestAppearanceDefaultsAndLegacyPrefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	p = s.AppPrefs()
-	if p.TerminalLetterSpacing != -2 || p.EditorFontSize != 11 || p.EditorTabSize != 4 || p.SftpSidebarWidth != 200 || p.SftpShowHidden {
+	if p.TerminalLetterSpacing != -2 || p.EditorFontSize != 11 || p.EditorTabSize != 4 || p.SftpSidebarWidth != 180 || p.SftpShowHidden {
 		t.Fatal(p)
 	}
 }
@@ -199,9 +199,10 @@ func TestNewDefaultsLegacyUpgradeAndDebouncedUsageFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	p := s.AppPrefs()
 	if p.PrivacyMask != false || !p.CopyOnSelect || p.RightClickAction != "menu" || !p.ConfirmMultiLinePaste ||
-		!p.AutoReconnect || p.SftpDockMode != "left" || !p.TerminalCursorBlink || p.ShowExtensions || p.ShowSnippetBar ||
+		!p.AutoReconnect || p.SftpDockMode != "left" || !p.TerminalCursorBlink || !p.ShowExtensions || p.ShowSnippetBar ||
 		!p.SftpShowHidden || p.TerminalFontWeight != "400" || p.TerminalFontWeightBold != "600" || p.TerminalLetterSpacing != 0 ||
 		!p.TerminalInlineGhost || p.EditorOpenMode != "split" || p.EditorSplitLayout != "top" || !p.EditorWordWrap ||
 		p.EditorTabSize != 2 || p.EditorFontSize != 13 || p.EditorBackupBeforeSave || p.SftpSidebarWidth != 260 ||
@@ -275,5 +276,52 @@ func TestNewDefaultsLegacyUpgradeAndDebouncedUsageFlush(t *testing.T) {
 	}
 	if !hasPinned || !hasDangerous {
 		t.Fatalf("expected pinned and dangerous preset flags")
+	}
+}
+
+func TestLayoutPrefsNormalization(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.AppPrefs()
+	if p.VaultSidebarWidth != 212 || p.SftpSidebarWidth != 260 || p.SftpBottomHeight != 240 ||
+		p.MonitorSidebarWidth != 280 || p.AiDrawerWidth != 420 || p.FocusSidebarWidth != 208 ||
+		p.EditorRightWidth != 480 || p.EditorBottomTerminalHeight != 260 || p.TerminalMinHeight != 160 {
+		t.Fatalf("unexpected default layout prefs: %+v", p)
+	}
+
+	// Below-minimum and above-maximum values must clamp safely.
+	extreme := p
+	extreme.VaultSidebarWidth = 20
+	extreme.SftpSidebarWidth = 9999
+	extreme.SftpBottomHeight = 10
+	extreme.MonitorSidebarWidth = 10
+	extreme.AiDrawerWidth = 9999
+	extreme.FocusSidebarWidth = 10
+	extreme.EditorRightWidth = 9999
+	extreme.EditorBottomTerminalHeight = 10
+	extreme.TerminalMinHeight = 9999
+	if err := s.SaveAppPrefs(extreme); err != nil {
+		t.Fatal(err)
+	}
+	clamped := s.AppPrefs()
+	if clamped.VaultSidebarWidth != 180 || clamped.SftpSidebarWidth != 720 || clamped.SftpBottomHeight != 140 ||
+		clamped.MonitorSidebarWidth != 220 || clamped.AiDrawerWidth != 900 || clamped.FocusSidebarWidth != 160 ||
+		clamped.EditorRightWidth != 900 || clamped.EditorBottomTerminalHeight != 140 || clamped.TerminalMinHeight != 360 {
+		t.Fatalf("unexpected clamped layout prefs: %+v", clamped)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.AppPrefs(); got.SftpSidebarWidth != 720 || got.AiDrawerWidth != 900 || got.TerminalMinHeight != 360 {
+		t.Fatalf("layout prefs did not persist cleanly: %+v", got)
 	}
 }

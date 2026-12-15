@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
   AlertTriangle,
@@ -9,7 +9,8 @@ import {
 } from '@/components/icons'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
-import { useMcpStore } from '@/stores/mcpStore'
+import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
+import { useUiStore } from '@/stores/uiStore'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -30,8 +31,16 @@ function formatCallerDisplay(source: string, clientName?: string): string {
 
 function McpApprovalDialogInner() {
   const hosts = useHostsStore((s) => s.hosts)
-  const queue = useMcpStore((s) => s.approvalQueue)
+  const rawQueue = useMcpStore((s) => s.approvalQueue)
   const respondApproval = useMcpStore((s) => s.respondApproval)
+  const piDrawerOpen = useUiStore((s) => s.piDrawerOpen)
+
+  // 风险分层协同：已由打开的 AI 抽屉行内承接的非生产普通写操作不重复弹窗；
+  // 生产主机、高危操作、外部 MCP 或抽屉收起态一律由强阻断弹窗承接。
+  const queue = useMemo(
+    () => rawQueue.filter((req) => !isInlineDrawerApproval(req, hosts, piDrawerOpen)),
+    [rawQueue, hosts, piDrawerOpen]
+  )
 
   const current = queue[0] ?? null
   const [now, setNow] = useState(Date.now())
@@ -130,7 +139,7 @@ function McpApprovalDialogInner() {
               onClick={() => void handleDecision('hour')}
             >
               <Clock className="size-4" />
-              <span>1 小时内放行相同请求</span>
+              <span>1 小时内免审</span>
             </Button>
           )}
           <Button
@@ -140,7 +149,7 @@ function McpApprovalDialogInner() {
             onClick={() => void handleDecision('once')}
           >
             <Check className="size-4" />
-            <span>{isProduction ? '确认放行（生产）' : '仅放行本次'}</span>
+            <span>{isProduction ? '确认放行（生产）' : '放行本次'}</span>
           </Button>
         </>
       }
@@ -180,15 +189,17 @@ function McpApprovalDialogInner() {
             {
               label: '目标主机',
               value: (
-                <span className="inline-flex items-center gap-2">
-                  <span>{current.hostName || current.hostId}</span>
-                  {isProduction && <StatusBadge tone="danger">生产</StatusBadge>}
+                <span className="inline-flex max-w-full min-w-0 items-center gap-2">
+                  <span className="min-w-0 truncate" title={current.hostName || current.hostId}>
+                    {current.hostName || current.hostId}
+                  </span>
+                  {isProduction && <StatusBadge tone="danger" className="shrink-0 whitespace-nowrap">生产</StatusBadge>}
                 </span>
               )
             },
             {
               label: 'MCP 工具',
-              value: <span className="font-mono text-sm text-info">{current.tool}</span>
+              value: <span className="font-mono text-sm break-all text-info">{current.tool}</span>
             },
             {
               label: '风险评级',
@@ -218,12 +229,12 @@ function McpApprovalDialogInner() {
         {/* 完整命令预览 */}
         <div className="space-y-2">
           <div className="text-sm font-medium text-muted-foreground">完整执行内容</div>
-          <pre className="selectable max-h-60 overflow-auto rounded-lg bg-terminal p-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all text-foreground">
+          <pre className="selectable max-h-60 overflow-auto rounded-lg border border-line-subtle bg-terminal p-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all text-foreground">
             {current.command || current.argumentsJson}
           </pre>
 
           {current.command && current.argumentsJson && (
-            <details className="rounded-lg bg-surface-1 px-3 py-2">
+            <details className="rounded-lg border border-line-subtle bg-surface-1 px-3 py-2">
               <summary className="text-sm text-muted-foreground hover:text-foreground">
                 查看原始参数 JSON
               </summary>
@@ -238,10 +249,13 @@ function McpApprovalDialogInner() {
   )
 }
 
-/** 门卫化组件：无待审请求直接 return null，零定时器零渲染开销 */
+/** 门卫化组件：无须弹窗承接的待审请求时直接 return null，零定时器零渲染开销 */
 export function McpApprovalDialog() {
-  const hasPending = useMcpStore((s) => s.approvalQueue.length > 0)
-  if (!hasPending) return null
+  const hosts = useHostsStore((s) => s.hosts)
+  const rawQueue = useMcpStore((s) => s.approvalQueue)
+  const piDrawerOpen = useUiStore((s) => s.piDrawerOpen)
+  const hasModalPending = rawQueue.some((req) => !isInlineDrawerApproval(req, hosts, piDrawerOpen))
+  if (!hasModalPending) return null
   return <McpApprovalDialogInner />
 }
 

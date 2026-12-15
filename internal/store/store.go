@@ -33,18 +33,24 @@ type vault struct {
 }
 
 type Store struct {
-	lock       *os.File
-	mu         sync.RWMutex
-	dir        string
-	vault      vault
-	hostByID   map[string]int
-	prefs      model.AppPrefs
-	snippets   []model.Snippet
-	services   []model.MountedService
-	dirtyVault bool
-	flushTimer *time.Timer
-	flushWg    sync.WaitGroup
-	closed     bool
+	lock          *os.File
+	mu            sync.RWMutex
+	dir           string
+	vault         vault
+	hostByID      map[string]int
+	prefs         model.AppPrefs
+	snippets      []model.Snippet
+	services      []model.MountedService
+	keys          []model.CredentialKey
+	identities    []model.Identity
+	proxyProfiles []model.ProxyProfile
+	tunnels       []model.TunnelRule
+	syncConfig    model.SyncConfig
+	tombstones    map[string]int64
+	dirtyVault    bool
+	flushTimer    *time.Timer
+	flushWg       sync.WaitGroup
+	closed        bool
 }
 
 func defaultAppPrefs() model.AppPrefs {
@@ -73,7 +79,7 @@ func defaultAppPrefs() model.AppPrefs {
 		SftpDockMode:                 "left",
 		SftpSidebarWidth:             260,
 		DefaultDownloadDir:           "",
-		ShowExtensions:               false,
+		ShowExtensions:               true,
 		ShowSnippetBar:               false,
 		SftpShowHidden:               true,
 		EditorOpenMode:               "split",
@@ -133,6 +139,9 @@ func Open(dir string) (_ *Store, err error) {
 	}
 	s.prefs = normalizePrefs(s.prefs)
 	if err := s.initLists(); err != nil {
+		return nil, err
+	}
+	if err := s.initVaultExtensions(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -261,6 +270,9 @@ func clonePrefs(p model.AppPrefs) model.AppPrefs {
 	} else {
 		p.TerminalHighlightRules = slices.Clone(p.TerminalHighlightRules)
 	}
+	if p.CustomTerminalThemes != nil {
+		p.CustomTerminalThemes = slices.Clone(p.CustomTerminalThemes)
+	}
 	return p
 }
 
@@ -297,6 +309,13 @@ func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	if p.Theme == "" {
 		p.Theme = "obsidian"
 	}
+	p.ThemeMode = strings.TrimSpace(p.ThemeMode)
+	switch p.ThemeMode {
+	case "", "dark", "light", "eye-care", "system":
+	default:
+		p.ThemeMode = ""
+	}
+	p.EyeCareTheme = strings.TrimSpace(p.EyeCareTheme)
 	if p.FontFamily == "" {
 		p.FontFamily = "Consolas, 'Cascadia Mono', monospace"
 	}
@@ -341,7 +360,39 @@ func normalizePrefs(p model.AppPrefs) model.AppPrefs {
 	if p.SftpSidebarWidth == 0 {
 		p.SftpSidebarWidth = 260
 	}
-	p.SftpSidebarWidth = max(200, min(480, p.SftpSidebarWidth))
+	p.SftpSidebarWidth = max(180, min(720, p.SftpSidebarWidth))
+	if p.VaultSidebarWidth == 0 {
+		p.VaultSidebarWidth = 212
+	}
+	p.VaultSidebarWidth = max(180, min(420, p.VaultSidebarWidth))
+	if p.SftpBottomHeight == 0 {
+		p.SftpBottomHeight = 240
+	}
+	p.SftpBottomHeight = max(140, min(560, p.SftpBottomHeight))
+	if p.MonitorSidebarWidth == 0 {
+		p.MonitorSidebarWidth = 280
+	}
+	p.MonitorSidebarWidth = max(220, min(680, p.MonitorSidebarWidth))
+	if p.AiDrawerWidth == 0 {
+		p.AiDrawerWidth = 420
+	}
+	p.AiDrawerWidth = max(320, min(900, p.AiDrawerWidth))
+	if p.FocusSidebarWidth == 0 {
+		p.FocusSidebarWidth = 208
+	}
+	p.FocusSidebarWidth = max(160, min(420, p.FocusSidebarWidth))
+	if p.EditorRightWidth == 0 {
+		p.EditorRightWidth = 480
+	}
+	p.EditorRightWidth = max(300, min(900, p.EditorRightWidth))
+	if p.EditorBottomTerminalHeight == 0 {
+		p.EditorBottomTerminalHeight = 260
+	}
+	p.EditorBottomTerminalHeight = max(140, min(600, p.EditorBottomTerminalHeight))
+	if p.TerminalMinHeight == 0 {
+		p.TerminalMinHeight = 160
+	}
+	p.TerminalMinHeight = max(120, min(360, p.TerminalMinHeight))
 	switch p.EditorOpenMode {
 	case "split", "modal":
 	default:
@@ -892,9 +943,18 @@ func summary(h model.HostConfig) model.HostSummary {
 		Color:                h.Color,
 		Tags:                 slices.Clone(h.Tags),
 		Bookmarks:            slices.Clone(h.Bookmarks),
-		ReadOnly:             h.ReadOnly,
-		IsProduction:         h.IsProduction,
-		OpenFilesByDefault:   h.Prefs.OpenFilesByDefault,
+		ReadOnly:               h.ReadOnly,
+		IsProduction:           h.IsProduction,
+		CredentialKeyID:        h.CredentialKeyID,
+		IdentityID:             h.IdentityID,
+		ProxyProfileID:         h.ProxyProfileID,
+		TerminalThemeID:        h.TerminalThemeID,
+		SudoSftp:               h.SudoSftp,
+		RemoteFilenameEncoding: h.RemoteFilenameEncoding,
+		UseSSHAgent:            h.UseSSHAgent,
+		ForwardAgent:           h.ForwardAgent,
+		ProxyCommand:           h.ProxyCommand,
+		OpenFilesByDefault:     h.Prefs.OpenFilesByDefault,
 		OpenMonitorByDefault: h.Prefs.OpenMonitorByDefault,
 		FollowCwd:            h.Prefs.FollowCwd,
 		MonitorIntervalMs:    interval,

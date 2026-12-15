@@ -1,6 +1,10 @@
 import type { ITheme } from '@xterm/xterm'
 import { syncNativeThemeBars } from './platform'
-import type { AppPrefs } from '@/types/arcssh'
+import {
+  findTerminalThemePreset,
+  terminalColorsToXtermTheme
+} from './terminalThemes'
+import type { AppPrefs, CustomTerminalTheme, ThemeMode } from '@/types/arcssh'
 
 export type ThemeId =
   | 'obsidian'
@@ -14,12 +18,17 @@ export type ThemeId =
   | 'catppuccin-latte'
   | 'paper-light'
   | 'github-light'
+  | 'mist-slate'
+  | 'warm-linen'
+  | 'eye-care-green'
+  | 'eye-care-warm'
 
 export interface ArcThemeDefinition {
   id: ThemeId
   name: string
   subtitle: string
   mode: 'dark' | 'light'
+  eyeCare?: boolean
   bgRgb: [number, number, number]
   previewColors: [string, string, string, string]
   cssVars: {
@@ -56,17 +65,17 @@ export const UI_FONT_PRESETS: Array<{ label: string; value: string }> = [
   {
     label: 'Inter（默认）',
     value:
-      "'Inter Variable', 'Inter', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif"
+      "'Noto Color Emoji Flags', 'Inter Variable', 'Inter', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif"
   },
   {
     label: 'MiSans / 思源黑体',
     value:
-      "'Inter Variable', 'MiSans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+      "'Noto Color Emoji Flags', 'Inter Variable', 'MiSans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
   },
   {
     label: '系统原生（Segoe UI / SF Pro）',
     value:
-      "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+      "'Noto Color Emoji Flags', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
   }
 ]
 
@@ -74,59 +83,126 @@ export const MONO_FONT_PRESETS: Array<{ label: string; value: string }> = [
   {
     label: 'JetBrains Mono（默认）',
     value:
-      "'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'Sarasa Mono SC', monospace"
+      "'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, 'Sarasa Mono SC', 'Sarasa Term SC', 'Noto Sans Mono CJK SC', 'Symbols Nerd Font Mono', monospace"
   },
   {
     label: 'Cascadia Mono + SF Mono',
     value:
-      "'Cascadia Mono', 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Roboto Mono', monospace"
+      "'Cascadia Mono', 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Sarasa Mono SC', 'Noto Sans Mono CJK SC', 'Symbols Nerd Font Mono', monospace"
   },
   {
     label: 'SF Mono / Menlo',
-    value: "'SF Mono', Menlo, Monaco, 'Roboto Mono', Consolas, 'DejaVu Sans Mono', monospace"
+    value:
+      "'SF Mono', Menlo, Monaco, 'Roboto Mono', Consolas, 'Sarasa Mono SC', 'Symbols Nerd Font Mono', 'DejaVu Sans Mono', monospace"
   },
   {
     label: 'Consolas',
-    value: "Consolas, 'Cascadia Mono', 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace"
+    value:
+      "Consolas, 'Cascadia Mono', 'SF Mono', Menlo, 'Sarasa Mono SC', 'Symbols Nerd Font Mono', 'DejaVu Sans Mono', monospace"
   },
   {
     label: 'Sarasa Term SC (更纱黑体)',
     value:
-      "'Sarasa Term SC', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace"
+      "'Sarasa Term SC', 'Sarasa Mono SC', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'Symbols Nerd Font Mono', monospace"
   }
 ]
+
+/** 比例中文字体黑名单：在终端等宽网格中会导致中英 2:1 错位，必须拦截剔除 */
+const PROPORTIONAL_CJK_FONT_RE =
+  /^(?:microsoft\s+yahei(?:\s+ui)?|pingfang\s+sc|pingfang\s+tc|pingfang\s+hk|simsun|nsimsun|simhei|kaiti|fangsong|hiragino\s+sans\s+gb|harmonyos\s+sans(?:\s+sc)?|misans|noto\s+sans\s+(?:sc|tc|cjk\s+sc)|segoe\s+ui(?:\s+variable.*)?|system-ui|sans-serif|-apple-system|blinkmacsystemfont|arial|helvetica)$/i
+
+const TERMINAL_CJK_MONO_FALLBACKS = [
+  "'Sarasa Mono SC'",
+  "'Sarasa Term SC'",
+  "'Noto Sans Mono CJK SC'",
+  "'Source Han Mono SC'"
+]
+
+/**
+ * 编排终端等宽字体栈：
+ * 1. 自动过滤比例中文字体防止网格错位；
+ * 2. 注入内置 JetBrains Mono 拉丁兜底 + CJK 等宽回退 + 内置 Symbols Nerd Font Mono 零乱码图标栈。
+ */
+export function composeTerminalFontStack(rawFontFamily?: string): string {
+  const raw = rawFontFamily?.trim()
+  const source = raw || MONO_FONT_PRESETS[0].value
+  const tokens = source
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+
+  const cleaned: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (token: string) => {
+    const bare = token.replace(/^['"]|['"]$/g, '').trim().toLowerCase()
+    if (!bare || seen.has(bare)) return
+    seen.add(bare)
+    cleaned.push(token)
+  }
+
+  for (const token of tokens) {
+    const bare = token.replace(/^['"]|['"]$/g, '').trim()
+    if (!bare) continue
+    if (bare.toLowerCase() === 'monospace') continue
+    if (PROPORTIONAL_CJK_FONT_RE.test(bare)) continue
+    pushUnique(token)
+  }
+
+  if (cleaned.length === 0) {
+    pushUnique("'JetBrains Mono Variable'")
+    pushUnique("'JetBrains Mono'")
+  } else if (!seen.has('jetbrains mono variable') && !seen.has('jetbrains mono')) {
+    pushUnique("'JetBrains Mono Variable'")
+  }
+
+  for (const cjk of TERMINAL_CJK_MONO_FALLBACKS) {
+    pushUnique(cjk)
+  }
+  pushUnique("'Symbols Nerd Font Mono'")
+  cleaned.push('monospace')
+  return cleaned.join(', ')
+}
+
+/** 保障界面字体栈前置内置国旗 Emoji 字体（严格限定 unicode-range，根治 Windows 国旗变字母） */
+export function composeUiFontStack(rawFontFamily?: string): string {
+  const trimmed = rawFontFamily?.trim()
+  const base =
+    trimmed && !LEGACY_DEFAULT_UI_FONTS.has(trimmed) ? trimmed : UI_FONT_PRESETS[0].value
+  if (/noto color emoji flags/i.test(base)) return base
+  return `'Noto Color Emoji Flags', ${base}`
+}
 
 export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'obsidian',
     name: '曜石石墨',
-    subtitle: '温润中性炭灰暗色',
+    subtitle: '冷静中性深石墨暗色',
     mode: 'dark',
-    bgRgb: [24, 24, 24],
-    previewColors: ['#212121', '#181818', '#3b82f6', '#ececec'],
+    bgRgb: [23, 25, 30],
+    previewColors: ['#1d2026', '#17191e', '#3b82f6', '#eceef2'],
     cssVars: {
-      '--surface-0': '#121212',
-      '--surface-1': '#181818',
-      '--surface-2': '#212121',
-      '--surface-3': '#2a2a2a',
-      '--foreground': '#ececec',
-      '--muted-foreground': '#b4b4b4',
-      '--subtle-foreground': '#858585',
-      '--primary': '#f3f3f3',
-      '--primary-foreground': '#171717',
+      '--surface-0': '#111317',
+      '--surface-1': '#17191e',
+      '--surface-2': '#1d2026',
+      '--surface-3': '#252932',
+      '--foreground': '#eceef2',
+      '--muted-foreground': '#adb3bf',
+      '--subtle-foreground': '#7f8694',
+      '--primary': '#3b82f6',
+      '--primary-foreground': '#ffffff',
       '--brand': '#3b82f6',
       '--brand-foreground': '#ffffff',
       '--destructive': '#e5535e',
       '--destructive-foreground': '#ffffff',
-      '--terminal-bg': '#151517'
+      '--terminal-bg': '#15171c'
     },
     terminal: {
-      background: '#151517',
+      background: '#15171c',
       foreground: '#e8e8ec',
       cursor: '#e8e8ec',
-      cursorAccent: '#151517',
+      cursorAccent: '#15171c',
       selectionBackground: 'rgba(96, 165, 250, 0.24)',
-      overviewRulerBorder: '#151517',
+      overviewRulerBorder: '#15171c',
       black: '#23242a',
       red: '#f2747e',
       green: '#4ade80',
@@ -160,8 +236,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#c0caf5',
       '--muted-foreground': '#9aa5ce',
       '--subtle-foreground': '#626a92',
-      '--primary': '#c0caf5',
-      '--primary-foreground': '#16161e',
+      '--primary': '#7aa2f7',
+      '--primary-foreground': '#11131c',
       '--brand': '#7aa2f7',
       '--brand-foreground': '#11131c',
       '--destructive': '#f7768e',
@@ -207,8 +283,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#cdd6f4',
       '--muted-foreground': '#a6adc8',
       '--subtle-foreground': '#7f849c',
-      '--primary': '#cdd6f4',
-      '--primary-foreground': '#181825',
+      '--primary': '#89b4fa',
+      '--primary-foreground': '#11111b',
       '--brand': '#89b4fa',
       '--brand-foreground': '#11111b',
       '--destructive': '#f38ba8',
@@ -254,8 +330,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#eceff4',
       '--muted-foreground': '#b4bccb',
       '--subtle-foreground': '#7b8496',
-      '--primary': '#eceff4',
-      '--primary-foreground': '#20242d',
+      '--primary': '#88c0d0',
+      '--primary-foreground': '#1b2029',
       '--brand': '#88c0d0',
       '--brand-foreground': '#1b2029',
       '--destructive': '#bf616a',
@@ -301,8 +377,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#e0def4',
       '--muted-foreground': '#a8a4c4',
       '--subtle-foreground': '#6e6a86',
-      '--primary': '#e0def4',
-      '--primary-foreground': '#15131f',
+      '--primary': '#ebbcba',
+      '--primary-foreground': '#191724',
       '--brand': '#ebbcba',
       '--brand-foreground': '#191724',
       '--destructive': '#eb6f92',
@@ -348,7 +424,7 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#ebdbb2',
       '--muted-foreground': '#bdae93',
       '--subtle-foreground': '#7c6f64',
-      '--primary': '#ebdbb2',
+      '--primary': '#fabd2f',
       '--primary-foreground': '#1d2021',
       '--brand': '#fabd2f',
       '--brand-foreground': '#1d2021',
@@ -395,8 +471,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#dce0e8',
       '--muted-foreground': '#9ba2b2',
       '--subtle-foreground': '#636b7b',
-      '--primary': '#dce0e8',
-      '--primary-foreground': '#1a1d23',
+      '--primary': '#61afef',
+      '--primary-foreground': '#0e141c',
       '--brand': '#61afef',
       '--brand-foreground': '#0e141c',
       '--destructive': '#e06c75',
@@ -442,8 +518,8 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#f4f4f5',
       '--muted-foreground': '#a1a1aa',
       '--subtle-foreground': '#6b6b75',
-      '--primary': '#f4f4f5',
-      '--primary-foreground': '#0d0d10',
+      '--primary': '#38bdf8',
+      '--primary-foreground': '#082f49',
       '--brand': '#38bdf8',
       '--brand-foreground': '#082f49',
       '--destructive': '#f43f5e',
@@ -489,19 +565,19 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       '--foreground': '#3c3f57',
       '--muted-foreground': '#5c5f77',
       '--subtle-foreground': '#8c8fa1',
-      '--primary': '#3c3f57',
+      '--primary': '#1e66f5',
       '--primary-foreground': '#ffffff',
       '--brand': '#1e66f5',
       '--brand-foreground': '#ffffff',
       '--destructive': '#d20f39',
       '--destructive-foreground': '#ffffff',
-      '--terminal-bg': '#fafbfe'
+      '--terminal-bg': '#f6f7fb'
     },
     terminal: {
-      background: '#fafbfe',
+      background: '#f6f7fb',
       foreground: '#3c3f57',
       cursor: '#1e66f5',
-      cursorAccent: '#fafbfe',
+      cursorAccent: '#f6f7fb',
       selectionBackground: 'rgba(30, 102, 245, 0.18)',
       black: '#4c4f69',
       red: '#d20f39',
@@ -524,67 +600,67 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
   {
     id: 'paper-light',
     name: '静白文档',
-    subtitle: '温润纸感浅色工作台',
+    subtitle: '洁净中性灰白工作台',
     mode: 'light',
-    bgRgb: [248, 248, 247],
-    previewColors: ['#ffffff', '#f8f8f7', '#2563eb', '#1d1d1f'],
+    bgRgb: [244, 245, 247],
+    previewColors: ['#fafafa', '#f4f5f7', '#2f66e8', '#0d8a80'],
     cssVars: {
-      '--surface-0': '#f0f0ef',
-      '--surface-1': '#f8f8f7',
-      '--surface-2': '#ffffff',
+      '--surface-0': '#ebedf0',
+      '--surface-1': '#f4f5f7',
+      '--surface-2': '#fafafa',
       '--surface-3': '#ffffff',
-      '--foreground': '#1d1d1f',
-      '--muted-foreground': '#52525b',
-      '--subtle-foreground': '#7c7c85',
-      '--primary': '#1d1d1f',
+      '--foreground': '#18191c',
+      '--muted-foreground': '#555963',
+      '--subtle-foreground': '#808490',
+      '--primary': '#2f66e8',
       '--primary-foreground': '#ffffff',
-      '--brand': '#2563eb',
+      '--brand': '#2f66e8',
       '--brand-foreground': '#ffffff',
       '--destructive': '#dc2626',
       '--destructive-foreground': '#ffffff',
-      '--terminal-bg': '#ffffff'
+      '--terminal-bg': '#fcfcfd'
     },
     terminal: {
-      background: '#ffffff',
-      foreground: '#1d1d1f',
-      cursor: '#2563eb',
-      cursorAccent: '#ffffff',
-      selectionBackground: 'rgba(37, 99, 235, 0.14)',
-      overviewRulerBorder: '#ffffff',
-      black: '#1d1d1f',
-      red: '#dc2626',
-      green: '#15803d',
-      yellow: '#b45309',
-      blue: '#2563eb',
-      magenta: '#7c3aed',
-      cyan: '#0284c7',
-      white: '#d4d4d8',
-      brightBlack: '#71717a',
-      brightRed: '#ef4444',
-      brightGreen: '#16a34a',
-      brightYellow: '#d97706',
-      brightBlue: '#3b82f6',
-      brightMagenta: '#8b5cf6',
-      brightCyan: '#0ea5e9',
-      brightWhite: '#09090b'
+      background: '#fcfcfd',
+      foreground: '#1e222a',
+      cursor: '#2f66e8',
+      cursorAccent: '#fcfcfd',
+      selectionBackground: 'rgba(47, 102, 232, 0.16)',
+      overviewRulerBorder: '#fcfcfd',
+      black: '#1e222a',
+      red: '#cf3442',
+      green: '#167d53',
+      yellow: '#b4620a',
+      blue: '#2962d9',
+      magenta: '#7c45d4',
+      cyan: '#0d8588',
+      white: '#cbd5e1',
+      brightBlack: '#64748b',
+      brightRed: '#e04855',
+      brightGreen: '#1e9665',
+      brightYellow: '#c97214',
+      brightBlue: '#3f76ec',
+      brightMagenta: '#935de8',
+      brightCyan: '#0e9ea2',
+      brightWhite: '#0f172a'
     }
   },
   {
     id: 'github-light',
     name: 'GitHub 亮白',
-    subtitle: '纯白清爽浅色',
+    subtitle: '极简清爽纯白浅色',
     mode: 'light',
-    bgRgb: [246, 248, 250],
-    previewColors: ['#ffffff', '#f6f8fa', '#0969da', '#1f2328'],
+    bgRgb: [243, 244, 246],
+    previewColors: ['#ffffff', '#f3f4f6', '#0969da', '#1f2328'],
     cssVars: {
-      '--surface-0': '#eaeef2',
-      '--surface-1': '#f6f8fa',
-      '--surface-2': '#ffffff',
+      '--surface-0': '#eaecef',
+      '--surface-1': '#f3f4f6',
+      '--surface-2': '#f9fafb',
       '--surface-3': '#ffffff',
       '--foreground': '#1f2328',
       '--muted-foreground': '#59636e',
-      '--subtle-foreground': '#818b98',
-      '--primary': '#1f2328',
+      '--subtle-foreground': '#656d76',
+      '--primary': '#0969da',
       '--primary-foreground': '#ffffff',
       '--brand': '#0969da',
       '--brand-foreground': '#ffffff',
@@ -616,6 +692,200 @@ export const ARC_THEMES: ArcThemeDefinition[] = [
       brightCyan: '#28909c',
       brightWhite: '#1f2328'
     }
+  },
+  {
+    id: 'mist-slate',
+    name: '晴雾瓷青',
+    subtitle: '清透淡青灰与松石青点缀',
+    mode: 'light',
+    bgRgb: [233, 241, 243],
+    previewColors: ['#f6fafb', '#e9f1f3', '#0f766e', '#2563eb'],
+    cssVars: {
+      '--surface-0': '#dfe9ec',
+      '--surface-1': '#e9f1f3',
+      '--surface-2': '#f3f8f9',
+      '--surface-3': '#ffffff',
+      '--foreground': '#1b2b30',
+      '--muted-foreground': '#4c6268',
+      '--subtle-foreground': '#748b91',
+      '--primary': '#0f766e',
+      '--primary-foreground': '#ffffff',
+      '--brand': '#0f766e',
+      '--brand-foreground': '#ffffff',
+      '--destructive': '#cc3b47',
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#f6fafb'
+    },
+    terminal: {
+      background: '#f6fafb',
+      foreground: '#1b2b30',
+      cursor: '#0f766e',
+      cursorAccent: '#f6fafb',
+      selectionBackground: 'rgba(15, 118, 110, 0.16)',
+      overviewRulerBorder: '#f6fafb',
+      black: '#1b2b30',
+      red: '#c83e4b',
+      green: '#167c5c',
+      yellow: '#b06b12',
+      blue: '#2563eb',
+      magenta: '#7e4dc9',
+      cyan: '#0d7c86',
+      white: '#cbd8dc',
+      brightBlack: '#607880',
+      brightRed: '#dc4e5b',
+      brightGreen: '#1e946f',
+      brightYellow: '#c67d1b',
+      brightBlue: '#3b76f6',
+      brightMagenta: '#9362de',
+      brightCyan: '#14939e',
+      brightWhite: '#0f1d21'
+    }
+  },
+  {
+    id: 'warm-linen',
+    name: '晨光暖瓷',
+    subtitle: '温润象牙纸感与靛蓝点缀',
+    mode: 'light',
+    bgRgb: [241, 237, 229],
+    previewColors: ['#fbf9f4', '#f1ede5', '#3b5bdb', '#0f766e'],
+    cssVars: {
+      '--surface-0': '#e8e3da',
+      '--surface-1': '#f1ede5',
+      '--surface-2': '#f8f5ef',
+      '--surface-3': '#fffefb',
+      '--foreground': '#26231f',
+      '--muted-foreground': '#5c554c',
+      '--subtle-foreground': '#857c70',
+      '--primary': '#3b5bdb',
+      '--primary-foreground': '#ffffff',
+      '--brand': '#3b5bdb',
+      '--brand-foreground': '#ffffff',
+      '--destructive': '#cb3d45',
+      '--destructive-foreground': '#ffffff',
+      '--terminal-bg': '#fbf9f4'
+    },
+    terminal: {
+      background: '#fbf9f4',
+      foreground: '#26231f',
+      cursor: '#3b5bdb',
+      cursorAccent: '#fbf9f4',
+      selectionBackground: 'rgba(59, 91, 219, 0.15)',
+      overviewRulerBorder: '#fbf9f4',
+      black: '#26231f',
+      red: '#c53c45',
+      green: '#1e7856',
+      yellow: '#a86414',
+      blue: '#3656ce',
+      magenta: '#7c4ab8',
+      cyan: '#0f7676',
+      white: '#d5cfc4',
+      brightBlack: '#6e665b',
+      brightRed: '#d94c55',
+      brightGreen: '#278f68',
+      brightYellow: '#be751e',
+      brightBlue: '#4b6ce6',
+      brightMagenta: '#915ecd',
+      brightCyan: '#158c8c',
+      brightWhite: '#171512'
+    }
+  },
+  {
+    id: 'eye-care-green',
+    name: '豆沙护眼绿',
+    subtitle: '柔和低对比 · 长时阅读与运维',
+    mode: 'light',
+    eyeCare: true,
+    bgRgb: [227, 238, 229],
+    previewColors: ['#f3f8f4', '#e3eee5', '#2a7d5f', '#1f2e24'],
+    cssVars: {
+      '--surface-0': '#dce8de',
+      '--surface-1': '#e3eee5',
+      '--surface-2': '#eaf3ec',
+      '--surface-3': '#f3f8f4',
+      '--foreground': '#1f2e24',
+      '--muted-foreground': '#485c4f',
+      '--subtle-foreground': '#6c8073',
+      '--primary': '#2a7d5f',
+      '--primary-foreground': '#f7fbf8',
+      '--brand': '#2a7d5f',
+      '--brand-foreground': '#f7fbf8',
+      '--destructive': '#b45348',
+      '--destructive-foreground': '#faf7f0',
+      '--terminal-bg': '#eff6f0'
+    },
+    terminal: {
+      background: '#eff6f0',
+      foreground: '#1f2e24',
+      cursor: '#2a7d5f',
+      cursorAccent: '#eff6f0',
+      selectionBackground: 'rgba(42, 125, 95, 0.18)',
+      overviewRulerBorder: '#eff6f0',
+      black: '#24352a',
+      red: '#b84a48',
+      green: '#2a7d5f',
+      yellow: '#9c7322',
+      blue: '#366f8a',
+      magenta: '#7c5b91',
+      cyan: '#297a76',
+      white: '#55695c',
+      brightBlack: '#4a5e51',
+      brightRed: '#a13c3a',
+      brightGreen: '#216b50',
+      brightYellow: '#866118',
+      brightBlue: '#2c5e78',
+      brightMagenta: '#6a4b80',
+      brightCyan: '#216764',
+      brightWhite: '#74897c'
+    }
+  },
+  {
+    id: 'eye-care-warm',
+    name: '暖杏羊皮纸',
+    subtitle: '去蓝光暖调 · 舒适护眼纸感',
+    mode: 'light',
+    eyeCare: true,
+    bgRgb: [239, 232, 213],
+    previewColors: ['#faf6ec', '#efe8d5', '#2f745c', '#2e2820'],
+    cssVars: {
+      '--surface-0': '#e7dfc9',
+      '--surface-1': '#efe8d5',
+      '--surface-2': '#f5f0e1',
+      '--surface-3': '#faf6ec',
+      '--foreground': '#2e2820',
+      '--muted-foreground': '#5e5446',
+      '--subtle-foreground': '#857867',
+      '--primary': '#2f745c',
+      '--primary-foreground': '#fcfaf4',
+      '--brand': '#2f745c',
+      '--brand-foreground': '#fcfaf4',
+      '--destructive': '#b55246',
+      '--destructive-foreground': '#fcfaf4',
+      '--terminal-bg': '#f7f2e5'
+    },
+    terminal: {
+      background: '#f7f2e5',
+      foreground: '#2e2820',
+      cursor: '#2f745c',
+      cursorAccent: '#f7f2e5',
+      selectionBackground: 'rgba(47, 116, 92, 0.17)',
+      overviewRulerBorder: '#f7f2e5',
+      black: '#3a3228',
+      red: '#b55246',
+      green: '#3b7352',
+      yellow: '#996a1f',
+      blue: '#3d698c',
+      magenta: '#7f5785',
+      cyan: '#2f7570',
+      white: '#6b6052',
+      brightBlack: '#5c5143',
+      brightRed: '#9e4237',
+      brightGreen: '#2f6143',
+      brightYellow: '#835814',
+      brightBlue: '#315878',
+      brightMagenta: '#6c4772',
+      brightCyan: '#25625d',
+      brightWhite: '#877a6a'
+    }
   }
 ]
 
@@ -633,7 +903,7 @@ function parseHexColor(hex: string): [number, number, number] | null {
   ]
 }
 
-// Compute readable foreground contrast against an arbitrary custom hex accent color.
+// Compute readable foreground contrast against an arbitrary custom hex accent color using WCAG contrast ratio.
 export function contrastingTextColor(hex: string): string {
   const rgb = parseHexColor(hex)
   if (!rgb) return '#ffffff'
@@ -642,30 +912,132 @@ export function contrastingTextColor(hex: string): string {
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
   }
   const L = 0.2126 * toLinear(rgb[0]) + 0.7152 * toLinear(rgb[1]) + 0.0722 * toLinear(rgb[2])
-  return L > 0.42 ? '#09090b' : '#ffffff'
+  const whiteRatio = 1.05 / (L + 0.05)
+  const darkRatio = (L + 0.05) / 0.053
+  return whiteRatio >= darkRatio ? '#ffffff' : '#09090b'
 }
 
-export function resolveEffectiveTerminalTheme(prefs: Pick<AppPrefs, 'theme' | 'accentColor'>): {
+export function getSystemPreferredMode(): 'dark' | 'light' {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return 'dark'
+  }
+  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+}
+
+export function subscribeSystemColorScheme(onChange: (mode: 'dark' | 'light') => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return () => {}
+  }
+  const mq = window.matchMedia('(prefers-color-scheme: light)')
+  const handler = (ev: MediaQueryListEvent) => onChange(ev.matches ? 'light' : 'dark')
+  if (typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', handler)
+    return () => mq.removeEventListener('change', handler)
+  }
+  mq.addListener(handler)
+  return () => mq.removeListener(handler)
+}
+
+/**
+ * 解析当前生效的壳体主题定义：支持 dark / light / eye-care / system 四态及系统昼夜切换
+ */
+export function resolveEffectiveShellTheme(
+  prefs: Pick<AppPrefs, 'theme'> &
+    Partial<Pick<AppPrefs, 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>>
+): ArcThemeDefinition {
+  const mode: ThemeMode | undefined = prefs.themeMode
+  const fallbackDef = getThemeDefinition(prefs.theme)
+
+  const pickNonEyeCareLight = (candidateId?: string): ArcThemeDefinition => {
+    const picked = candidateId ? getThemeDefinition(candidateId) : undefined
+    if (picked && picked.id === candidateId && picked.mode === 'light' && !picked.eyeCare) {
+      return picked
+    }
+    return ARC_THEMES.find((t) => t.mode === 'light' && !t.eyeCare) ?? fallbackDef
+  }
+
+  if (mode === 'eye-care') {
+    const picked = prefs.eyeCareTheme ? getThemeDefinition(prefs.eyeCareTheme) : undefined
+    if (picked && picked.id === prefs.eyeCareTheme && picked.eyeCare) return picked
+    if (fallbackDef.eyeCare) return fallbackDef
+    return ARC_THEMES.find((t) => t.eyeCare) ?? fallbackDef
+  }
+
+  if (mode === 'system') {
+    const sysMode = getSystemPreferredMode()
+    if (sysMode === 'light') {
+      const targetId =
+        prefs.lightTheme || (fallbackDef.mode === 'light' && !fallbackDef.eyeCare ? fallbackDef.id : 'paper-light')
+      return pickNonEyeCareLight(targetId)
+    }
+    const targetId = prefs.darkTheme || (fallbackDef.mode === 'dark' ? fallbackDef.id : 'obsidian')
+    const picked = getThemeDefinition(targetId)
+    if (picked.mode === sysMode) return picked
+    return ARC_THEMES.find((t) => t.mode === sysMode) ?? fallbackDef
+  }
+
+  if (mode === 'light') {
+    if (fallbackDef.mode === 'light' && !fallbackDef.eyeCare) return fallbackDef
+    return pickNonEyeCareLight(prefs.lightTheme || 'paper-light')
+  }
+
+  if (mode === 'dark') {
+    if (fallbackDef.mode === 'dark') return fallbackDef
+    const picked = getThemeDefinition(prefs.darkTheme || 'obsidian')
+    return picked.mode === 'dark' ? picked : ARC_THEMES.find((t) => t.mode === 'dark') ?? fallbackDef
+  }
+
+  return fallbackDef
+}
+
+export function resolveEffectiveTerminalTheme(
+  prefs: Pick<AppPrefs, 'theme' | 'accentColor'> &
+    Partial<
+      Pick<
+        AppPrefs,
+        'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme' | 'terminalThemeId' | 'customTerminalThemes'
+      >
+    >,
+  hostTerminalThemeId?: string
+): {
   mode: 'dark' | 'light'
   terminal: ITheme
+  themeId: string
 } {
-  const def = getThemeDefinition(prefs.theme)
-  const custom = prefs.accentColor?.trim()
-  if (custom && parseHexColor(custom)) {
-    return {
-      mode: def.mode,
-      terminal: {
-        ...def.terminal,
-        cursor: custom
+  const shellDef = resolveEffectiveShellTheme(prefs)
+  const customThemes: CustomTerminalTheme[] | undefined = prefs.customTerminalThemes
+
+  // 优先级：单主机独立配色 > 全局独立终端配色 > 跟随当前壳体主题
+  const overrideId = hostTerminalThemeId?.trim() || prefs.terminalThemeId?.trim() || ''
+  if (overrideId && overrideId !== 'follow-ui') {
+    const preset = findTerminalThemePreset(overrideId, customThemes)
+    if (preset) {
+      return {
+        mode: preset.mode,
+        terminal: terminalColorsToXtermTheme(preset.colors),
+        themeId: preset.id
       }
     }
   }
-  return { mode: def.mode, terminal: def.terminal }
+
+  const custom = prefs.accentColor?.trim()
+  if (custom && parseHexColor(custom)) {
+    return {
+      mode: shellDef.mode,
+      terminal: {
+        ...shellDef.terminal,
+        cursor: custom
+      },
+      themeId: shellDef.id
+    }
+  }
+  return { mode: shellDef.mode, terminal: shellDef.terminal, themeId: shellDef.id }
 }
 
 /** 旧版本默认界面字体栈：用户未主动更改时升级为新默认栈 */
 const LEGACY_DEFAULT_UI_FONTS = new Set([
   "'Inter', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+  "'Inter Variable', 'Inter', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif",
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Microsoft YaHei UI', Roboto, system-ui, sans-serif",
   "'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif"
 ])
@@ -698,14 +1070,48 @@ const DERIVED_VARS = [
   '--scrollbar-thumb'
 ]
 
-export function applyAppearancePrefs(prefs: AppPrefs): ArcThemeDefinition {
-  const def = getThemeDefinition(prefs.theme)
+let lastAppliedThemeSig = ''
+let themeTransitionTimer: ReturnType<typeof setTimeout> | null = null
+
+export interface BootSnapshot {
+  themeId?: string
+  mode?: 'dark' | 'light'
+  eyeCare?: boolean
+  bgRgb?: [number, number, number]
+  cssVars?: Record<string, string>
+  prefs?: Partial<AppPrefs>
+}
+
+export function readBootSnapshot(): BootSnapshot | null {
+  if (typeof window === 'undefined') return null
+  const injected = (window as Window & { __ARCSSH_BOOT__?: BootSnapshot }).__ARCSSH_BOOT__
+  if (injected && typeof injected === 'object') {
+    return injected
+  }
+  try {
+    const raw = window.localStorage.getItem('arcssh.bootSnapshot')
+    if (raw) {
+      const parsed = JSON.parse(raw) as BootSnapshot
+      if (parsed && typeof parsed === 'object') return parsed
+    }
+  } catch {
+    // 忽略受限存储读取错误
+  }
+  return null
+}
+
+function applyCssTokensImmediate(prefs: AppPrefs, def: ArcThemeDefinition) {
   const root = document.documentElement
 
   root.classList.remove('dark', 'light')
   root.classList.add(def.mode)
   root.dataset.theme = def.id
   root.dataset.density = prefs.uiDensity || 'compact'
+  if (def.eyeCare) {
+    root.dataset.eyeCare = 'true'
+  } else {
+    delete root.dataset.eyeCare
+  }
 
   for (const key of DERIVED_VARS) {
     root.style.removeProperty(key)
@@ -714,24 +1120,35 @@ export function applyAppearancePrefs(prefs: AppPrefs): ArcThemeDefinition {
     root.style.setProperty(key, val)
   }
 
-  // 自定义强调色只替换品牌色（焦点、选中、开关、进度），主按钮保持中性
+  // 自定义强调色联动品牌色与每屏唯一主行动按钮，自动计算高对比前景色
   const customAccent = prefs.accentColor?.trim()
   if (customAccent && parseHexColor(customAccent)) {
+    const contrastFg = contrastingTextColor(customAccent)
     root.style.setProperty('--brand', customAccent)
-    root.style.setProperty('--brand-foreground', contrastingTextColor(customAccent))
+    root.style.setProperty('--brand-foreground', contrastFg)
+    root.style.setProperty('--primary', customAccent)
+    root.style.setProperty('--primary-foreground', contrastFg)
   }
 
-  const uiFont = prefs.uiFontFamily?.trim()
+  // 若配置了独立终端配色，同步 --terminal-bg / --terminal-fg 与模式，避免浅壳配深终端撞色
+  const resolvedTerm = resolveEffectiveTerminalTheme(prefs)
+  if (resolvedTerm.terminal.background) {
+    root.style.setProperty('--terminal-bg', resolvedTerm.terminal.background)
+  }
+  if (resolvedTerm.terminal.foreground) {
+    root.style.setProperty('--terminal-fg', resolvedTerm.terminal.foreground)
+  }
+  root.dataset.terminalMode = resolvedTerm.mode
+  // 仅当终端与壳体同明暗模式时顶栏激活标签直接融合终端底色，异明暗模式回退壳体 L2 防撞色
   root.style.setProperty(
-    '--font-sans',
-    uiFont && !LEGACY_DEFAULT_UI_FONTS.has(uiFont) ? uiFont : UI_FONT_PRESETS[0].value
+    '--tab-connected-bg',
+    resolvedTerm.mode === def.mode
+      ? resolvedTerm.terminal.background || def.cssVars['--terminal-bg']
+      : def.cssVars['--surface-2']
   )
 
-  if (prefs.fontFamily?.trim()) {
-    root.style.setProperty('--font-mono', prefs.fontFamily.trim())
-  } else {
-    root.style.setProperty('--font-mono', MONO_FONT_PRESETS[0].value)
-  }
+  root.style.setProperty('--font-sans', composeUiFontStack(prefs.uiFontFamily))
+  root.style.setProperty('--font-mono', composeTerminalFontStack(prefs.fontFamily))
 
   // 界面字号偏好只缩放字阶与行高，不改 html 根字号（间距和控件尺寸保持固定像素）
   const uiSize = Math.min(18, Math.max(11, prefs.uiFontSize || 13))
@@ -743,13 +1160,131 @@ export function applyAppearancePrefs(prefs: AppPrefs): ArcThemeDefinition {
   // 同步 Android 原生状态栏与导航栏深浅色图标
   syncNativeThemeBars(def.mode)
 
-  // 持久化当前主题窗口底色与深浅模式，供 index.html 首帧内联脚本读取消除启动白闪
+  // 持久化当前主题窗口底色、模式与完整引导快照，消除二次重启首帧闪烁
   try {
+    const cssVarsPayload: Record<string, string> = { ...def.cssVars }
+    const customAccent = prefs.accentColor?.trim()
+    if (customAccent && parseHexColor(customAccent)) {
+      const contrastFg = contrastingTextColor(customAccent)
+      cssVarsPayload['--brand'] = customAccent
+      cssVarsPayload['--brand-foreground'] = contrastFg
+      cssVarsPayload['--primary'] = customAccent
+      cssVarsPayload['--primary-foreground'] = contrastFg
+    }
+    if (resolvedTerm.terminal.background) {
+      cssVarsPayload['--terminal-bg'] = resolvedTerm.terminal.background
+    }
+    const snapshot: BootSnapshot = {
+      themeId: def.id,
+      mode: def.mode,
+      eyeCare: Boolean(def.eyeCare),
+      bgRgb: def.bgRgb,
+      cssVars: cssVarsPayload,
+      prefs: {
+        theme: prefs.theme,
+        themeMode: prefs.themeMode,
+        darkTheme: prefs.darkTheme,
+        lightTheme: prefs.lightTheme,
+        eyeCareTheme: prefs.eyeCareTheme,
+        accentColor: prefs.accentColor,
+        terminalThemeId: prefs.terminalThemeId,
+        uiFontFamily: prefs.uiFontFamily,
+        uiFontSize: prefs.uiFontSize,
+        uiDensity: prefs.uiDensity,
+        hostViewMode: prefs.hostViewMode,
+        fontFamily: prefs.fontFamily
+      }
+    }
+    window.localStorage.setItem('arcssh.bootSnapshot', JSON.stringify(snapshot))
     window.localStorage.setItem('arcssh.bootBg', def.cssVars['--surface-1'])
     window.localStorage.setItem('arcssh.bootMode', def.mode)
   } catch {
     // 忽略受限存储环境错误
   }
+}
 
+export function applyAppearancePrefs(prefs: AppPrefs, opts?: { animate?: boolean }): ArcThemeDefinition {
+  const def = resolveEffectiveShellTheme(prefs)
+  const themeSig = `${def.id}|${def.mode}|${Boolean(def.eyeCare)}|${prefs.accentColor || ''}|${prefs.terminalThemeId || ''}`
+  const shouldAnimate = opts?.animate !== false && Boolean(lastAppliedThemeSig && lastAppliedThemeSig !== themeSig)
+  lastAppliedThemeSig = themeSig
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  if (shouldAnimate && !reducedMotion && typeof document !== 'undefined') {
+    const docWithVT = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> }
+    }
+    if (typeof docWithVT.startViewTransition === 'function') {
+      try {
+        docWithVT.startViewTransition(() => applyCssTokensImmediate(prefs, def))
+        return def
+      } catch {
+        // 降级到 CSS 属性过渡
+      }
+    }
+    const root = document.documentElement
+    root.dataset.themeTransition = 'true'
+    applyCssTokensImmediate(prefs, def)
+    if (themeTransitionTimer !== null) clearTimeout(themeTransitionTimer)
+    themeTransitionTimer = setTimeout(() => {
+      themeTransitionTimer = null
+      delete root.dataset.themeTransition
+    }, 220)
+    return def
+  }
+
+  applyCssTokensImmediate(prefs, def)
   return def
+}
+
+const PREV_NON_EYECARE_MODE_KEY = 'arcssh.prevNonEyeCareMode'
+
+/**
+ * 切换护眼模式，并记住切入前的常规模式（深色/浅色/跟随系统）以便一键恢复
+ */
+export function buildEyeCareTogglePatch(
+  prefs: Pick<AppPrefs, 'theme' | 'themeMode' | 'darkTheme' | 'lightTheme' | 'eyeCareTheme'>
+): Partial<AppPrefs> {
+  const effectiveDef = resolveEffectiveShellTheme(prefs)
+  const isEyeCare = prefs.themeMode === 'eye-care' || Boolean(effectiveDef.eyeCare)
+
+  if (!isEyeCare) {
+    const prevMode: ThemeMode =
+      prefs.themeMode === 'dark' || prefs.themeMode === 'light' || prefs.themeMode === 'system'
+        ? prefs.themeMode
+        : 'system'
+    try {
+      window.localStorage.setItem(PREV_NON_EYECARE_MODE_KEY, prevMode)
+    } catch {
+      // 忽略受限存储写入错误
+    }
+    const targetEyeCare = prefs.eyeCareTheme?.trim() || 'eye-care-green'
+    return { themeMode: 'eye-care', theme: targetEyeCare, eyeCareTheme: targetEyeCare }
+  }
+
+  let restoredMode: 'dark' | 'light' | 'system' = 'system'
+  try {
+    const saved = window.localStorage.getItem(PREV_NON_EYECARE_MODE_KEY)
+    if (saved === 'dark' || saved === 'light' || saved === 'system') {
+      restoredMode = saved
+    }
+  } catch {
+    // 忽略受限存储读取错误
+  }
+
+  if (restoredMode === 'dark') {
+    return { themeMode: 'dark', theme: prefs.darkTheme?.trim() || 'obsidian' }
+  }
+  if (restoredMode === 'light') {
+    return { themeMode: 'light', theme: prefs.lightTheme?.trim() || 'paper-light' }
+  }
+  const sysTheme =
+    getSystemPreferredMode() === 'light'
+      ? prefs.lightTheme?.trim() || 'paper-light'
+      : prefs.darkTheme?.trim() || 'obsidian'
+  return { themeMode: 'system', theme: sysTheme }
 }

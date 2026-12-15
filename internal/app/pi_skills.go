@@ -2,6 +2,7 @@ package app
 
 import (
 	"arcssh/internal/model"
+	"arcssh/internal/piagent"
 	"errors"
 	"strings"
 )
@@ -85,4 +86,173 @@ func (a *App) DeleteCustomPiSkill(id string) ([]model.PiSkillInfo, error) {
 
 func (a *App) ReadPiSkillContent(id string) (string, error) {
 	return a.pi.ReadSkillContent(id)
+}
+
+// ============================================================================
+// AI Agent 自动探测 / 协助安装引导 / ACP 驱动配置 / 多轮会话持久化绑定
+// ============================================================================
+
+func (a *App) DetectAgentEnvironment() (model.AgentEnvironmentCheck, error) {
+	return a.pi.DetectEnvironment(), nil
+}
+
+func (a *App) GetAgentInstallGuide(toolID string) (map[string]string, error) {
+	env := a.pi.DetectEnvironment()
+	cmd, hint, err := piagent.RecommendInstallCommand(toolID, env)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"toolId":     strings.TrimSpace(toolID),
+		"installCmd": cmd,
+		"hint":       hint,
+	}, nil
+}
+
+func (a *App) ListAgentDrivers() ([]model.AgentDriverConfig, error) {
+	cfg, err := a.pi.Config.Get()
+	if err != nil {
+		return nil, err
+	}
+	return cfg.Drivers, nil
+}
+
+func (a *App) SaveAgentDriver(driver model.AgentDriverConfig) (model.PiConfigView, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.PiConfigView{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.PiConfigView{}, err
+	}
+	defer done()
+	view, err := a.pi.Config.SaveDriver(driver)
+	if err == nil {
+		a.pi.InvalidateModelCache(driver.ID)
+	}
+	return view, err
+}
+
+func (a *App) DeleteAgentDriver(id string) (model.PiConfigView, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.PiConfigView{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.PiConfigView{}, err
+	}
+	defer done()
+	view, err := a.pi.Config.DeleteDriver(id)
+	if err == nil {
+		a.pi.InvalidateModelCache(id)
+	}
+	return view, err
+}
+
+func (a *App) SetActiveAgentDriver(id string) (model.PiConfigView, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.PiConfigView{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.PiConfigView{}, err
+	}
+	defer done()
+	return a.pi.Config.SetActiveDriver(id)
+}
+
+func (a *App) AutoDetectAgentDrivers() (model.AutoDetectDriversResult, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.AutoDetectDriversResult{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.AutoDetectDriversResult{}, err
+	}
+	defer done()
+	return a.pi.AutoDetectAndSyncDrivers()
+}
+
+func (a *App) ListAgentModels(driverID string, forceRefresh bool) (model.AgentModelListResult, error) {
+	ctx, done, err := a.backgroundWork()
+	if err != nil {
+		return model.AgentModelListResult{}, err
+	}
+	defer done()
+	return a.pi.ListDriverModels(ctx, driverID, forceRefresh)
+}
+
+func (a *App) SetAgentDriverModel(driverID, modelID, thinking string) (model.PiConfigView, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.PiConfigView{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.PiConfigView{}, err
+	}
+	defer done()
+	return a.pi.Config.SetDriverModel(driverID, modelID, thinking)
+}
+
+func (a *App) ListAiSessions(query string) ([]model.AiSessionSummary, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	return a.pi.ListSessions(query)
+}
+
+func (a *App) CreateAiSession(title, hostID, driverID string) (model.AiSessionSummary, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.AiSessionSummary{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.AiSessionSummary{}, err
+	}
+	defer done()
+	return a.pi.CreateSession(title, hostID, driverID)
+}
+
+func (a *App) GetAiSessionMessages(id string) ([]model.AiMessage, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	_, msgs, err := a.pi.GetSessionMessages(id)
+	return msgs, err
+}
+
+func (a *App) RenameAiSession(id, title string) (model.AiSessionSummary, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.AiSessionSummary{}, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return model.AiSessionSummary{}, err
+	}
+	defer done()
+	return a.pi.RenameSession(id, title)
+}
+
+func (a *App) DeleteAiSession(id string) error {
+	if err := a.AppLockGuard(); err != nil {
+		return err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return a.pi.DeleteSession(id)
+}
+
+func (a *App) UndoAiSessionLastTurn(id string) ([]model.AiMessage, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	_, done, err := a.backgroundWork()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return a.pi.UndoLastTurn(id)
 }

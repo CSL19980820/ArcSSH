@@ -77,20 +77,14 @@ func TestSkillsIsolationImportAndArgs(t *testing.T) {
 		}
 	}
 
-	// 2. Verify CLI args keep full isolation flags and mount ONLY enabled builtin skills (zero system skills).
+	// 2. Verify EnabledSkillPaths keeps full isolation and mounts ONLY enabled builtin skills (zero system skills).
 	enabledPaths, err := rt.EnabledSkillPaths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := rt.buildSessionArgs([]string{"cli.js"}, "/tmp/ext.mjs", "default", "medium", enabledPaths)
-	for _, flag := range []string{"--no-skills", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-context-files", "--no-builtin-tools"} {
-		if !slices.Contains(args, flag) {
-			t.Fatalf("missing required isolation flag %s in args: %v", flag, args)
-		}
-	}
 	for _, extPath := range []string{piExt, claudeExt, codexExt, agentsExt} {
-		if slices.Contains(args, extPath) {
-			t.Fatalf("unapproved external skill %s leaked into args: %v", extPath, args)
+		if slices.Contains(enabledPaths, extPath) {
+			t.Fatalf("unapproved external skill %s leaked into enabled paths: %v", extPath, enabledPaths)
 		}
 	}
 	if len(enabledPaths) != 2 {

@@ -13,7 +13,9 @@ import {
   RefreshCw,
   Upload
 } from '@/components/icons'
+import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
+import { vaultOpsApi, type ThirdPartyImportPreview } from '@/lib/vaultOpsApi'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useUiStore, type ImportExportTab } from '@/stores/uiStore'
@@ -35,10 +37,14 @@ import { Textarea } from '@/components/ui/textarea'
 
 const NONE_SENTINEL = '__none__'
 
-const TAB_ITEMS: SegmentedTabItem<ImportExportTab>[] = [
-  { value: 'ssh-config', label: '~/.ssh/config 导入', icon: FileCode2 },
-  { value: 'json', label: 'JSON 备份导入 / 导出', icon: FileJson }
-]
+const THIRD_PARTY_FORMATS = [
+  { value: 'auto', labelZh: '自动识别格式', labelEn: 'Auto-detect Format' },
+  { value: 'mobaxterm', labelZh: 'MobaXterm (.mxtsessions / .ini)', labelEn: 'MobaXterm (.mxtsessions / .ini)' },
+  { value: 'finalshell', labelZh: 'FinalShell (conn/*.json)', labelEn: 'FinalShell (conn/*.json)' },
+  { value: 'putty', labelZh: 'PuTTY (.reg 注册表导出)', labelEn: 'PuTTY (.reg)' },
+  { value: 'securecrt', labelZh: 'SecureCRT (.ini / .xml)', labelEn: 'SecureCRT (.ini / .xml)' },
+  { value: 'csv', labelZh: '标准 CSV 表格', labelEn: 'Standard CSV' }
+] as const
 
 interface FlatGroupOption {
   id: string
@@ -93,7 +99,7 @@ interface JsonPreviewInfo {
   error?: string
 }
 
-function inspectImportJson(raw: string): JsonPreviewInfo | null {
+function inspectImportJson(raw: string, isZh: boolean): JsonPreviewInfo | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   try {
@@ -106,17 +112,27 @@ function inspectImportJson(raw: string): JsonPreviewInfo | null {
       const hosts = Array.isArray(obj.hosts) ? obj.hosts : []
       const groups = Array.isArray(obj.groups) ? obj.groups : []
       if (!Array.isArray(obj.hosts) && !Array.isArray(obj.groups)) {
-        return { valid: false, hostCount: 0, groupCount: 0, error: '未识别到 hosts 或 groups 字段' }
+        return {
+          valid: false,
+          hostCount: 0,
+          groupCount: 0,
+          error: isZh ? '未识别到 hosts 或 groups 字段' : 'Missing hosts or groups field'
+        }
       }
       return { valid: true, hostCount: hosts.length, groupCount: groups.length }
     }
-    return { valid: false, hostCount: 0, groupCount: 0, error: 'JSON 根节点需为备份对象或主机数组' }
+    return {
+      valid: false,
+      hostCount: 0,
+      groupCount: 0,
+      error: isZh ? 'JSON 根节点需为备份对象或主机数组' : 'JSON root must be a backup object or host array'
+    }
   } catch (err) {
     return {
       valid: false,
       hostCount: 0,
       groupCount: 0,
-      error: err instanceof Error ? err.message : 'JSON 格式无效'
+      error: err instanceof Error ? err.message : isZh ? 'JSON 格式无效' : 'Invalid JSON format'
     }
   }
 }
@@ -131,6 +147,7 @@ export function ImportExportModal() {
 }
 
 function ImportExportModalContent() {
+  const { t, isZh } = useI18n()
   const { tab, setTab, closeModal } = useUiStore(
     useShallow((s) => ({
       tab: s.importExportTab,
@@ -142,6 +159,7 @@ function ImportExportModalContent() {
   const {
     groups,
     hosts,
+    refreshList,
     parseOpenSSHConfig,
     importOpenSSHConfigs,
     exportHostsJSON,
@@ -150,12 +168,32 @@ function ImportExportModalContent() {
     useShallow((s) => ({
       groups: s.groups,
       hosts: s.hosts,
+      refreshList: s.refreshList,
       parseOpenSSHConfig: s.parseOpenSSHConfig,
       importOpenSSHConfigs: s.importOpenSSHConfigs,
       exportHostsJSON: s.exportHostsJSON,
       importHostsJSON: s.importHostsJSON
     }))
   )
+
+  const tabItems = useMemo<SegmentedTabItem<ImportExportTab>[]>(
+    () => [
+      { value: 'ssh-config', label: isZh ? 'SSH 配置' : 'SSH Config', icon: FileCode2 },
+      { value: 'third-party', label: isZh ? '第三方工具' : 'Third-Party', icon: Upload },
+      { value: 'json', label: isZh ? 'JSON 备份' : 'JSON Backup', icon: FileJson }
+    ],
+    [isZh]
+  )
+
+  // 5 大老牌工具搬家导入状态
+  const [tpFormat, setTpFormat] = useState<string>('auto')
+  const [tpFileName, setTpFileName] = useState('')
+  const [tpContent, setTpContent] = useState('')
+  const [tpPreview, setTpPreview] = useState<ThirdPartyImportPreview | null>(null)
+  const [tpPreviewing, setTpPreviewing] = useState(false)
+  const [tpImporting, setTpImporting] = useState(false)
+  const [tpFeedback, setTpFeedback] = useState<string | null>(null)
+  const tpFileRef = useRef<HTMLInputElement | null>(null)
 
   // ~/.ssh/config 状态
   const [candidates, setCandidates] = useState<SshConfigCandidate[]>([])
@@ -244,7 +282,7 @@ function ImportExportModalContent() {
     try {
       const created = await importOpenSSHConfigs(selectedCandidates, targetGroupId)
       const count = created.length
-      const msg = `已导入 ${count} 台主机`
+      const msg = isZh ? `已导入 ${count} 台主机` : `Imported ${count} host(s)`
       setSshFeedback(msg)
       toast.success(msg)
       await scanSshConfig()
@@ -261,8 +299,19 @@ function ImportExportModalContent() {
     try {
       const raw = await exportHostsJSON(includeSecrets)
       const ok = await copyTextCrossPlatform(raw)
-      if (ok) toast.success(includeSecrets ? '已复制完整 JSON（含凭据）' : '已复制脱敏 JSON')
-      else toast.error('剪贴板不可用')
+      if (ok) {
+        toast.success(
+          includeSecrets
+            ? isZh
+              ? '已复制完整 JSON（含凭据）'
+              : 'Copied full JSON (with secrets)'
+            : isZh
+              ? '已复制脱敏 JSON'
+              : 'Copied sanitized JSON'
+        )
+      } else {
+        toast.error(isZh ? '剪贴板不可用' : 'Clipboard unavailable')
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -277,7 +326,7 @@ function ImportExportModalContent() {
       const raw = await exportHostsJSON(includeSecrets)
       const filename = buildBackupFilename()
       triggerJsonDownload(raw, filename)
-      toast.success(`已导出 ${filename}`)
+      toast.success(isZh ? `已导出 ${filename}` : `Exported ${filename}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -296,17 +345,19 @@ function ImportExportModalContent() {
       setJsonFeedback(null)
     }
     reader.onerror = () => {
-      toast.error('读取本地 JSON 文件失败')
+      toast.error(isZh ? '读取本地 JSON 文件失败' : 'Failed to read local JSON file')
     }
     reader.readAsText(file, 'utf-8')
   }
 
-  const jsonPreview = useMemo(() => inspectImportJson(jsonText), [jsonText])
+  const jsonPreview = useMemo(() => inspectImportJson(jsonText, isZh), [jsonText, isZh])
 
   const handleImportJson = async () => {
     if (!jsonText.trim() || importingJson) return
     if (jsonPreview && !jsonPreview.valid) {
-      toast.warning(`JSON 校验失败：${jsonPreview.error}`)
+      toast.warning(
+        isZh ? `JSON 校验失败：${jsonPreview.error}` : `JSON validation failed: ${jsonPreview.error}`
+      )
       return
     }
     setImportingJson(true)
@@ -314,7 +365,13 @@ function ImportExportModalContent() {
     try {
       const count = await importHostsJSON(jsonText)
       const msg =
-        count > 0 ? `成功导入 ${count} 台主机（重复项已自动跳过）` : '没有新增主机（目标主机可能均已存在）'
+        count > 0
+          ? isZh
+            ? `成功导入 ${count} 台主机（重复项已自动跳过）`
+            : `Imported ${count} host(s) (duplicates skipped)`
+          : isZh
+            ? '没有新增主机（目标主机可能均已存在）'
+            : 'No new hosts added (hosts may already exist)'
       setJsonFeedback(msg)
       if (count > 0) {
         toast.success(msg)
@@ -329,42 +386,133 @@ function ImportExportModalContent() {
     }
   }
 
+  const handleDownloadCsvTemplate = async () => {
+    try {
+      const tpl = await vaultOpsApi.getCSVImportTemplate()
+      const blob = new Blob([tpl], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'arcssh-import-template.csv'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      toast.success(isZh ? '已下载 CSV 标准导入模板' : 'Downloaded CSV import template')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handlePreviewThirdParty = useCallback(
+    async (fmt: string, content: string, fName: string) => {
+      if (!content.trim()) {
+        setTpPreview(null)
+        return
+      }
+      setTpPreviewing(true)
+      try {
+        const res = await vaultOpsApi.previewThirdPartyImport(fmt, content, fName)
+        setTpPreview(res)
+      } catch (err) {
+        setTpPreview(null)
+        toast.error(err instanceof Error ? err.message : String(err))
+      } finally {
+        setTpPreviewing(false)
+      }
+    },
+    []
+  )
+
+  const handlePickThirdPartyFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : ''
+      setTpFileName(file.name)
+      setTpContent(text)
+      setTpFeedback(null)
+      void handlePreviewThirdParty(tpFormat, text, file.name)
+    }
+    reader.onerror = () => toast.error(isZh ? '读取导入文件失败' : 'Failed to read import file')
+    reader.readAsText(file, 'utf-8')
+  }
+
+  const handleImportThirdParty = async () => {
+    if (!tpContent.trim() || tpImporting) return
+    setTpImporting(true)
+    setTpFeedback(null)
+    try {
+      const res = await vaultOpsApi.importThirdPartyHosts(
+        tpFormat,
+        tpContent,
+        tpFileName,
+        targetGroupId
+      )
+      await refreshList()
+      const msg =
+        res.imported > 0
+          ? isZh
+            ? `已从 ${res.format} 成功导入 ${res.imported} 台主机`
+            : `Imported ${res.imported} host(s) from ${res.format}`
+          : isZh
+            ? '未新增主机（目标主机可能均已存在）'
+            : 'No new hosts added (hosts may already exist)'
+      setTpFeedback(msg)
+      toast.success(msg)
+      void handlePreviewThirdParty(tpFormat, tpContent, tpFileName)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setTpImporting(false)
+    }
+  }
+
   return (
     <AppModal
       open
       onOpenChange={(nextOpen) => {
         if (!nextOpen) closeModal()
       }}
-      title="导入 / 导出主机配置"
+      title={isZh ? '导入 / 导出主机配置' : 'Import / Export Hosts'}
       size="lg"
       height="md"
-      bodyScrollable={tab === 'json'}
-      bodyClassName={tab === 'ssh-config' ? 'flex flex-col gap-3 overflow-hidden' : 'space-y-5'}
-      headerExtra={
-        <SegmentedTabs
-          items={TAB_ITEMS}
-          value={tab}
-          onChange={setTab}
-          size="sm"
-        />
-      }
+      bodyPadding="none"
+      bodyScrollable={false}
       footerLeft={
         <div className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
           {tab === 'ssh-config' && sshFeedback && (
-            <span className="inline-flex items-center gap-1.5 truncate text-success">
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-success">
               <CheckCircle2 className="size-3.5 shrink-0" />
-              <span>{sshFeedback}</span>
+              <span className="truncate">{sshFeedback}</span>
             </span>
           )}
           {tab === 'ssh-config' && !sshFeedback && candidates.length > 0 && (
-            <span className="tabular-nums">
-              发现 {candidates.length} 项，未导入 {newCount} 项
+            <span className="truncate tabular-nums">
+              {isZh
+                ? `发现 ${candidates.length} 项，未导入 ${newCount} 项`
+                : `Found ${candidates.length}, ${newCount} new`}
+            </span>
+          )}
+          {tab === 'third-party' && tpFeedback && (
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-success">
+              <CheckCircle2 className="size-3.5 shrink-0" />
+              <span className="truncate">{tpFeedback}</span>
+            </span>
+          )}
+          {tab === 'third-party' && !tpFeedback && tpPreview && (
+            <span className="truncate tabular-nums">
+              {isZh
+                ? `识别为 ${tpPreview.format} · 有效 ${tpPreview.valid} 台（跳过 ${tpPreview.skipped} / 重复 ${tpPreview.duplicates}）`
+                : `${tpPreview.format} · ${tpPreview.valid} valid (${tpPreview.skipped} skipped / ${tpPreview.duplicates} duplicates)`}
             </span>
           )}
           {tab === 'json' && jsonFeedback && (
-            <span className="inline-flex items-center gap-1.5 truncate text-success">
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-success">
               <CheckCircle2 className="size-3.5 shrink-0" />
-              <span>{jsonFeedback}</span>
+              <span className="truncate">{jsonFeedback}</span>
             </span>
           )}
         </div>
@@ -372,7 +520,7 @@ function ImportExportModalContent() {
       footerRight={
         <>
           <Button variant="secondary" size="lg" onClick={closeModal}>
-            关闭窗口
+            {t('common.close')}
           </Button>
           {tab === 'ssh-config' ? (
             <Button
@@ -382,7 +530,30 @@ function ImportExportModalContent() {
             >
               <Upload className="size-4" />
               <span>
-                {importingSsh ? '导入中' : `导入主机 (${selectedCandidates.length})`}
+                {importingSsh
+                  ? isZh
+                    ? '导入中…'
+                    : 'Importing…'
+                  : isZh
+                    ? `导入主机 (${selectedCandidates.length})`
+                    : `Import Hosts (${selectedCandidates.length})`}
+              </span>
+            </Button>
+          ) : tab === 'third-party' ? (
+            <Button
+              size="lg"
+              disabled={!tpContent.trim() || tpImporting || tpPreviewing}
+              onClick={() => void handleImportThirdParty()}
+            >
+              <Upload className="size-4" />
+              <span>
+                {tpImporting
+                  ? isZh
+                    ? '导入中…'
+                    : 'Importing…'
+                  : isZh
+                    ? `导入主机${tpPreview ? ` (${tpPreview.valid})` : ''}`
+                    : `Import Hosts${tpPreview ? ` (${tpPreview.valid})` : ''}`}
               </span>
             </Button>
           ) : (
@@ -394,27 +565,47 @@ function ImportExportModalContent() {
               onClick={() => void handleImportJson()}
             >
               <Upload className="size-4" />
-              <span>{importingJson ? '导入中...' : '导入 JSON'}</span>
+              <span>
+                {importingJson
+                  ? isZh
+                    ? '导入中…'
+                    : 'Importing…'
+                  : isZh
+                    ? '导入 JSON'
+                    : 'Import JSON'}
+              </span>
             </Button>
           )}
         </>
       }
     >
+      {/* 独立选项卡条：置于页头下方，640px 宽内从容展示零挤压 */}
+      <div className="shrink-0 border-b border-line-subtle bg-surface-1/50 px-4 py-2">
+        <SegmentedTabs
+          items={tabItems}
+          value={tab}
+          onChange={setTab}
+          size="sm"
+        />
+      </div>
+
       {tab === 'ssh-config' ? (
-        <>
-          {/* 顶部工具栏（控件统一 28px 齐平，无外围硬框线） */}
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-4 py-3.5">
+          {/* 顶部工具栏（控件统一 28px 齐平） */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-group px-3 py-2">
             <div className="flex items-center gap-3">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-base text-foreground">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-base whitespace-nowrap text-foreground">
                 <Checkbox
                   checked={allSelected}
                   disabled={candidates.length === 0}
                   onCheckedChange={(v) => toggleSelectAll(Boolean(v))}
                 />
-                <span>全选</span>
+                <span>{isZh ? '全选' : 'Select All'}</span>
               </label>
-              <span className="text-sm text-muted-foreground tabular-nums">
-                已选 {selectedKeys.size} / {candidates.length}
+              <span className="text-sm whitespace-nowrap text-muted-foreground tabular-nums">
+                {isZh
+                  ? `已选 ${selectedKeys.size} / ${candidates.length}`
+                  : `${selectedKeys.size} / ${candidates.length} selected`}
               </span>
               <Button
                 variant="ghost"
@@ -423,12 +614,14 @@ function ImportExportModalContent() {
                 onClick={() => void scanSshConfig()}
               >
                 <RefreshCw className={cn('size-3.5', scanning && 'animate-spin')} />
-                <span>重新扫描</span>
+                <span>{isZh ? '重新扫描' : 'Rescan'}</span>
               </Button>
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="text-sm text-muted-foreground whitespace-nowrap">导入到分组</span>
+              <span className="text-sm whitespace-nowrap text-muted-foreground">
+                {isZh ? '导入到分组' : 'Target Group'}
+              </span>
               <Select
                 value={targetGroupId || NONE_SENTINEL}
                 onValueChange={(v) => setTargetGroupId(v === NONE_SENTINEL ? '' : v)}
@@ -437,7 +630,7 @@ function ImportExportModalContent() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={NONE_SENTINEL}>不分组</SelectItem>
+                  <SelectItem value={NONE_SENTINEL}>{t('hosts.ungrouped')}</SelectItem>
                   {groupOptions.map((g) => (
                     <SelectItem key={g.id} value={g.id}>
                       <span
@@ -459,17 +652,23 @@ function ImportExportModalContent() {
             {scanning ? (
               <div className="flex h-full items-center justify-center gap-2 text-base text-muted-foreground">
                 <RefreshCw className="size-4 animate-spin" />
-                <span>正在解析本机 ~/.ssh/config ...</span>
+                <span>
+                  {isZh ? '正在解析本机 ~/.ssh/config…' : 'Scanning ~/.ssh/config…'}
+                </span>
               </div>
             ) : scanError ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-base text-danger">
                 <AlertTriangle className="size-5" />
-                <span>解析失败：{scanError}</span>
+                <span>{isZh ? `解析失败：${scanError}` : `Parse failed: ${scanError}`}</span>
               </div>
             ) : candidates.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-base text-muted-foreground">
                 <FileCode2 className="size-5 text-subtle-foreground" />
-                <span>未在本机 ~/.ssh/config 中发现可导入的主机配置</span>
+                <span>
+                  {isZh
+                    ? '未在本机 ~/.ssh/config 中发现可导入的主机配置'
+                    : 'No importable hosts found in ~/.ssh/config'}
+                </span>
               </div>
             ) : (
               <div className="space-y-0.5">
@@ -494,13 +693,13 @@ function ImportExportModalContent() {
                             {item.alias}
                           </span>
                           {item.alreadyExists && (
-                            <span className="shrink-0 rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground">
-                              已存在
+                            <span className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground">
+                              {isZh ? '已存在' : 'Exists'}
                             </span>
                           )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-sm text-muted-foreground tabular-nums">
-                          <span>
+                          <span className="truncate">
                             {item.username}@{item.host}:{item.port}
                           </span>
                           {item.identityFile && (
@@ -529,44 +728,218 @@ function ImportExportModalContent() {
               </div>
             )}
           </div>
-        </>
+        </div>
+      ) : tab === 'third-party' ? (
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-group px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Select
+                value={tpFormat}
+                onValueChange={(v) => {
+                  setTpFormat(v)
+                  if (tpContent.trim()) void handlePreviewThirdParty(v, tpContent, tpFileName)
+                }}
+              >
+                <SelectTrigger className="w-52">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {THIRD_PARTY_FORMATS.map((f) => (
+                    <SelectItem key={f.value} value={f.value}>
+                      {isZh ? f.labelZh : f.labelEn}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <input
+                ref={tpFileRef}
+                type="file"
+                accept=".mxtsessions,.ini,.json,.reg,.xml,.csv,.txt"
+                className="hidden"
+                onChange={handlePickThirdPartyFile}
+              />
+              <Button variant="secondary" size="md" onClick={() => tpFileRef.current?.click()}>
+                <Upload className="size-3.5" />
+                <span>{isZh ? '选择导出文件' : 'Choose File'}</span>
+              </Button>
+              <Button variant="ghost" size="md" onClick={() => void handleDownloadCsvTemplate()}>
+                <Download className="size-3.5" />
+                <span>{isZh ? '下载 CSV 模板' : 'Download CSV Template'}</span>
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-sm whitespace-nowrap text-muted-foreground">
+                {isZh ? '目标根分组' : 'Target Group'}
+              </span>
+              <Select
+                value={targetGroupId || NONE_SENTINEL}
+                onValueChange={(v) => setTargetGroupId(v === NONE_SENTINEL ? '' : v)}
+              >
+                <SelectTrigger className="w-40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE_SENTINEL}>
+                    {isZh ? '按原分组结构' : 'Keep Original Groups'}
+                  </SelectItem>
+                  {groupOptions.map((g) => (
+                    <SelectItem key={g.id} value={g.id}>
+                      {g.pathLabel}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Textarea
+              rows={6}
+              value={tpContent}
+              onChange={(e) => {
+                setTpContent(e.target.value)
+                setTpFeedback(null)
+              }}
+              placeholder={
+                isZh
+                  ? '选择 MobaXterm / FinalShell / PuTTY / SecureCRT / CSV 导出文件，或直接粘贴文本内容…'
+                  : 'Choose a MobaXterm / FinalShell / PuTTY / SecureCRT / CSV export file, or paste content…'
+              }
+              className="font-mono text-xs"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="min-w-0 truncate text-xs text-muted-foreground">
+                {tpFileName
+                  ? isZh
+                    ? `当前文件：${tpFileName}`
+                    : `File: ${tpFileName}`
+                  : isZh
+                    ? '支持直接粘贴内容后点击预览'
+                    : 'Paste content and click Preview'}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!tpContent.trim() || tpPreviewing}
+                onClick={() => void handlePreviewThirdParty(tpFormat, tpContent, tpFileName)}
+              >
+                <RefreshCw className={cn('size-3', tpPreviewing && 'animate-spin')} />
+                <span>
+                  {tpPreviewing
+                    ? isZh
+                      ? '解析中…'
+                      : 'Parsing…'
+                    : isZh
+                      ? '解析预览'
+                      : 'Preview'}
+                </span>
+              </Button>
+            </div>
+          </div>
+
+          {tpPreview && (
+            <div className="space-y-2 rounded-lg bg-group p-2.5">
+              {tpPreview.warnings.length > 0 && (
+                <div className="space-y-1 rounded-md bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs text-warning">
+                  {tpPreview.warnings.slice(0, 5).map((w, i) => (
+                    <div key={i} className="flex items-center gap-1.5">
+                      <AlertTriangle className="size-3.5 shrink-0" />
+                      <span className="min-w-0 break-words">{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="max-h-44 space-y-1 overflow-y-auto">
+                {tpPreview.items.map((item, idx) => {
+                  const addrText = `${item.username}@${item.host}:${item.port}${item.proxyJump ? ` · ProxyJump: ${item.proxyJump}` : ''}`
+                  return (
+                    <div
+                      key={`${item.host}:${item.port}:${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-md bg-surface-2 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="min-w-0 truncate font-medium text-foreground">
+                            {item.name}
+                          </span>
+                          {item.groupPath && (
+                            <span
+                              title={item.groupPath}
+                              className="max-w-28 shrink-0 truncate rounded-sm bg-hover px-1.5 text-[11px] text-muted-foreground"
+                            >
+                              {item.groupPath}
+                            </span>
+                          )}
+                          {item.hasPassword && (
+                            <span className="shrink-0 whitespace-nowrap rounded-sm bg-brand/12 px-1.5 text-[11px] text-brand">
+                              {isZh ? '含解码密码' : 'Password'}
+                            </span>
+                          )}
+                          {item.alreadyExists && (
+                            <span className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 text-[11px] text-muted-foreground">
+                              {isZh ? '已存在' : 'Exists'}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          title={addrText}
+                          className="truncate font-mono text-muted-foreground tabular-nums"
+                        >
+                          {addrText}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+        </div>
       ) : (
-        <>
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
           <SectionCard
-            title="导出 JSON 备份"
+            title={isZh ? '导出 JSON 备份' : 'Export JSON Backup'}
             action={
               <>
                 <Button
                   variant="secondary"
-                  size="sm"
+                  size="md"
                   disabled={exporting}
                   onClick={() => void handleExportCopy()}
                 >
                   <Copy className="size-3.5" />
-                  <span>复制备份</span>
+                  <span>{isZh ? '复制备份' : 'Copy JSON'}</span>
                 </Button>
                 <Button
                   variant="secondary"
-                  size="sm"
+                  size="md"
                   disabled={exporting}
                   onClick={() => void handleExportDownload()}
                 >
                   <Download className="size-3.5" />
-                  <span>导出文件</span>
+                  <span>{isZh ? '导出文件' : 'Download'}</span>
                 </Button>
               </>
             }
           >
             <SettingRow
-              label="包含密码与私钥"
-              description={includeSecrets ? '含明文密码与私钥，切勿外传' : undefined}
+              label={isZh ? '包含密码与私钥' : 'Include Passwords & Keys'}
+              description={
+                includeSecrets
+                  ? isZh
+                    ? '含明文密码与私钥，切勿外传'
+                    : 'Contains plaintext secrets; keep private'
+                  : undefined
+              }
             >
               <Switch checked={includeSecrets} onCheckedChange={setIncludeSecrets} />
             </SettingRow>
           </SectionCard>
 
           <SectionCard
-            title="导入 JSON 备份"
+            title={isZh ? '导入 JSON 备份' : 'Import JSON Backup'}
             padding="compact"
             action={
               <>
@@ -580,35 +953,39 @@ function ImportExportModalContent() {
                 {jsonText && (
                   <Button
                     variant="ghost"
-                    size="sm"
+                    size="md"
                     onClick={() => {
                       setJsonText('')
                       setJsonFeedback(null)
                     }}
                   >
-                    清空
+                    {isZh ? '清空' : 'Clear'}
                   </Button>
                 )}
                 <Button
                   variant="secondary"
-                  size="sm"
+                  size="md"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Upload className="size-3.5" />
-                  <span>选择文件</span>
+                  <span>{isZh ? '选择文件' : 'Choose File'}</span>
                 </Button>
               </>
             }
           >
             <div className="space-y-2">
               <Textarea
-                rows={9}
+                rows={8}
                 value={jsonText}
                 onChange={(e) => {
                   setJsonText(e.target.value)
                   setJsonFeedback(null)
                 }}
-                placeholder="粘贴 JSON 备份内容或选择本地文件"
+                placeholder={
+                  isZh
+                    ? '粘贴 JSON 备份内容或选择本地文件'
+                    : 'Paste JSON backup or choose a local file'
+                }
                 className="font-mono text-sm leading-relaxed"
               />
               {jsonPreview && (
@@ -622,20 +999,26 @@ function ImportExportModalContent() {
                     <>
                       <CheckCircle2 className="size-3.5 shrink-0" />
                       <span className="tabular-nums">
-                        格式有效：包含 {jsonPreview.groupCount} 个分组、{jsonPreview.hostCount} 台主机
+                        {isZh
+                          ? `格式有效：包含 ${jsonPreview.groupCount} 个分组、${jsonPreview.hostCount} 台主机`
+                          : `Valid: ${jsonPreview.groupCount} group(s), ${jsonPreview.hostCount} host(s)`}
                       </span>
                     </>
                   ) : (
                     <>
                       <AlertTriangle className="size-3.5 shrink-0" />
-                      <span>格式错误：{jsonPreview.error}</span>
+                      <span>
+                        {isZh
+                          ? `格式错误：${jsonPreview.error}`
+                          : `Invalid format: ${jsonPreview.error}`}
+                      </span>
                     </>
                   )}
                 </div>
               )}
             </div>
           </SectionCard>
-        </>
+        </div>
       )}
     </AppModal>
   )

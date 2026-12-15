@@ -117,6 +117,30 @@ func toolSchema(name string) object {
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
 		required = []string{"command"}
 		desc = "Execute a shell command on a saved host (gated by 7-layer ACL, risk classifier, custom rules, and desktop approval)"
+	case "arcssh_exec_start":
+		hostProps()
+		props["command"] = object{"type": "string", "description": "Long-running shell command to start asynchronously (builds, scans, log tailing)"}
+		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 1800, "description": "Optional max lifetime in seconds (default 600, max 1800)"}
+		required = []string{"command"}
+		desc = "Start a long-running shell command asynchronously and return a jobId for incremental polling (same 7-layer security & approval checks as arcssh_exec)"
+	case "arcssh_exec_poll":
+		props["jobId"] = object{"type": "string", "description": "Async job ID returned by arcssh_exec_start"}
+		props["offsetBytes"] = object{"type": "integer", "minimum": 0, "description": "Byte offset to resume incremental output from (reuse returned nextOffset)"}
+		props["maxBytes"] = object{"type": "integer", "minimum": 1, "maximum": 262144, "description": "Maximum bytes to return per poll (default 65536, max 262144)"}
+		required = []string{"jobId"}
+		desc = "Poll incremental output and completion status of an async job started by arcssh_exec_start"
+	case "arcssh_exec_stop":
+		props["jobId"] = object{"type": "string", "description": "Async job ID to stop"}
+		required = []string{"jobId"}
+		desc = "Cancel and clean up a running async job started by arcssh_exec_start"
+	case "arcssh_exec_batch_readonly":
+		props["hostIds"] = object{"type": "array", "items": object{"type": "string"}, "description": "Target saved host IDs (total 2-20 hosts combined with hostNames)"}
+		props["hostNames"] = object{"type": "array", "items": object{"type": "string"}, "description": "Target saved host names or addresses (total 2-20 hosts combined with hostIds)"}
+		props["command"] = object{"type": "string", "description": "Statically verified read-only diagnostic command executed concurrently across target hosts"}
+		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
+		props["maxConcurrency"] = object{"type": "integer", "minimum": 1, "maximum": 8, "description": "Max concurrent hosts (default 6, max 8)"}
+		required = []string{"command"}
+		desc = "Run a verified read-only diagnostic command concurrently across 2-20 authorized hosts with atomic ACL pre-check"
 	case "arcssh_open_terminal":
 		hostProps()
 		props["remoteDir"] = object{"type": "string", "description": "Optional absolute directory to open/cd into in desktop terminal"}

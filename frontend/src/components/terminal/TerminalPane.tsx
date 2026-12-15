@@ -1,10 +1,11 @@
-import React, { useCallback } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   BookMarked,
   Columns2,
   Eraser,
+  ExternalLink,
   FolderTree,
   History,
   Maximize2,
@@ -13,6 +14,7 @@ import {
   Radio,
   Rows2,
   Search,
+  Terminal,
   X
 } from '@/components/icons'
 import { clearTerminal, openTerminalSearch } from '@/lib/terminalRegistry'
@@ -51,6 +53,8 @@ function findTabIdByPaneId(paneId: string): string | null {
   return useSessionsStore.getState().activeTabId
 }
 
+export const PANE_DRAG_MIME = 'application/x-arcssh-pane-drag'
+
 export interface TerminalPaneProps {
   paneId: string
   sessionId: string
@@ -77,6 +81,7 @@ export const TerminalPane = React.memo(function TerminalPane({
         hostName: item.hostName || item.host,
         host: item.host,
         status: item.status,
+        isLocal: Boolean(item.isLocal),
         shellIndex: shellIdx >= 0 ? shellIdx : 0,
         shellCount: item.shells.length
       }
@@ -90,6 +95,23 @@ export const TerminalPane = React.memo(function TerminalPane({
   })
 
   const paneShowFiles = useSessionsStore((s) => s.panesBySession[sessionId]?.showFiles ?? true)
+  const headerRef = useRef<HTMLDivElement | null>(null)
+  const [isNarrowHeader, setIsNarrowHeader] = useState(false)
+
+  useEffect(() => {
+    if (!slotMeta.isMultiPane) return
+    const el = headerRef.current
+    if (!el) return
+    const update = () => {
+      if (el.clientWidth > 0) {
+        setIsNarrowHeader(el.clientWidth < 360)
+      }
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [slotMeta.isMultiPane])
 
   const handleTogglePaneFiles = useCallback(() => {
     useSessionsStore.getState().togglePane(sessionId, 'showFiles')
@@ -171,6 +193,27 @@ export const TerminalPane = React.memo(function TerminalPane({
     }
   }, [paneId, sessionId, shellId])
 
+  const handleDetachPane = useCallback(() => {
+    const tabId = findTabIdByPaneId(paneId)
+    if (!tabId || !paneId) return
+    const detachedId = useSessionsStore.getState().detachPaneToTab(tabId, paneId)
+    if (detachedId) {
+      toast.success('已将该窗格剥离为独立标签（未断开连接）')
+    }
+  }, [paneId])
+
+  const handleDragStartHeader = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!slotMeta.isMultiPane || !paneId) return
+      const tabId = findTabIdByPaneId(paneId)
+      if (!tabId) return
+      e.dataTransfer.effectAllowed = 'move'
+      e.dataTransfer.setData(PANE_DRAG_MIME, JSON.stringify({ tabId, paneId }))
+      e.dataTransfer.setData('text/plain', paneId)
+    },
+    [paneId, slotMeta.isMultiPane]
+  )
+
   const statusDotClass =
     sessionMeta?.status === 'connected'
       ? 'bg-success'
@@ -178,180 +221,205 @@ export const TerminalPane = React.memo(function TerminalPane({
         ? 'arc-status-pulse bg-warning text-warning'
         : 'bg-danger'
 
+  const statusDotTitle =
+    sessionMeta?.status === 'connected'
+      ? '已连接'
+      : sessionMeta?.status === 'connecting'
+        ? '连接中'
+        : '已断开'
+
   const paneTitle = sessionMeta
     ? sessionMeta.shellCount > 1
       ? `${sessionMeta.hostName} #${sessionMeta.shellIndex + 1}`
       : sessionMeta.hostName
     : shell?.title || '终端'
 
+  const isInactiveMultiPane = slotMeta.isMultiPane && !slotMeta.focused
+
   return (
     <div
       onMouseDownCapture={handleFocusPane}
-      className="relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal"
+      data-pane-focused={slotMeta.focused ? 'true' : 'false'}
+      data-pane-inactive={isInactiveMultiPane ? 'true' : undefined}
+      className={cn(
+        'relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal transition-opacity duration-150',
+        isInactiveMultiPane && 'arc-pane-inactive'
+      )}
     >
-      {/* 统一 36px 极简现代终端顶条：与左右文件栏/监控栏底线一气贯通，常驻图标严格控制在 5 个以内 */}
-      <div
-        className={cn(
-          'relative flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3 select-none transition-colors duration-150',
-          !slotMeta.isMultiPane || slotMeta.focused
-            ? 'bg-surface-1 text-foreground'
-            : 'bg-surface-1/75 text-muted-foreground'
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {slotMeta.inBroadcast ? (
-            <span
-              className="arc-status-pulse size-2 shrink-0 rounded-full bg-warning text-warning"
-              title="已纳入广播输入"
-            />
-          ) : (
-            <span className={cn('size-2 shrink-0 rounded-full', statusDotClass)} />
+      {/* 单窗格模式隐藏冗余内嵌顶条释放 36px 垂直空间；多窗格模式显示紧凑可拖拽顶条 */}
+      {slotMeta.isMultiPane && (
+        <div
+          ref={headerRef}
+          draggable
+          onDragStart={handleDragStartHeader}
+          title="按住拖动到其他窗格四边可原地重组分屏布局"
+          className={cn(
+            'relative flex h-7 shrink-0 cursor-grab items-center justify-between gap-2 border-b border-line-subtle px-2.5 select-none transition-colors duration-150 active:cursor-grabbing',
+            slotMeta.focused
+              ? 'bg-surface-1 text-foreground'
+              : 'bg-surface-1/75 text-muted-foreground'
           )}
-          {isProductionHost && (
-            <span
-              title="生产主机"
-              className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs leading-none font-medium text-danger"
-            >
-              生产
-            </span>
-          )}
-          <span
-            className={cn(
-              'truncate text-base',
-              !slotMeta.isMultiPane || slotMeta.focused
-                ? 'font-semibold text-foreground'
-                : 'font-medium text-muted-foreground'
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {slotMeta.inBroadcast ? (
+              <span
+                className="arc-status-pulse size-2 shrink-0 rounded-full bg-warning text-warning"
+                title="已纳入广播输入"
+              />
+            ) : (
+              <span
+                className={cn('size-2 shrink-0 rounded-full', statusDotClass)}
+                title={statusDotTitle}
+              />
             )}
-            title={sessionMeta?.host ? `${paneTitle} (${sessionMeta.host})` : paneTitle}
-          >
-            {paneTitle}
-          </span>
-          {!slotMeta.isMultiPane && sessionMeta?.host && (
-            <span className="hidden truncate font-mono text-xs text-subtle-foreground sm:inline">
-              {sessionMeta.host}
+            {sessionMeta?.isLocal && (
+              <Terminal className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            {isProductionHost && (
+              <span
+                title="生产主机"
+                className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs leading-none font-medium text-danger"
+              >
+                生产
+              </span>
+            )}
+            <span
+              className={cn(
+                'min-w-0 truncate text-sm',
+                slotMeta.focused
+                  ? 'font-semibold text-foreground'
+                  : 'font-medium text-muted-foreground'
+              )}
+              title={sessionMeta?.host ? `${paneTitle} (${sessionMeta.host})` : paneTitle}
+            >
+              {paneTitle}
             </span>
-          )}
-          {slotMeta.inBroadcast && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
-              <Radio className="size-3" />
-              <span>广播</span>
-            </span>
-          )}
-        </div>
+            {slotMeta.inBroadcast && (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
+                <Radio className="size-3" />
+                <span>广播</span>
+              </span>
+            )}
+          </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            title="搜索终端输出"
-            aria-label="搜索终端输出"
-            onClick={(e) => {
-              e.stopPropagation()
-              handleFocusPane()
-              if (shellId) openTerminalSearch(shellId)
-            }}
-          >
-            <Search className="size-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            title="命令历史"
-            aria-label="命令历史"
-            onClick={(e) => {
-              e.stopPropagation()
-              handleOpenHistory()
-            }}
-          >
-            <History className="size-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            title="快捷命令"
-            aria-label="快捷命令"
-            onClick={(e) => {
-              e.stopPropagation()
-              handleOpenSnippets()
-            }}
-          >
-            <BookMarked className="size-3.5" />
-          </Button>
-          {!slotMeta.isMultiPane && (
+          <div className="flex shrink-0 items-center gap-0.5">
             <Button
               variant="ghost"
               size="icon-xs"
-              title="向右分屏"
-              aria-label="向右分屏"
+              title="搜索终端输出"
+              aria-label="搜索终端输出"
+              className="size-[22px]"
               onClick={(e) => {
                 e.stopPropagation()
-                void handleSplit('horizontal')
+                handleFocusPane()
+                if (shellId) openTerminalSearch(shellId)
               }}
             >
-              <Columns2 className="size-3.5" />
+              <Search className="size-3.5" />
             </Button>
-          )}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                title="更多窗格操作"
-                aria-label="更多窗格操作"
+            {!isNarrowHeader && (
+              <>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="命令历史"
+                  aria-label="命令历史"
+                  className="size-[22px]"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleOpenHistory()
+                  }}
+                >
+                  <History className="size-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="快捷命令"
+                  aria-label="快捷命令"
+                  className="size-[22px]"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleOpenSnippets()
+                  }}
+                >
+                  <BookMarked className="size-3.5" />
+                </Button>
+              </>
+            )}
+            <DropdownMenu openOnHover>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="更多窗格操作"
+                  className="size-[22px]"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <MoreHorizontal className="size-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                className="w-44"
                 onClick={(e) => e.stopPropagation()}
               >
-                <MoreHorizontal className="size-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              className="w-44 border border-line bg-surface-3"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {slotMeta.isMultiPane && (
+                {isNarrowHeader && (
+                  <>
+                    <DropdownMenuItem onSelect={handleOpenHistory}>
+                      <History className="size-3.5" />
+                      <span>命令历史</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={handleOpenSnippets}>
+                      <BookMarked className="size-3.5" />
+                      <span>快捷命令</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                )}
                 <DropdownMenuItem onSelect={() => void handleSplit('horizontal')}>
                   <Columns2 className="size-3.5" />
                   <span>向右分屏</span>
                 </DropdownMenuItem>
-              )}
-              <DropdownMenuItem onSelect={() => void handleSplit('vertical')}>
-                <Rows2 className="size-3.5" />
-                <span>向下分屏</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => {
-                  if (shellId) clearTerminal(shellId)
-                }}
-              >
-                <Eraser className="size-3.5" />
-                <span>清空屏幕</span>
-              </DropdownMenuItem>
-              {slotMeta.isMultiPane && (
-                <>
-                  <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => void handleSplit('vertical')}>
+                  <Rows2 className="size-3.5" />
+                  <span>向下分屏</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => {
+                    if (shellId) clearTerminal(shellId)
+                  }}
+                >
+                  <Eraser className="size-3.5" />
+                  <span>清空屏幕</span>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                {!sessionMeta?.isLocal && (
                   <DropdownMenuItem onSelect={handleTogglePaneFiles}>
                     <FolderTree className="size-3.5" />
                     <span>{paneShowFiles ? '收起当前栏文件树' : '展开当前栏文件树'}</span>
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={handleToggleMaximize}>
-                    {slotMeta.isMaximized ? (
-                      <Minimize2 className="size-3.5" />
-                    ) : (
-                      <Maximize2 className="size-3.5" />
-                    )}
-                    <span>{slotMeta.isMaximized ? '还原窗格' : '最大化窗格'}</span>
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          {slotMeta.isMultiPane && (
+                )}
+                <DropdownMenuItem onSelect={handleDetachPane}>
+                  <ExternalLink className="size-3.5" />
+                  <span>剥离为独立标签</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={handleToggleMaximize}>
+                  {slotMeta.isMaximized ? (
+                    <Minimize2 className="size-3.5" />
+                  ) : (
+                    <Maximize2 className="size-3.5" />
+                  )}
+                  <span>{slotMeta.isMaximized ? '还原窗格' : '最大化窗格'}</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button
               variant="ghost"
               size="icon-xs"
               title="关闭窗格"
               aria-label="关闭窗格"
-              className="hover:bg-[var(--status-danger-bg)] hover:text-danger"
+              className="size-[22px] hover:bg-[var(--status-danger-bg)] hover:text-danger"
               onClick={(e) => {
                 e.stopPropagation()
                 void handleClosePane()
@@ -359,9 +427,9 @@ export const TerminalPane = React.memo(function TerminalPane({
             >
               <X className="size-3.5" />
             </Button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="relative min-h-0 flex-1">
         <TerminalShellInstance

@@ -101,12 +101,18 @@ func (s *Session) openFiles(ctx context.Context) (*fileChannel, error) {
 }
 
 func (s *Session) SFTP() (*sftp.Client, error) {
+	if files := s.sftpFast.Load(); files != nil && s.ctx.Err() == nil {
+		return files.client, nil
+	}
 	s.sftpInit.Lock()
 	defer s.sftpInit.Unlock()
 	s.mu.Lock()
 	files := s.sftp
 	s.mu.Unlock()
 	if files != nil {
+		if s.ctx.Err() == nil {
+			s.sftpFast.Store(files)
+		}
 		return files.client, nil
 	}
 	files, err := s.openFiles(s.ctx)
@@ -121,6 +127,7 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 		return nil, err
 	}
 	s.sftp = files
+	s.sftpFast.Store(files)
 	s.wg.Go(func() {
 		files.client.Wait()
 		s.mu.Lock()
@@ -128,6 +135,7 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 			s.sftp = nil
 		}
 		s.mu.Unlock()
+		s.sftpFast.CompareAndSwap(files, nil)
 		files.remote.Close()
 		files.workers.Wait()
 	})
@@ -149,6 +157,7 @@ func (s *Session) ResetSFTP(failed *sftp.Client) {
 	}
 	s.mu.Unlock()
 	if stale != nil {
+		s.sftpFast.CompareAndSwap(stale, nil)
 		stale.remote.Close()
 		_ = stale.client.Close()
 	}

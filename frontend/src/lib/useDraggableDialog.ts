@@ -92,7 +92,10 @@ export function useDraggableDialog<T extends HTMLElement = HTMLElement>() {
     if (next.x === 0 && next.y === 0) {
       el.style.removeProperty('translate')
     } else {
-      el.style.translate = `calc(-50% + ${next.x}px) ${next.y}px`
+      const anchorTop = el.dataset.dialogAnchor === 'top'
+      el.style.translate = anchorTop
+        ? `calc(-50% + ${next.x}px) ${next.y}px`
+        : `calc(-50% + ${next.x}px) calc(-50% + ${next.y}px)`
     }
   }, [])
 

@@ -615,24 +615,26 @@ export function McpAccessTree({
 
     return (
       <tr key={host.id} className="h-9 transition-colors hover:bg-hover">
-        <td className="py-1.5 pr-2 pl-3">
+        <td className="py-1.5 pr-2 pl-3 text-left">
           <div
             className="flex min-w-0 items-center gap-1.5"
-            style={{ paddingLeft: `${depth * 16 + 18}px` }}
+            style={{ paddingLeft: `${depth * 14 + 16}px` }}
           >
             <Server className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate text-base font-medium text-foreground">{host.name}</span>
-            <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline">
+            <span className="min-w-0 truncate text-base font-medium text-foreground" title={`${host.name} (${host.host})`}>
+              {host.name}
+            </span>
+            <span className="hidden shrink-0 font-mono text-xs text-muted-foreground xl:inline">
               {host.host}
             </span>
-            {host.isProduction && <StatusBadge tone="danger">生产</StatusBadge>}
-            {host.readOnly && <StatusBadge tone="info">只读保护</StatusBadge>}
+            {host.isProduction && <StatusBadge tone="danger" className="shrink-0 whitespace-nowrap">生产</StatusBadge>}
+            {host.readOnly && <StatusBadge tone="info" className="shrink-0 whitespace-nowrap">只读</StatusBadge>}
           </div>
         </td>
 
-        <td className="px-2 py-1.5 text-center">
+        <td className="px-2 py-1.5 text-center whitespace-nowrap">
           {draft.visibility === 'all' ? (
-            <span className="text-sm text-muted-foreground">
+            <span className="whitespace-nowrap text-sm text-muted-foreground">
               {eff.effective === 'none' ? '已禁' : '可见'}
             </span>
           ) : (
@@ -647,7 +649,7 @@ export function McpAccessTree({
           )}
         </td>
 
-        <td className="px-2 py-1.5">
+        <td className="px-2 py-1.5 text-center whitespace-nowrap">
           <Select
             value={currentAccess}
             onValueChange={(val) =>
@@ -661,7 +663,7 @@ export function McpAccessTree({
               )
             }
           >
-            <SelectTrigger size="xs" className="w-32">
+            <SelectTrigger size="xs" className="mx-auto w-full min-w-0">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -673,24 +675,26 @@ export function McpAccessTree({
           </Select>
         </td>
 
-        <td className="py-1.5 pr-3 pl-2">
-          <div className="flex items-center justify-between gap-2">
+        <td className="py-1.5 pr-3 pl-2 text-center whitespace-nowrap">
+          <div className="flex min-w-0 items-center justify-center gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
-              <StatusBadge tone={eff.visible ? LEVEL_TONES[eff.effective] : 'neutral'}>
+              <StatusBadge tone={eff.visible ? LEVEL_TONES[eff.effective] : 'neutral'} className="shrink-0 whitespace-nowrap">
                 {eff.visible ? LEVEL_LABELS[eff.effective] : '不可见'}
               </StatusBadge>
-              <span className="truncate text-xs text-muted-foreground">{eff.sourceLabel}</span>
+              <span className="min-w-0 truncate text-xs text-muted-foreground" title={eff.sourceLabel}>
+                {eff.sourceLabel}
+              </span>
             </div>
             <div className="flex shrink-0 items-center gap-1">
               <Button
                 type="button"
                 size="xs"
                 variant={pathBadgeText ? 'secondary' : 'ghost'}
-                className={cn(pathBadgeText && 'text-info')}
+                className={cn('whitespace-nowrap', pathBadgeText && 'text-info')}
                 title="配置 SFTP 目录白名单"
                 onClick={() => openPathScopeEditor(host)}
               >
-                <FolderLock className="size-3.5" />
+                <FolderLock className="size-3.5 shrink-0" />
                 <span>{pathBadgeText ?? '目录'}</span>
               </Button>
               <Button
@@ -776,7 +780,7 @@ export function McpAccessTree({
     return (
       <FragmentWithKey key={g.id}>
         <tr className="h-9 bg-surface-1 transition-colors hover:bg-hover">
-          <td className="py-1.5 pr-2 pl-3">
+          <td className="py-1.5 pr-2 pl-3 text-left">
             <div
               className="flex min-w-0 items-center gap-1.5"
               style={{ paddingLeft: `${node.depth * 16}px` }}
@@ -805,9 +809,9 @@ export function McpAccessTree({
             </div>
           </td>
 
-          <td className="px-2 py-1.5 text-center">
+          <td className="px-2 py-1.5 text-center whitespace-nowrap">
             {draft.visibility === 'all' ? (
-              <span className="text-sm text-muted-foreground">全部</span>
+              <span className="whitespace-nowrap text-sm text-muted-foreground">全部</span>
             ) : (
               <div className="inline-flex items-center justify-center">
                 <TriStateCheckbox
@@ -828,7 +832,7 @@ export function McpAccessTree({
             )}
           </td>
 
-          <td className="px-2 py-1.5">
+          <td className="px-2 py-1.5 text-center whitespace-nowrap">
             <Select
               value={currentRule}
               onValueChange={(val) =>
@@ -841,7 +845,7 @@ export function McpAccessTree({
                 )
               }
             >
-              <SelectTrigger size="xs" className="w-32">
+              <SelectTrigger size="xs" className="mx-auto w-full min-w-0">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -853,20 +857,21 @@ export function McpAccessTree({
             </Select>
           </td>
 
-          <td className="py-1.5 pr-3 pl-2">
-            <div className="flex min-w-0 items-center gap-1.5">
+          <td className="py-1.5 pr-3 pl-2 text-center whitespace-nowrap">
+            <div className="flex min-w-0 items-center justify-center gap-1.5">
               <StatusBadge
                 tone={
                   draft.visibility === 'selected' && triState === 'unchecked'
                     ? 'neutral'
                     : LEVEL_TONES[effectiveFinal]
                 }
+                className="shrink-0 whitespace-nowrap"
               >
                 {draft.visibility === 'selected' && triState === 'unchecked'
                   ? '未开放'
                   : LEVEL_LABELS[effectiveFinal]}
               </StatusBadge>
-              <span className="truncate text-xs text-muted-foreground">
+              <span className="min-w-0 truncate text-xs text-muted-foreground">
                 {draft.visibility === 'selected' && triState === 'indeterminate'
                   ? `半选 ${groupSourceLabel}`
                   : draft.visibility === 'selected' && triState === 'unchecked'
@@ -905,8 +910,8 @@ export function McpAccessTree({
           onChange={handleVisibilityChange}
         />
 
-        <div className="flex flex-1 items-center justify-end gap-2">
-          <div className="relative w-48 max-w-full">
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
+          <div className="relative min-w-32 flex-1 max-w-52">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={search}
@@ -915,27 +920,33 @@ export function McpAccessTree({
               className="pl-8"
             />
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-sm text-foreground select-none">
+          <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-sm whitespace-nowrap text-foreground select-none">
             <Switch size="sm" checked={onlyExceptions} onCheckedChange={setOnlyExceptions} />
             <span>仅看例外</span>
           </label>
         </div>
       </div>
 
-      {/* 4 列权限控制树（无二次边框套娃） */}
-      <div className="max-h-72 overflow-auto bg-surface-2">
+      {/* 4 列权限控制树（固定列宽防折行与横向滚动） */}
+      <div className="max-h-96 overflow-y-auto overflow-x-hidden bg-surface-2">
         {hosts.length === 0 && groups.length === 0 ? (
           <EmptyState compact icon={Server} title="暂无已保存主机" />
         ) : !hasAnyRow ? (
           <EmptyState compact icon={Search} title="没有匹配的分组或主机" />
         ) : (
-          <table className="w-full border-collapse text-left">
+          <table className="w-full table-fixed border-collapse text-left">
+            <colgroup>
+              <col />
+              <col className="w-14" />
+              <col className="w-40" />
+              <col className="w-[228px]" />
+            </colgroup>
             <thead className="sticky top-0 z-10 border-b border-line-subtle bg-surface-2 text-sm font-medium text-muted-foreground">
               <tr className="h-8">
-                <th className="py-1.5 pr-2 pl-3 font-medium">主机与分组</th>
-                <th className="w-16 px-2 py-1.5 text-center font-medium">可见</th>
-                <th className="w-36 px-2 py-1.5 font-medium">权限设置</th>
-                <th className="w-56 py-1.5 pr-3 pl-2 font-medium">生效结果与来源</th>
+                <th className="py-1.5 pr-2 pl-3 text-left font-medium whitespace-nowrap">主机与分组</th>
+                <th className="px-2 py-1.5 text-center font-medium whitespace-nowrap">可见</th>
+                <th className="px-2 py-1.5 text-center font-medium whitespace-nowrap">权限设置</th>
+                <th className="py-1.5 pr-3 pl-2 text-center font-medium whitespace-nowrap">生效结果与操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line-subtle">

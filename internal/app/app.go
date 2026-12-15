@@ -47,33 +47,43 @@ type Dialogs struct {
 	HideToTray       func()
 }
 
+type LaunchIntent struct {
+	OpenDir string                     `json:"openDir,omitempty"`
+	SSHReq  *model.QuickConnectRequest `json:"sshReq,omitempty"`
+}
+
 type App struct {
-	dataDir        string
-	dataDirMode    string
-	engine         *mcpcore.Engine
-	bridge         *mcpbridge.Server
-	pi             *piagent.Runtime
-	mcpSettings    sync.Mutex
-	store          *store.Store
-	keys           *sshclient.KnownHosts
-	sessions       *sshclient.Manager
-	ws             *ws.Server
-	files          *fileops.Service
-	dialogs        Dialogs
-	ctx            context.Context
-	cancel         context.CancelFunc
-	collector      service.Collector
-	serviceCancel  context.CancelFunc
-	probeMu        sync.Mutex
-	probeCancel    context.CancelFunc
-	probeWork      sync.WaitGroup
-	ephemeralMu    sync.Mutex
-	ephemeralHosts map[string]model.HostConfig
-	sessionHostIDs map[string]string
-	shutdownErr    error
-	shutdownOnce   sync.Once
-	shutdownDone   chan struct{}
-	emit           func(string, any)
+	dataDir             string
+	dataDirMode         string
+	engine              *mcpcore.Engine
+	bridge              *mcpbridge.Server
+	pi                  *piagent.Runtime
+	mcpSettings         sync.Mutex
+	store               *store.Store
+	keys                *sshclient.KnownHosts
+	sessions            *sshclient.Manager
+	ws                  *ws.Server
+	files               *fileops.Service
+	dirCache            *sftpDirCache
+	dialogs             Dialogs
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	collector           service.Collector
+	serviceCancel       context.CancelFunc
+	probeMu             sync.Mutex
+	probeCancel         context.CancelFunc
+	probeWork           sync.WaitGroup
+	ephemeralMu         sync.Mutex
+	ephemeralHosts      map[string]model.HostConfig
+	sessionHostIDs      map[string]string
+	launchMu            sync.Mutex
+	pendingLaunch       *LaunchIntent
+	hotkeyHookMu        sync.RWMutex
+	onGlobalHotkeyApply func(string) error
+	shutdownErr         error
+	shutdownOnce        sync.Once
+	shutdownDone        chan struct{}
+	emit                func(string, any)
 }
 
 func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
@@ -111,6 +121,7 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 		sessions:       sessions,
 		ws:             terminal,
 		files:          fileops.New(emit),
+		dirCache:       newSftpDirCache(),
 		dialogs:        dialogs,
 		ctx:            ctx,
 		cancel:         cancel,
@@ -124,7 +135,44 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 		sessions.Shutdown()
 		return nil, errors.Join(err, terminal.Shutdown(context.Background()), vault.Close())
 	}
+	a.InitTerminalExtensions()
+	a.InitSftpEnhancements()
+	a.InitVaultOps()
 	return a, nil
+}
+
+// SetPendingLaunchIntent queues initial CLI args (--open-dir / ssh://) until the frontend subscribes.
+func (a *App) SetPendingLaunchIntent(openDir string, sshReq *model.QuickConnectRequest) {
+	if strings.TrimSpace(openDir) == "" && sshReq == nil {
+		return
+	}
+	a.launchMu.Lock()
+	var reqCopy *model.QuickConnectRequest
+	if sshReq != nil {
+		c := *sshReq
+		reqCopy = &c
+	}
+	a.pendingLaunch = &LaunchIntent{
+		OpenDir: strings.TrimSpace(openDir),
+		SSHReq:  reqCopy,
+	}
+	a.launchMu.Unlock()
+}
+
+// ConsumePendingLaunchIntent pops any queued startup launch intent once the frontend is mounted.
+func (a *App) ConsumePendingLaunchIntent() (*LaunchIntent, error) {
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+	out := a.pendingLaunch
+	a.pendingLaunch = nil
+	return out, nil
+}
+
+// SetGlobalHotkeyHook registers the desktop-layer native hotkey updater invoked on prefs save.
+func (a *App) SetGlobalHotkeyHook(fn func(string) error) {
+	a.hotkeyHookMu.Lock()
+	a.onGlobalHotkeyApply = fn
+	a.hotkeyHookMu.Unlock()
 }
 
 func (a *App) invalidateMcpApprovals(reason string) {
@@ -164,7 +212,7 @@ func Shutdown(ctx context.Context, a *App) error {
 				bridgeErr error
 				wsErr     error
 			)
-			wg.Add(5)
+			wg.Add(8)
 			go func() {
 				defer wg.Done()
 				wsErr = a.ws.Shutdown(ctx)
@@ -175,6 +223,9 @@ func Shutdown(ctx context.Context, a *App) error {
 			}()
 			go func() {
 				defer wg.Done()
+				if a.engine != nil && a.engine.Jobs != nil {
+					a.engine.Jobs.StopAll()
+				}
 				bridgeErr = a.bridge.Close()
 			}()
 			go func() {
@@ -184,6 +235,18 @@ func Shutdown(ctx context.Context, a *App) error {
 			go func() {
 				defer wg.Done()
 				a.probeWork.Wait()
+			}()
+			go func() {
+				defer wg.Done()
+				a.ShutdownTerminalExtensions()
+			}()
+			go func() {
+				defer wg.Done()
+				a.CloseSftpEnhancements()
+			}()
+			go func() {
+				defer wg.Done()
+				a.ShutdownVaultOps()
 			}()
 			waitDone := make(chan struct{})
 			go func() {
@@ -234,7 +297,16 @@ func (a *App) DeleteGroup(groupId string) error {
 }
 
 func (a *App) SaveHost(cfg model.HostConfig) (model.HostSummary, error) {
-	if err := normalizeHost(&cfg, true); err != nil {
+	if err := a.AppLockGuard(); err != nil {
+		return model.HostSummary{}, err
+	}
+	allowInheritedUser := strings.TrimSpace(cfg.IdentityID) != ""
+	if !allowInheritedUser && strings.TrimSpace(cfg.GroupID) != "" && a.store != nil {
+		if resolved, rErr := a.store.ResolveHostConfig(cfg); rErr == nil && strings.TrimSpace(resolved.Auth.Username) != "" {
+			allowInheritedUser = true
+		}
+	}
+	if err := normalizeHostWithOptions(&cfg, true, allowInheritedUser); err != nil {
 		return model.HostSummary{}, err
 	}
 	saved, err := a.store.SaveHost(cfg)
@@ -245,9 +317,18 @@ func (a *App) SaveHost(cfg model.HostConfig) (model.HostSummary, error) {
 }
 
 func normalizeHost(h *model.HostConfig, requireName bool) error {
+	return normalizeHostWithOptions(h, requireName, false)
+}
+
+func normalizeHostWithOptions(h *model.HostConfig, requireName bool, allowInheritedUser bool) error {
 	h.Name = strings.TrimSpace(h.Name)
 	h.Host = strings.Trim(strings.TrimSpace(h.Host), "[]")
 	h.Auth.Username = strings.TrimSpace(h.Auth.Username)
+	h.CredentialKeyID = strings.TrimSpace(h.CredentialKeyID)
+	h.IdentityID = strings.TrimSpace(h.IdentityID)
+	h.ProxyProfileID = strings.TrimSpace(h.ProxyProfileID)
+	h.TerminalThemeID = strings.TrimSpace(h.TerminalThemeID)
+	h.ProxyCommand = strings.TrimSpace(h.ProxyCommand)
 	if requireName && h.Name == "" {
 		return errors.New("host name is required")
 	}
@@ -263,13 +344,13 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 	default:
 		return fmt.Errorf("unsupported host color %q", h.Color)
 	}
-	if h.Auth.Username == "" || strings.ContainsAny(h.Auth.Username, "\r\n\x00") {
+	if strings.ContainsAny(h.Auth.Username, "\r\n\x00") || (!allowInheritedUser && h.Auth.Username == "") {
 		return errors.New("SSH username is required")
 	}
 	if h.Auth.Method == "" {
 		h.Auth.Method = "password"
 	}
-	supported := []string{"password", "key", "keyboard-interactive"}
+	supported := []string{"password", "key", "keyboard-interactive", "agent"}
 	if !slices.Contains(supported, h.Auth.Method) {
 		return fmt.Errorf("unsupported authentication method %q", h.Auth.Method)
 	}
@@ -297,6 +378,12 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 	default:
 		return fmt.Errorf("unsupported proxy type %q", h.Proxy.Type)
 	}
+	h.RemoteFilenameEncoding = strings.ToLower(strings.TrimSpace(h.RemoteFilenameEncoding))
+	switch h.RemoteFilenameEncoding {
+	case "", "utf-8", "gb18030", "gbk":
+	default:
+		return fmt.Errorf("unsupported remote filename encoding %q", h.RemoteFilenameEncoding)
+	}
 	p := &h.Prefs
 	if p.TimeoutMs == 0 {
 		p.TimeoutMs = 10000
@@ -319,7 +406,7 @@ func normalizeHost(h *model.HostConfig, requireName bool) error {
 	switch p.Encoding {
 	case "":
 		p.Encoding = "utf-8"
-	case "utf-8", "gbk":
+	case "utf-8", "gbk", "gb18030":
 	default:
 		return fmt.Errorf("unsupported terminal encoding %q", p.Encoding)
 	}
@@ -353,9 +440,15 @@ func normalizeTermSize(cols, rows int) (int, int) {
 }
 
 func (a *App) GetHostForEdit(hostId string) (model.HostConfig, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.HostConfig{}, err
+	}
 	return a.store.GetHostForEdit(hostId)
 }
 func (a *App) DeleteHost(hostId string) error {
+	if err := a.AppLockGuard(); err != nil {
+		return err
+	}
 	err := a.store.DeleteHost(hostId)
 	if err == nil {
 		a.invalidateMcpApprovals("host_changed")
@@ -363,6 +456,9 @@ func (a *App) DeleteHost(hostId string) error {
 	return err
 }
 func (a *App) DuplicateHost(hostId string) (model.HostSummary, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.HostSummary{}, err
+	}
 	saved, err := a.store.DuplicateHost(hostId)
 	if err == nil {
 		a.invalidateMcpApprovals("host_changed")
@@ -373,6 +469,9 @@ func (a *App) ToggleFavorite(hostId string, favorite bool) error {
 	return a.store.ToggleFavorite(hostId, favorite)
 }
 func (a *App) CopyConnectionInfo(hostId string, includeSecret bool) (string, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return "", err
+	}
 	return a.store.CopyConnectionInfo(hostId, includeSecret)
 }
 
@@ -380,7 +479,26 @@ func (a *App) SaveAppPrefs(prefs model.AppPrefs) error {
 	if prefs.FontSize < 1 || prefs.Scrollback < 0 {
 		return errors.New("invalid terminal font size or scrollback")
 	}
-	return a.store.SaveAppPrefs(prefs)
+	prev := a.store.AppPrefs()
+	if err := a.store.SaveAppPrefs(prefs); err != nil {
+		return err
+	}
+	_ = a.SyncSessionLogPolicy(prefs.SessionLogEnabled, prefs.SessionLogMaxMB, prefs.SessionLogRetentionDays)
+	a.syncFileServicePrefs()
+	if srv := a.sshBridgeServer(); srv != nil {
+		srv.SetReadOnly(prefs.BridgeReadOnly)
+	}
+	if prev.GlobalHotkey != prefs.GlobalHotkey {
+		a.hotkeyHookMu.RLock()
+		hook := a.onGlobalHotkeyApply
+		a.hotkeyHookMu.RUnlock()
+		if hook != nil {
+			if err := hook(prefs.GlobalHotkey); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *App) SelectPrivateKeyFile() (string, error) {
@@ -531,6 +649,14 @@ func (a *App) CloseAllSessions() error {
 }
 
 func (a *App) TestConnection(cfg model.HostConfig) (model.TestConnectResult, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.TestConnectResult{}, err
+	}
+	if a.store != nil {
+		if resolved, err := a.store.ResolveHostConfig(cfg); err == nil {
+			cfg = resolved
+		}
+	}
 	if err := normalizeHost(&cfg, false); err != nil {
 		return model.TestConnectResult{}, err
 	}
@@ -573,8 +699,11 @@ func (a *App) ConnectHost(hostId string) (model.SessionInfo, error) {
 }
 
 func (a *App) ConnectHostWithSize(hostId string, cols, rows int) (model.SessionInfo, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.SessionInfo{}, err
+	}
 	cols, rows = normalizeTermSize(cols, rows)
-	h, err := a.store.GetHostForEdit(hostId)
+	h, err := a.store.ResolveHostForConnect(hostId)
 	if err != nil {
 		return model.SessionInfo{}, err
 	}
@@ -597,6 +726,9 @@ func (a *App) ConnectHostWithSize(hostId string, cols, rows int) (model.SessionI
 }
 
 func (a *App) QuickConnect(req model.QuickConnectRequest) (model.SessionInfo, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.SessionInfo{}, err
+	}
 	host := strings.TrimSpace(req.Host)
 	username := strings.TrimSpace(req.Username)
 	name := strings.TrimSpace(req.Name)
@@ -656,6 +788,9 @@ func (a *App) QuickConnect(req model.QuickConnectRequest) (model.SessionInfo, er
 }
 
 func (a *App) ReconnectSession(sessionId string, cols, rows int) (model.SessionInfo, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return model.SessionInfo{}, err
+	}
 	if strings.TrimSpace(sessionId) == "" {
 		return model.SessionInfo{}, errors.New("session id is required")
 	}
@@ -680,7 +815,7 @@ func (a *App) ReconnectSession(sessionId string, cols, rows int) (model.SessionI
 			}
 			hostID = s.Info().HostID
 		}
-		cfg, err = a.store.GetHostForEdit(hostID)
+		cfg, err = a.store.ResolveHostForConnect(hostID)
 		if err != nil {
 			return model.SessionInfo{}, err
 		}
@@ -690,6 +825,7 @@ func (a *App) ReconnectSession(sessionId string, cols, rows int) (model.SessionI
 	if err != nil {
 		return model.SessionInfo{}, err
 	}
+	a.dirCache.clearSession(sessionId)
 	info.Encoding = sessionEncoding(cfg.Prefs.Encoding)
 	if persisted {
 		a.ephemeralMu.Lock()
@@ -724,6 +860,7 @@ func (a *App) CloseShell(sessionId, shellId string) error {
 }
 
 func (a *App) CloseSession(sessionId string) error {
+	a.dirCache.clearSession(sessionId)
 	a.ephemeralMu.Lock()
 	delete(a.ephemeralHosts, sessionId)
 	delete(a.sessionHostIDs, sessionId)

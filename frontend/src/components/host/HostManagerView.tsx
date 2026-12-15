@@ -1,45 +1,54 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
-  Activity, ArrowUpDown, ChevronDown, ChevronRight, Clock, Columns2, Copy, Eye, EyeOff,
-  Flame, Folder, FolderInput, FolderOpen, FolderPlus, KeyRound, Layers, LayoutGrid, Loader2,
-  Menu, MoreHorizontal, MoreVertical, PanelLeft, PanelLeftOpen, Pencil, Play, PlayCircle,
+  Activity, ArrowUpDown, Check, ChevronDown, ChevronRight, Clock, Columns2, Copy, Eye, EyeOff,
+  Flame, Folder, FolderInput, FolderOpen, FolderPlus, FolderTree, KeyRound, Layers, LayoutGrid, List, Loader2,
+  Menu, MoreHorizontal, MoreVertical, Pencil, Play, PlayCircle,
   Plus, Radar, RefreshCw, Search, Server, Star, Terminal, Trash2, X, Zap
 } from '@/components/icons'
 import { backendApi } from '@/api/backend'
+import { DistroAvatar } from '@/components/host/DistroAvatar'
+import { moveHostsToGroupShared, VAULT_HOST_DRAG_MIME } from '@/components/vault/VaultNavSidebar'
+import { useI18n } from '@/lib/i18n'
+import { matchPinyinFields } from '@/lib/pinyin'
 import { copyTextCrossPlatform, triggerHapticTick, useIsMobileViewport } from '@/lib/platform'
 import { formatQuickConnectTarget, parseQuickConnect } from '@/lib/quickConnect'
 import { cn } from '@/lib/utils'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
-import { buildGroupTree, collectDescendantGroupIds, selectFilteredHosts, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
+import { buildGroupTree, collectDescendantGroupIds, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { AppPrefs, Group, HostColor, HostProbeResult, HostSummary } from '@/types/arcssh'
+import type { AppPrefs, Group, HostColor, HostProbeResult, HostSummary, HostViewMode } from '@/types/arcssh'
 import { ConfirmDialog, PromptDialog } from '@/components/ui/app-dialog'
 import { DualSplitPickerModal } from '@/components/host/DualSplitPickerModal'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import {
+  ARC_FLOATING_MENU_ATTR,
+  FloatingContextSubMenu,
+  claimHoverMenu,
+  releaseHoverMenu,
+  useSubmenuController,
+  type MenuAnchorRect
+} from '@/components/ui/hover-menu'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 const VIRTUALIZE_THRESHOLD = 60
-const DRAG_HOST_MIME = 'application/x-arcssh-host-ids'
-const SIDEBAR_WIDTH_STORAGE_KEY = 'arcssh:host-sidebar-width'
-const SIDEBAR_DEFAULT_PX = 232
-const SIDEBAR_MIN_PX = 200
-const SIDEBAR_MAX_PX = 320
+const GRID_VIRTUALIZE_THRESHOLD = 16
 const MOBILE_CARD_SLOT_PX = 76
 const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/
 
 const COLUMN_OPTIONS = [
-  { key: 'address', label: '地址' },
-  { key: 'latency', label: '延迟' },
-  { key: 'metrics', label: '实时资源' },
-  { key: 'note', label: '备注' }
+  { key: 'address', labelZh: '地址', labelEn: 'Address' },
+  { key: 'latency', labelZh: '延迟', labelEn: 'Latency' },
+  { key: 'metrics', labelZh: '实时资源', labelEn: 'Metrics' },
+  { key: 'note', labelZh: '备注', labelEn: 'Note' }
 ] as const
 
 const DENSITY_ROW_PX: Record<AppPrefs['uiDensity'], number> = {
@@ -48,12 +57,15 @@ const DENSITY_ROW_PX: Record<AppPrefs['uiDensity'], number> = {
   comfortable: 44
 }
 
-const HOST_COLOR_META: Record<Exclude<HostColor, ''>, { label: string; dot: string }> = {
-  red: { label: '生产', dot: 'bg-env-red' },
-  orange: { label: '预发', dot: 'bg-env-orange' },
-  blue: { label: '测试', dot: 'bg-env-blue' },
-  green: { label: '开发', dot: 'bg-env-green' },
-  purple: { label: '核心', dot: 'bg-env-purple' }
+const HOST_COLOR_META: Record<
+  Exclude<HostColor, ''>,
+  { labelZh: string; labelEn: string; dot: string }
+> = {
+  red: { labelZh: '生产', labelEn: 'Prod', dot: 'bg-env-red' },
+  orange: { labelZh: '预发', labelEn: 'Staging', dot: 'bg-env-orange' },
+  blue: { labelZh: '测试', labelEn: 'Test', dot: 'bg-env-blue' },
+  green: { labelZh: '开发', labelEn: 'Dev', dot: 'bg-env-green' },
+  purple: { labelZh: '核心', labelEn: 'Core', dot: 'bg-env-purple' }
 }
 
 function getHostColorMeta(color?: string) {
@@ -71,18 +83,6 @@ function TipBtn({ tip, size = 'icon-sm', ariaLabel, onClick, children }: {
       <TooltipContent>{tip}</TooltipContent>
     </Tooltip>
   )
-}
-
-function readStoredSidebarWidth(): number {
-  if (typeof window === 'undefined') return SIDEBAR_DEFAULT_PX
-  try {
-    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)
-    const parsed = raw ? Number.parseInt(raw, 10) : NaN
-    if (Number.isFinite(parsed) && parsed >= SIDEBAR_MIN_PX && parsed <= SIDEBAR_MAX_PX) return parsed
-  } catch {
-    // 忽略存储异常
-  }
-  return SIDEBAR_DEFAULT_PX
 }
 
 function quoteCliArg(value: string): string {
@@ -140,10 +140,16 @@ function fmtRateShort(bps: number): string {
   return `${Math.round(bps)}B`
 }
 
-function metricLevelColor(pct: number): { bar: string; text: string } {
+function metricLevelColor(pct: number, normalBarCls = 'bg-metric-cpu'): { bar: string; text: string } {
   if (pct >= 85) return { bar: 'bg-danger', text: 'font-semibold text-danger' }
   if (pct >= 70) return { bar: 'bg-warning', text: 'font-medium text-warning' }
-  return { bar: 'bg-info', text: 'text-foreground' }
+  return { bar: normalBarCls, text: 'text-foreground' }
+}
+
+function resolveMetricBarClass(label: string): string {
+  if (label.includes('内') || /\bMEM\b/i.test(label)) return 'bg-metric-mem'
+  if (label.includes('盘') || /\bDisk\b/i.test(label)) return 'bg-metric-disk'
+  return 'bg-metric-cpu'
 }
 
 function hostOnlineTitle(probe: HostProbeResult | undefined, activeSessionCount = 0): string {
@@ -214,27 +220,51 @@ function LatencyCell({ probe }: { probe: HostProbeResult | undefined }) {
   return <span className={cn('text-base tabular-nums whitespace-nowrap', textCls)}>{ms} ms</span>
 }
 
-function HostGuardBadges({ host }: { host: HostSummary }) {
+function HostGuardBadges({ host, isZh = true }: { host: HostSummary; isZh?: boolean }) {
   if (!host.isProduction && !host.readOnly) return null
   return (
     <>
-      {host.isProduction && <span title="生产保护：高危操作需人工审核" className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 text-xs font-medium text-danger">生产</span>}
-      {host.readOnly && <span title="只读保护：禁止外部工具写入" className="shrink-0 rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground">只读</span>}
+      {host.isProduction && (
+        <span
+          title={isZh ? '生产保护' : 'Production Guard'}
+          className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1.5 text-xs font-medium text-danger"
+        >
+          {isZh ? '生产' : 'PROD'}
+        </span>
+      )}
+      {host.readOnly && (
+        <span
+          title={isZh ? '只读保护' : 'Read-Only'}
+          className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground"
+        >
+          {isZh ? '只读' : 'RO'}
+        </span>
+      )}
     </>
   )
 }
 
-function MetricProgressCell({ label, pct, compact = false }: { label: string; pct: number; compact?: boolean }) {
-  const level = metricLevelColor(pct)
+function MetricProgressCell({
+  label,
+  pct,
+  compact = false,
+  fixedWidthClass
+}: {
+  label: string
+  pct: number
+  compact?: boolean
+  fixedWidthClass?: string
+}) {
+  const level = metricLevelColor(pct, resolveMetricBarClass(label))
   const clamped = Math.min(100, Math.max(0, pct))
   return (
-    <div className={cn('flex min-w-0 items-center gap-1.5', compact ? '' : 'justify-between')}>
-      <span className={cn('shrink-0 text-xs tabular-nums', compact ? 'text-subtle-foreground' : 'text-muted-foreground')}>{label}</span>
-      <div className="flex items-center gap-1.5">
-        <span className={cn('h-1 overflow-hidden rounded-full bg-hover', compact ? 'w-9' : 'w-8')}>
+    <div className={cn('flex min-w-0 items-center justify-between gap-1.5 whitespace-nowrap', fixedWidthClass)}>
+      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{label}</span>
+      <div className="flex items-center gap-1">
+        <span className={cn('h-1 overflow-hidden rounded-full bg-meter-track', compact ? 'w-7' : 'w-8')}>
           <span className={cn('block h-full rounded-full transition-[width] duration-200 ease-[var(--ease-spring)]', level.bar)} style={{ width: `${clamped}%` }} />
         </span>
-        <span className={cn('text-right font-mono text-xs tabular-nums', compact ? 'w-9 text-foreground' : cn('w-10', level.text))}>
+        <span className={cn('text-right font-mono text-xs tabular-nums', compact ? cn('w-8', level.text) : cn('w-10', level.text))}>
           {pct.toFixed(compact ? 0 : 1)}%
         </span>
       </div>
@@ -251,6 +281,7 @@ const HostServiceCountBadge = React.memo(function HostServiceCountBadge({ hostId
       onClick={(e) => {
         e.stopPropagation()
         useServicesStore.getState().setFilterHostId(hostId)
+        useUiStore.getState().setActiveView('services')
         useSessionsStore.getState().switchToServices()
       }}
       title={`查看已挂载服务 (${count})`}
@@ -267,6 +298,8 @@ const MobileHostCard = React.memo(function MobileHostCard({
   isConnecting,
   privacyMask,
   offsetY,
+  rowIndex,
+  measureRef,
   onConnect,
   onOpenHostMenu
 }: {
@@ -274,6 +307,8 @@ const MobileHostCard = React.memo(function MobileHostCard({
   isConnecting: boolean
   privacyMask: boolean
   offsetY?: number
+  rowIndex?: number
+  measureRef?: (el: HTMLElement | null) => void
   onConnect: (host: HostSummary) => void
   onOpenHostMenu: (host: HostSummary, x: number, y: number) => void
 }) {
@@ -284,7 +319,7 @@ const MobileHostCard = React.memo(function MobileHostCard({
   )
 
   return (
-    <div style={wrapperStyle} className="px-3 pb-2 arc-row-contain">
+    <div ref={measureRef} data-index={rowIndex} style={wrapperStyle} className="px-3 pb-2 arc-row-contain">
       <div className="flex min-h-17 items-center rounded-lg bg-surface-3 transition-[background-color,transform] duration-125 active:scale-[0.99] active:bg-selected">
         <button
           type="button"
@@ -295,7 +330,15 @@ const MobileHostCard = React.memo(function MobileHostCard({
           }}
           className="flex min-w-0 flex-1 flex-col gap-1 px-3 py-2.5 text-left outline-none"
         >
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <DistroAvatar
+              osName={probe?.osName}
+              osHint={host.osHint}
+              hostName={host.name}
+              tags={host.tags}
+              size={26}
+              showTitle={false}
+            />
             <span
               title={hostOnlineTitle(probe)}
               className={cn('size-1.5 shrink-0 rounded-full', !probe ? 'bg-subtle-foreground/45' : probe.reachable ? 'bg-success' : 'bg-danger')}
@@ -342,13 +385,15 @@ function readCssRowHeightPx(el: HTMLElement | null, fallbackPx: number): number 
   return Number.isFinite(parsed) && parsed >= 24 ? Math.round(parsed) : fallbackPx
 }
 
+type MetricsTier = 'wide' | 'medium' | 'compact'
+
 interface TableLayoutConfig {
   gridTemplateColumns: string
   minWidthPx: number
   showAddressCol: boolean
   showLatencyCol: boolean
   showMetricsCol: boolean
-  compactMetrics: boolean
+  metricsTier: MetricsTier
   showNoteCol: boolean
   stackAddress: boolean
 }
@@ -357,42 +402,66 @@ function buildTableLayout(
   cols: { address: boolean; latency: boolean; metrics: boolean; note: boolean },
   containerWidth: number
 ): TableLayoutConfig {
-  const isNarrow = containerWidth > 0 && containerWidth < 760
-  const compactMetrics = containerWidth > 0 && containerWidth < 900 && !isNarrow
+  const isNarrow = containerWidth > 0 && containerWidth < 740
   const showNoteCol = cols.note && (containerWidth === 0 || containerWidth >= 1020)
   const showMetricsCol = cols.metrics && !isNarrow
   const showAddressCol = cols.address && !isNarrow
   const showLatencyCol = cols.latency
   const stackAddress = cols.address && isNarrow
 
-  const tracks: string[] = ['32px', isNarrow ? 'minmax(180px, 1fr)' : 'minmax(196px, 1.8fr)']
-  let minWidthPx = 32 + (isNarrow ? 180 : 196)
+  const nameTrack = isNarrow ? 'minmax(168px, 1fr)' : 'minmax(184px, 1.85fr)'
+  const nameMinPx = isNarrow ? 168 : 184
+  const otherMinPx =
+    32 +
+    nameMinPx +
+    (showAddressCol ? 156 : 0) +
+    (showLatencyCol ? 84 : 0) +
+    (showNoteCol ? 112 : 0) +
+    120
 
-  if (showAddressCol) { tracks.push('minmax(156px, 1.3fr)'); minWidthPx += 156 }
-  if (showLatencyCol) { tracks.push('72px'); minWidthPx += 72 }
+  const availForMetrics = containerWidth > 0 ? containerWidth - otherMinPx : 400
+  const metricsTier: MetricsTier =
+    availForMetrics >= 336 ? 'wide' : availForMetrics >= 240 ? 'medium' : 'compact'
+
+  const tracks: string[] = ['32px', nameTrack]
+  let minWidthPx = 32 + nameMinPx
+
+  if (showAddressCol) { tracks.push('minmax(156px, 1.25fr)'); minWidthPx += 156 }
+  if (showLatencyCol) { tracks.push('84px'); minWidthPx += 84 }
   if (showMetricsCol) {
-    tracks.push(compactMetrics ? 'minmax(188px, 1.35fr)' : 'minmax(276px, 2.2fr)')
-    minWidthPx += compactMetrics ? 188 : 276
+    if (metricsTier === 'wide') {
+      tracks.push('minmax(336px, 2.3fr)')
+      minWidthPx += 336
+    } else if (metricsTier === 'medium') {
+      tracks.push('minmax(240px, 1.7fr)')
+      minWidthPx += 240
+    } else {
+      tracks.push('minmax(184px, 1.2fr)')
+      minWidthPx += 184
+    }
   }
   if (showNoteCol) { tracks.push('minmax(112px, 0.9fr)'); minWidthPx += 112 }
-  tracks.push('136px')
-  minWidthPx += 136
+  tracks.push('120px')
+  minWidthPx += 120
 
-  return { gridTemplateColumns: tracks.join(' '), minWidthPx, showAddressCol, showLatencyCol, showMetricsCol, compactMetrics, showNoteCol, stackAddress }
+  return { gridTemplateColumns: tracks.join(' '), minWidthPx, showAddressCol, showLatencyCol, showMetricsCol, metricsTier, showNoteCol, stackAddress }
 }
 
 const HostRow = React.memo(function HostRow({
   host,
   layout,
   isChecked,
-  hasAnyChecked,
   isSelected,
   isConnecting,
   activeSessionCount,
   metricsEnabled,
   privacyMask,
   showExtensions,
+  isZh,
+  stickyBgClass = 'bg-surface-2',
   offsetY,
+  rowIndex,
+  measureRef,
   onSelect,
   onToggleChecked,
   onToggleFavorite,
@@ -401,19 +470,26 @@ const HostRow = React.memo(function HostRow({
   onEdit,
   onCopyAddress,
   onOpenHostMenu,
+  isMenuOpen,
+  onHoverHostMenuEnter,
+  onHoverHostMenuLeave,
+  onClickHostMenu,
   onDragStartHost
 }: {
   host: HostSummary
   layout: TableLayoutConfig
   isChecked: boolean
-  hasAnyChecked: boolean
   isSelected: boolean
   isConnecting: boolean
   activeSessionCount: number
   metricsEnabled: boolean
   privacyMask: boolean
   showExtensions: boolean
+  isZh: boolean
+  stickyBgClass?: string
   offsetY?: number
+  rowIndex?: number
+  measureRef?: (el: HTMLElement | null) => void
   onSelect: (hostId: string) => void
   onToggleChecked: (hostId: string, checked: boolean) => void
   onToggleFavorite: (host: HostSummary) => void
@@ -422,6 +498,10 @@ const HostRow = React.memo(function HostRow({
   onEdit: (hostId: string) => void
   onCopyAddress: (host: HostSummary) => void
   onOpenHostMenu: (host: HostSummary, x: number, y: number) => void
+  isMenuOpen: boolean
+  onHoverHostMenuEnter: (host: HostSummary, el: HTMLElement) => void
+  onHoverHostMenuLeave: () => void
+  onClickHostMenu: (host: HostSummary, el: HTMLElement) => void
   onDragStartHost: (e: DragEvent<HTMLDivElement>, hostId: string) => void
 }) {
   const probe = useHostProbesStore((s) => s.probes[host.id])
@@ -429,8 +509,13 @@ const HostRow = React.memo(function HostRow({
   const colorMeta = getHostColorMeta(host.color)
   const tags = host.tags ?? []
   const osDetail = probe?.osName || host.osHint
-  const nameTooltip = [host.name, osDetail ? `系统 ${osDetail}` : '', colorMeta ? `环境 ${colorMeta.label}` : ''].filter(Boolean).join(' / ')
-  const needsTallRow = (layout.showMetricsCol && metricsEnabled && !layout.compactMetrics) || layout.stackAddress
+  const envLabel = colorMeta ? (isZh ? colorMeta.labelZh : colorMeta.labelEn) : ''
+  const nameTooltip = [
+    host.name,
+    osDetail ? (isZh ? `系统 ${osDetail}` : `OS ${osDetail}`) : '',
+    envLabel ? (isZh ? `环境 ${envLabel}` : `Env ${envLabel}`) : ''
+  ].filter(Boolean).join(' / ')
+  const needsTallRow = layout.stackAddress
 
   const rowStyle = useMemo<React.CSSProperties>(
     () =>
@@ -447,18 +532,20 @@ const HostRow = React.memo(function HostRow({
       : 'bg-transparent group-hover/row:bg-hover'
 
   const metricsTooltip = metrics
-    ? `CPU ${metrics.cpuCores}核 ${metrics.cpuPercent.toFixed(1)}% / 内存 ${fmtBytesShort(metrics.memTotalBytes)} ${metrics.memPercent.toFixed(1)}% / 磁盘 ${fmtBytesShort(metrics.diskTotalBytes)} ${metrics.diskPercent.toFixed(0)}%`
+    ? isZh
+      ? `CPU ${metrics.cpuCores}核 ${metrics.cpuPercent.toFixed(1)}% · 内存 ${fmtBytesShort(metrics.memTotalBytes)} ${metrics.memPercent.toFixed(1)}% · 磁盘 ${fmtBytesShort(metrics.diskTotalBytes)} ${metrics.diskPercent.toFixed(1)}% · 网络 ↑${fmtRateShort(metrics.netTxBytesPerSec)}/s ↓${fmtRateShort(metrics.netRxBytesPerSec)}/s`
+      : `CPU ${metrics.cpuCores}C ${metrics.cpuPercent.toFixed(1)}% · MEM ${fmtBytesShort(metrics.memTotalBytes)} ${metrics.memPercent.toFixed(1)}% · Disk ${fmtBytesShort(metrics.diskTotalBytes)} ${metrics.diskPercent.toFixed(1)}% · NET ↑${fmtRateShort(metrics.netTxBytesPerSec)}/s ↓${fmtRateShort(metrics.netRxBytesPerSec)}/s`
     : !probe
-      ? '探测实时资源中'
+      ? isZh ? '探测实时资源中' : 'Collecting metrics…'
       : !probe.reachable
-        ? probe.error || '主机离线'
-        : probe.error || '不支持实时资源采集'
+        ? probe.error || (isZh ? '主机离线' : 'Host offline')
+        : probe.error || (isZh ? '不支持实时资源采集' : 'Metrics unavailable')
 
   const renderCopyBtn = (cls: string) => (
     <button
       type="button"
-      title="复制地址"
-      aria-label="复制地址"
+      title={isZh ? '复制地址' : 'Copy address'}
+      aria-label={isZh ? '复制地址' : 'Copy address'}
       onClick={(e) => {
         e.stopPropagation()
         onCopyAddress(host)
@@ -472,6 +559,8 @@ const HostRow = React.memo(function HostRow({
 
   return (
     <div
+      ref={measureRef}
+      data-index={rowIndex}
       role="row"
       data-host-id={host.id}
       draggable
@@ -486,45 +575,58 @@ const HostRow = React.memo(function HostRow({
         onOpenHostMenu(host, e.clientX, e.clientY)
       }}
       className={cn(
-        'group/row relative grid w-full items-center rounded-md text-base cursor-pointer select-none arc-row-contain transition-colors duration-125',
-        needsTallRow ? 'min-h-[max(var(--row-height),48px)] py-1.5' : 'h-[var(--row-height)]',
+        'group/row relative grid w-full items-center border-b border-line-subtle/45 last:border-b-0 rounded-md text-base cursor-pointer select-none arc-row-contain transition-colors duration-125',
+        needsTallRow ? 'min-h-[max(var(--row-height),50px)] py-1.5' : 'min-h-[max(var(--row-height),40px)] py-1',
         isSelected ? 'bg-selected text-foreground' : isChecked ? 'bg-hover hover:bg-selected text-foreground' : 'hover:bg-hover text-foreground'
       )}
     >
       <div className="flex items-center justify-center px-1.5" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-        <div className={cn('flex items-center justify-center transition-opacity duration-125', isChecked || hasAnyChecked ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-within:opacity-100')}>
-          <Checkbox checked={isChecked} aria-label={`选择 ${host.name}`} onCheckedChange={(v) => onToggleChecked(host.id, Boolean(v))} />
+        <div className="flex items-center justify-center">
+          <Checkbox checked={isChecked} aria-label={isZh ? `选择 ${host.name}` : `Select ${host.name}`} onCheckedChange={(v) => onToggleChecked(host.id, Boolean(v))} />
         </div>
       </div>
 
-      <div className="flex min-w-0 flex-col items-start justify-center overflow-hidden px-2.5">
+      <div className="flex min-w-0 flex-col items-start justify-center overflow-hidden px-2.5 py-0.5">
         <div className="flex max-w-full min-w-0 items-center justify-start gap-2">
           <button
             type="button"
-            title={host.favorite ? '取消收藏' : '加入收藏'}
-            aria-label={host.favorite ? '取消收藏' : '加入收藏'}
+            title={host.favorite ? (isZh ? '取消收藏' : 'Remove favorite') : isZh ? '加入收藏' : 'Add favorite'}
+            aria-label={host.favorite ? (isZh ? '取消收藏' : 'Remove favorite') : isZh ? '加入收藏' : 'Add favorite'}
             onClick={(e) => { e.stopPropagation(); onToggleFavorite(host) }}
             onDoubleClick={(e) => e.stopPropagation()}
             className={cn(
-              'inline-flex size-5 shrink-0 items-center justify-center rounded-sm transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] active:scale-75 hover:bg-hover',
-              host.favorite ? 'text-warning' : 'text-subtle-foreground hover:text-warning'
+              'inline-flex size-5 shrink-0 items-center justify-center rounded-sm transition-[color,background-color,transform] duration-125 ease-[var(--ease-press)] active:scale-75 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-brand/40',
+              host.favorite ? 'text-warning' : 'text-muted-foreground/70 hover:text-warning'
             )}
           >
             <Star className={cn('size-3.5', host.favorite && 'fill-warning text-warning')} />
           </button>
-          <span
-            title={hostOnlineTitle(probe, activeSessionCount)}
-            className={cn('size-1.5 shrink-0 rounded-full', !probe ? 'bg-subtle-foreground/45' : probe.reachable ? 'bg-success' : 'bg-danger')}
-          />
-          <span className="truncate text-base font-medium text-foreground" title={nameTooltip}>{host.name}</span>
-          <HostGuardBadges host={host} />
+          <div className="relative shrink-0">
+            <DistroAvatar
+              osName={probe?.osName}
+              osHint={host.osHint}
+              hostName={host.name}
+              tags={host.tags}
+              size={24}
+            />
+            <span
+              title={hostOnlineTitle(probe, activeSessionCount)}
+              className={cn(
+                'absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2',
+                stickyBgClass === 'bg-surface-1' ? 'ring-surface-1' : 'ring-surface-2',
+                !probe ? 'bg-subtle-foreground/50' : probe.reachable ? 'bg-success' : 'bg-danger'
+              )}
+            />
+          </div>
+          <span className="min-w-16 truncate text-base font-medium text-foreground" title={nameTooltip}>{host.name}</span>
+          <HostGuardBadges host={host} isZh={isZh} />
           {tags.length > 0 && (
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex min-w-0 shrink-0 items-center gap-1">
               {tags.slice(0, 2).map((tag) => (
-                <span key={tag} className="rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground">{tag}</span>
+                <span key={tag} title={tag} className="max-w-20 truncate rounded-sm bg-hover px-1.5 text-xs font-medium text-muted-foreground">{tag}</span>
               ))}
               {tags.length > 2 && (
-                <span title={tags.join(', ')} className="rounded-sm bg-hover px-1 text-xs font-medium text-subtle-foreground tabular-nums">
+                <span title={tags.join(', ')} className="shrink-0 rounded-sm bg-hover px-1 text-xs font-medium text-subtle-foreground tabular-nums">
                   +{tags.length - 2}
                 </span>
               )}
@@ -538,109 +640,615 @@ const HostRow = React.memo(function HostRow({
             <span className="truncate font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${host.host}:${host.port}`}>
               {maskAddress(host.host, host.port, privacyMask)}
             </span>
-            {renderCopyBtn('inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity duration-125 group-hover/row:opacity-100 hover:bg-hover hover:text-foreground focus-visible:opacity-100')}
+            {renderCopyBtn('inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-125 hover:bg-hover hover:text-foreground')}
           </div>
         )}
       </div>
 
       {layout.showAddressCol && (
-        <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden px-2.5">
-          <span className="selectable truncate font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${host.host}:${host.port}`}>
-            {maskAddress(host.host, host.port, privacyMask)}
+        <div className="flex min-w-0 items-center justify-start gap-1.5 overflow-hidden px-2.5">
+          <span className="selectable min-w-0 flex-1 truncate text-left font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${host.host}:${host.port}`}>
+            {host.username}@{maskAddress(host.host, host.port, privacyMask)}
           </span>
-          {renderCopyBtn('inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity duration-125 group-hover/row:opacity-100 hover:bg-hover hover:text-foreground focus-visible:opacity-100')}
+          {renderCopyBtn('inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-125 hover:bg-hover hover:text-foreground')}
         </div>
       )}
 
       {layout.showLatencyCol && (
-        <div className="flex min-w-0 items-center justify-center px-2.5">
+        <div className="flex min-w-0 items-center justify-center px-2.5 text-center">
           <LatencyCell probe={probe} />
         </div>
       )}
 
       {layout.showMetricsCol && (
-        <div className="flex min-w-0 items-center justify-center overflow-hidden px-2.5" title={metricsEnabled ? metricsTooltip : '已关闭实时资源采集'}>
+        <div className="flex min-w-0 items-center justify-start overflow-hidden px-2.5" title={metricsEnabled ? metricsTooltip : isZh ? '已关闭实时资源采集' : 'Live metrics disabled'}>
           {metricsEnabled && !probe ? (
-            <span className="text-xs text-subtle-foreground">采集中…</span>
+            <span className="text-xs text-subtle-foreground">{isZh ? '采集中…' : 'Sampling…'}</span>
           ) : !metricsEnabled || !probe || !probe.reachable || !metrics ? (
             <span className="text-sm text-subtle-foreground">—</span>
-          ) : layout.compactMetrics ? (
-            <div className="flex items-center gap-2.5 whitespace-nowrap">
-              <MetricProgressCell label="CPU" pct={metrics.cpuPercent} compact />
-              <MetricProgressCell label="内存" pct={metrics.memPercent} compact />
-            </div>
           ) : (
-            <div className="grid w-full max-w-[332px] grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-x-3.5 gap-y-1 whitespace-nowrap">
-              <MetricProgressCell label={`核心${metrics.cpuCores > 0 ? `(${metrics.cpuCores}C)` : ''}`} pct={metrics.cpuPercent} />
-              <div className="flex min-w-0 items-center justify-between gap-1.5 font-mono text-xs tabular-nums">
-                <span className="shrink-0 font-sans text-muted-foreground">网速</span>
-                <span className="inline-flex items-center gap-1.5 truncate">
-                  <span className="text-success">↑{fmtRateShort(metrics.netTxBytesPerSec)}</span>
-                  <span className="text-info">↓{fmtRateShort(metrics.netRxBytesPerSec)}</span>
+            <div className="flex items-center justify-start gap-2.5 whitespace-nowrap">
+              <MetricProgressCell label={isZh ? '核' : 'CPU'} pct={metrics.cpuPercent} compact fixedWidthClass="w-[86px]" />
+              <MetricProgressCell label={isZh ? '内' : 'MEM'} pct={metrics.memPercent} compact fixedWidthClass="w-[86px]" />
+              {layout.metricsTier !== 'compact' && (
+                <span className="inline-flex w-[54px] shrink-0 items-center justify-between gap-1 text-xs tabular-nums">
+                  <span className="inline-flex items-center gap-1 text-muted-foreground">
+                    <span className={cn('size-1.5 shrink-0 rounded-full', metrics.diskPercent >= 85 ? 'bg-danger' : metrics.diskPercent >= 70 ? 'bg-warning' : 'bg-metric-disk')} />
+                    <span>{isZh ? '盘' : 'Disk'}</span>
+                  </span>
+                  <span className={cn('w-7 text-right font-mono', metricLevelColor(metrics.diskPercent).text)}>{metrics.diskPercent.toFixed(0)}%</span>
                 </span>
-              </div>
-              <MetricProgressCell label={`内存${metrics.memTotalBytes > 0 ? `(${fmtBytesShort(metrics.memTotalBytes)})` : ''}`} pct={metrics.memPercent} />
-              <div className="flex min-w-0 items-center justify-between gap-1.5 tabular-nums">
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  磁盘{metrics.diskTotalBytes > 0 ? `(${fmtBytesShort(metrics.diskTotalBytes)})` : ''}
+              )}
+              {layout.metricsTier === 'wide' && (
+                <span className="inline-flex w-[92px] shrink-0 items-center justify-between font-mono text-xs tabular-nums">
+                  <span className="w-[44px] truncate text-left text-success">↑{fmtRateShort(metrics.netTxBytesPerSec)}</span>
+                  <span className="w-[44px] truncate text-left text-info">↓{fmtRateShort(metrics.netRxBytesPerSec)}</span>
                 </span>
-                <span className="inline-flex items-center gap-1 font-mono text-xs">
-                  <span className={cn('size-1.5 shrink-0 rounded-full', metrics.diskPercent >= 85 ? 'bg-danger' : metrics.diskPercent >= 70 ? 'bg-warning' : 'bg-success')} />
-                  <span className={metricLevelColor(metrics.diskPercent).text}>{metrics.diskPercent.toFixed(1)}%</span>
-                </span>
-              </div>
+              )}
             </div>
           )}
         </div>
       )}
 
       {layout.showNoteCol && (
-        <div className="min-w-0 truncate px-2.5 text-center text-sm text-muted-foreground" title={host.note}>
+        <div className="min-w-0 truncate px-2.5 text-left text-sm text-muted-foreground" title={host.note}>
           {host.note || <span className="text-subtle-foreground">—</span>}
         </div>
       )}
 
-      <div className="sticky right-0 z-10 h-full rounded-r-md bg-surface-2" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-        <div className={cn('flex h-full items-center justify-center gap-1 rounded-r-md px-1.5 transition-colors duration-125', rowOverlayClass)}>
+      <div
+        className={cn(
+          'sticky right-0 z-10 h-full rounded-r-md transition-colors duration-125',
+          stickyBgClass
+        )}
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className={cn(
+            'flex h-full items-center justify-center rounded-r-md px-1.5 transition-colors duration-125',
+            rowOverlayClass
+          )}
+        >
+          <div className="flex items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={isConnecting}
+              title={activeSessionCount > 0 ? (isZh ? '切换到活跃会话' : 'Switch to active session') : isZh ? '连接主机' : 'Connect host'}
+              aria-label={isZh ? '连接主机' : 'Connect host'}
+              className="text-foreground hover:bg-selected"
+              onClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}
+            >
+              {isConnecting ? <Loader2 className="size-3.5 animate-spin text-brand" /> : <Terminal className="size-3.5" />}
+            </Button>
+            {[
+              { key: 'split', title: isZh ? '右侧分屏打开' : 'Open in Split Pane', icon: Columns2, disabled: isConnecting, onClick: () => onOpenInSplit(host) },
+              { key: 'edit', title: isZh ? '编辑主机' : 'Edit Host', icon: Pencil, disabled: false, onClick: () => onEdit(host.id) }
+            ].map(({ key, title, icon: ActIcon, disabled, onClick }) => (
+              <Button
+                key={key}
+                variant="ghost"
+                size="icon-sm"
+                disabled={disabled}
+                title={title}
+                aria-label={title}
+                className="text-muted-foreground hover:text-foreground"
+                onClick={onClick}
+              >
+                <ActIcon className="size-3.5" />
+              </Button>
+            ))}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              data-host-menu-trigger={host.id}
+              aria-label={isZh ? '更多操作' : 'More actions'}
+              aria-expanded={isMenuOpen}
+              className={cn(
+                'text-muted-foreground hover:text-foreground',
+                isMenuOpen && 'bg-hover text-foreground'
+              )}
+              onPointerEnter={(e) => {
+                if (e.pointerType !== 'mouse') return
+                onHoverHostMenuEnter(host, e.currentTarget)
+              }}
+              onPointerLeave={(e) => {
+                if (e.pointerType !== 'mouse') return
+                onHoverHostMenuLeave()
+              }}
+              onClick={(e) => onClickHostMenu(host, e.currentTarget)}
+            >
+              <MoreHorizontal className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+})
+
+/** 零依赖手写 SVG 平滑面积折线（复用于多机监控看板卡片） */
+function buildSparklinePaths(series: number[], width: number, height: number): { line: string; area: string } {
+  if (series.length === 0) return { line: '', area: '' }
+  const padY = 3
+  const usableH = Math.max(1, height - padY * 2)
+  const step = series.length > 1 ? width / (series.length - 1) : width
+  const pts = series.map((v, i) => ({
+    x: series.length === 1 ? width : i * step,
+    y: height - padY - (Math.min(100, Math.max(0, v)) / 100) * usableH
+  }))
+  if (pts.length === 1) {
+    const line = `M 0,${pts[0].y.toFixed(1)} L ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
+    return { line, area: `${line} L ${pts[0].x.toFixed(1)},${height} L 0,${height} Z` }
+  }
+  let line = `M ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i]
+    const p1 = pts[i + 1]
+    const cx = ((p0.x + p1.x) / 2).toFixed(1)
+    line += ` C ${cx},${p0.y.toFixed(1)} ${cx},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`
+  }
+  const area = `${line} L ${pts[pts.length - 1].x.toFixed(1)},${height} L ${pts[0].x.toFixed(1)},${height} Z`
+  return { line, area }
+}
+
+/** 轻量内存历史采样池（仅在 useEffect 中写入，保持渲染函数纯净） */
+const monitorSparkHistory = new Map<
+  string,
+  { cpu: number[]; mem: number[]; lastProbeRef: HostProbeResult | null }
+>()
+
+const HostGridCard = React.memo(function HostGridCard({
+  host,
+  isChecked,
+  isSelected,
+  isConnecting,
+  activeSessionCount,
+  metricsEnabled,
+  privacyMask,
+  showExtensions,
+  isZh,
+  onSelect,
+  onToggleChecked,
+  onToggleFavorite,
+  onConnect,
+  onOpenInSplit,
+  onEdit,
+  onCopyAddress,
+  onOpenHostMenu,
+  isMenuOpen,
+  onHoverHostMenuEnter,
+  onHoverHostMenuLeave,
+  onClickHostMenu,
+  onDragStartHost
+}: {
+  host: HostSummary
+  isChecked: boolean
+  isSelected: boolean
+  isConnecting: boolean
+  activeSessionCount: number
+  metricsEnabled: boolean
+  privacyMask: boolean
+  showExtensions: boolean
+  isZh: boolean
+  onSelect: (hostId: string) => void
+  onToggleChecked: (hostId: string, checked: boolean) => void
+  onToggleFavorite: (host: HostSummary) => void
+  onConnect: (host: HostSummary, opts?: { forceNew?: boolean }) => void
+  onOpenInSplit: (host: HostSummary) => void
+  onEdit: (hostId: string) => void
+  onCopyAddress: (host: HostSummary) => void
+  onOpenHostMenu: (host: HostSummary, x: number, y: number) => void
+  isMenuOpen: boolean
+  onHoverHostMenuEnter: (host: HostSummary, el: HTMLElement) => void
+  onHoverHostMenuLeave: () => void
+  onClickHostMenu: (host: HostSummary, el: HTMLElement) => void
+  onDragStartHost: (e: DragEvent<HTMLDivElement>, hostId: string) => void
+}) {
+  const probe = useHostProbesStore((s) => s.probes[host.id])
+  const metrics = probe?.metrics
+  const tags = host.tags ?? []
+
+  return (
+    <div
+      data-host-id={host.id}
+      data-selectable-host="true"
+      draggable
+      onDragStart={(e) => onDragStartHost(e, host.id)}
+      onClick={() => onSelect(host.id)}
+      onDoubleClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        onSelect(host.id)
+        onOpenHostMenu(host, e.clientX, e.clientY)
+      }}
+      className={cn(
+        'group/card relative flex min-h-[110px] flex-col gap-2 overflow-hidden rounded-xl border p-3.5 cursor-pointer select-none transition-[transform,border-color,background-color,box-shadow] duration-150 ease-[var(--ease-out)] hover:-translate-y-0.5 hover:shadow-[0_8px_20px_-8px_rgba(15,23,42,0.18)]',
+        isSelected
+          ? 'border-brand/70 bg-selected shadow-[var(--shadow-card)]'
+          : isChecked
+            ? 'border-brand/50 bg-surface-3 shadow-[var(--shadow-card)]'
+            : host.isProduction
+              ? 'border-danger/35 bg-surface-3 shadow-[var(--shadow-card)] hover:border-danger/55'
+              : 'border-line-subtle bg-surface-3 shadow-[var(--shadow-card)] hover:border-line-strong'
+      )}
+    >
+      {/* 头部：发行版图标 + 主机名称与等宽地址 + 延迟/勾选 */}
+      <div className="flex items-start gap-2.5">
+        <div className="relative shrink-0">
+          <DistroAvatar
+            osName={probe?.osName}
+            osHint={host.osHint}
+            hostName={host.name}
+            tags={host.tags}
+            size={38}
+          />
+          <span
+            title={hostOnlineTitle(probe, activeSessionCount)}
+            className={cn(
+              'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-surface-3',
+              !probe ? 'bg-subtle-foreground/50' : probe.reachable ? 'bg-success' : 'bg-danger'
+            )}
+          />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-base font-semibold text-foreground" title={host.name}>
+              {host.name}
+            </span>
+            <HostGuardBadges host={host} isZh={isZh} />
+            {showExtensions && <HostServiceCountBadge hostId={host.id} />}
+            <button
+              type="button"
+              title={host.favorite ? (isZh ? '取消收藏' : 'Remove favorite') : isZh ? '加入收藏' : 'Add favorite'}
+              aria-label={host.favorite ? (isZh ? '取消收藏' : 'Remove favorite') : isZh ? '加入收藏' : 'Add favorite'}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleFavorite(host)
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className={cn(
+                'inline-flex size-5 shrink-0 items-center justify-center rounded-sm transition-[color,background-color] outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-brand/40',
+                host.favorite ? 'text-warning' : 'text-muted-foreground/70 hover:text-warning'
+              )}
+            >
+              <Star className={cn('size-3.5', host.favorite && 'fill-warning text-warning')} />
+            </button>
+          </div>
+          <div className="mt-0.5 flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums">
+            <span className="truncate" title={`${host.username}@${host.host}:${host.port}`}>
+              {host.username}@{maskAddress(host.host, host.port, privacyMask)}
+            </span>
+            <button
+              type="button"
+              title={isZh ? '复制地址' : 'Copy address'}
+              aria-label={isZh ? '复制地址' : 'Copy address'}
+              onClick={(e) => {
+                e.stopPropagation()
+                onCopyAddress(host)
+              }}
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <Copy className="size-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5 pt-0.5" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+          <div className="text-right font-mono text-xs tabular-nums">
+            <LatencyCell probe={probe} />
+          </div>
+          <div>
+            <Checkbox checked={isChecked} aria-label={isZh ? `选择 ${host.name}` : `Select ${host.name}`} onCheckedChange={(v) => onToggleChecked(host.id, Boolean(v))} />
+          </div>
+        </div>
+      </div>
+
+      {/* 精简指标条：仅在采集到真实资源时呈现，告别多余灰字 */}
+      {metricsEnabled && probe?.reachable && metrics ? (
+        <div className="grid grid-cols-2 items-center gap-3 pt-0.5">
+          <MetricProgressCell label={isZh ? '核' : 'CPU'} pct={metrics.cpuPercent} compact />
+          <MetricProgressCell label={isZh ? '内' : 'MEM'} pct={metrics.memPercent} compact />
+        </div>
+      ) : null}
+
+      {/* 底部：标签/备注与操作组 */}
+      <div className="mt-auto flex items-center justify-between gap-2 pt-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs whitespace-nowrap">
+          {tags.slice(0, 2).map((tag) => (
+            <span key={tag} title={tag} className="max-w-20 shrink-0 truncate rounded-sm bg-hover px-1.5 py-0.5 text-muted-foreground">
+              {tag}
+            </span>
+          ))}
+          {tags.length > 2 && (
+            <span title={tags.join(', ')} className="shrink-0 rounded-sm bg-hover px-1 py-0.5 text-subtle-foreground tabular-nums">
+              +{tags.length - 2}
+            </span>
+          )}
+          {host.note && (
+            <span title={host.note} className="min-w-0 flex-1 truncate text-muted-foreground">
+              {host.note}
+            </span>
+          )}
+        </div>
+
+        <div
+          className="flex shrink-0 items-center gap-0.5"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
           <Button
             variant="ghost"
             size="icon-sm"
             disabled={isConnecting}
-            title={activeSessionCount > 0 ? '切换到活跃会话' : '连接主机'}
-            aria-label="连接主机"
-            className="text-foreground hover:bg-selected"
+            title={activeSessionCount > 0 ? (isZh ? '切换到活跃会话' : 'Switch to active session') : isZh ? '连接主机' : 'Connect host'}
+            aria-label={isZh ? '连接主机' : 'Connect host'}
             onClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}
           >
             {isConnecting ? <Loader2 className="size-3.5 animate-spin text-brand" /> : <Terminal className="size-3.5" />}
           </Button>
-          {[
-            { key: 'split', title: '右侧分屏打开', icon: Columns2, disabled: isConnecting, onClick: () => onOpenInSplit(host) },
-            { key: 'edit', title: '编辑主机', icon: Pencil, disabled: false, onClick: () => onEdit(host.id) },
-            {
-              key: 'more',
-              title: '更多操作',
-              icon: MoreHorizontal,
-              disabled: false,
-              onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
-                const rect = e.currentTarget.getBoundingClientRect()
-                onSelect(host.id)
-                onOpenHostMenu(host, rect.right, rect.bottom + 4)
-              }
-            }
-          ].map(({ key, title, icon: ActIcon, disabled, onClick }) => (
-            <Button
-              key={key}
-              variant="ghost"
-              size="icon-sm"
-              disabled={disabled}
-              title={title}
-              aria-label={title}
-              className="text-muted-foreground group-hover/row:text-foreground"
-              onClick={onClick}
-            >
-              <ActIcon className="size-3.5" />
+          <Button variant="ghost" size="icon-sm" disabled={isConnecting} title={isZh ? '分屏打开' : 'Open in split'} aria-label={isZh ? '分屏打开' : 'Open in split'} onClick={() => onOpenInSplit(host)}>
+            <Columns2 className="size-3.5" />
+          </Button>
+          <Button variant="ghost" size="icon-sm" title={isZh ? '编辑主机' : 'Edit host'} aria-label={isZh ? '编辑主机' : 'Edit host'} onClick={() => onEdit(host.id)}>
+            <Pencil className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            data-host-menu-trigger={host.id}
+            aria-label={isZh ? '更多操作' : 'More actions'}
+            aria-expanded={isMenuOpen}
+            className={cn(isMenuOpen && 'bg-hover text-foreground')}
+            onPointerEnter={(e) => {
+              if (e.pointerType !== 'mouse') return
+              onHoverHostMenuEnter(host, e.currentTarget)
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType !== 'mouse') return
+              onHoverHostMenuLeave()
+            }}
+            onClick={(e) => onClickHostMenu(host, e.currentTarget)}
+          >
+            <MoreHorizontal className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+})
+
+const HostMonitorBoardCard = React.memo(function HostMonitorBoardCard({
+  host,
+  isChecked,
+  isSelected,
+  isConnecting,
+  metricsEnabled,
+  privacyMask,
+  isZh,
+  onEnableMetrics,
+  onSelect,
+  onToggleChecked,
+  onConnect,
+  onOpenInSplit,
+  onEdit,
+  onOpenHostMenu,
+  isMenuOpen,
+  onHoverHostMenuEnter,
+  onHoverHostMenuLeave,
+  onClickHostMenu
+}: {
+  host: HostSummary
+  isChecked: boolean
+  isSelected: boolean
+  isConnecting: boolean
+  metricsEnabled: boolean
+  privacyMask: boolean
+  isZh: boolean
+  onEnableMetrics: () => void
+  onSelect: (hostId: string) => void
+  onToggleChecked: (hostId: string, checked: boolean) => void
+  onConnect: (host: HostSummary, opts?: { forceNew?: boolean }) => void
+  onOpenInSplit: (host: HostSummary) => void
+  onEdit: (hostId: string) => void
+  onOpenHostMenu: (host: HostSummary, x: number, y: number) => void
+  isMenuOpen: boolean
+  onHoverHostMenuEnter: (host: HostSummary, el: HTMLElement) => void
+  onHoverHostMenuLeave: () => void
+  onClickHostMenu: (host: HostSummary, el: HTMLElement) => void
+}) {
+  const probe = useHostProbesStore((s) => s.probes[host.id])
+  const metrics = probe?.metrics
+  const [series, setSeries] = useState<{ cpu: number[]; mem: number[] }>(() => {
+    const cached = monitorSparkHistory.get(host.id)
+    return cached ? { cpu: cached.cpu, mem: cached.mem } : { cpu: [], mem: [] }
+  })
+
+  useEffect(() => {
+    let entry = monitorSparkHistory.get(host.id)
+    if (!entry) {
+      entry = { cpu: [], mem: [], lastProbeRef: null }
+      monitorSparkHistory.set(host.id, entry)
+    }
+    if (probe?.reachable && probe.metrics && probe !== entry.lastProbeRef) {
+      entry.lastProbeRef = probe
+      entry.cpu = [...entry.cpu.slice(-15), Math.min(100, Math.max(0, probe.metrics.cpuPercent || 0))]
+      entry.mem = [...entry.mem.slice(-15), Math.min(100, Math.max(0, probe.metrics.memPercent || 0))]
+    }
+    setSeries((prev) =>
+      prev.cpu === entry!.cpu && prev.mem === entry!.mem
+        ? prev
+        : { cpu: entry!.cpu, mem: entry!.mem }
+    )
+  }, [host.id, probe])
+
+  const cpuPath = useMemo(() => buildSparklinePaths(series.cpu, 220, 44), [series.cpu])
+  const memPath = useMemo(() => buildSparklinePaths(series.mem, 220, 44), [series.mem])
+
+  return (
+    <div
+      data-host-id={host.id}
+      data-selectable-host="true"
+      onClick={() => onSelect(host.id)}
+      onDoubleClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        onSelect(host.id)
+        onOpenHostMenu(host, e.clientX, e.clientY)
+      }}
+      className={cn(
+        'group/mcard relative flex flex-col gap-2.5 overflow-hidden rounded-xl border p-3.5 cursor-pointer select-none transition-[transform,border-color,background-color,box-shadow] duration-150 ease-[var(--ease-out)] hover:-translate-y-0.5 hover:shadow-[0_8px_20px_-8px_rgba(15,23,42,0.18)]',
+        isSelected || isChecked
+          ? 'border-brand/60 bg-selected shadow-[var(--shadow-card)]'
+          : host.isProduction
+            ? 'border-danger/35 bg-surface-3 shadow-[var(--shadow-card)] hover:border-danger/55'
+            : 'border-line-subtle bg-surface-3 shadow-[var(--shadow-card)] hover:border-line-strong'
+      )}
+    >
+      <div className="flex items-center gap-2.5">
+        <DistroAvatar
+          osName={probe?.osName}
+          osHint={host.osHint}
+          hostName={host.name}
+          tags={host.tags}
+          size={32}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className={cn('size-2 shrink-0 rounded-full', !probe ? 'bg-subtle-foreground/45' : probe.reachable ? 'bg-success' : 'bg-danger')} />
+            <span className="truncate text-base font-semibold text-foreground" title={host.name}>{host.name}</span>
+            <HostGuardBadges host={host} isZh={isZh} />
+          </div>
+          <div className="truncate font-mono text-xs text-subtle-foreground tabular-nums">
+            {maskAddress(host.host, host.port, privacyMask)}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+          <LatencyCell probe={probe} />
+          <Checkbox checked={isChecked} aria-label={isZh ? `选择 ${host.name}` : `Select ${host.name}`} onCheckedChange={(v) => onToggleChecked(host.id, Boolean(v))} />
+        </div>
+      </div>
+
+      {/* 手写 SVG 双趋势曲线画布 */}
+      <div className="relative h-12 w-full overflow-hidden rounded-lg border border-line-subtle bg-surface-2/80">
+        {metrics && probe?.reachable ? (
+          <>
+            <svg viewBox="0 0 220 44" preserveAspectRatio="none" className="size-full">
+              {memPath.area && (
+                <>
+                  <path d={memPath.area} fill="color-mix(in srgb, var(--status-success-fg) 14%, transparent)" />
+                  <path d={memPath.line} fill="none" stroke="var(--status-success-fg)" strokeWidth="1.4" />
+                </>
+              )}
+              {cpuPath.area && (
+                <>
+                  <path d={cpuPath.area} fill="color-mix(in srgb, var(--brand) 18%, transparent)" />
+                  <path d={cpuPath.line} fill="none" stroke="var(--brand)" strokeWidth="1.6" />
+                </>
+              )}
+            </svg>
+            <div className="pointer-events-none absolute top-1 right-1.5 flex items-center gap-2 rounded-sm bg-surface-2/80 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+              <span className="inline-flex items-center gap-1">
+                <span className="size-1.5 rounded-full bg-brand" />
+                <span>CPU</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="size-1.5 rounded-full bg-success" />
+                <span>MEM</span>
+              </span>
+            </div>
+          </>
+        ) : !metricsEnabled && (!probe || probe.reachable) ? (
+          <div
+            className="flex h-full items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            <Button variant="secondary" size="xs" onClick={onEnableMetrics}>
+              <Activity className="size-3" />
+              <span>{isZh ? '开启实时采样' : 'Enable Sampling'}</span>
             </Button>
-          ))}
+          </div>
+        ) : (
+          <div className="flex h-full items-center justify-center px-2 text-xs text-subtle-foreground">
+            <span className="truncate">
+              {!probe
+                ? isZh ? '等待探针采集…' : 'Sampling…'
+                : probe.reachable
+                  ? isZh ? '采集中…' : 'Sampling…'
+                  : probe.error || (isZh ? '离线' : 'Offline')}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* CPU / MEM / 磁盘 / 网速明细 */}
+      {metrics && probe?.reachable ? (
+        <div className="space-y-1.5">
+          <div className="grid grid-cols-2 items-center gap-x-3">
+            <MetricProgressCell label={`${isZh ? '核' : 'CPU'}${metrics.cpuCores > 0 ? `(${metrics.cpuCores}C)` : ''}`} pct={metrics.cpuPercent} compact />
+            <MetricProgressCell label={`${isZh ? '内' : 'MEM'}${metrics.memTotalBytes > 0 ? `(${fmtBytesShort(metrics.memTotalBytes)})` : ''}`} pct={metrics.memPercent} compact />
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-0.5 font-mono text-xs tabular-nums">
+            <span className="whitespace-nowrap text-muted-foreground">
+              {isZh ? '磁盘' : 'Disk'}{metrics.diskTotalBytes > 0 ? `(${fmtBytesShort(metrics.diskTotalBytes)})` : ''} <span className={metricLevelColor(metrics.diskPercent).text}>{metrics.diskPercent.toFixed(0)}%</span>
+            </span>
+            <span className="inline-flex items-center gap-2 whitespace-nowrap">
+              <span className="text-metric-net-up">↑{fmtRateShort(metrics.netTxBytesPerSec)}</span>
+              <span className="text-metric-net-down">↓{fmtRateShort(metrics.netRxBytesPerSec)}</span>
+            </span>
+          </div>
+        </div>
+      ) : (
+        <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-subtle-foreground">
+          <span
+            className="min-w-0 flex-1 truncate"
+            title={probe?.osName || host.osHint || (isZh ? 'SSH 主机' : 'SSH Host')}
+          >
+            {probe?.osName || host.osHint || (isZh ? 'SSH 主机' : 'SSH Host')}
+          </span>
+          <span className="shrink-0">—</span>
+        </div>
+      )}
+
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line-subtle pt-2" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-0.5">
+          <Button size="icon-sm" variant="ghost" title={isZh ? '编辑主机' : 'Edit host'} aria-label={isZh ? '编辑主机' : 'Edit host'} onClick={() => onEdit(host.id)}>
+            <Pencil className="size-3.5" />
+          </Button>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            data-host-menu-trigger={host.id}
+            aria-label={isZh ? '更多操作' : 'More actions'}
+            aria-expanded={isMenuOpen}
+            className={cn(isMenuOpen && 'bg-hover text-foreground')}
+            onPointerEnter={(e) => {
+              if (e.pointerType !== 'mouse') return
+              onHoverHostMenuEnter(host, e.currentTarget)
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType !== 'mouse') return
+              onHoverHostMenuLeave()
+            }}
+            onClick={(e) => onClickHostMenu(host, e.currentTarget)}
+          >
+            <MoreHorizontal className="size-3.5" />
+          </Button>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" variant="secondary" disabled={isConnecting} onClick={() => onOpenInSplit(host)}>
+            <Columns2 className="size-3.5" />
+            <span>{isZh ? '分屏' : 'Split'}</span>
+          </Button>
+          <Button size="sm" variant="secondary" disabled={isConnecting} onClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}>
+            {isConnecting ? <Loader2 className="size-3.5 animate-spin" /> : <Terminal className="size-3.5" />}
+            <span>{isZh ? '连接' : 'Connect'}</span>
+          </Button>
         </div>
       </div>
     </div>
@@ -648,8 +1256,8 @@ const HostRow = React.memo(function HostRow({
 })
 
 type ContextMenuState =
-  | { kind: 'host'; host: HostSummary; x: number; y: number }
-  | { kind: 'group'; group: Group; x: number; y: number }
+  | { kind: 'host'; host: HostSummary; x: number; y: number; source?: 'context' | 'hover' | 'click'; anchorRect?: MenuAnchorRect }
+  | { kind: 'group'; group: Group; x: number; y: number; source?: 'context' | 'click' }
   | null
 
 interface MenuEntry {
@@ -661,14 +1269,16 @@ interface MenuEntry {
   danger?: boolean
   divider?: boolean
   onSelect?: () => void
-  trailing?: React.ReactNode
 }
 
 function SharedContextMenu({
   menu,
   flatGroups,
   activeSessionCountByHost,
+  isZh,
   onClose,
+  onMenuPointerEnter,
+  onMenuPointerLeave,
   onConnect,
   onOpenInSplit,
   onEditHost,
@@ -687,7 +1297,10 @@ function SharedContextMenu({
   menu: ContextMenuState
   flatGroups: FlatGroupOption[]
   activeSessionCountByHost: Record<string, number>
+  isZh: boolean
   onClose: () => void
+  onMenuPointerEnter?: () => void
+  onMenuPointerLeave?: () => void
   onConnect: (host: HostSummary, opts?: { forceNew?: boolean }) => void
   onOpenInSplit: (host: HostSummary) => void
   onEditHost: (hostId: string) => void
@@ -704,36 +1317,78 @@ function SharedContextMenu({
   onDeleteGroup: (group: Group) => void
 }) {
   const menuRef = useRef<HTMLDivElement | null>(null)
-  const [pos, setPos] = useState({ left: -9999, top: -9999 })
-  const [showMoveList, setShowMoveList] = useState(false)
+  const [layout, setLayout] = useState<{ left: number; top: number; flippedUp: boolean; ready: boolean }>({
+    left: -9999,
+    top: -9999,
+    flippedUp: false,
+    ready: false
+  })
+  const submenu = useSubmenuController()
 
   useEffect(() => {
-    setShowMoveList(false)
-  }, [menu])
+    submenu.resetSubmenu()
+  }, [menu, submenu.resetSubmenu])
 
   useLayoutEffect(() => {
-    if (!menu || !menuRef.current) return
+    if (!menu || !menuRef.current) {
+      setLayout((prev) =>
+        !prev.ready && prev.left === -9999
+          ? prev
+          : { left: -9999, top: -9999, flippedUp: false, ready: false }
+      )
+      return
+    }
     const rect = menuRef.current.getBoundingClientRect()
     const margin = 8
-    setPos({
+
+    if (menu.kind === 'host' && menu.anchorRect) {
+      const a = menu.anchorRect
+      const left = Math.max(margin, Math.min(a.right - rect.width, window.innerWidth - rect.width - margin))
+      const fitsBelow = a.bottom + 4 + rect.height + margin <= window.innerHeight
+      const fitsAbove = a.top - 4 - rect.height >= margin
+      const flippedUp = !fitsBelow && fitsAbove
+      const top = flippedUp
+        ? Math.max(margin, a.top - 4 - rect.height)
+        : Math.max(margin, Math.min(a.bottom + 4, window.innerHeight - rect.height - margin))
+      setLayout({ left, top, flippedUp, ready: true })
+      return
+    }
+
+    setLayout({
       left: Math.min(Math.max(margin, menu.x), Math.max(margin, window.innerWidth - rect.width - margin)),
-      top: Math.min(Math.max(margin, menu.y), Math.max(margin, window.innerHeight - rect.height - margin))
+      top: Math.min(Math.max(margin, menu.y), Math.max(margin, window.innerHeight - rect.height - margin)),
+      flippedUp: false,
+      ready: true
     })
-  }, [menu, showMoveList])
+  }, [menu])
 
   useEffect(() => {
     if (!menu) return
-    const onPointerDown = (e: globalThis.MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) onClose()
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : null
+      if (targetEl?.closest(`[${ARC_FLOATING_MENU_ATTR}="true"]`)) return
+      if (menu.kind === 'host' && targetEl?.closest(`[data-host-menu-trigger="${menu.host.id}"]`)) return
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) return
+      onClose()
     }
-    const onKeyDown = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('mousedown', onPointerDown, true)
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    const onScroll = (e: Event) => {
+      if (menu.source !== 'hover') return
+      const targetEl = e.target instanceof Element ? e.target : null
+      if (targetEl?.closest(`[${ARC_FLOATING_MENU_ATTR}="true"]`)) return
+      onClose()
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('resize', onClose)
+    window.addEventListener('scroll', onScroll, true)
     return () => {
-      window.removeEventListener('mousedown', onPointerDown, true)
+      window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('resize', onClose)
+      window.removeEventListener('scroll', onScroll, true)
     }
   }, [menu, onClose])
 
@@ -750,30 +1405,28 @@ function SharedContextMenu({
           {
             key: 'connect',
             icon: PlayCircle,
-            label: (activeSessionCountByHost[menu.host.id] ?? 0) > 0 ? '切换到活跃会话' : '连接主机',
+            label:
+              (activeSessionCountByHost[menu.host.id] ?? 0) > 0
+                ? isZh ? '切换到活跃会话' : 'Switch to Active Session'
+                : isZh ? '连接主机' : 'Connect Host',
             bold: true,
             onSelect: runAction(() => onConnect(menu.host))
           },
           ...((activeSessionCountByHost[menu.host.id] ?? 0) > 0
-            ? [{ key: 'new-sess', icon: Plus, label: '新建独立会话', onSelect: runAction(() => onConnect(menu.host, { forceNew: true })) }]
+            ? [{ key: 'new-sess', icon: Plus, label: isZh ? '新建独立会话' : 'New Separate Session', onSelect: runAction(() => onConnect(menu.host, { forceNew: true })) }]
             : []),
-          { key: 'split', icon: Columns2, label: '右侧分屏打开', onSelect: runAction(() => onOpenInSplit(menu.host)) },
+          { key: 'split', icon: Columns2, label: isZh ? '右侧分屏打开' : 'Open in Split Pane', onSelect: runAction(() => onOpenInSplit(menu.host)) },
           { key: 'div-1', divider: true },
-          { key: 'edit', icon: Pencil, label: '编辑主机', onSelect: runAction(() => onEditHost(menu.host.id)) },
-          { key: 'dup', icon: Copy, label: '复制主机', onSelect: runAction(() => onDuplicateHost(menu.host)) },
+          { key: 'edit', icon: Pencil, label: isZh ? '编辑主机' : 'Edit Host', onSelect: runAction(() => onEditHost(menu.host.id)) },
+          { key: 'dup', icon: Copy, label: isZh ? '复制主机' : 'Duplicate Host', onSelect: runAction(() => onDuplicateHost(menu.host)) },
           {
             key: 'fav',
             icon: Star,
             iconClass: menu.host.favorite ? 'fill-warning text-warning!' : undefined,
-            label: menu.host.favorite ? '取消收藏' : '加入收藏',
+            label: menu.host.favorite
+              ? isZh ? '取消收藏' : 'Remove Favorite'
+              : isZh ? '加入收藏' : 'Add Favorite',
             onSelect: runAction(() => onToggleFavorite(menu.host))
-          },
-          {
-            key: 'move',
-            icon: FolderInput,
-            label: '移动到分组',
-            onSelect: () => setShowMoveList((v) => !v),
-            trailing: <ChevronRight className={cn('ml-auto size-3 transition-transform', showMoveList && 'rotate-90')} />
           }
         ]
       : []
@@ -782,23 +1435,23 @@ function SharedContextMenu({
     menu.kind === 'host'
       ? [
           { key: 'div-2', divider: true },
-          { key: 'copy-addr', icon: Copy, label: '复制地址', onSelect: runAction(() => onCopyAddress(menu.host)) },
-          { key: 'copy-cmd', icon: Terminal, label: '复制 SSH 命令', onSelect: runAction(() => onCopySshCommand(menu.host)) },
-          { key: 'copy-info', icon: Server, label: '复制连接信息', onSelect: runAction(() => onCopyConnInfo(menu.host.id, false)) },
-          { key: 'copy-secret', icon: KeyRound, label: '复制连接信息（含密码）', onSelect: runAction(() => onCopyConnInfo(menu.host.id, true)) },
+          { key: 'copy-addr', icon: Copy, label: isZh ? '复制地址' : 'Copy Address', onSelect: runAction(() => onCopyAddress(menu.host)) },
+          { key: 'copy-cmd', icon: Terminal, label: isZh ? '复制 SSH 命令' : 'Copy SSH Command', onSelect: runAction(() => onCopySshCommand(menu.host)) },
+          { key: 'copy-info', icon: Server, label: isZh ? '复制连接信息' : 'Copy Connection Info', onSelect: runAction(() => onCopyConnInfo(menu.host.id, false)) },
+          { key: 'copy-secret', icon: KeyRound, label: isZh ? '复制连接信息（含密码）' : 'Copy Info (with Secret)', onSelect: runAction(() => onCopyConnInfo(menu.host.id, true)) },
           { key: 'div-3', divider: true },
-          { key: 'del', icon: Trash2, label: '删除主机', danger: true, onSelect: runAction(() => onDeleteHost(menu.host)) }
+          { key: 'del', icon: Trash2, label: isZh ? '删除主机' : 'Delete Host', danger: true, onSelect: runAction(() => onDeleteHost(menu.host)) }
         ]
       : []
 
   const groupEntries: MenuEntry[] =
     menu.kind === 'group'
       ? [
-          { key: 'new-host', icon: Plus, label: '新建主机', onSelect: runAction(() => onNewHostInGroup(menu.group.id)) },
-          { key: 'new-sub', icon: FolderPlus, label: '新建子分组', onSelect: runAction(() => onNewSubGroup(menu.group)) },
-          { key: 'rename', icon: Pencil, label: '重命名分组', onSelect: runAction(() => onRenameGroup(menu.group)) },
+          { key: 'new-host', icon: Plus, label: isZh ? '新建主机' : 'New Host', onSelect: runAction(() => onNewHostInGroup(menu.group.id)) },
+          { key: 'new-sub', icon: FolderPlus, label: isZh ? '新建子分组' : 'New Subgroup', onSelect: runAction(() => onNewSubGroup(menu.group)) },
+          { key: 'rename', icon: Pencil, label: isZh ? '重命名分组' : 'Rename Group', onSelect: runAction(() => onRenameGroup(menu.group)) },
           { key: 'div-g', divider: true },
-          { key: 'del-g', icon: Trash2, label: '删除分组', danger: true, onSelect: runAction(() => onDeleteGroup(menu.group)) }
+          { key: 'del-g', icon: Trash2, label: isZh ? '删除分组' : 'Delete Group', danger: true, onSelect: runAction(() => onDeleteGroup(menu.group)) }
         ]
       : []
 
@@ -810,75 +1463,130 @@ function SharedContextMenu({
         key={entry.key}
         type="button"
         role="menuitem"
+        onPointerEnter={submenu.handleItemPointerEnter}
         onClick={entry.onSelect}
         className={cn(
-          'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-[color,background-color,transform] duration-115 active:scale-[0.985] [&_svg]:size-3.5 [&_svg]:shrink-0',
+          'flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-base outline-hidden select-none transition-[color,background-color,transform] duration-115 active:scale-[0.985] [&_svg]:size-3.5 [&_svg]:shrink-0',
           entry.danger
-            ? 'text-danger hover:bg-[var(--status-danger-bg)] [&_svg]:text-danger'
-            : 'text-popover-foreground hover:bg-accent hover:text-accent-foreground [&_svg]:text-muted-foreground',
+            ? 'text-danger hover:bg-[var(--status-danger-bg)] focus-visible:bg-[var(--status-danger-bg)] [&_svg]:text-danger'
+            : 'text-popover-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground [&_svg]:text-muted-foreground',
           entry.bold && 'font-medium'
         )}
       >
         {Icon && <Icon className={entry.iconClass} />}
         <span>{entry.label}</span>
-        {entry.trailing}
       </button>
     )
   }
 
-  return (
+  const showHoverBridge = menu.kind === 'host' && menu.source === 'hover' && Boolean(menu.anchorRect) && layout.ready
+
+  return createPortal(
     <div
-      ref={menuRef}
-      role="menu"
-      style={{ left: pos.left, top: pos.top }}
-      className="fixed z-50 min-w-48 rounded-lg p-1 text-popover-foreground shadow-[var(--shadow-popover)] arc-glass-popover arc-popover-anim"
+      {...{ [ARC_FLOATING_MENU_ATTR]: 'true' }}
+      style={{
+        left: layout.left,
+        top: layout.top,
+        visibility: layout.ready ? 'visible' : 'hidden'
+      }}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'mouse') return
+        onMenuPointerEnter?.()
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType !== 'mouse') return
+        onMenuPointerLeave?.()
+      }}
+      onPointerMove={(e) => {
+        if (e.pointerType !== 'mouse') return
+        submenu.handleMenuPointerMove({ x: e.clientX, y: e.clientY })
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+      className="fixed z-50 overflow-visible"
     >
-      {menu.kind === 'host' ? (
-        <>
-          {hostEntries.map(renderEntry)}
-          {showMoveList && (
-            <div className="my-1 max-h-40 space-y-0.5 overflow-y-auto rounded-md bg-surface-2 p-1">
+      {showHoverBridge && (
+        <div
+          aria-hidden="true"
+          className={cn('absolute inset-x-0 h-2', layout.flippedUp ? '-bottom-2' : '-top-2')}
+        />
+      )}
+      <div
+        ref={menuRef}
+        role="menu"
+        data-state={layout.ready ? 'open' : undefined}
+        className="min-w-48 rounded-lg p-1 text-popover-foreground shadow-[var(--shadow-popover)] arc-glass-popover arc-popover-anim"
+      >
+        {menu.kind === 'host' ? (
+          <>
+            {hostEntries.map(renderEntry)}
+            <FloatingContextSubMenu
+              icon={<FolderInput />}
+              label={isZh ? '移动到分组' : 'Move to Group'}
+              open={submenu.activeSubId === 'move-group'}
+              onOpen={() => submenu.openSubmenuImmediate('move-group')}
+              onClose={() => submenu.closeSubmenuById('move-group')}
+              onTriggerPointerEnter={(e) => submenu.handleSubTriggerPointerEnter('move-group', e)}
+              onMenuPointerEnter={onMenuPointerEnter}
+              onMenuPointerLeave={onMenuPointerLeave}
+              onAnchorPointerMove={(pt) => submenu.handleTriggerPointerMove('move-group', pt)}
+              onSubmenuRectChange={submenu.handleSubmenuRectChange}
+              onPanelPointerEnter={submenu.handleSubPanelPointerEnter}
+            >
               <button
                 type="button"
                 role="menuitem"
-                className={cn('flex h-6 w-full items-center rounded-sm px-2 text-left text-sm hover:bg-hover', !menu.host.groupId && 'font-medium text-foreground')}
+                className={cn(
+                  'flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-base outline-hidden select-none transition-colors hover:bg-accent hover:text-accent-foreground',
+                  !menu.host.groupId ? 'font-medium text-foreground' : 'text-popover-foreground'
+                )}
                 onClick={runAction(() => onMoveHostToGroup([menu.host.id], ''))}
               >
-                不分组
+                <span className="min-w-0 flex-1 truncate">{isZh ? '不分组' : 'Ungrouped'}</span>
+                {!menu.host.groupId && <Check className="ml-auto size-3.5 shrink-0 text-brand" />}
               </button>
-              {flatGroups.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  role="menuitem"
-                  style={{ paddingLeft: `${g.depth * 12 + 8}px` }}
-                  className={cn('flex h-6 w-full items-center gap-1 truncate rounded-sm pr-2 text-left text-sm hover:bg-hover', menu.host.groupId === g.id && 'font-medium text-foreground')}
-                  onClick={runAction(() => onMoveHostToGroup([menu.host.id], g.id))}
-                >
-                  {g.depth > 0 && <span className="text-subtle-foreground">└</span>}
-                  <span className="truncate">{g.name}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {hostBottomEntries.map(renderEntry)}
-        </>
-      ) : (
-        groupEntries.map(renderEntry)
-      )}
-    </div>
+              {flatGroups.length > 0 && <div className="my-1 h-px bg-line-subtle" />}
+              {flatGroups.map((g) => {
+                const isCurrent = menu.host.groupId === g.id
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    role="menuitem"
+                    style={{ paddingLeft: `${g.depth * 12 + 8}px` }}
+                    className={cn(
+                      'flex h-7 w-full cursor-pointer items-center gap-1 rounded-md pr-2 text-left text-base outline-hidden select-none transition-colors hover:bg-accent hover:text-accent-foreground',
+                      isCurrent ? 'font-medium text-foreground' : 'text-popover-foreground'
+                    )}
+                    onClick={runAction(() => onMoveHostToGroup([menu.host.id], g.id))}
+                  >
+                    {g.depth > 0 && <span className="shrink-0 text-subtle-foreground">└</span>}
+                    <span className="min-w-0 flex-1 truncate">{g.name}</span>
+                    {isCurrent && <Check className="ml-auto size-3.5 shrink-0 text-brand" />}
+                  </button>
+                )
+              })}
+            </FloatingContextSubMenu>
+            {hostBottomEntries.map(renderEntry)}
+          </>
+        ) : (
+          groupEntries.map(renderEntry)
+        )}
+      </div>
+    </div>,
+    document.body
   )
 }
 
 export const HostManagerView = React.memo(function HostManagerView({ visible }: { visible: boolean }) {
+  const { t, isZh } = useI18n()
   const {
-    groups, hosts, prefs, loading, selectedNav, searchQuery, searchScope, setSelectedNav, setSearchQuery, setSearchScope,
-    refreshList, saveGroup, deleteGroup, saveHost, deleteHost, duplicateHost, toggleFavorite, updatePrefs, probeHosts, syncProbingLoop, stopProbingLoop
+    groups, hosts, prefs, loading, hasLoaded, selectedNav, searchQuery, searchScope, setSelectedNav, setSearchQuery, setSearchScope,
+    refreshList, saveGroup, deleteGroup, deleteHost, duplicateHost, toggleFavorite, updatePrefs, probeHosts, syncProbingLoop, stopProbingLoop
   } = useHostsStore(
     useShallow((s) => ({
-      groups: s.groups, hosts: s.hosts, prefs: s.prefs, loading: s.loading, selectedNav: s.selectedNav, searchQuery: s.searchQuery,
+      groups: s.groups, hosts: s.hosts, prefs: s.prefs, loading: s.loading, hasLoaded: s.hasLoaded, selectedNav: s.selectedNav, searchQuery: s.searchQuery,
       searchScope: s.searchScope, setSelectedNav: s.setSelectedNav, setSearchQuery: s.setSearchQuery, setSearchScope: s.setSearchScope,
-      refreshList: s.refreshList, saveGroup: s.saveGroup, deleteGroup: s.deleteGroup, saveHost: s.saveHost, deleteHost: s.deleteHost,
+      refreshList: s.refreshList, saveGroup: s.saveGroup, deleteGroup: s.deleteGroup, deleteHost: s.deleteHost,
       duplicateHost: s.duplicateHost, toggleFavorite: s.toggleFavorite, updatePrefs: s.updatePrefs, probeHosts: s.probeHosts,
       syncProbingLoop: s.syncProbingLoop, stopProbingLoop: s.stopProbingLoop
     }))
@@ -897,46 +1605,6 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
 
   const isMobile = useIsMobileViewport()
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
-  const [sidebarWidth, setSidebarWidth] = useState<number>(readStoredSidebarWidth)
-  const [resizingSidebar, setResizingSidebar] = useState(false)
-  const resizeStartRef = useRef<{ x: number; width: number } | null>(null)
-
-  const handleSidebarResizeStart = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      e.preventDefault()
-      resizeStartRef.current = { x: e.clientX, width: sidebarWidth }
-      setResizingSidebar(true)
-    },
-    [sidebarWidth]
-  )
-
-  useEffect(() => {
-    if (!resizingSidebar) return
-    const onMove = (e: PointerEvent) => {
-      const start = resizeStartRef.current
-      if (start) setSidebarWidth(Math.min(SIDEBAR_MAX_PX, Math.max(SIDEBAR_MIN_PX, start.width + (e.clientX - start.x))))
-    }
-    const onUp = () => {
-      setResizingSidebar(false)
-      resizeStartRef.current = null
-    }
-    const evts = ['pointerup', 'pointercancel', 'blur'] as const
-    window.addEventListener('pointermove', onMove)
-    evts.forEach((ev) => window.addEventListener(ev, onUp))
-    return () => {
-      window.removeEventListener('pointermove', onMove)
-      evts.forEach((ev) => window.removeEventListener(ev, onUp))
-    }
-  }, [resizingSidebar])
-
-  useEffect(() => {
-    if (resizingSidebar) return
-    try {
-      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth))
-    } catch {
-      // 忽略存储异常
-    }
-  }, [sidebarWidth, resizingSidebar])
 
   const mainSectionRef = useRef<HTMLElement | null>(null)
   const [mainWidth, setMainWidth] = useState(0)
@@ -956,27 +1624,6 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
 
   const [searchInput, setSearchInput] = useState(searchQuery)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
-  const moreMenuCloseTimerRef = useRef<number | null>(null)
-
-  const openMoreMenuHover = useCallback(() => {
-    if (moreMenuCloseTimerRef.current !== null) {
-      window.clearTimeout(moreMenuCloseTimerRef.current)
-      moreMenuCloseTimerRef.current = null
-    }
-    setMoreMenuOpen(true)
-  }, [])
-
-  const scheduleCloseMoreMenu = useCallback(() => {
-    if (moreMenuCloseTimerRef.current !== null) window.clearTimeout(moreMenuCloseTimerRef.current)
-    moreMenuCloseTimerRef.current = window.setTimeout(() => {
-      moreMenuCloseTimerRef.current = null
-      setMoreMenuOpen(false)
-    }, 160)
-  }, [])
-
-  useEffect(() => () => {
-    if (moreMenuCloseTimerRef.current !== null) window.clearTimeout(moreMenuCloseTimerRef.current)
-  }, [])
 
   useEffect(() => { setSearchInput(searchQuery) }, [searchQuery])
   useEffect(() => {
@@ -994,10 +1641,144 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     return () => document.removeEventListener('visibilitychange', onVisibility)
   }, [])
 
-  const filteredHosts = useMemo(
-    () => selectFilteredHosts({ groups, hosts, selectedNav, searchQuery, searchScope }),
-    [groups, hosts, selectedNav, searchQuery, searchScope]
+  const groupNameById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const g of groups) map[g.id] = g.name
+    return map
+  }, [groups])
+
+  // 支持中文全拼与首字母免切输入法搜索，同时完整保留原有分组/收藏/最近/常用过滤规则
+  const filteredHosts = useMemo(() => {
+    const q = searchQuery.trim()
+    let base: HostSummary[]
+    if (q && searchScope === 'all') {
+      base = hosts
+    } else if (selectedNav === 'all') {
+      base = hosts
+    } else if (selectedNav === 'favorites') {
+      base = hosts.filter((h) => h.favorite)
+    } else if (selectedNav === 'recent') {
+      base = [...hosts]
+        .filter((h) => h.lastConnectedAt > 0)
+        .sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
+        .slice(0, 15)
+    } else if (selectedNav === 'frequent') {
+      base = [...hosts]
+        .filter((h) => h.useCount > 0)
+        .sort((a, b) => b.useCount - a.useCount)
+        .slice(0, 15)
+    } else {
+      const desc = collectDescendantGroupIds(groups, selectedNav)
+      base = hosts.filter((h) => desc.has(h.groupId))
+    }
+
+    if (!q) return base
+    return base.filter((h) =>
+      matchPinyinFields(
+        [
+          h.name,
+          h.host,
+          String(h.port),
+          h.username,
+          h.note,
+          h.osHint,
+          groupNameById[h.groupId],
+          ...(h.tags ?? [])
+        ],
+        q
+      )
+    )
+  }, [groups, hosts, selectedNav, searchQuery, searchScope, groupNameById])
+
+  const hostViewMode: HostViewMode = prefs.hostViewMode || 'grid'
+  const deferredHosts = useDeferredValue(filteredHosts)
+  const deferredViewMode = useDeferredValue(hostViewMode)
+  const [treeCollapsedGroups, setTreeCollapsedGroups] = useState<Record<string, boolean>>({})
+
+  // 空白区鼠标拖拽框选多选（Marquee）
+  const [marqueeRect, setMarqueeRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
+  const marqueeStartRef = useRef<{
+    clientX: number
+    clientY: number
+    additive: boolean
+    baseSelected: Set<string>
+    active: boolean
+  } | null>(null)
+
+  const handleMarqueePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (isMobile || e.button !== 0) return
+      const target = e.target as HTMLElement | null
+      if (!target) return
+      if (
+        target.closest(
+          'button, input, textarea, select, a, [role="checkbox"], [role="menuitem"], [data-host-id], [data-no-marquee="true"]'
+        )
+      ) {
+        return
+      }
+      marqueeStartRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        additive: e.ctrlKey || e.metaKey || e.shiftKey,
+        baseSelected: new Set(checkedSetRef.current),
+        active: false
+      }
+    },
+    [isMobile]
   )
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const st = marqueeStartRef.current
+      const container = tableScrollRef.current
+      if (!st || !container) return
+      const dx = Math.abs(e.clientX - st.clientX)
+      const dy = Math.abs(e.clientY - st.clientY)
+      if (!st.active && dx < 6 && dy < 6) return
+      st.active = true
+
+      const cRect = container.getBoundingClientRect()
+      const x1 = Math.min(st.clientX, e.clientX)
+      const y1 = Math.min(st.clientY, e.clientY)
+      const x2 = Math.max(st.clientX, e.clientX)
+      const y2 = Math.max(st.clientY, e.clientY)
+
+      setMarqueeRect({
+        left: x1 - cRect.left + container.scrollLeft,
+        top: y1 - cRect.top + container.scrollTop,
+        width: x2 - x1,
+        height: y2 - y1
+      })
+
+      const nextSet = st.additive ? new Set(st.baseSelected) : new Set<string>()
+      const nodes = container.querySelectorAll<HTMLElement>('[data-host-id]')
+      nodes.forEach((node) => {
+        const id = node.dataset.hostId
+        if (!id) return
+        const r = node.getBoundingClientRect()
+        const hit = !(r.right < x1 || r.left > x2 || r.bottom < y1 || r.top > y2)
+        if (hit) nextSet.add(id)
+      })
+      setCheckedIds(Array.from(nextSet))
+    }
+
+    const onUp = () => {
+      if (marqueeStartRef.current) {
+        marqueeStartRef.current = null
+        setMarqueeRect(null)
+      }
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+  }, [])
   const quickConnect = useMemo(() => detectQuickConnect(searchInput), [searchInput])
   const groupTree = useMemo(() => buildGroupTree(groups, hosts), [groups, hosts])
   const flatGroups = useMemo(() => flattenGroupTree(groupTree), [groupTree])
@@ -1012,16 +1793,20 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   )
 
   const currentNavTitle = useMemo(() => {
-    const staticNames: Record<string, string> = { all: '全部主机', favorites: '收藏', recent: '最近', frequent: '常用' }
-    return staticNames[selectedNav] ?? groups.find((g) => g.id === selectedNav)?.name ?? '全部主机'
-  }, [selectedNav, groups])
+    const staticNames: Record<string, string> = {
+      all: t('hosts.allHosts'),
+      favorites: t('hosts.favorites'),
+      recent: t('hosts.recent'),
+      frequent: t('hosts.frequent')
+    }
+    return staticNames[selectedNav] ?? groups.find((g) => g.id === selectedNav)?.name ?? t('hosts.allHosts')
+  }, [selectedNav, groups, t])
 
   const probeTargetIds = useMemo(() => getNavHostIds(hosts, groups, selectedNav), [hosts, groups, selectedNav])
   const probeTargetKey = useMemo(() => probeTargetIds.join(','), [probeTargetIds])
   const probeTargetIdsRef = useRef<string[]>(probeTargetIds)
   probeTargetIdsRef.current = probeTargetIds
 
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds])
   const checkedSetRef = useRef(checkedSet)
@@ -1032,8 +1817,12 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   const [probingNow, setProbingNow] = useState(false)
   const [connectingIds, setConnectingIds] = useState<Set<string>>(() => new Set())
   const [batchBusy, setBatchBusy] = useState(false)
-  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
+  const contextMenuRef = useRef<ContextMenuState>(null)
+  contextMenuRef.current = contextMenu
+  const hostHoverOpenTimerRef = useRef<number | null>(null)
+  const hostHoverCloseTimerRef = useRef<number | null>(null)
+  const hostHoverMenuIdRef = useRef(Symbol('host-more-menu'))
 
   const [groupDialogOpen, setGroupDialogOpen] = useState(false)
   const [editingGroup, setEditingGroup] = useState<Group | null>(null)
@@ -1063,14 +1852,25 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   useEffect(() => {
     useHostsStore.getState().initEvents()
     useHostProbesStore.getState().initEvents()
-    void refreshList().catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+    const st = useHostsStore.getState()
+    if (!st.hasLoaded && !st.loading) {
+      void refreshList().catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+    }
   }, [refreshList])
 
   useEffect(() => {
     const ids = probeTargetIdsRef.current
-    if (visible && pageVisible && ids.length > 0) void syncProbingLoop(ids).catch(() => {})
-    else void stopProbingLoop().catch(() => {})
-    return () => { void stopProbingLoop().catch(() => {}) }
+    if (!visible || !pageVisible || ids.length === 0) {
+      void stopProbingLoop().catch(() => {})
+      return
+    }
+    const timerId = window.setTimeout(() => {
+      void syncProbingLoop(ids).catch(() => {})
+    }, 150)
+    return () => {
+      window.clearTimeout(timerId)
+      void stopProbingLoop().catch(() => {})
+    }
   }, [visible, pageVisible, probeTargetKey, prefs.showHostMetrics, syncProbingLoop, stopProbingLoop])
 
   const colVisibleSet = useMemo(() => new Set(prefs.visibleColumns), [prefs.visibleColumns])
@@ -1088,7 +1888,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     [colVisibleSet, mainWidth]
   )
 
-  const useVirtual = filteredHosts.length > VIRTUALIZE_THRESHOLD
+  const useVirtual = deferredHosts.length > VIRTUALIZE_THRESHOLD
   const fallbackRowPx = DENSITY_ROW_PX[prefs.uiDensity] ?? 36
   const [cssRowHeightPx, setCssRowHeightPx] = useState(() => fallbackRowPx)
 
@@ -1103,15 +1903,18 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   }, [prefs.uiDensity, prefs.uiFontSize, fallbackRowPx])
 
   const estimatedRowPx = useMemo(() => {
-    if (isMobile) return MOBILE_CARD_SLOT_PX
-    const needsTall = (tableLayout.showMetricsCol && prefs.showHostMetrics && !tableLayout.compactMetrics) || tableLayout.stackAddress
-    return needsTall ? Math.max(cssRowHeightPx, 48) : cssRowHeightPx
-  }, [isMobile, cssRowHeightPx, tableLayout.showMetricsCol, tableLayout.compactMetrics, tableLayout.stackAddress, prefs.showHostMetrics])
+    const uiScale = Math.min(1.25, Math.max(0.85, (prefs.uiFontSize || 13) / 13))
+    if (isMobile) return Math.ceil(MOBILE_CARD_SLOT_PX * uiScale)
+    const needsTall = tableLayout.stackAddress
+    const base = needsTall ? Math.max(cssRowHeightPx, 48) : cssRowHeightPx
+    return Math.ceil(base * Math.max(1, uiScale))
+  }, [isMobile, cssRowHeightPx, tableLayout.stackAddress, prefs.uiFontSize])
 
   const rowVirtualizer = useVirtualizer({
-    count: useVirtual ? filteredHosts.length : 0,
+    count: useVirtual ? deferredHosts.length : 0,
     getScrollElement: () => tableScrollRef.current,
     estimateSize: () => estimatedRowPx,
+    measureElement: (el) => Math.ceil(el.getBoundingClientRect().height),
     overscan: 10
   })
 
@@ -1119,17 +1922,47 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     if (useVirtual) rowVirtualizer.measure()
   }, [useVirtual, estimatedRowPx, rowVirtualizer])
 
+  const isGridOrMonitor = !isMobile && (deferredViewMode === 'grid' || deferredViewMode === 'monitor')
+  const minCardWidth = deferredViewMode === 'monitor' ? 296 : 276
+  const gridCols = useMemo(() => {
+    const contentW = Math.max(0, mainWidth - 32)
+    return contentW > 0 ? Math.max(1, Math.floor((contentW + 12) / (minCardWidth + 12))) : 0
+  }, [mainWidth, minCardWidth])
+  const useGridVirtual = isGridOrMonitor && deferredHosts.length > GRID_VIRTUALIZE_THRESHOLD && gridCols > 0
+  const gridRows = useMemo(() => {
+    if (!useGridVirtual || gridCols <= 0) return [] as HostSummary[][]
+    const rows: HostSummary[][] = []
+    for (let i = 0; i < deferredHosts.length; i += gridCols) {
+      rows.push(deferredHosts.slice(i, i + gridCols))
+    }
+    return rows
+  }, [useGridVirtual, gridCols, deferredHosts])
+
+  const gridRowVirtualizer = useVirtualizer({
+    count: useGridVirtual ? gridRows.length : 0,
+    getScrollElement: () => tableScrollRef.current,
+    estimateSize: () => (deferredViewMode === 'monitor' ? 212 : 168),
+    measureElement: (el) => Math.ceil(el.getBoundingClientRect().height),
+    overscan: 4
+  })
+
+  useEffect(() => {
+    if (useGridVirtual) gridRowVirtualizer.measure()
+  }, [useGridVirtual, gridCols, deferredViewMode, prefs.showHostMetrics, gridRowVirtualizer])
+
   const scrollHostIntoView = useCallback(
     (hostId: string, indexHint?: number) => {
-      const idx = typeof indexHint === 'number' ? indexHint : filteredHosts.findIndex((h) => h.id === hostId)
+      const idx = typeof indexHint === 'number' ? indexHint : deferredHosts.findIndex((h) => h.id === hostId)
       if (idx < 0) return
-      if (useVirtual) {
+      if (useGridVirtual && gridCols > 0) {
+        gridRowVirtualizer.scrollToIndex(Math.floor(idx / gridCols), { align: 'auto' })
+      } else if (useVirtual && (isMobile || deferredViewMode === 'list')) {
         rowVirtualizer.scrollToIndex(idx, { align: 'auto' })
       } else {
         tableScrollRef.current?.querySelector<HTMLElement>(`[data-host-id="${CSS.escape(hostId)}"]`)?.scrollIntoView({ block: 'nearest' })
       }
     },
-    [filteredHosts, useVirtual, rowVirtualizer]
+    [deferredHosts, deferredViewMode, isMobile, useGridVirtual, gridCols, gridRowVirtualizer, useVirtual, rowVirtualizer]
   )
 
   useEffect(() => {
@@ -1235,11 +2068,22 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     const ids = checkedHosts.map((h) => h.id)
     setConnecting(ids, true)
     try {
-      const results = await Promise.allSettled(
-        checkedHosts.map((row) =>
-          useSessionsStore.getState().connectHost(row.id, { openFiles: row.openFilesByDefault, openMonitor: row.openMonitorByDefault })
+      // 90ms 错峰步进建连，防止批量建连风暴导致主线程掉帧
+      const promises: Array<Promise<unknown>> = []
+      for (let i = 0; i < checkedHosts.length; i++) {
+        const row = checkedHosts[i]
+        if (i > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 90))
+        }
+        promises.push(
+          useSessionsStore.getState().connectHost(row.id, {
+            openFiles: row.openFilesByDefault,
+            openMonitor: row.openMonitorByDefault,
+            immediateNavigate: false
+          })
         )
-      )
+      }
+      const results = await Promise.allSettled(promises)
       const okCount = results.filter((r) => r.status === 'fulfilled').length
       const failCount = results.length - okCount
       if (okCount > 0 && failCount === 0) toast.success(`已连接 ${okCount} 台主机`)
@@ -1376,59 +2220,11 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     }
   }, [])
 
-  const handleMoveHostsToGroup = useCallback(
-    async (hostIds: string[], targetGroupId: string) => {
-      const allHosts = useHostsStore.getState().hosts
-      const targets = hostIds.map((id) => allHosts.find((h) => h.id === id)).filter((h): h is HostSummary => Boolean(h && h.groupId !== targetGroupId))
-      if (targets.length === 0) return
-      const targetGroupName = targetGroupId === '' ? '未分组' : useHostsStore.getState().groups.find((g) => g.id === targetGroupId)?.name ?? '目标分组'
-      let moved = 0
-      for (const item of targets) {
-        try {
-          const fullCfg = await backendApi.getHostForEdit(item.id)
-          await saveHost({ ...fullCfg, groupId: targetGroupId })
-          moved += 1
-        } catch (err) {
-          toast.error(`移动「${item.name}」失败：${err instanceof Error ? err.message : String(err)}`)
-        }
-      }
-      if (moved > 0) {
-        toast.success(moved === 1 ? `已将「${targets[0].name}」归入「${targetGroupName}」` : `已将 ${moved} 台主机归入「${targetGroupName}」`)
-      }
-    },
-    [saveHost]
-  )
-
   const handleDragStartHost = useCallback((e: DragEvent<HTMLElement>, hostId: string) => {
     const draggingIds = checkedSetRef.current.has(hostId) ? Array.from(checkedSetRef.current) : [hostId]
-    e.dataTransfer.setData(DRAG_HOST_MIME, JSON.stringify(draggingIds))
+    e.dataTransfer.setData(VAULT_HOST_DRAG_MIME, JSON.stringify(draggingIds))
     e.dataTransfer.effectAllowed = 'move'
   }, [])
-
-  const handleGroupDragOver = useCallback((e: DragEvent<HTMLElement>, targetKey: string) => {
-    if (!e.dataTransfer.types.includes(DRAG_HOST_MIME)) return
-    e.preventDefault()
-    e.dataTransfer.dropEffect = 'move'
-    setDragOverTarget((prev) => (prev === targetKey ? prev : targetKey))
-  }, [])
-
-  const handleGroupDrop = useCallback(
-    (e: DragEvent<HTMLElement>, targetGroupId: string) => {
-      setDragOverTarget(null)
-      const raw = e.dataTransfer.getData(DRAG_HOST_MIME)
-      if (!raw) return
-      e.preventDefault()
-      try {
-        const ids = JSON.parse(raw) as unknown
-        if (Array.isArray(ids) && ids.length > 0) {
-          void handleMoveHostsToGroup(ids.filter((x): x is string => typeof x === 'string'), targetGroupId)
-        }
-      } catch {
-        // 忽略非法拖拽数据
-      }
-    },
-    [handleMoveHostsToGroup]
-  )
 
   const openCreateGroupDialog = useCallback((parent: Group | null = null) => {
     setEditingGroup(null)
@@ -1454,7 +2250,6 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       await saveGroup(
         editingGroup ? { ...editingGroup, name } : { id: '', name, parentId: newGroupParent?.id ?? '', sortOrder: groups.length + 1, createdAt: Date.now() }
       )
-      if (newGroupParent) setExpandedGroups((prev) => ({ ...prev, [newGroupParent.id]: true }))
       setGroupDialogOpen(false)
       toast.success(editingGroup ? '已重命名分组' : '已创建分组')
     } catch (err) {
@@ -1575,7 +2370,9 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [visible, groupDialogOpen, confirmTarget])
 
-  const hasActiveFilter = Boolean(searchQuery.trim() || (selectedNav !== 'all' && hosts.length > 0))
+  const hasSearchFilter = Boolean(searchQuery.trim())
+  const isCustomGroupNav = Boolean(activeGroupForCreate)
+  const compactToolbarActions = mainWidth > 0 && mainWidth < 860
   const clearFilters = useCallback(() => {
     setSearchInput('')
     setSearchQuery('')
@@ -1603,91 +2400,183 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     [duplicateHost]
   )
   const handleOpenInSplit = useCallback((row: HostSummary) => setSplitPickerSource(row), [])
-  const handleOpenHostMenu = useCallback((host: HostSummary, x: number, y: number) => setContextMenu({ kind: 'host', host, x, y }), [])
 
-  const renderGroupTreeNodes = (nodes: GroupTreeNode[]) =>
-    nodes.map((node) => {
-      const grp = node.group
-      const hasChildren = node.children.length > 0
-      const expanded = Boolean(expandedGroups[grp.id])
-      const active = selectedNav === grp.id
-      const isDragOver = dragOverTarget === grp.id
+  const clearHostMenuTimers = useCallback(() => {
+    if (hostHoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hostHoverOpenTimerRef.current)
+      hostHoverOpenTimerRef.current = null
+    }
+    if (hostHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hostHoverCloseTimerRef.current)
+      hostHoverCloseTimerRef.current = null
+    }
+  }, [])
 
-      return (
-        <div key={grp.id}>
-          <div
-            role="button"
-            tabIndex={0}
-            style={{ paddingLeft: `${node.depth * 16 + 8}px` }}
-            onClick={() => setSelectedNav(grp.id)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                setSelectedNav(grp.id)
-              }
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              setContextMenu({ kind: 'group', group: grp, x: e.clientX, y: e.clientY })
-            }}
-            onDragOver={(e) => handleGroupDragOver(e, grp.id)}
-            onDragLeave={() => setDragOverTarget((prev) => (prev === grp.id ? null : prev))}
-            onDrop={(e) => handleGroupDrop(e, grp.id)}
-            className={cn(
-              'group/grp flex h-7 w-full items-center gap-2 rounded-md pr-2 text-base cursor-pointer transition-[color,background-color,transform] duration-125 active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
-              isDragOver ? 'bg-selected text-foreground ring-1 ring-brand/60' : active ? 'bg-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-            )}
-          >
-            {active || expanded ? (
-              <FolderOpen className={cn('size-4 shrink-0 transition-colors duration-125', active ? 'text-info' : 'text-info/80')} />
-            ) : (
-              <Folder className="size-4 shrink-0 text-info/70 transition-colors duration-125 group-hover/grp:text-info" />
-            )}
-            <span className="min-w-0 flex-1 truncate">{grp.name}</span>
-            {hasChildren && (
-              <button
-                type="button"
-                aria-label={expanded ? '折叠子分组' : '展开子分组'}
-                className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setExpandedGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
-                }}
-              >
-                {expanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-              </button>
-            )}
-            <span className="shrink-0 text-sm text-subtle-foreground tabular-nums group-hover/grp:hidden">{node.totalHostCount}</span>
-            <div className="hidden shrink-0 items-center gap-0.5 group-hover/grp:flex" onClick={(e) => e.stopPropagation()}>
-              <button type="button" title="新建子分组" aria-label="新建子分组" className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground" onClick={() => openCreateGroupDialog(grp)}>
-                <FolderPlus className="size-3.5" />
-              </button>
-              <button type="button" title="重命名分组" aria-label="重命名分组" className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground" onClick={() => openRenameGroupDialog(grp)}>
-                <Pencil className="size-3.5" />
-              </button>
-              <button type="button" title="删除分组" aria-label="删除分组" className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-[var(--status-danger-bg)] hover:text-danger" onClick={() => setConfirmTarget({ kind: 'group', group: grp })}>
-                <Trash2 className="size-3.5" />
-              </button>
-            </div>
-          </div>
-          {hasChildren && expanded && <div className="space-y-0.5">{renderGroupTreeNodes(node.children)}</div>}
-        </div>
-      )
-    })
+  useEffect(() => {
+    const id = hostHoverMenuIdRef.current
+    return () => {
+      clearHostMenuTimers()
+      releaseHoverMenu(id)
+    }
+  }, [clearHostMenuTimers])
+
+  const closeHostContextMenu = useCallback(() => {
+    clearHostMenuTimers()
+    releaseHoverMenu(hostHoverMenuIdRef.current)
+    setContextMenu(null)
+  }, [clearHostMenuTimers])
+
+  const handleOpenHostMenu = useCallback(
+    (host: HostSummary, x: number, y: number) => {
+      clearHostMenuTimers()
+      claimHoverMenu(hostHoverMenuIdRef.current, () => {
+        clearHostMenuTimers()
+        setContextMenu(null)
+      })
+      setContextMenu({ kind: 'host', host, x, y, source: 'context' })
+    },
+    [clearHostMenuTimers]
+  )
+
+  const handleOpenGroupMenu = useCallback(
+    (group: Group, x: number, y: number, source: 'context' | 'click' = 'context') => {
+      clearHostMenuTimers()
+      claimHoverMenu(hostHoverMenuIdRef.current, () => {
+        clearHostMenuTimers()
+        setContextMenu(null)
+      })
+      setContextMenu({ kind: 'group', group, x, y, source })
+    },
+    [clearHostMenuTimers]
+  )
+
+  const handleHoverHostMenuEnter = useCallback(
+    (host: HostSummary, el: HTMLElement) => {
+      if (hostHoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hostHoverCloseTimerRef.current)
+        hostHoverCloseTimerRef.current = null
+      }
+      const cur = contextMenuRef.current
+      if (cur?.kind === 'host' && cur.host.id === host.id) return
+
+      if (hostHoverOpenTimerRef.current !== null) {
+        window.clearTimeout(hostHoverOpenTimerRef.current)
+      }
+      const delay = cur?.kind === 'host' && cur.source === 'hover' ? 40 : 90
+      hostHoverOpenTimerRef.current = window.setTimeout(() => {
+        hostHoverOpenTimerRef.current = null
+        if (!el.isConnected) return
+        const r = el.getBoundingClientRect()
+        const anchorRect: MenuAnchorRect = {
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom
+        }
+        claimHoverMenu(hostHoverMenuIdRef.current, () => {
+          clearHostMenuTimers()
+          setContextMenu(null)
+        })
+        setContextMenu({
+          kind: 'host',
+          host,
+          x: anchorRect.right,
+          y: anchorRect.bottom + 4,
+          source: 'hover',
+          anchorRect
+        })
+      }, delay)
+    },
+    [clearHostMenuTimers]
+  )
+
+  const handleHoverHostMenuLeave = useCallback(() => {
+    if (hostHoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hostHoverOpenTimerRef.current)
+      hostHoverOpenTimerRef.current = null
+    }
+    if (contextMenuRef.current?.source !== 'hover') return
+    if (hostHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hostHoverCloseTimerRef.current)
+    }
+    hostHoverCloseTimerRef.current = window.setTimeout(() => {
+      hostHoverCloseTimerRef.current = null
+      if (contextMenuRef.current?.source === 'hover') {
+        releaseHoverMenu(hostHoverMenuIdRef.current)
+        setContextMenu(null)
+      }
+    }, 190)
+  }, [])
+
+  const handleClickHostMenu = useCallback(
+    (host: HostSummary, el: HTMLElement) => {
+      clearHostMenuTimers()
+      const cur = contextMenuRef.current
+      const r = el.getBoundingClientRect()
+      const anchorRect: MenuAnchorRect = {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom
+      }
+      if (cur?.kind === 'host' && cur.host.id === host.id) {
+        if (cur.source === 'hover') {
+          setContextMenu({ ...cur, source: 'click', anchorRect })
+          return
+        }
+        releaseHoverMenu(hostHoverMenuIdRef.current)
+        setContextMenu(null)
+        return
+      }
+      handleSelectRow(host.id)
+      claimHoverMenu(hostHoverMenuIdRef.current, () => {
+        clearHostMenuTimers()
+        setContextMenu(null)
+      })
+      setContextMenu({
+        kind: 'host',
+        host,
+        x: anchorRect.right,
+        y: anchorRect.bottom + 4,
+        source: 'click',
+        anchorRect
+      })
+    },
+    [clearHostMenuTimers, handleSelectRow]
+  )
+
+  const handleHostMenuPointerEnter = useCallback(() => {
+    if (hostHoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hostHoverCloseTimerRef.current)
+      hostHoverCloseTimerRef.current = null
+    }
+  }, [])
+
+  const handleHostMenuPointerLeave = useCallback(() => {
+    handleHoverHostMenuLeave()
+  }, [handleHoverHostMenuLeave])
+
+  const activeMenuHostId = contextMenu?.kind === 'host' ? contextMenu.host.id : null
 
   const navItems = [
-    { id: 'all', label: '全部主机', count: hosts.length, icon: Layers, tone: 'text-info', droppable: true },
-    { id: 'favorites', label: '收藏', count: favoriteHosts.length, icon: Star, tone: 'text-warning', droppable: false },
-    { id: 'recent', label: '最近', count: recentHosts.length, icon: Clock, tone: 'text-success', droppable: false },
-    { id: 'frequent', label: '常用', count: frequentHosts.length, icon: Flame, tone: 'text-env-orange', droppable: false }
+    { id: 'all', label: t('hosts.allHosts'), count: hosts.length, icon: Layers, tone: 'text-info', droppable: true },
+    { id: 'favorites', label: t('hosts.favorites'), count: favoriteHosts.length, icon: Star, tone: 'text-warning', droppable: false },
+    { id: 'recent', label: t('hosts.recent'), count: recentHosts.length, icon: Clock, tone: 'text-success', droppable: false },
+    { id: 'frequent', label: t('hosts.frequent'), count: frequentHosts.length, icon: Flame, tone: 'text-env-orange', droppable: false }
   ] as const
 
-  const renderMobileCard = (row: HostSummary, offsetY?: number) => (
+  const renderMobileCard = (
+    row: HostSummary,
+    offsetY?: number,
+    rowIndex?: number,
+    measureRef?: (el: HTMLElement | null) => void
+  ) => (
     <MobileHostCard
       key={row.id}
       host={row}
       offsetY={offsetY}
+      rowIndex={rowIndex}
+      measureRef={measureRef}
       isConnecting={connectingIds.has(row.id)}
       privacyMask={prefs.privacyMask}
       onConnect={handleConnect}
@@ -1695,20 +2584,32 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     />
   )
 
-  const renderDesktopRow = (row: HostSummary, offsetY?: number) => (
+  const renderDesktopRow = (
+    row: HostSummary,
+    opts?: {
+      offsetY?: number
+      rowIndex?: number
+      measureRef?: (el: HTMLElement | null) => void
+      layout?: TableLayoutConfig
+      stickyBgClass?: string
+    }
+  ) => (
     <HostRow
       key={row.id}
       host={row}
-      layout={tableLayout}
-      offsetY={offsetY}
+      layout={opts?.layout ?? tableLayout}
+      stickyBgClass={opts?.stickyBgClass}
+      offsetY={opts?.offsetY}
+      rowIndex={opts?.rowIndex}
+      measureRef={opts?.measureRef}
       isChecked={checkedSet.has(row.id)}
-      hasAnyChecked={checkedIds.length > 0}
       isSelected={selectedHostId === row.id}
       isConnecting={connectingIds.has(row.id)}
       activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
       metricsEnabled={prefs.showHostMetrics}
       privacyMask={prefs.privacyMask}
       showExtensions={prefs.showExtensions}
+      isZh={isZh}
       onSelect={handleSelectRow}
       onToggleChecked={toggleRowChecked}
       onToggleFavorite={handleToggleFav}
@@ -1717,85 +2618,16 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       onEdit={handleEditHost}
       onCopyAddress={handleCopyAddress}
       onOpenHostMenu={handleOpenHostMenu}
+      isMenuOpen={activeMenuHostId === row.id}
+      onHoverHostMenuEnter={handleHoverHostMenuEnter}
+      onHoverHostMenuLeave={handleHoverHostMenuLeave}
+      onClickHostMenu={handleClickHostMenu}
       onDragStartHost={handleDragStartHost}
     />
   )
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-surface-2">
-      {!isMobile && !prefs.sidebarCollapsed && (
-        <>
-          <aside style={{ width: `${sidebarWidth}px` }} className="flex h-full shrink-0 flex-col bg-surface-1 select-none">
-            <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3">
-              <span className="text-base font-semibold text-foreground">主机</span>
-              <div className="flex items-center gap-0.5">
-                <TipBtn tip="新建分组" onClick={() => openCreateGroupDialog(null)}><FolderPlus className="size-3.5" /></TipBtn>
-                <TipBtn tip="收起侧栏" onClick={() => void updatePrefs({ sidebarCollapsed: true })}><PanelLeft className="size-3.5" /></TipBtn>
-              </div>
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-              <div className="space-y-0.5">
-                {navItems.map((item) => {
-                  const Icon = item.icon
-                  const active = selectedNav === item.id
-                  const isDragOver = item.droppable && dragOverTarget === '__ungroup__'
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setSelectedNav(item.id)}
-                      onDragOver={item.droppable ? (e) => handleGroupDragOver(e, '__ungroup__') : undefined}
-                      onDragLeave={item.droppable ? () => setDragOverTarget((prev) => (prev === '__ungroup__' ? null : prev)) : undefined}
-                      onDrop={item.droppable ? (e) => handleGroupDrop(e, '') : undefined}
-                      className={cn(
-                        'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-base transition-[color,background-color,box-shadow,transform] duration-125 ease-[var(--ease-press)] active:scale-[0.985] outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
-                        isDragOver
-                          ? 'bg-selected text-foreground ring-1 ring-brand/60'
-                          : active
-                            ? 'bg-selected font-medium text-foreground shadow-[var(--btn-secondary-shadow)]'
-                            : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-                      )}
-                    >
-                      <Icon className={cn('size-4 shrink-0 transition-opacity duration-125', item.tone, active ? 'opacity-100' : 'opacity-80 group-hover:opacity-100')} />
-                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                      <span className="shrink-0 text-sm text-subtle-foreground tabular-nums">{item.count}</span>
-                    </button>
-                  )
-                })}
-              </div>
-
-              <div className="mx-2 my-3 h-px bg-line-subtle" aria-hidden="true" />
-
-              <div>
-                <div className="group/sec flex h-6 items-center justify-between px-2">
-                  <span className="text-xs font-medium tracking-[0.02em] text-subtle-foreground">分组</span>
-                  <button
-                    type="button"
-                    title="新建分组"
-                    aria-label="新建分组"
-                    onClick={() => openCreateGroupDialog(null)}
-                    className="inline-flex size-5 items-center justify-center rounded-sm text-subtle-foreground opacity-0 transition-opacity duration-125 group-hover/sec:opacity-100 hover:bg-hover hover:text-foreground focus-visible:opacity-100"
-                  >
-                    <Plus className="size-3.5" />
-                  </button>
-                </div>
-                {groupTree.length > 0 && <div className="mt-0.5 space-y-0.5">{renderGroupTreeNodes(groupTree)}</div>}
-              </div>
-            </div>
-          </aside>
-
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整侧栏宽度"
-            data-separator={resizingSidebar ? 'active' : undefined}
-            onPointerDown={handleSidebarResizeStart}
-            className="arc-split-handle-v"
-          />
-        </>
-      )}
-
       {isMobile && mobileDrawerOpen && (
         <div className="fixed inset-0 z-40 flex bg-[var(--overlay)]" onClick={() => setMobileDrawerOpen(false)}>
           <aside className="flex h-full w-72 max-w-[82vw] flex-col border-r border-line-subtle bg-surface-1 pt-safe pb-safe shadow-[var(--shadow-dialog)]" onClick={(e) => e.stopPropagation()}>
@@ -1863,7 +2695,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                               e.stopPropagation()
                               setMobileDrawerOpen(false)
                               const rect = e.currentTarget.getBoundingClientRect()
-                              setContextMenu({ kind: 'group', group: grpObj, x: rect.right, y: rect.bottom + 4 })
+                              handleOpenGroupMenu(grpObj, rect.right, rect.bottom + 4, 'click')
                             }}
                             className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
                           >
@@ -1952,15 +2784,13 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
           </header>
         ) : (
           <header className="flex h-11 shrink-0 items-center justify-between gap-3 bg-surface-2 px-4">
-            <div className="flex min-w-0 items-center gap-2.5">
-              {prefs.sidebarCollapsed && (
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <TipBtn tip="展开侧栏" size="icon-md" onClick={() => void updatePrefs({ sidebarCollapsed: false })}><PanelLeftOpen className="size-4" /></TipBtn>
-                  <h2 className="text-md font-semibold tracking-[-0.01em] text-foreground whitespace-nowrap">{currentNavTitle}</h2>
-                </div>
-              )}
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+                <h2 title={currentNavTitle} className="max-w-44 truncate text-md font-semibold tracking-[-0.01em] text-foreground">{currentNavTitle}</h2>
+                <span className="font-mono text-sm text-subtle-foreground tabular-nums">{filteredHosts.length}</span>
+              </div>
 
-              <div className="flex h-7 w-70 min-w-50 shrink items-center rounded-md border border-line bg-[var(--control-bg)] shadow-[var(--btn-secondary-shadow)] transition-[border-color,background-color,box-shadow] duration-130 ease-[var(--ease-out)] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-within:border-brand/80 focus-within:bg-[var(--control-bg-focus)] focus-within:ring-2 focus-within:ring-brand/25">
+              <div className="flex h-7 min-w-40 flex-1 max-w-90 items-center rounded-md border border-line bg-[var(--control-bg)] shadow-[var(--btn-secondary-shadow)] transition-[border-color,background-color,box-shadow] duration-130 ease-[var(--ease-out)] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-within:border-brand/80 focus-within:bg-[var(--control-bg-focus)] focus-within:ring-2 focus-within:ring-brand/25">
                 <Search className="ml-2.5 size-3.5 shrink-0 text-subtle-foreground" />
                 <input
                   ref={searchInputRef}
@@ -1968,14 +2798,14 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   onKeyDown={handleKeyboardNavigation}
-                  placeholder="搜索主机或 user@host 直连"
-                  aria-label="搜索主机或输入 user@host:port 直连"
+                  placeholder={t('hosts.searchPlaceholder')}
+                  aria-label={t('hosts.searchPlaceholder')}
                   className="min-w-0 flex-1 bg-transparent px-2 text-base text-foreground placeholder:text-subtle-foreground outline-none"
                 />
                 {searchInput && (
                   <button
                     type="button"
-                    aria-label="清空搜索"
+                    aria-label={isZh ? '清空搜索' : 'Clear search'}
                     onClick={() => { setSearchInput(''); setSearchQuery(''); searchInputRef.current?.focus() }}
                     className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground"
                   >
@@ -1985,62 +2815,142 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                 <span className="mx-1 h-3.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <button type="button" title="切换搜索范围" className="mr-1 inline-flex h-5 shrink-0 items-center gap-0.5 rounded-sm px-1.5 text-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground outline-none">
-                      <span>{searchScope === 'all' ? '全部' : '当前组'}</span>
+                    <button type="button" title={isZh ? '切换搜索范围' : 'Switch search scope'} className="mr-1 inline-flex h-5 shrink-0 items-center gap-0.5 rounded-sm px-1.5 text-sm whitespace-nowrap text-muted-foreground transition-colors outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40">
+                      <span>{searchScope === 'all' ? t('common.all') : isZh ? '当前组' : 'Group'}</span>
                       <ChevronDown className="size-3" />
                     </button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-32">
-                    <DropdownMenuCheckboxItem checked={searchScope === 'current'} onCheckedChange={() => setSearchScope('current')}>当前组</DropdownMenuCheckboxItem>
-                    <DropdownMenuCheckboxItem checked={searchScope === 'all'} onCheckedChange={() => setSearchScope('all')}>全部主机</DropdownMenuCheckboxItem>
+                  <DropdownMenuContent align="end" className="w-36">
+                    <DropdownMenuCheckboxItem checked={searchScope === 'current'} onCheckedChange={() => setSearchScope('current')}>{isZh ? '当前组' : 'Current Group'}</DropdownMenuCheckboxItem>
+                    <DropdownMenuCheckboxItem checked={searchScope === 'all'} onCheckedChange={() => setSearchScope('all')}>{t('hosts.allHosts')}</DropdownMenuCheckboxItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {/* 4 视图切换：网格卡片 / 列表表格 / 树形分组 / 监控看板 */}
+              <div
+                role="tablist"
+                aria-label={isZh ? '切换主机视图' : 'Switch host view'}
+                className="flex h-7 items-center rounded-md border border-line-subtle bg-surface-1 p-0.5"
+              >
+                {(
+                  [
+                    { id: 'grid', label: t('hosts.viewGrid'), icon: LayoutGrid },
+                    { id: 'list', label: t('hosts.viewList'), icon: List },
+                    { id: 'tree', label: t('hosts.viewTree'), icon: FolderTree },
+                    { id: 'monitor', label: t('hosts.viewMonitor'), icon: Activity }
+                  ] as const
+                ).map((mode) => {
+                  const ModeIcon = mode.icon
+                  const active = hostViewMode === mode.id
+                  return (
+                    <Tooltip key={mode.id}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          aria-label={mode.label}
+                          onClick={() => void updatePrefs({ hostViewMode: mode.id })}
+                          className={cn(
+                            'inline-flex h-6 items-center justify-center rounded-sm px-2 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                            active
+                              ? 'bg-surface-3 text-foreground shadow-[var(--btn-secondary-shadow)]'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          <ModeIcon className="size-3.5" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>{mode.label}</TooltipContent>
+                    </Tooltip>
+                  )
+                })}
+              </div>
+
               <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}>
-                <Plus className="size-3.5" /><span>新建主机</span>
+                <Plus className="size-3.5" /><span>{t('hosts.newHost')}</span>
               </Button>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button variant="secondary" size="md" aria-pressed={prefs.showHostMetrics} aria-label="实时资源" onClick={() => void handleToggleMetrics(!prefs.showHostMetrics)}>
-                    <Activity className="size-3.5" /><span>资源</span>
-                    {prefs.showHostMetrics && <span className="arc-status-pulse size-1.5 rounded-full bg-success text-success" />}
+                  <Button
+                    variant="secondary"
+                    size={compactToolbarActions ? 'icon-md' : 'md'}
+                    aria-pressed={prefs.showHostMetrics}
+                    aria-label={isZh ? '实时资源' : 'Live Metrics'}
+                    className="relative"
+                    onClick={() => void handleToggleMetrics(!prefs.showHostMetrics)}
+                  >
+                    <Activity className="size-3.5" />
+                    {!compactToolbarActions && <span>{isZh ? '资源' : 'Metrics'}</span>}
+                    {prefs.showHostMetrics && (
+                      <span
+                        className={cn(
+                          'arc-status-pulse size-1.5 rounded-full bg-success text-success',
+                          compactToolbarActions && 'absolute top-1 right-1'
+                        )}
+                      />
+                    )}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{prefs.showHostMetrics ? '关闭实时资源采集' : '开启实时资源采集'}</TooltipContent>
+                <TooltipContent>
+                  {prefs.showHostMetrics
+                    ? isZh ? '关闭实时资源采集' : 'Disable live metrics'
+                    : isZh ? '开启实时资源采集' : 'Enable live metrics'}
+                </TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button variant="secondary" size="md" aria-pressed={prefs.privacyMask} aria-label="隐私打码" onClick={() => void updatePrefs({ privacyMask: !prefs.privacyMask })}>
-                    {prefs.privacyMask ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}<span>隐私</span>
+                  <Button
+                    variant="secondary"
+                    size={compactToolbarActions ? 'icon-md' : 'md'}
+                    aria-pressed={prefs.privacyMask}
+                    aria-label={isZh ? '隐私打码' : 'Privacy Mask'}
+                    onClick={() => void updatePrefs({ privacyMask: !prefs.privacyMask })}
+                  >
+                    {prefs.privacyMask ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                    {!compactToolbarActions && <span>{isZh ? '隐私' : 'Mask'}</span>}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{prefs.privacyMask ? '恢复显示主机地址' : '隐藏地址尾段'}</TooltipContent>
+                <TooltipContent>
+                  {prefs.privacyMask
+                    ? isZh ? '恢复显示主机地址' : 'Show full addresses'
+                    : isZh ? '隐藏地址尾段' : 'Mask host addresses'}
+                </TooltipContent>
               </Tooltip>
-              <DropdownMenu modal={false} open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+              <DropdownMenu openOnHover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="secondary" size="md" aria-label="更多操作" onMouseEnter={openMoreMenuHover} onMouseLeave={scheduleCloseMoreMenu}>
-                    <MoreHorizontal className="size-3.5" /><span>更多</span>
-                    <ChevronDown className={cn('size-3 text-muted-foreground transition-transform duration-140 ease-[var(--ease-spring)]', moreMenuOpen && 'rotate-180')} />
+                  <Button
+                    variant="secondary"
+                    size={compactToolbarActions ? 'icon-md' : 'md'}
+                    aria-label={isZh ? '更多操作' : 'More actions'}
+                  >
+                    <MoreHorizontal className="size-3.5" />
+                    {!compactToolbarActions && (
+                      <>
+                        <span>{t('common.more')}</span>
+                        <ChevronDown className={cn('size-3 text-muted-foreground transition-transform duration-140 ease-[var(--ease-spring)]', moreMenuOpen && 'rotate-180')} />
+                      </>
+                    )}
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" sideOffset={6} className="w-48" onMouseEnter={openMoreMenuHover} onMouseLeave={scheduleCloseMoreMenu}>
+                <DropdownMenuContent align="end" sideOffset={6} className="w-48">
                   {[
-                    { key: 'ie', icon: ArrowUpDown, label: '导入导出主机', onClick: () => useUiStore.getState().openImportExportModal('ssh-config') },
-                    { key: 'probe', icon: RefreshCw, iconCls: probingNow ? 'animate-spin' : undefined, label: '刷新延迟状态', onClick: () => void handleProbeNow() },
-                    { key: 'list', icon: Server, iconCls: loading ? 'opacity-60' : undefined, label: '刷新主机列表', onClick: () => void refreshList() }
+                    { key: 'ie', icon: ArrowUpDown, label: t('hosts.importExport'), onClick: () => useUiStore.getState().openImportExportModal('ssh-config') },
+                    { key: 'probe', icon: RefreshCw, iconCls: probingNow ? 'animate-spin' : undefined, label: t('hosts.probeAll'), onClick: () => void handleProbeNow() },
+                    { key: 'list', icon: Server, iconCls: loading ? 'opacity-60' : undefined, label: isZh ? '刷新主机列表' : 'Refresh Host List', onClick: () => void refreshList() }
                   ].map(({ key, icon: ItemIcon, iconCls, label, onClick }) => (
                     <DropdownMenuItem key={key} onClick={onClick}>
                       <ItemIcon className={cn('size-3.5', iconCls)} /><span>{label}</span>
                     </DropdownMenuItem>
                   ))}
                   <DropdownMenuSeparator />
-                  <DropdownMenuLabel>显示列</DropdownMenuLabel>
+                  <DropdownMenuLabel>{isZh ? '显示列' : 'Columns'}</DropdownMenuLabel>
                   {COLUMN_OPTIONS.map((opt) => (
                     <DropdownMenuCheckboxItem key={opt.key} checked={colVisibleSet.has(opt.key)} onSelect={(e) => e.preventDefault()} onCheckedChange={(v) => toggleColumn(opt.key, Boolean(v))}>
-                      {opt.label}
+                      {isZh ? opt.labelZh : opt.labelEn}
                     </DropdownMenuCheckboxItem>
                   ))}
                 </DropdownMenuContent>
@@ -2061,10 +2971,12 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
             >
               <span className="flex min-w-0 items-center gap-2">
                 <Zap className="size-4 shrink-0 text-warning" />
-                <span className="font-medium">快速直连</span>
+                <span className="shrink-0 font-medium whitespace-nowrap">{t('nav.quickConnect')}</span>
                 <code className="truncate font-mono text-sm font-medium text-foreground">{quickConnect.label}</code>
                 {quickConnect.target.identityFile && (
-                  <span className="truncate font-mono text-sm text-muted-foreground">私钥 {quickConnect.target.identityFile}</span>
+                  <span className="truncate font-mono text-sm text-muted-foreground">
+                    {isZh ? `私钥 ${quickConnect.target.identityFile}` : `Key ${quickConnect.target.identityFile}`}
+                  </span>
                 )}
               </span>
               <span className="shrink-0 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs text-muted-foreground">Enter</span>
@@ -2073,32 +2985,38 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
         )}
 
         {!isMobile && checkedIds.length > 0 && (
-          <div className="mx-4 mb-2 flex shrink-0 items-center justify-between gap-3 rounded-lg bg-surface-3 px-3 py-1.5 text-base">
-            <div className="flex items-center gap-2">
-              <span className="font-medium text-foreground tabular-nums">已选 {checkedIds.length} 台</span>
+          <div className="mx-4 mb-2 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg bg-surface-3 px-3 py-1.5 text-base">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+              <span className="font-medium whitespace-nowrap text-foreground tabular-nums">
+                {t('hosts.selectedCount', { count: checkedIds.length })}
+              </span>
               <Button variant="secondary" size="sm" disabled={batchBusy} onClick={() => void handleBatchConnect()}>
                 <Play className="size-3.5" />
-                <span>连接选中</span>
+                <span>{isZh ? '连接选中' : 'Connect Selected'}</span>
               </Button>
               <Button variant="secondary" size="sm" disabled={batchBusy} onClick={() => void handleBatchSplitOpen()}>
                 <LayoutGrid className="size-3.5" />
-                <span>{checkedIds.length > 4 ? '分屏打开前4台' : '分屏打开'}</span>
+                <span>
+                  {checkedIds.length > 4
+                    ? isZh ? '分屏打开前4台' : 'Split First 4'
+                    : isZh ? '分屏打开' : 'Split Open'}
+                </span>
               </Button>
-              <DropdownMenu>
+              <DropdownMenu openOnHover>
                 <DropdownMenuTrigger asChild>
                   <Button variant="secondary" size="sm" disabled={batchBusy}>
                     <FolderInput className="size-3.5" />
-                    <span>移动分组</span>
+                    <span>{isZh ? '移动分组' : 'Move Group'}</span>
                     <ChevronDown className="size-3" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="max-h-64 w-48 overflow-y-auto">
-                  <DropdownMenuItem onClick={() => void handleMoveHostsToGroup([...checkedIds], '').then(() => setCheckedIds([]))}>
-                    <span>不分组</span>
+                  <DropdownMenuItem onClick={() => void moveHostsToGroupShared([...checkedIds], '').then(() => setCheckedIds([]))}>
+                    <span>{t('hosts.ungrouped')}</span>
                   </DropdownMenuItem>
                   {flatGroups.length > 0 && <DropdownMenuSeparator />}
                   {flatGroups.map((g) => (
-                    <DropdownMenuItem key={g.id} onClick={() => void handleMoveHostsToGroup([...checkedIds], g.id).then(() => setCheckedIds([]))}>
+                    <DropdownMenuItem key={g.id} onClick={() => void moveHostsToGroupShared([...checkedIds], g.id).then(() => setCheckedIds([]))}>
                       <span style={{ paddingLeft: `${g.depth * 12}px` }} className="inline-flex min-w-0 items-center gap-1 truncate">
                         {g.depth > 0 && <span className="text-subtle-foreground">└</span>}
                         <span className="truncate">{g.name}</span>
@@ -2109,95 +3027,349 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               </DropdownMenu>
               <Button variant="destructive-outline" size="sm" disabled={batchBusy} onClick={() => setConfirmTarget({ kind: 'batch', ids: checkedIds })}>
                 <Trash2 className="size-3.5" />
-                <span>删除选中</span>
+                <span>{isZh ? '删除选中' : 'Delete Selected'}</span>
               </Button>
             </div>
-            <Button variant="secondary" size="sm" onClick={() => setCheckedIds([])}>取消选择</Button>
+            <Button variant="secondary" size="sm" onClick={() => setCheckedIds([])}>
+              {isZh ? '取消选择' : 'Clear Selection'}
+            </Button>
           </div>
         )}
 
-        <div ref={tableScrollRef} tabIndex={0} onKeyDown={handleKeyboardNavigation} className="min-h-0 flex-1 overflow-auto outline-none arc-list-contain">
+        <div
+          ref={tableScrollRef}
+          tabIndex={0}
+          onKeyDown={handleKeyboardNavigation}
+          onPointerDown={handleMarqueePointerDown}
+          data-section="host-list"
+          className="relative min-h-0 flex-1 overflow-auto outline-none arc-list-contain"
+        >
+          {marqueeRect && (
+            <div
+              className="arc-marquee-rect absolute z-30"
+              style={{
+                left: `${marqueeRect.left}px`,
+                top: `${marqueeRect.top}px`,
+                width: `${marqueeRect.width}px`,
+                height: `${marqueeRect.height}px`
+              }}
+            />
+          )}
           {filteredHosts.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-muted-foreground">
+            !hasLoaded && loading ? (
+              <div className="flex h-full items-center justify-center">
+                <Loader2 className="size-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-muted-foreground">
               <Server className="size-8 text-subtle-foreground" />
-              <p className="text-base text-muted-foreground">{searchQuery.trim() ? '没有匹配的主机' : '暂无主机'}</p>
-              <div className="flex items-center gap-2">
+              <p className="text-base text-muted-foreground">
+                {hasSearchFilter
+                  ? isZh ? '没有匹配的主机' : 'No matching hosts'
+                  : isCustomGroupNav
+                    ? isZh ? '该分组暂无主机' : 'No hosts in this group'
+                    : selectedNav === 'favorites'
+                      ? isZh ? '暂无收藏主机' : 'No favorite hosts'
+                      : selectedNav === 'recent'
+                        ? isZh ? '暂无最近连接' : 'No recent connections'
+                        : selectedNav === 'frequent'
+                          ? isZh ? '暂无高频主机' : 'No frequently used hosts'
+                          : isZh ? '暂无主机' : 'No hosts yet'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 {quickConnect && (
                   <Button size="md" onClick={() => useUiStore.getState().openQuickConnectModal(quickConnect.rawInput)}>
                     <Zap className="size-4" />
-                    <span>直连 {quickConnect.label}</span>
+                    <span>{isZh ? `直连 ${quickConnect.label}` : `Connect ${quickConnect.label}`}</span>
                   </Button>
                 )}
-                {hasActiveFilter ? (
+                {hasSearchFilter ? (
                   <Button variant="secondary" size="md" onClick={clearFilters}>
                     <X className="size-4" />
-                    <span>清空筛选</span>
+                    <span>{isZh ? '清空筛选' : 'Clear Filter'}</span>
                   </Button>
+                ) : isCustomGroupNav ? (
+                  <>
+                    <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}>
+                      <Plus className="size-4" />
+                      <span>{t('hosts.newHost')}</span>
+                    </Button>
+                    {hosts.length > 0 && (
+                      <Button variant="secondary" size="md" onClick={clearFilters}>
+                        <span>{t('hosts.allHosts')}</span>
+                      </Button>
+                    )}
+                  </>
+                ) : selectedNav !== 'all' ? (
+                  <>
+                    <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal('')}>
+                      <Plus className="size-4" />
+                      <span>{t('hosts.newHost')}</span>
+                    </Button>
+                    {hosts.length > 0 && (
+                      <Button variant="secondary" size="md" onClick={clearFilters}>
+                        <span>{t('hosts.allHosts')}</span>
+                      </Button>
+                    )}
+                  </>
                 ) : (
                   !quickConnect && (
                     <>
-                      <Button variant="secondary" size="md" onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}>
+                      <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal('')}>
                         <Plus className="size-4" />
-                        <span>新建主机</span>
+                        <span>{t('hosts.newHost')}</span>
                       </Button>
                       <Button variant="secondary" size="md" onClick={() => useUiStore.getState().openImportExportModal('ssh-config')}>
                         <ArrowUpDown className="size-4" />
-                        <span>导入主机</span>
+                        <span>{t('hosts.importExport')}</span>
                       </Button>
                     </>
                   )
                 )}
               </div>
             </div>
+            )
           ) : isMobile ? (
             <div className="pt-2 pb-safe arc-touch-scroll">
               {useVirtual ? (
                 <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
                   {rowVirtualizer.getVirtualItems().map((vRow) => {
-                    const row = filteredHosts[vRow.index]
-                    return row ? renderMobileCard(row, vRow.start) : null
+                    const row = deferredHosts[vRow.index]
+                    return row ? renderMobileCard(row, vRow.start, vRow.index, rowVirtualizer.measureElement) : null
                   })}
                 </div>
               ) : (
-                filteredHosts.map((row) => renderMobileCard(row))
+                deferredHosts.map((row) => renderMobileCard(row))
               )}
             </div>
+          ) : deferredViewMode === 'grid' || deferredViewMode === 'monitor' ? (
+            (() => {
+              const renderCard = (row: HostSummary) =>
+                deferredViewMode === 'monitor' ? (
+                  <HostMonitorBoardCard
+                    key={row.id}
+                    host={row}
+                    isChecked={checkedSet.has(row.id)}
+                    isSelected={selectedHostId === row.id}
+                    isConnecting={connectingIds.has(row.id)}
+                    metricsEnabled={prefs.showHostMetrics}
+                    privacyMask={prefs.privacyMask}
+                    isZh={isZh}
+                    onEnableMetrics={() => void handleToggleMetrics(true)}
+                    onSelect={handleSelectRow}
+                    onToggleChecked={toggleRowChecked}
+                    onConnect={handleConnect}
+                    onOpenInSplit={handleOpenInSplit}
+                    onEdit={handleEditHost}
+                    onOpenHostMenu={handleOpenHostMenu}
+                    isMenuOpen={activeMenuHostId === row.id}
+                    onHoverHostMenuEnter={handleHoverHostMenuEnter}
+                    onHoverHostMenuLeave={handleHoverHostMenuLeave}
+                    onClickHostMenu={handleClickHostMenu}
+                  />
+                ) : (
+                  <HostGridCard
+                    key={row.id}
+                    host={row}
+                    isChecked={checkedSet.has(row.id)}
+                    isSelected={selectedHostId === row.id}
+                    isConnecting={connectingIds.has(row.id)}
+                    activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
+                    metricsEnabled={prefs.showHostMetrics}
+                    privacyMask={prefs.privacyMask}
+                    showExtensions={prefs.showExtensions}
+                    isZh={isZh}
+                    onSelect={handleSelectRow}
+                    onToggleChecked={toggleRowChecked}
+                    onToggleFavorite={handleToggleFav}
+                    onConnect={handleConnect}
+                    onOpenInSplit={handleOpenInSplit}
+                    onEdit={handleEditHost}
+                    onCopyAddress={handleCopyAddress}
+                    onOpenHostMenu={handleOpenHostMenu}
+                    isMenuOpen={activeMenuHostId === row.id}
+                    onHoverHostMenuEnter={handleHoverHostMenuEnter}
+                    onHoverHostMenuLeave={handleHoverHostMenuLeave}
+                    onClickHostMenu={handleClickHostMenu}
+                    onDragStartHost={handleDragStartHost}
+                  />
+                )
+
+              if (useGridVirtual) {
+                return (
+                  <div className="p-4">
+                    <div style={{ height: `${gridRowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
+                      {gridRowVirtualizer.getVirtualItems().map((vRow) => {
+                        const rowItems = gridRows[vRow.index]
+                        if (!rowItems) return null
+                        return (
+                          <div
+                            key={vRow.key}
+                            ref={gridRowVirtualizer.measureElement}
+                            data-index={vRow.index}
+                            className="grid gap-3 pb-3"
+                            style={{
+                              position: 'absolute',
+                              top: 0,
+                              left: 0,
+                              width: '100%',
+                              transform: `translateY(${vRow.start}px)`,
+                              gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`
+                            }}
+                          >
+                            {rowItems.map(renderCard)}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              }
+
+              return (
+                <div
+                  className={
+                    deferredViewMode === 'monitor'
+                      ? 'grid grid-cols-[repeat(auto-fill,minmax(296px,1fr))] gap-3 p-4'
+                      : 'grid grid-cols-[repeat(auto-fill,minmax(276px,1fr))] gap-3 p-4'
+                  }
+                >
+                  {deferredHosts.map(renderCard)}
+                </div>
+              )
+            })()
+          ) : deferredViewMode === 'tree' ? (
+            <div className="space-y-3 p-4">
+              {(() => {
+                const buckets = new Map<string, HostSummary[]>()
+                for (const h of deferredHosts) {
+                  const key = h.groupId || '__ungrouped__'
+                  const arr = buckets.get(key)
+                  if (arr) arr.push(h)
+                  else buckets.set(key, [h])
+                }
+                const sections: Array<{ id: string; title: string; depth: number; list: HostSummary[] }> = []
+                for (const g of flatGroups) {
+                  const list = buckets.get(g.id)
+                  if (list && list.length > 0) {
+                    sections.push({ id: g.id, title: g.name, depth: g.depth, list })
+                    buckets.delete(g.id)
+                  }
+                }
+                const ungrouped = buckets.get('__ungrouped__')
+                if (ungrouped && ungrouped.length > 0) {
+                  sections.push({ id: '__ungrouped__', title: t('hosts.ungrouped'), depth: 0, list: ungrouped })
+                  buckets.delete('__ungrouped__')
+                }
+                for (const [orphanId, list] of buckets.entries()) {
+                  sections.push({ id: orphanId, title: groupNameById[orphanId] || t('hosts.ungrouped'), depth: 0, list })
+                }
+
+                const colFlags = {
+                  address: colVisibleSet.has('address'),
+                  latency: colVisibleSet.has('latency'),
+                  metrics: colVisibleSet.has('metrics'),
+                  note: colVisibleSet.has('note')
+                }
+
+                return sections.map((sec) => {
+                  const collapsed = Boolean(treeCollapsedGroups[sec.id])
+                  const indentPx = Math.min(sec.depth, 4) * 14
+                  const effectiveTreeWidth =
+                    mainWidth > 0 ? Math.max(360, mainWidth - 46 - indentPx) : 0
+                  const sectionLayout = buildTableLayout(colFlags, effectiveTreeWidth)
+                  return (
+                    <div
+                      key={sec.id}
+                      style={{ marginLeft: `${indentPx}px` }}
+                      className="overflow-hidden rounded-xl border border-line-subtle bg-surface-3 shadow-[var(--shadow-card)]"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={!collapsed}
+                        onClick={() =>
+                          setTreeCollapsedGroups((prev) => ({ ...prev, [sec.id]: !prev[sec.id] }))
+                        }
+                        className={cn(
+                          'flex h-9 w-full items-center gap-2 px-3 text-left text-sm font-medium text-foreground transition-colors outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/40',
+                          collapsed ? 'rounded-xl' : 'rounded-t-xl'
+                        )}
+                      >
+                        {collapsed ? (
+                          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        <FolderOpen className="size-4 shrink-0 text-info/80" />
+                        <span className="min-w-0 flex-1 truncate">{sec.title}</span>
+                        <span className="shrink-0 rounded-sm bg-hover px-1.5 font-mono text-xs tabular-nums text-subtle-foreground">
+                          {sec.list.length}
+                        </span>
+                      </button>
+                      {!collapsed && (
+                        <div className="overflow-x-auto border-t border-line-subtle">
+                          <div
+                            style={{ minWidth: `${sectionLayout.minWidthPx}px` }}
+                            className="p-1"
+                          >
+                            {sec.list.map((row) =>
+                              renderDesktopRow(row, {
+                                layout: sectionLayout,
+                                stickyBgClass: 'bg-surface-3'
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              })()}
+            </div>
           ) : (
-            <div key={selectedNav} style={{ minWidth: `${tableLayout.minWidthPx}px` }} className="w-full px-2 pb-2 arc-view-enter">
+            <div style={{ minWidth: `${tableLayout.minWidthPx}px` }} className="w-full px-3 pb-3">
               <div
                 role="row"
                 style={{ gridTemplateColumns: tableLayout.gridTemplateColumns }}
-                className="group/thead sticky top-0 z-20 grid h-8 w-full items-center border-b border-line-subtle bg-surface-2 text-sm font-medium tracking-[0.01em] text-muted-foreground"
+                className="sticky top-0 z-20 grid h-8 w-full items-center border-b border-line-subtle bg-surface-2 text-xs font-medium tracking-[0.01em] text-muted-foreground"
               >
                 <div className="flex items-center justify-center px-1.5">
-                  <div className={cn('flex items-center justify-center transition-opacity duration-125', checkedIds.length > 0 ? 'opacity-100' : 'opacity-0 group-hover/thead:opacity-100 focus-within:opacity-100')}>
-                    <Checkbox checked={allChecked ? true : someChecked ? 'indeterminate' : false} aria-label="全选主机" onCheckedChange={(v) => setCheckedIds(v ? filteredHosts.map((h) => h.id) : [])} />
+                  <div className="flex items-center justify-center">
+                    <Checkbox checked={allChecked ? true : someChecked ? 'indeterminate' : false} aria-label={isZh ? '全选主机' : 'Select all hosts'} onCheckedChange={(v) => setCheckedIds(v ? filteredHosts.map((h) => h.id) : [])} />
                   </div>
                 </div>
-                <div className="px-2.5 text-center">名称</div>
-                {tableLayout.showAddressCol && <div className="px-2.5 text-center">地址</div>}
-                {tableLayout.showLatencyCol && <div className="px-2.5 text-center">延迟</div>}
+                <div className="px-2.5 text-left">{isZh ? '名称' : 'Name'}</div>
+                {tableLayout.showAddressCol && <div className="px-2.5 text-left">{t('hosts.hostAddress')}</div>}
+                {tableLayout.showLatencyCol && <div className="px-2.5 text-center">{t('hosts.latency')}</div>}
                 {tableLayout.showMetricsCol && (
-                  <div className="flex items-center justify-center gap-1.5 px-2.5">
-                    <span>实时资源</span>
-                    <Switch size="sm" aria-label="开关实时资源采集" checked={prefs.showHostMetrics} onCheckedChange={(v) => void handleToggleMetrics(v)} />
+                  <div className="flex items-center justify-start gap-1.5 px-2.5">
+                    <span>{isZh ? '实时资源' : 'Metrics'}</span>
+                    <Switch size="sm" aria-label={isZh ? '开关实时资源采集' : 'Toggle live metrics'} checked={prefs.showHostMetrics} onCheckedChange={(v) => void handleToggleMetrics(v)} />
                   </div>
                 )}
-                {tableLayout.showNoteCol && <div className="px-2.5 text-center">备注</div>}
-                <div className="sticky right-0 z-20 flex h-full items-center justify-center bg-surface-2 px-1.5">操作</div>
+                {tableLayout.showNoteCol && <div className="px-2.5 text-left">{isZh ? '备注' : 'Note'}</div>}
+                <div className="sticky right-0 z-20 flex h-full items-center justify-center bg-surface-2 px-2">
+                  {isZh ? '操作' : 'Actions'}
+                </div>
               </div>
 
-              <div className="pt-1">
+              <div className="pt-0.5">
                 {useVirtual ? (
                   <div role="rowgroup" style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
                     {rowVirtualizer.getVirtualItems().map((vRow) => {
-                      const row = filteredHosts[vRow.index]
-                      return row ? renderDesktopRow(row, vRow.start) : null
+                      const row = deferredHosts[vRow.index]
+                      return row
+                        ? renderDesktopRow(row, {
+                            offsetY: vRow.start,
+                            rowIndex: vRow.index,
+                            measureRef: rowVirtualizer.measureElement
+                          })
+                        : null
                     })}
                   </div>
                 ) : (
-                  <div role="rowgroup" className="space-y-0.5">
-                    {filteredHosts.map((row) => renderDesktopRow(row))}
+                  <div role="rowgroup">
+                    {deferredHosts.map((row) => renderDesktopRow(row))}
                   </div>
                 )}
               </div>
@@ -2210,7 +3382,10 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
         menu={contextMenu}
         flatGroups={flatGroups}
         activeSessionCountByHost={activeSessionCountByHost}
-        onClose={() => setContextMenu(null)}
+        isZh={isZh}
+        onClose={closeHostContextMenu}
+        onMenuPointerEnter={handleHostMenuPointerEnter}
+        onMenuPointerLeave={handleHostMenuPointerLeave}
         onConnect={handleConnect}
         onOpenInSplit={handleOpenInSplit}
         onEditHost={handleEditHost}
@@ -2219,7 +3394,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
         onCopyAddress={handleCopyAddress}
         onCopySshCommand={handleCopySshCommand}
         onCopyConnInfo={handleCopyConnInfo}
-        onMoveHostToGroup={(ids, groupId) => void handleMoveHostsToGroup(ids, groupId)}
+        onMoveHostToGroup={(ids, groupId) => void moveHostsToGroupShared(ids, groupId)}
         onDeleteHost={(host) => setConfirmTarget({ kind: 'host', host })}
         onNewHostInGroup={(groupId) => useUiStore.getState().openNewHostModal(groupId)}
         onNewSubGroup={openCreateGroupDialog}
@@ -2229,8 +3404,20 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
 
       <PromptDialog
         open={groupDialogOpen} onOpenChange={setGroupDialogOpen}
-        title={editingGroup ? '重命名分组' : newGroupParent ? `新建子分组（${newGroupParent.name}）` : '新建分组'}
-        label="分组名称" value={groupNameInput} onValueChange={setGroupNameInput} placeholder="生产集群" onSubmit={submitGroup}
+        title={
+          editingGroup
+            ? isZh ? '重命名分组' : 'Rename Group'
+            : newGroupParent
+              ? isZh ? `新建子分组（${newGroupParent.name}）` : `New Subgroup (${newGroupParent.name})`
+              : t('hosts.newGroup')
+        }
+        label={isZh ? '分组名称' : 'Group Name'}
+        value={groupNameInput}
+        onValueChange={setGroupNameInput}
+        placeholder={isZh ? '生产集群' : 'Production Cluster'}
+        confirmText={t('common.confirm')}
+        cancelText={t('common.cancel')}
+        onSubmit={submitGroup}
       />
 
       <DualSplitPickerModal
@@ -2240,13 +3427,25 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
 
       <ConfirmDialog
         open={confirmTarget !== null} onOpenChange={(open) => { if (!open) setConfirmTarget(null) }} tone="danger"
-        title={confirmTarget?.kind === 'group' ? '删除分组' : confirmTarget?.kind === 'batch' ? '批量删除主机' : '删除主机'}
-        description={
-          confirmTarget?.kind === 'host' ? `永久删除「${confirmTarget.host.name}」，不可恢复。`
-            : confirmTarget?.kind === 'group' ? `删除分组「${confirmTarget.group.name}」，主机将移至顶级。`
-            : confirmTarget?.kind === 'batch' ? `永久删除选中的 ${confirmTarget.ids.length} 台主机？` : undefined
+        title={
+          confirmTarget?.kind === 'group'
+            ? isZh ? '删除分组' : 'Delete Group'
+            : confirmTarget?.kind === 'batch'
+              ? isZh ? '批量删除主机' : 'Delete Selected Hosts'
+              : t('hosts.deleteHost')
         }
-        confirmText="删除" onConfirm={executeConfirm}
+        description={
+          confirmTarget?.kind === 'host'
+            ? isZh ? `永久删除「${confirmTarget.host.name}」，不可恢复。` : `Permanently delete "${confirmTarget.host.name}"? This cannot be undone.`
+            : confirmTarget?.kind === 'group'
+              ? isZh ? `删除分组「${confirmTarget.group.name}」，主机将移至顶级。` : `Delete group "${confirmTarget.group.name}"? Its hosts will become ungrouped.`
+              : confirmTarget?.kind === 'batch'
+                ? isZh ? `永久删除选中的 ${confirmTarget.ids.length} 台主机？` : `Permanently delete ${confirmTarget.ids.length} selected hosts?`
+                : undefined
+        }
+        confirmText={t('common.delete')}
+        cancelText={t('common.cancel')}
+        onConfirm={executeConfirm}
       />
     </div>
   )

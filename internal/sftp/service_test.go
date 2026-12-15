@@ -4,6 +4,7 @@ import (
 	"arcssh/internal/model"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"io"
 	"net"
@@ -769,8 +770,19 @@ func TestConcurrentBatchUploadDirectoryAndDownloadPaths(t *testing.T) {
 		}
 	}
 	mu.Unlock()
-	if doneCount != 13 { // 1 aggregated UploadDirectory + 12 DownloadPaths files
-		t.Fatalf("expected 13 done events, got %d", doneCount)
+	if doneCount != 2 { // 1 aggregated UploadDirectory + 1 aggregated DownloadPaths parent task
+		t.Fatalf("expected 2 aggregated done events, got %d", doneCount)
+	}
+	var dlParentID string
+	mu.Lock()
+	for _, ev := range progress {
+		if ev.Status == "done" && ev.Direction == "download" && ev.ChildrenCount == 12 {
+			dlParentID = ev.TransferID
+		}
+	}
+	mu.Unlock()
+	if dlParentID == "" || len(s.ListTransferChildren(dlParentID)) != 12 {
+		t.Fatalf("expected aggregated download parent with 12 child records, parent=%q children=%d", dlParentID, len(s.ListTransferChildren(dlParentID)))
 	}
 
 	// Verify UploadPaths also runs file uploads concurrently on a single channel.
@@ -793,5 +805,224 @@ func TestConcurrentBatchUploadDirectoryAndDownloadPaths(t *testing.T) {
 	require(t, err)
 	if len(upResults) != 12 || opens.Load() != 1 || gate2.activeWrites.Load() < 2 {
 		t.Fatalf("unexpected concurrent UploadPaths result: len=%d opens=%d activeWrites=%d", len(upResults), opens.Load(), gate2.activeWrites.Load())
+	}
+}
+
+func TestWindowsDrivePathsListAndDeleteGuard(t *testing.T) {
+	c := sftpFixture(t, func(*sftp.Handlers) {})
+	require(t, c.MkdirAll("/C:/Users/Admin"))
+	require(t, WriteText(c, "/C:/Users/Admin/note.txt", "ok", 5))
+	require(t, WriteText(c, "/C:/top.txt", "top", 5))
+
+	// List("/C:") auto-completes to /C:/ and produces clean child paths without "//".
+	rows, err := List(c, "/C:", true)
+	require(t, err)
+	if len(rows) < 2 {
+		t.Fatalf("expected entries under /C:, got %+v", rows)
+	}
+	for _, r := range rows {
+		if strings.Contains(r.Path, "//") {
+			t.Fatalf("double slash in child path %q", r.Path)
+		}
+		if !strings.HasPrefix(r.Path, "/C:/") {
+			t.Fatalf("unexpected child path prefix %q", r.Path)
+		}
+	}
+
+	rowsSub, err := List(c, "/C:/Users/", true)
+	require(t, err)
+	if len(rowsSub) != 1 || rowsSub[0].Path != "/C:/Users/Admin" {
+		t.Fatalf("unexpected /C:/Users/ listing: %+v", rowsSub)
+	}
+
+	// Drive roots must strictly be blocked from deletion regardless of cwd.
+	for _, rootTarget := range []string{"/C:", "/C:/", "C:", "C:/", `C:\`, "/D:", "/D:/"} {
+		if err := Delete(c, rootTarget); err == nil || !strings.Contains(err.Error(), "cannot delete") {
+			t.Fatalf("Delete(%q) = %v, expected cannot delete error", rootTarget, err)
+		}
+		if _, err := resolveDeletableTarget(c, "/D:/work", rootTarget); err == nil || !strings.Contains(err.Error(), "cannot delete") {
+			t.Fatalf("resolveDeletableTarget(cwd=/D:/work, %q) = %v, expected cannot delete error", rootTarget, err)
+		}
+	}
+
+	// Normal file deletion under /C:/ remains permitted.
+	require(t, Delete(c, "/C:/top.txt"))
+	if _, err := c.Lstat("/C:/top.txt"); !os.IsNotExist(err) {
+		t.Fatalf("expected /C:/top.txt deleted, got %v", err)
+	}
+}
+
+type sftpPacketSpyConn struct {
+	io.ReadWriteCloser
+	mu          sync.Mutex
+	armed       bool
+	sawStat     bool
+	sawReadlink bool
+	bothSeen    chan struct{}
+	once        sync.Once
+	hdr         [4]byte
+	hdrRead     int
+	remain      int
+	needType    bool
+	curType     byte
+}
+
+func newSftpPacketSpyConn(rwc io.ReadWriteCloser) *sftpPacketSpyConn {
+	return &sftpPacketSpyConn{
+		ReadWriteCloser: rwc,
+		bothSeen:        make(chan struct{}),
+	}
+}
+
+func (s *sftpPacketSpyConn) arm() {
+	s.mu.Lock()
+	s.armed = true
+	s.sawStat = false
+	s.sawReadlink = false
+	s.mu.Unlock()
+}
+
+func (s *sftpPacketSpyConn) onPacketLocked(pktType byte) {
+	if !s.armed {
+		return
+	}
+	switch pktType {
+	case 17: // SSH_FXP_STAT
+		s.sawStat = true
+	case 19: // SSH_FXP_READLINK
+		s.sawReadlink = true
+	}
+	if s.sawStat && s.sawReadlink {
+		s.once.Do(func() { close(s.bothSeen) })
+	}
+}
+
+func (s *sftpPacketSpyConn) Read(p []byte) (int, error) {
+	n, err := s.ReadWriteCloser.Read(p)
+	if n > 0 {
+		s.mu.Lock()
+		data := p[:n]
+		for len(data) > 0 {
+			if s.hdrRead < 4 {
+				take := min(4-s.hdrRead, len(data))
+				copy(s.hdr[s.hdrRead:], data[:take])
+				s.hdrRead += take
+				data = data[take:]
+				if s.hdrRead == 4 {
+					s.remain = int(binary.BigEndian.Uint32(s.hdr[:]))
+					s.needType = true
+				}
+				continue
+			}
+			if s.remain == 0 {
+				s.hdrRead = 0
+				continue
+			}
+			if s.needType {
+				s.curType = data[0]
+				s.needType = false
+				s.remain--
+				data = data[1:]
+				if s.remain == 0 {
+					s.onPacketLocked(s.curType)
+					s.hdrRead = 0
+				}
+				continue
+			}
+			consume := min(s.remain, len(data))
+			s.remain -= consume
+			data = data[consume:]
+			if s.remain == 0 {
+				s.onPacketLocked(s.curType)
+				s.hdrRead = 0
+			}
+		}
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+type concurrentSymlinkGate struct {
+	sftp.FileLister
+	targetPath string
+	bothSeen   <-chan struct{}
+}
+
+func (g *concurrentSymlinkGate) waitWireConcurrency() error {
+	select {
+	case <-g.bothSeen:
+		return nil
+	case <-time.After(2 * time.Second):
+		return os.ErrDeadlineExceeded
+	}
+}
+
+func (g *concurrentSymlinkGate) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method == "Stat" && r.Filepath == g.targetPath {
+		if err := g.waitWireConcurrency(); err != nil {
+			return nil, err
+		}
+	}
+	return g.FileLister.Filelist(r)
+}
+
+func (g *concurrentSymlinkGate) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+	if ll, ok := g.FileLister.(sftp.LstatFileLister); ok {
+		return ll.Lstat(r)
+	}
+	return g.FileLister.Filelist(r)
+}
+
+func (g *concurrentSymlinkGate) Readlink(p string) (string, error) {
+	if p == g.targetPath {
+		if err := g.waitWireConcurrency(); err != nil {
+			return "", err
+		}
+	}
+	if rl, ok := g.FileLister.(interface{ Readlink(string) (string, error) }); ok {
+		return rl.Readlink(p)
+	}
+	return "", os.ErrNotExist
+}
+
+func TestListResolvesSymlinkReadLinkAndStatConcurrently(t *testing.T) {
+	linkPath := testCwd + "/concurrent-link"
+	left, right := net.Pipe()
+	require(t, left.SetDeadline(time.Now().Add(5*time.Second)))
+
+	spy := newSftpPacketSpyConn(right)
+	handlers := sftp.InMemHandler()
+	handlers.FileList = &concurrentSymlinkGate{
+		FileLister: handlers.FileList,
+		targetPath: linkPath,
+		bothSeen:   spy.bothSeen,
+	}
+	server := sftp.NewRequestServer(spy, handlers, sftp.WithStartDirectory(testCwd))
+	done := make(chan struct{})
+	go func() { defer close(done); _ = server.Serve() }()
+	t.Cleanup(func() { _ = left.Close(); _ = right.Close(); <-done })
+
+	c, err := sftp.NewClientPipe(left, left, ClientOptions()...)
+	require(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	require(t, c.MkdirAll(testCwd+"/realdir"))
+	require(t, c.Symlink("realdir", linkPath))
+
+	spy.arm()
+	rows, err := List(c, testCwd, true)
+	require(t, err)
+
+	var found bool
+	for _, row := range rows {
+		if row.Path == linkPath {
+			found = true
+			if !row.IsSymlink || !row.IsDir || row.LinkTarget != "realdir" {
+				t.Fatalf("unexpected concurrent symlink entry: %+v", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("symlink entry %q missing from listing: %+v", linkPath, rows)
 	}
 }

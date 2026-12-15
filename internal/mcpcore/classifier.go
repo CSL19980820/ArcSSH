@@ -131,14 +131,14 @@ func sensitiveWriteTarget(command string) bool {
 func Classify(tool, command, target, arguments string, rules []model.McpCustomRule) Classification {
 	c := Classification{Required: "read", Risk: "read", Reasons: []string{}}
 	switch tool {
-	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal":
+	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal", "arcssh_exec_poll", "arcssh_exec_stop":
 		if (tool == "arcssh_sftp_read" || tool == "arcssh_sftp_tail") && sensitiveCredentialArg(target) {
 			c.Required, c.Risk = "full", "high_risk"
 			c.Reasons = append(c.Reasons, "目标为系统敏感凭据路径")
 		}
-	case "arcssh_exec_readonly":
+	case "arcssh_exec_readonly", "arcssh_exec_batch_readonly":
 		if !isSafeReadCommand(command) {
-			c.Deny = "arcssh_exec_readonly 仅允许安全的只读诊断命令"
+			c.Deny = tool + " 仅允许安全的只读诊断命令"
 			return c
 		}
 	case "arcssh_sftp_write", "arcssh_sftp_relay":
@@ -147,7 +147,7 @@ func Classify(tool, command, target, arguments string, rules []model.McpCustomRu
 			c.Required, c.Risk = "full", "high_risk"
 			c.Reasons = append(c.Reasons, "目标为系统敏感路径")
 		}
-	case "arcssh_exec":
+	case "arcssh_exec", "arcssh_exec_start":
 		if !isSafeReadCommand(command) {
 			c.Required, c.Risk = "write", "write"
 			c.Reasons = append(c.Reasons, "命令包含变更、管道或非常规只读操作")

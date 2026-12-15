@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
-import { Check, FileUp } from '@/components/icons'
-import { Terminal } from '@xterm/xterm'
+import { Check, FileUp, Loader2 } from '@/components/icons'
+import { Terminal, type IMarker } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
@@ -21,11 +21,16 @@ import {
   quoteShellPath,
   type RemoteDragPayload
 } from '@/lib/remoteDrag'
-import { TerminalSemanticHighlighter } from '@/lib/terminalHighlighter'
+import {
+  getTempHighlightRules,
+  makeTempHighlightScope,
+  subscribeTempHighlights,
+  TerminalSemanticHighlighter
+} from '@/lib/terminalHighlighter'
 import { registerTerminal, type TerminalHandle } from '@/lib/terminalRegistry'
 import { resolveEffectiveTerminalTheme } from '@/lib/themes'
 import { useHostsStore } from '@/stores/hostsStore'
-import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
+import { collectLeafPanes, isPendingSessionId, useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
 import type { SessionStatus, ShellInfo, TerminalHighlightRule } from '@/types/arcssh'
@@ -61,7 +66,9 @@ import {
   looksLikeRemoteFile,
   looksLikeSelectionPath,
   navigateSftpToDir,
+  OPEN_SESSION_LOGS_EVENT,
   OPEN_SNIPPETS_EVENT,
+  OSC_7337_EVENT,
   parentDirOf,
   PASSWORD_PROMPT_RE,
   resolveTabIdForPane,
@@ -78,12 +85,16 @@ export {
   ASK_AI_EVENT,
   EXPORT_TERMINAL_LOG_EVENT,
   getTerminalDimensions,
+  OPEN_SESSION_LOGS_EVENT,
   OPEN_SNIPPETS_EVENT,
+  OSC_7337_EVENT,
   SFTP_CD_TERMINAL_EVENT,
   SFTP_REVEAL_EVENT,
   subscribeTerminalDimensions,
   type TerminalDimensions
 }
+
+const MAX_CWD_MARKERS = 200
 
 const MAX_ASK_AI_LINES = 200
 const EMPTY_HIGHLIGHT_RULES: readonly TerminalHighlightRule[] = []
@@ -154,6 +165,11 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   const prefs = useHostsStore(
     useShallow((s) => ({
       theme: s.prefs.theme,
+      themeMode: s.prefs.themeMode,
+      darkTheme: s.prefs.darkTheme,
+      lightTheme: s.prefs.lightTheme,
+      terminalThemeId: s.prefs.terminalThemeId,
+      customTerminalThemes: s.prefs.customTerminalThemes,
       accentColor: s.prefs.accentColor,
       fontSize: s.prefs.fontSize,
       fontFamily: s.prefs.fontFamily,
@@ -196,6 +212,19 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     return (focusedPaneForSession || boundPaneIds[0]) === paneId
   })
 
+  const hostTerminalThemeId = useHostsStore((s) =>
+    hostId ? s.hosts.find((h) => h.id === hostId)?.terminalThemeId : undefined
+  )
+  const isLocalSession = useSessionsStore((s) => Boolean(s.sessionById[sessionId]?.isLocal))
+  const trackedCwd = useTelemetryStore((s) =>
+    shellId ? s.cwdByShell[makeShellCwdKey(sessionId, shellId)] ?? '' : ''
+  )
+  const tempHighlightScope = useMemo(
+    () => makeTempHighlightScope(hostId, sessionId),
+    [hostId, sessionId]
+  )
+  const [tempHighlightVersion, setTempHighlightVersion] = useState(0)
+
   const webglPoolKey = paneId || shellId
   const wsUrl = shell?.wsUrl ?? ''
 
@@ -208,6 +237,10 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   const wsRef = useRef<WebSocket | null>(null)
   const highlighterRef = useRef<TerminalSemanticHighlighter | null>(null)
   const flushVisibleRef = useRef<(() => void) | null>(null)
+  const cwdMarkersRef = useRef<Array<{ marker: IMarker; cwd: string }>>([])
+  const lastPasswordBroadcastToastRef = useRef(0)
+  const isLocalSessionRef = useRef(isLocalSession)
+  isLocalSessionRef.current = isLocalSession
 
   const lastPixelRef = useRef({ w: 0, h: 0 })
   const lastRemoteSizeRef = useRef({ cols: 0, rows: 0 })
@@ -455,9 +488,17 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
 
   const broadcastIfNeeded = useCallback((payload: string) => {
     const { paneId: curPaneId, shellId: curShellId } = latestRef.current
-    if (payload && isPaneInBroadcastTargets(curPaneId)) {
-      useSessionsStore.getState().sendBroadcastInput(payload, curShellId)
+    if (!payload || !isPaneInBroadcastTargets(curPaneId)) return
+    // 安全防护：检测到密码提示态时自动暂停实时广播，杜绝将明文密码误播进其他主机命令历史
+    if (passwordPromptRef.current) {
+      const now = Date.now()
+      if (now - lastPasswordBroadcastToastRef.current > 2500) {
+        lastPasswordBroadcastToastRef.current = now
+        toast.warning('检测到密码提示，已自动暂停本次实时广播输入', { duration: 2200 })
+      }
+      return
     }
+    useSessionsStore.getState().sendBroadcastInput(payload, curShellId)
   }, [])
 
   const deliverPastePayload = useCallback(
@@ -638,10 +679,10 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     let disposed = false
 
     const initPrefs = latestRef.current.prefs
-    const { terminal: initialTheme } = resolveEffectiveTerminalTheme({
-      theme: initPrefs.theme,
-      accentColor: initPrefs.accentColor
-    })
+    const { terminal: initialTheme } = resolveEffectiveTerminalTheme(
+      initPrefs,
+      hostTerminalThemeId
+    )
 
     const term = new Terminal({
       wordSeparator: TERMINAL_WORD_SEPARATOR,
@@ -677,11 +718,34 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     term.unicode.activeVersion = '11'
     term.loadAddon(webLinksAddon)
 
+    const lookupCwdForBufferLine = (lineZeroBased: number): string | null => {
+      const markers = cwdMarkersRef.current
+      let matchedCwd: string | null = null
+      let matchedLine = -1
+      for (let i = markers.length - 1; i >= 0; i -= 1) {
+        const item = markers[i]
+        if (item.marker.isDisposed || item.marker.line < 0) continue
+        if (item.marker.line <= lineZeroBased && item.marker.line >= matchedLine) {
+          matchedLine = item.marker.line
+          matchedCwd = item.cwd
+          break
+        }
+      }
+      return matchedCwd
+    }
+
     const pathLinkDisposable = term.registerLinkProvider(
       createTerminalPathLinkProvider({
         term,
         getSessionId: () => latestRef.current.sessionId,
         getShellId: () => latestRef.current.shellId,
+        getLineCwd: lookupCwdForBufferLine,
+        isLocalSession: () => isLocalSessionRef.current,
+        onInsertCommand: (cmd) => {
+          if (!cmd) return
+          sendRawInput(cmd)
+          term.focus()
+        },
         onOpenPathMenu: (pos) => {
           setContextMenu(null)
           setSelectionBar(null)
@@ -691,6 +755,22 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         onHoverHint: setHoverWithDelay
       })
     )
+
+    // 监听标准 OSC 7337（远端唤起本地 IDE/编辑器），零 xterm 补丁
+    const osc7337Disposable = term.parser.registerOscHandler(7337, (data) => {
+      const target = (data || '').trim()
+      if (!target) return false
+      window.dispatchEvent(
+        new CustomEvent(OSC_7337_EVENT, {
+          detail: {
+            sessionId: latestRef.current.sessionId,
+            shellId: latestRef.current.shellId,
+            payload: target
+          }
+        })
+      )
+      return true
+    })
 
     const searchResultDisposable = searchAddon.onDidChangeResults((ev) => {
       if (!disposed) setSearchStats({ index: ev.resultIndex, count: ev.resultCount })
@@ -953,7 +1033,16 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       observer.disconnect()
       bufferChangeDisposable.dispose()
       pathLinkDisposable.dispose()
+      osc7337Disposable.dispose()
       searchResultDisposable.dispose()
+      for (const item of cwdMarkersRef.current) {
+        try {
+          item.marker.dispose()
+        } catch {
+          // 忽略已释放标记
+        }
+      }
+      cwdMarkersRef.current = []
       onDataDisposable.dispose()
       onResizeDisposable.dispose()
       releaseWebgl(webglPoolKey)
@@ -1028,13 +1117,14 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     const ensureHighlighter = () => {
       if (highlighterRef.current) return highlighterRef.current
       const curPrefs = latestRef.current.prefs
-      const resolved = resolveEffectiveTerminalTheme({
-        theme: curPrefs.theme,
-        accentColor: curPrefs.accentColor
-      })
+      const resolved = resolveEffectiveTerminalTheme(curPrefs, hostTerminalThemeId)
+      const mergedRules = [
+        ...getTempHighlightRules(tempHighlightScope),
+        ...curPrefs.terminalHighlightRules
+      ]
       const instance = new TerminalSemanticHighlighter(
         resolved.mode,
-        curPrefs.terminalHighlightRules,
+        mergedRules,
         resolved.terminal
       )
       highlighterRef.current = instance
@@ -1358,21 +1448,52 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     return () => cancelAnimationFrame(id)
   }, [visible, focused])
 
+  // 随 shell:cwd 变化用 term.registerMarker(0) 记录最多 200 条行级历史目录锚点，
+  // 供回滚后 Ctrl/Cmd 点击压缩包名精准还原该行输出时对应的绝对路径。
   useEffect(() => {
-    const resolvedTheme = resolveEffectiveTerminalTheme({
-      theme: prefs.theme,
-      accentColor: prefs.accentColor
+    const term = termRef.current
+    if (!term || !trackedCwd || !trackedCwd.startsWith('/') || isLocalSession) return
+    const list = cwdMarkersRef.current
+    const tail = list[list.length - 1]
+    const curAbsLine = term.buffer.active.baseY + term.buffer.active.cursorY
+    if (tail && !tail.marker.isDisposed && tail.cwd === trackedCwd && tail.marker.line === curAbsLine) {
+      return
+    }
+    const marker = term.registerMarker(0)
+    if (!marker) return
+    list.push({ marker, cwd: trackedCwd })
+    while (list.length > MAX_CWD_MARKERS) {
+      const oldest = list.shift()
+      try {
+        oldest?.marker.dispose()
+      } catch {
+        // 忽略已释放标记
+      }
+    }
+  }, [trackedCwd, isLocalSession])
+
+  // 订阅当前主机/会话的临时关键词高亮变更，即时更新高亮器并触发视口重绘提示
+  useEffect(() => {
+    return subscribeTempHighlights((changedScope) => {
+      if (changedScope !== tempHighlightScope) return
+      setTempHighlightVersion((v) => v + 1)
     })
+  }, [tempHighlightScope])
+
+  useEffect(() => {
+    const resolvedTheme = resolveEffectiveTerminalTheme(prefs, hostTerminalThemeId)
+    const tempRules = getTempHighlightRules(tempHighlightScope)
+    const mergedRules = tempRules.length > 0 ? [...tempRules, ...prefs.terminalHighlightRules] : prefs.terminalHighlightRules
     if (!highlighterRef.current) {
       highlighterRef.current = new TerminalSemanticHighlighter(
         resolvedTheme.mode,
-        prefs.terminalHighlightRules,
+        mergedRules,
         resolvedTheme.terminal
       )
     } else {
       highlighterRef.current.updateConfig(
         resolvedTheme.mode,
-        prefs.terminalHighlightRules,
+        mergedRules,
         resolvedTheme.terminal
       )
       if (prefs.terminalHighlightEnabled === false) highlighterRef.current.reset()
@@ -1380,16 +1501,52 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     const term = termRef.current
     if (!term) return
     applyTerminalDisplayOptions(term, prefs, resolvedTheme.terminal, zoomFontSizeRef.current)
+    // 临时高亮规则新增/变更时，利用 SearchAddon 对当前视口已有文本即时高亮命中（0 xterm 补丁）
+    if (tempHighlightVersion > 0 && tempRules.length > 0 && searchRef.current) {
+      const latestRule = tempRules[tempRules.length - 1]
+      if (latestRule?.pattern) {
+        try {
+          searchRef.current.findPrevious(latestRule.pattern, {
+            regex: true,
+            caseSensitive: false,
+            incremental: false,
+            decorations: {
+              matchBackground: '#854d0e',
+              matchBorder: '#eab308',
+              matchOverviewRuler: '#eab308',
+              activeMatchBackground: '#a16207',
+              activeMatchBorder: '#facc15',
+              activeMatchColorOverviewRuler: '#facc15'
+            }
+          })
+        } catch {
+          // 忽略无效正则
+        }
+      }
+    } else if (tempHighlightVersion > 0 && tempRules.length === 0 && !searchOpen) {
+      searchRef.current?.clearDecorations()
+    }
     if (prefs.terminalInlineGhost === false) clearGhostSuggestion()
     performFit(true, false)
-  }, [prefs, performFit, clearGhostSuggestion])
+  }, [prefs, hostTerminalThemeId, tempHighlightScope, tempHighlightVersion, searchOpen, performFit, clearGhostSuggestion])
 
+  const isRestoredPlaceholder = useSessionsStore((s) => {
+    const sess = s.sessionById[sessionId]
+    return Boolean(sess && sess.status === 'disconnected' && sess.error === '__restored_placeholder__')
+  })
+  const isPendingPlaceholder = isPendingSessionId(sessionId)
+  const isInitialConnecting = sessionStatus === 'connecting' && !wsUrl
+  const isPendingFailed = isPendingPlaceholder && sessionStatus === 'error'
+  const pendingErrorText = useSessionsStore((s) =>
+    isPendingFailed ? s.sessionById[sessionId]?.error || '' : ''
+  )
   const isSessionDisconnected = sessionStatus === 'disconnected' || sessionStatus === 'error'
-  const isShellMissingOrExited = !isSessionDisconnected && (exited || !wsUrl)
-  const showDisconnectBanner = isSessionDisconnected || exited || !wsUrl
+  const isShellMissingOrExited = !isSessionDisconnected && !isInitialConnecting && (exited || !wsUrl)
+  const showDisconnectBanner = !isInitialConnecting && (isSessionDisconnected || exited || !wsUrl)
 
   useEffect(() => {
-    if (!isSessionDisconnected || !isPrimaryReconnectPane) {
+    // 本地终端、重启恢复占位态与握手失败占位态绝不自动抢跑重连
+    if (!isSessionDisconnected || !isPrimaryReconnectPane || isLocalSession || isRestoredPlaceholder || isPendingFailed) {
       setAutoReconnectCountdown(null)
       if (sessionStatus === 'connected') {
         setAutoReconnectAttempt(0)
@@ -1445,6 +1602,9 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     isPrimaryReconnectPane,
     sessionStatus,
     prefs.autoReconnect,
+    isRestoredPlaceholder,
+    isPendingFailed,
+    isLocalSession,
     autoReconnectCancelled,
     autoReconnectAttempt,
     reconnecting,
@@ -1704,6 +1864,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   return (
     <div
       ref={wrapperRef}
+      data-menu-open={searchOpen || contextMenu || pathMenu ? 'true' : undefined}
       className={cn('relative flex h-full w-full flex-col overflow-hidden bg-terminal', dropHint && 'ring-2 ring-inset ring-primary/80')}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1718,7 +1879,15 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           isShellMissingOrExited={isShellMissingOrExited}
           reconnecting={reconnecting}
           autoReconnectCountdown={autoReconnectCountdown}
-          exitReason={exitReason}
+          exitReason={
+            isRestoredPlaceholder
+              ? '已恢复上次会话拓扑（按 Enter 或点击右侧按钮按需连上）'
+              : isPendingFailed && pendingErrorText
+                ? pendingErrorText
+                : isLocalSession && !wsUrl
+                  ? '本地终端已退出（按 Enter 或点击重新打开）'
+                  : exitReason
+          }
           exitCode={exitCode}
           hasReopen={Boolean(onReopen)}
           onCancelAutoReconnect={() => {
@@ -1771,6 +1940,16 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         {linkHoverHint && !copyBadge && (
           <div className="pointer-events-none absolute bottom-2 right-3 z-20 rounded-md border border-line bg-surface-3 px-2 py-0.5 text-xs text-muted-foreground shadow-[var(--shadow-popover)]">
             {linkHoverHint}
+          </div>
+        )}
+
+        {isInitialConnecting && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-terminal">
+            <Loader2 className="size-5 animate-spin text-brand" />
+            <span className="max-w-[72%] truncate text-sm font-medium text-foreground">
+              {hostName || '正在建立连接'}
+            </span>
+            <span className="text-xs text-muted-foreground">正在连接...</span>
           </div>
         )}
 

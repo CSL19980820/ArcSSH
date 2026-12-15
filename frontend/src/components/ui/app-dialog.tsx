@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode } from 'react'
+import { useId, type ComponentType, type ReactNode } from 'react'
 import { XIcon } from '@/components/icons'
 import {
   AlertDialog,
@@ -19,7 +19,9 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { FormField } from '@/components/ui/surface'
+import { Label } from '@/components/ui/label'
+import { useIsMobileViewport } from '@/lib/platform'
+import { useResizableDimension } from '@/lib/useResizableDimension'
 import { cn } from '@/lib/utils'
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl' | '2xl'
@@ -68,7 +70,7 @@ function ModalChromeHeader({
   return (
     <div
       data-dialog-drag-handle=""
-      className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-5 py-2.5 select-none"
+      className="flex min-h-11 shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-4 py-2 select-none"
     >
       <div className="flex min-w-0 items-center gap-2.5">
         {icon && (
@@ -185,7 +187,7 @@ export function AppModal({
           className={cn(
             'min-h-0 flex-1',
             bodyScrollable ? 'overflow-y-auto' : 'flex flex-col overflow-hidden',
-            bodyPadding === 'default' && 'px-5 py-4',
+            bodyPadding === 'default' && 'px-4 py-3.5',
             bodyClassName
           )}
         >
@@ -193,7 +195,7 @@ export function AppModal({
         </div>
 
         {hasFooter && (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-5 py-3">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-4 py-2.5">
             <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>
             <div className="flex shrink-0 items-center gap-2">{footerRight}</div>
           </div>
@@ -222,12 +224,16 @@ interface TabbedModalProps<T extends string> {
   onTabChange: (id: T) => void
   size?: 'md' | 'lg'
   navWidthClass?: string
+  navDefaultWidth?: number
+  navStorageKey?: string
   /** 导航顶部插槽（如「搜索设置」输入框） */
   navHeader?: ReactNode
   /** 完全自定义导航内容（如可折叠的二级分组），传入后不再渲染 tabs 列表 */
   navContent?: ReactNode
-  /** 右侧内容区内层类名，默认限制最大宽 720px */
+  /** 右侧内容区内层类名 */
   contentClassName?: string
+  /** 右侧内容区是否使用弹性纵向撑满高度（用于单文本框编辑页） */
+  contentFillHeight?: boolean
   tabHeader?: ReactNode
   footerLeft?: ReactNode
   footerRight?: ReactNode
@@ -235,12 +241,20 @@ interface TabbedModalProps<T extends string> {
 }
 
 const TABBED_SIZE_CLASSES = {
-  md: 'sm:max-w-none w-[min(820px,94vw)] h-[min(560px,84vh)]',
-  lg: 'sm:max-w-none w-[min(920px,94vw)] h-[min(650px,86vh)]'
+  md: 'sm:max-w-none w-[min(860px,95vw)] h-[min(600px,88vh)]',
+  lg: 'sm:max-w-none w-[min(1020px,95vw)] h-[min(680px,88vh)]'
 } as const
 
+function resolveDefaultNavWidth(navWidthClass: string, navDefaultWidth?: number): number {
+  if (typeof navDefaultWidth === 'number' && navDefaultWidth >= 140) return navDefaultWidth
+  if (navWidthClass.includes('w-50')) return 200
+  if (navWidthClass.includes('w-48')) return 192
+  if (navWidthClass.includes('w-44')) return 176
+  return 188
+}
+
 /**
- * 锁定视口钳位高度的多页签设置/编辑弹窗：切换任意左栏页签或子页签保证外框高度 0px 抖动
+ * 锁定视口钳位高度的多页签设置/编辑弹窗：切换任意左栏页签或子页签保证外框高度 0px 抖动，且支持拖拽调节左栏宽度
  */
 export function TabbedModal<T extends string>({
   open,
@@ -253,16 +267,29 @@ export function TabbedModal<T extends string>({
   activeTab,
   onTabChange,
   size = 'md',
-  navWidthClass = 'w-50',
+  navWidthClass = 'w-44',
+  navDefaultWidth,
+  navStorageKey = 'arcssh:tabbed-modal-nav-width',
   navHeader,
   navContent,
   contentClassName,
+  contentFillHeight = false,
   tabHeader,
   footerLeft,
   footerRight,
   children
 }: TabbedModalProps<T>) {
   const hasFooter = Boolean(footerLeft || footerRight)
+  const isMobile = useIsMobileViewport()
+  const navResize = useResizableDimension({
+    axis: 'horizontal',
+    edge: 'end',
+    defaultValue: resolveDefaultNavWidth(navWidthClass, navDefaultWidth),
+    min: 156,
+    max: (vw) => Math.max(156, Math.min(320, vw - 420)),
+    storageKey: navStorageKey,
+    label: '调整左侧导航栏宽度'
+  })
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -284,13 +311,14 @@ export function TabbedModal<T extends string>({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <nav
             aria-label="设置分组"
+            style={isMobile ? undefined : { width: `${navResize.size}px` }}
             className={cn(
               'flex shrink-0 flex-col overflow-hidden bg-surface-1',
-              navWidthClass
+              isMobile && 'w-36 border-r border-line-subtle'
             )}
           >
-            {navHeader && <div className="shrink-0 px-2 pt-2">{navHeader}</div>}
-            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2">
+            {navHeader && <div className="shrink-0 px-1.5 pt-2">{navHeader}</div>}
+            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
               {navContent ??
                 tabs.map((tab) => {
                   const Icon = tab.icon
@@ -326,15 +354,27 @@ export function TabbedModal<T extends string>({
                 })}
             </div>
           </nav>
+          {!isMobile && <div {...navResize.handleProps} className="arc-split-handle-v" />}
 
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-popover">
             {tabHeader && (
-              <div className="shrink-0 border-b border-line-subtle px-6 py-2.5">
+              <div className="shrink-0 border-b border-line-subtle px-4 py-2">
                 {tabHeader}
               </div>
             )}
-            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-              <div className={cn('mx-auto w-full max-w-180 space-y-6', contentClassName)}>
+            <div
+              className={cn(
+                'min-h-0 flex-1 overflow-y-auto px-4 py-3.5',
+                contentFillHeight && 'flex flex-col'
+              )}
+            >
+              <div
+                className={cn(
+                  'w-full space-y-4',
+                  contentFillHeight && 'flex min-h-0 flex-1 flex-col',
+                  contentClassName
+                )}
+              >
                 {children}
               </div>
             </div>
@@ -342,7 +382,7 @@ export function TabbedModal<T extends string>({
         </div>
 
         {hasFooter && (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-5 py-3">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-4 py-2.5">
             <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>
             <div className="flex shrink-0 items-center gap-2">{footerRight}</div>
           </div>
@@ -396,7 +436,7 @@ export function ConfirmDialog({
           className
         )}
       >
-        <AlertDialogHeader className="px-5 pt-5 pb-1">
+        <AlertDialogHeader className="px-4 pt-4 pb-1">
           <div className="flex items-start gap-3">
             {icon && (
               <div
@@ -419,9 +459,9 @@ export function ConfirmDialog({
           </div>
         </AlertDialogHeader>
 
-        {children && <div className="px-5 py-3">{children}</div>}
+        {children && <div className="px-4 py-2.5">{children}</div>}
 
-        <AlertDialogFooter className="px-5 pt-3 pb-5">
+        <AlertDialogFooter className="px-4 pt-2.5 pb-4">
           <AlertDialogCancel
             disabled={loading}
             onClick={onCancel ? () => void onCancel() : undefined}
@@ -475,13 +515,15 @@ export function PromptDialog({
   loading = false,
   onSubmit
 }: PromptDialogProps) {
+  const inputId = useId()
   const inputNode = (
     <Input
+      id={label ? inputId : undefined}
       value={value}
       onChange={(e) => onValueChange(e.target.value)}
       placeholder={placeholder}
       autoFocus
-      className={cn(mono && 'font-mono')}
+      className={cn(label && 'min-w-0 flex-1', mono && 'font-mono')}
       onKeyDown={(e) => {
         if (e.key === 'Enter' && !loading) {
           e.preventDefault()
@@ -509,7 +551,20 @@ export function PromptDialog({
         </>
       }
     >
-      {label ? <FormField label={label}>{inputNode}</FormField> : inputNode}
+      {label ? (
+        <div className="flex items-center gap-3">
+          <Label
+            htmlFor={inputId}
+            title={label}
+            className="w-24 shrink-0 truncate text-base font-medium text-foreground"
+          >
+            {label}
+          </Label>
+          {inputNode}
+        </div>
+      ) : (
+        inputNode
+      )}
     </AppModal>
   )
 }

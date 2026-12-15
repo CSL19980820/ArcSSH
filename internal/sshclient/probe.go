@@ -18,7 +18,7 @@ func (d *Dialer) ProbeTCP(ctx context.Context, target model.HostConfig) (time.Du
 	defer result.Close()
 	var hop *ssh.Client
 	for i := len(chain) - 1; i > 0; i-- {
-		hop, _, err = d.dial(ctx, chain[i], hop, trustExisting, result)
+		hop, _, err = d.dial(ctx, chain[i], hop, trustExisting, result, false)
 		if err != nil {
 			return 0, err
 		}

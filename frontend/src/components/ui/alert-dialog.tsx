@@ -62,6 +62,7 @@ function AlertDialogContent({
       <AlertDialogPrimitive.Content
         ref={mergeRefs(drag.contentRef, ref)}
         data-slot="alert-dialog-content"
+        data-dialog-anchor="center"
         data-size={size}
         onPointerDownCapture={(e) => {
           onPointerDownCapture?.(e)
@@ -72,7 +73,7 @@ function AlertDialogContent({
           drag.onDoubleClick(e)
         }}
         className={cn(
-          "group/alert-dialog-content fixed top-[5%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-0 gap-4 rounded-xl bg-popover p-5 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
+          "group/alert-dialog-content fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] max-h-[90vh] translate-x-[-50%] translate-y-[-50%] gap-3.5 rounded-xl bg-popover p-4 text-base text-popover-foreground shadow-[var(--shadow-dialog)] outline-none arc-dialog-anim data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-md",
           className
         )}
         {...props}

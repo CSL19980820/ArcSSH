@@ -2,9 +2,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, Radio, Send, X } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
 import { recordCommand } from '@/lib/commandHistory'
+import { focusTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
-import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
+import { collectLeafPanes, findLeafPane, useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
 import { detectDangerousKeywords } from '@/components/terminal/MultiLinePasteDialog'
 import { ConfirmDialog } from '@/components/ui/app-dialog'
@@ -313,6 +314,16 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
     doSend()
   }
 
+  const focusCurrentTabTerminal = useCallback(() => {
+    const state = useSessionsStore.getState()
+    const tab = state.tabs.find((t) => t.tabId === tabId)
+    if (!tab) return
+    const leaf = findLeafPane(tab.root, tab.focusedPaneId) ?? collectLeafPanes(tab.root)[0]
+    if (leaf?.shellId) {
+      focusTerminal(leaf.shellId)
+    }
+  }, [tabId])
+
   const prodHostNames = useMemo(
     () => Array.from(new Set(activeProdPanes.map((p) => p.hostName))),
     [activeProdPanes]
@@ -320,20 +331,26 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
 
   return (
     <>
-      <div className="flex h-9 shrink-0 items-center gap-2 border-t border-line-subtle bg-[var(--status-warning-bg)] px-2.5 text-sm">
-        <div className="flex shrink-0 items-center gap-1.5 font-medium text-warning">
-          <Radio className="size-3.5 animate-pulse" />
+      <div className="flex h-9 shrink-0 items-center gap-2 overflow-x-auto border-t border-line-subtle bg-[var(--status-warning-bg)] px-2.5 text-sm no-scrollbar">
+        <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium text-warning">
+          <Radio className="size-3.5 shrink-0 animate-pulse" />
           <span>广播</span>
         </div>
 
         {/* 范围选择器 */}
         <Popover open={scopeOpen} onOpenChange={setScopeOpen}>
           <PopoverTrigger asChild>
-            <Button variant="secondary" size="xs" className="shrink-0">
+            <Button variant="secondary" size="xs" className="shrink-0 whitespace-nowrap">
               <span>
-                {broadcast.mode === 'tab'
-                  ? `当前标签全部 (${selectedCount})`
-                  : `自定义主机 (${selectedCount})`}
+                {broadcast.mode === 'tab' ? (
+                  <>
+                    当前标签<span className="hidden lg:inline">全部</span> ({selectedCount})
+                  </>
+                ) : (
+                  <>
+                    自定义<span className="hidden lg:inline">主机</span> ({selectedCount})
+                  </>
+                )}
               </span>
               <ChevronDown className="size-3 text-muted-foreground" />
             </Button>
@@ -343,8 +360,8 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
             side="top"
             collisionPadding={12}
             className={cn(
-              'flex w-72 flex-col gap-2.5 overflow-hidden rounded-lg border border-line bg-surface-3 p-2.5 shadow-[var(--shadow-popover)]',
-              broadcast.mode === 'custom' && 'h-[min(360px,54vh)]'
+              'flex w-76 max-w-[calc(100vw-24px)] flex-col gap-2.5 overflow-hidden p-2.5',
+              broadcast.mode === 'custom' && 'max-h-[min(360px,54vh)]'
             )}
           >
             <div className="shrink-0">
@@ -362,9 +379,9 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
 
             {broadcast.mode === 'custom' && (
               <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-                <div className="flex shrink-0 items-center justify-between text-xs">
-                  <span className="text-muted-foreground">选择接收广播的终端</span>
-                  <div className="flex items-center gap-2">
+                <div className="flex shrink-0 items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-muted-foreground">选择接收广播的终端</span>
+                  <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() =>
@@ -389,41 +406,79 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
                     >
                       全部已连
                     </button>
+                    <button
+                      type="button"
+                      disabled={broadcast.targetPaneIds.length === 0}
+                      onClick={() => setBroadcastTargets([])}
+                      className="text-muted-foreground transition-colors hover:text-danger hover:underline disabled:opacity-40 disabled:no-underline"
+                    >
+                      清空
+                    </button>
                   </div>
                 </div>
                 <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
-                  {allPanes.map((pane) => {
-                    const checked = broadcast.targetPaneIds.includes(pane.paneId)
-                    const colorDot = COLOR_DOT_MAP[pane.color]
-                    return (
-                      <label
-                        key={pane.paneId}
-                        className={cn(
-                          'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-base transition-colors duration-150',
-                          checked
-                            ? 'bg-selected text-foreground'
-                            : 'text-muted-foreground hover:bg-hover hover:text-foreground'
-                        )}
-                      >
-                        <Checkbox
-                          checked={checked}
-                          onCheckedChange={() => handleToggleTarget(pane.paneId, checked)}
-                        />
-                        {colorDot && (
-                          <span className={cn('size-1.5 shrink-0 rounded-full', colorDot)} />
-                        )}
-                        {pane.isProduction && (
-                          <span className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 text-xs font-medium text-danger">
-                            生产
+                  {allPanes.length === 0 ? (
+                    <div className="flex items-center justify-center py-6 text-xs text-muted-foreground">
+                      暂无可用终端窗格
+                    </div>
+                  ) : (
+                    allPanes.map((pane) => {
+                      const checked = broadcast.targetPaneIds.includes(pane.paneId)
+                      const colorDot = COLOR_DOT_MAP[pane.color]
+                      return (
+                        <label
+                          key={pane.paneId}
+                          className={cn(
+                            'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors duration-150',
+                            checked
+                              ? 'bg-selected text-foreground'
+                              : 'text-muted-foreground hover:bg-hover hover:text-foreground',
+                            !pane.connected && 'opacity-70'
+                          )}
+                        >
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() => handleToggleTarget(pane.paneId, checked)}
+                          />
+                          {colorDot ? (
+                            <span className={cn('size-1.5 shrink-0 rounded-full', colorDot)} />
+                          ) : (
+                            <span
+                              className={cn(
+                                'size-1.5 shrink-0 rounded-full',
+                                pane.connected ? 'bg-success' : 'bg-subtle-foreground/60'
+                              )}
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {pane.isProduction && (
+                                <span className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1 text-[11px] font-medium text-danger">
+                                  生产
+                                </span>
+                              )}
+                              <span className="min-w-0 truncate font-medium text-foreground">
+                                {pane.hostName}
+                              </span>
+                              {!pane.connected && (
+                                <span className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1 text-[11px] text-subtle-foreground">
+                                  离线
+                                </span>
+                              )}
+                            </div>
+                            {pane.hostAddr && (
+                              <div className="truncate font-mono text-xs text-subtle-foreground">
+                                {pane.hostAddr}
+                              </div>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-mono text-xs text-subtle-foreground tabular-nums">
+                            #{pane.tabIndex}
                           </span>
-                        )}
-                        <span className="flex-1 truncate font-medium">{pane.hostName}</span>
-                        <span className="shrink-0 font-mono text-xs text-subtle-foreground tabular-nums">
-                          #{pane.tabIndex}
-                        </span>
-                      </label>
-                    )
-                  })}
+                        </label>
+                      )
+                    })
+                  )}
                 </div>
               </div>
             )}
@@ -433,7 +488,7 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
         {prodHostNames.length > 0 && (
           <span
             title={`当前广播目标包含生产主机：${prodHostNames.join('、')}`}
-            className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-danger"
+            className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-danger"
           >
             {prodHostNames.length === 1 ? '含生产' : `含 ${prodHostNames.length} 台生产`}
           </span>
@@ -442,6 +497,7 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
         {/* 输入模式切换 */}
         <SegmentedTabs<'realtime' | 'line'>
           size="xs"
+          className="shrink-0 whitespace-nowrap"
           value={broadcast.inputMode}
           onChange={setBroadcastInputMode}
           items={[
@@ -452,36 +508,64 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
 
         {/* 整行输入或状态提示 */}
         {broadcast.inputMode === 'line' ? (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <Input
-              ref={inputRef}
-              data-broadcast-input="true"
-              value={lineInput}
-              onChange={(e) => {
-                setLineInput(e.target.value)
-                setHistCursor(-1)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  handleSendLine()
-                } else if (e.key === 'ArrowUp' && sentHistory.length > 0) {
-                  e.preventDefault()
-                  const next = Math.min(sentHistory.length - 1, histCursor + 1)
-                  setHistCursor(next)
-                  setLineInput(sentHistory[next] ?? '')
-                } else if (e.key === 'ArrowDown' && histCursor >= 0) {
-                  e.preventDefault()
-                  const next = histCursor - 1
-                  setHistCursor(next)
-                  setLineInput(next >= 0 ? (sentHistory[next] ?? '') : '')
-                }
-              }}
-              placeholder="输入命令，回车群发到选中终端..."
-              className="h-6 flex-1 font-mono text-sm"
-            />
+          <div className="flex min-w-[180px] flex-1 items-center gap-1.5">
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <Input
+                ref={inputRef}
+                data-broadcast-input="true"
+                value={lineInput}
+                onChange={(e) => {
+                  setLineInput(e.target.value)
+                  setHistCursor(-1)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleSendLine()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (lineInput) {
+                      setLineInput('')
+                      setHistCursor(-1)
+                    } else {
+                      inputRef.current?.blur()
+                      focusCurrentTabTerminal()
+                    }
+                  } else if (e.key === 'ArrowUp' && sentHistory.length > 0) {
+                    e.preventDefault()
+                    const next = Math.min(sentHistory.length - 1, histCursor + 1)
+                    setHistCursor(next)
+                    setLineInput(sentHistory[next] ?? '')
+                  } else if (e.key === 'ArrowDown' && histCursor >= 0) {
+                    e.preventDefault()
+                    const next = histCursor - 1
+                    setHistCursor(next)
+                    setLineInput(next >= 0 ? (sentHistory[next] ?? '') : '')
+                  }
+                }}
+                placeholder="输入命令，回车群发..."
+                className={cn('h-6 w-full font-mono text-sm', lineInput && 'pr-6')}
+              />
+              {lineInput && (
+                <button
+                  type="button"
+                  title="清空命令"
+                  aria-label="清空命令"
+                  onClick={() => {
+                    setLineInput('')
+                    setHistCursor(-1)
+                    inputRef.current?.focus()
+                  }}
+                  className="absolute right-1 inline-flex size-4 items-center justify-center rounded text-subtle-foreground hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
             <Button
               size="xs"
+              className="shrink-0 whitespace-nowrap"
               disabled={!lineInput.trim() || selectedCount === 0}
               onClick={handleSendLine}
             >
@@ -490,7 +574,7 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
             </Button>
           </div>
         ) : (
-          <div className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+          <div className="hidden min-w-0 flex-1 truncate whitespace-nowrap text-sm text-muted-foreground sm:block">
             键盘输入实时同步至目标窗格
           </div>
         )}
@@ -498,6 +582,7 @@ function BroadcastBarInner({ tabId }: BroadcastBarProps) {
         <Button
           variant="ghost"
           size="icon-xs"
+          className="ml-auto shrink-0"
           onClick={() => {
             clearBroadcastProdConfirmations()
             setBroadcastEnabled(false)

@@ -20,7 +20,6 @@ import {
   SettingRow
 } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 
 interface ServiceEditDialogProps {
@@ -155,7 +154,7 @@ export function ServiceEditDialog({
         </>
       }
     >
-      <div className="space-y-5">
+      <div className="space-y-4">
         <SectionCard title="基本信息" padding="none">
           <SettingRow label="所属 SSH 主机">
             <Select value={hostId} onValueChange={setHostId}>
@@ -285,12 +284,12 @@ export function ServiceEditDialog({
             />
           </SettingRow>
 
-          <SettingRow label="备注" wide>
-            <Textarea
-              rows={2}
+          <SettingRow label="备注">
+            <Input
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder="维护说明或用途，勿填密码"
+              className={SETTING_CONTROL_WIDTH.text}
             />
           </SettingRow>
         </SectionCard>

@@ -118,26 +118,83 @@ func TestPiRunRPCAndAbort(t *testing.T) {
 	t.Setenv("PATH", filepath.Dir(node)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Chdir(dir)
 	h := setup(t)
-	mock := filepath.Join(dir, "mock.mjs")
+	mock := filepath.Join(dir, "mock-acp.mjs")
 	marker := filepath.Join(dir, "pids")
-	script := `import fs from 'node:fs';import { spawn } from 'node:child_process';
- if(process.env.ARCSSH_PI_BRIDGE_READY_FILE)fs.writeFileSync(process.env.ARCSSH_PI_BRIDGE_READY_FILE,'ready');
- process.stdin.once('data',data=>{let req=JSON.parse(data.toString());
- const say=v=>process.stdout.write(JSON.stringify(v)+'\n');
- if(req.type==='get_available_models'){say({type:'response',command:req.type,success:true,data:{models:[{id:'fixture',provider:'demo',name:'Fixture'}]}});return}
- if(req.message.endsWith('abort')){let c=spawn(process.execPath,['-e','setInterval(()=>{},1000)']);fs.writeFileSync(process.env.PIDFILE,process.pid+' '+c.pid);return}
- if(req.message.endsWith('handled')){say({type:'response',command:'prompt',success:true,data:{disposition:'handled'}});return}
- say({type:'response',command:'prompt',success:true,data:{disposition:'started'}});
- say({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'one\u2028two\u2029three'}});say({type:'agent_end'});say({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'!'}});say({type:'message_update',assistantMessageEvent:{type:'text_end',contentIndex:0,content:'!'}});say({type:'message_update',assistantMessageEvent:{type:'text_end',contentIndex:1,content:' END'}});say({type:'agent_settled'})});
- `
+	script := `import fs from 'node:fs';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+
+const say = (v) => process.stdout.write(JSON.stringify(v) + '\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    say({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'mock-acp' } } });
+    return;
+  }
+  if (req.method === 'session/new') {
+    say({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        sessionId: 'acp-sess-1',
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'demo/fixture',
+            options: [{ value: 'demo/fixture', name: 'Fixture' }]
+          }
+        ]
+      }
+    });
+    return;
+  }
+  if (req.method === 'session/set_config_option') {
+    say({ jsonrpc: '2.0', id: req.id, result: {} });
+    return;
+  }
+  if (req.method === 'session/prompt') {
+    const blocks = req.params?.prompt || [];
+    const text = blocks.map((b) => b.text || '').join('\n');
+    if (text.endsWith('abort')) {
+      const c = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)']);
+      fs.writeFileSync(process.env.PIDFILE, process.pid + ' ' + c.pid);
+      return;
+    }
+    say({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'one\u2028two\u2029three' } } }
+    });
+    say({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '! END' } } }
+    });
+    say({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`
 	check(t, os.WriteFile(mock, []byte(script), 0600))
-	must(h.app.SavePiConfig(model.PiConfigSaveRequest{CLIPath: mock, Env: []model.PiEnvMutation{{Key: "PIDFILE", Action: "set", Value: marker}}}))(t)
+	must(h.app.SaveAgentDriver(model.AgentDriverConfig{
+		ID:       "mock-acp-driver",
+		Name:     "Mock ACP",
+		Protocol: "acp-stdio",
+		Command:  node,
+		Args:     []string{mock},
+		Env:      map[string]string{"PIDFILE": marker},
+		Enabled:  true,
+	}))(t)
+	must(h.app.SetActiveAgentDriver("mock-acp-driver"))(t)
+
 	models := must(h.app.ListPiModels())(t)
 	if len(models) != 1 || models[0].ID != "demo/fixture" {
 		t.Fatal(models)
 	}
-	for _, prompt := range []string{"normal", "handled", "abort"} {
-		id := must(h.app.StartPiRun(model.PiRunRequest{Prompt: prompt}))(t)
+	for _, prompt := range []string{"normal", "abort"} {
+		id := must(h.app.StartPiRun(model.PiRunRequest{Prompt: prompt, DriverID: "mock-acp-driver"}))(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if prompt == "abort" {

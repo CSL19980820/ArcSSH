@@ -9,6 +9,7 @@ import {
   Globe,
   HardDrive,
   MemoryStick,
+  MoreHorizontal,
   Pause,
   Play,
   RefreshCw,
@@ -25,6 +26,12 @@ import { useTelemetryStore } from '@/stores/telemetryStore'
 import type { MonitorSnapshot } from '@/types/arcssh'
 import { Button } from '@/components/ui/button'
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -33,6 +40,10 @@ import {
 } from '@/components/ui/select'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import {
+  MonitorProcPortTab,
+  MonitorServiceContainerTab
+} from '@/components/monitor/MonitorOpsTabs'
 
 const EMPTY_SERIES: number[] = []
 const PRESET_INTERVALS = [1000, 2000, 5000, 10000] as const
@@ -135,25 +146,75 @@ function loadLevelClass(load: number, cores: number): string {
   return 'text-foreground'
 }
 
-function usageColorVar(pct: number, warnAt: number, dangerAt: number): string {
+function usageColorVar(
+  pct: number,
+  warnAt: number,
+  dangerAt: number,
+  normalVar = 'var(--metric-cpu)'
+): string {
   if (pct >= dangerAt) return 'var(--status-danger-fg)'
   if (pct >= warnAt) return 'var(--status-warning-fg)'
-  return 'var(--status-info-fg)'
+  return normalVar
 }
 
-function usageBarBgClass(pct: number, warnAt: number, dangerAt: number): string {
+function usageBarBgClass(
+  pct: number,
+  warnAt: number,
+  dangerAt: number,
+  normalCls = 'bg-metric-cpu'
+): string {
   if (pct >= dangerAt) return 'bg-danger'
   if (pct >= warnAt) return 'bg-warning'
-  return 'bg-info'
+  return normalCls
 }
 
 function coreTileStyle(pct: number): string {
-  if (pct >= 85) return 'bg-danger/85 text-white'
-  if (pct >= 65) return 'bg-warning/80 text-white'
-  if (pct >= 30) return 'bg-info/60 text-foreground'
-  if (pct >= 8) return 'bg-info/28 text-foreground'
-  return 'bg-selected text-subtle-foreground'
+  if (pct >= 85) return 'bg-destructive text-destructive-foreground'
+  if (pct >= 65) {
+    return 'bg-[var(--status-warning-bg)] text-warning ring-1 ring-inset ring-[var(--status-warning-border)]'
+  }
+  if (pct >= 30) return 'bg-metric-cpu/45 text-foreground'
+  if (pct >= 8) return 'bg-metric-cpu/22 text-foreground'
+  return 'bg-meter-track text-subtle-foreground'
 }
+
+function isPseudoFilesystemMount(mountPoint: string, percent: number): boolean {
+  if (percent >= 0.5) return false
+  return (
+    mountPoint === '/dev' ||
+    mountPoint.startsWith('/dev/') ||
+    mountPoint === '/sys' ||
+    mountPoint.startsWith('/sys/') ||
+    mountPoint === '/proc' ||
+    mountPoint.startsWith('/proc/') ||
+    mountPoint === '/run' ||
+    mountPoint.startsWith('/run/')
+  )
+}
+
+function SectionIcon({
+  colorVar,
+  children
+}: {
+  colorVar: string
+  children: React.ReactNode
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-flex size-5 shrink-0 items-center justify-center rounded-[5px]"
+      style={{
+        color: colorVar,
+        backgroundColor: `color-mix(in srgb, ${colorVar} 12%, transparent)`
+      }}
+    >
+      {children}
+    </span>
+  )
+}
+
+const MONITOR_CARD_CLS =
+  'rounded-lg border border-line-subtle bg-surface-3/90 px-3 py-2.5 shadow-[var(--surface-card-shadow)] dark:bg-surface-2/75'
 
 export interface MonitorPaneProps {
   sessionId: string
@@ -209,8 +270,10 @@ function MonitorPaneContent({
 
   const [refreshing, setRefreshing] = useState(false)
   const [monitorError, setMonitorError] = useState<string | null>(null)
+  const [activeLayer, setActiveLayer] = useState<'overview' | 'proc-port' | 'svc-ctr'>('overview')
   const [procsExpanded, setProcsExpanded] = useState(true)
   const [procSortBy, setProcSortBy] = useState<'cpu' | 'mem'>('cpu')
+  const [virtualDisksExpanded, setVirtualDisksExpanded] = useState(false)
 
   // 悬停交互状态（滑过图表、核心矩阵、内存分段、磁盘行、进程行即时呈现更丰富详情）
   const [cpuHoverIdx, setCpuHoverIdx] = useState<number | null>(null)
@@ -293,6 +356,24 @@ function MonitorPaneContent({
     )
     return copy.slice(0, 8)
   }, [snap?.topProcs, procSortBy])
+
+  const { primaryDisks, virtualDisks } = useMemo(() => {
+    const disks = snap?.disks ?? []
+    if (disks.length === 0) return { primaryDisks: [], virtualDisks: [] }
+    const primary: typeof disks = []
+    const virtual: typeof disks = []
+    for (const d of disks) {
+      if (isPseudoFilesystemMount(d.mountPoint, d.percent)) {
+        virtual.push(d)
+      } else {
+        primary.push(d)
+      }
+    }
+    if (primary.length === 0) {
+      return { primaryDisks: disks, virtualDisks: [] }
+    }
+    return { primaryDisks: primary, virtualDisks: virtual }
+  }, [snap?.disks])
 
   const refreshOnce = async () => {
     setRefreshing(true)
@@ -443,9 +524,9 @@ function MonitorPaneContent({
 
   return (
     <div className="@container arc-slide-in-right flex h-full w-full flex-col overflow-hidden bg-surface-1">
-      {/* 顶栏 36px：一体连贯、状态呼吸点 + 纯图标操作 */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-line-subtle px-3">
-        <div className="flex items-center gap-2">
+      {/* 顶栏 36px：适配 220–280px 窄宽，低频动作收纳进更多菜单 */}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-line-subtle px-2.5 @[260px]:px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
           <span
             className={cn(
               'size-2 shrink-0 rounded-full',
@@ -456,17 +537,24 @@ function MonitorPaneContent({
                   : 'bg-subtle-foreground'
             )}
           />
-          <span className="text-base font-semibold text-foreground">监控</span>
+          <span className="truncate text-base font-semibold text-foreground">监控</span>
           {paused && (
-            <span className="rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-xs font-medium leading-none text-warning">
-              已暂停
+            <span
+              title="已暂停采集"
+              className="shrink-0 rounded-sm bg-[var(--status-warning-bg)] px-1 py-0.5 text-xs font-medium leading-none whitespace-nowrap text-warning"
+            >
+              暂停
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <Select value={String(activeIntervalMs)} onValueChange={handleIntervalChange}>
-            <SelectTrigger size="xs" className="mr-0.5 w-14 font-mono text-xs tabular-nums">
+            <SelectTrigger
+              size="xs"
+              aria-label="采样频率"
+              className="w-auto min-w-[54px] px-2 font-mono text-xs tabular-nums"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -480,39 +568,39 @@ function MonitorPaneContent({
 
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-xs" onClick={togglePause}>
-                {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{paused ? '恢复采集' : '暂停采集'}</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon-xs"
-                disabled={!snap}
-                onClick={copyInspectionSummary}
+                aria-label="立即刷新"
+                onClick={() => void refreshOnce()}
               >
-                <ClipboardCopy className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>复制巡检摘要</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-xs" onClick={() => void refreshOnce()}>
                 <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
               </Button>
             </TooltipTrigger>
             <TooltipContent>立即刷新</TooltipContent>
           </Tooltip>
 
+          <DropdownMenu openOnHover>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-xs" aria-label="更多监控操作">
+                <MoreHorizontal className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-40">
+              <DropdownMenuItem onSelect={togglePause}>
+                {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                <span>{paused ? '恢复采集' : '暂停采集'}</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem disabled={!snap} onSelect={copyInspectionSummary}>
+                <ClipboardCopy className="size-3.5" />
+                <span>复制巡检摘要</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-xs" onClick={handleClose}>
+              <Button variant="ghost" size="icon-xs" aria-label="收起监控栏" onClick={handleClose}>
                 <X className="size-3.5" />
               </Button>
             </TooltipTrigger>
@@ -521,19 +609,41 @@ function MonitorPaneContent({
         </div>
       </div>
 
-      {/* 连贯指标流（发丝分隔、无硬割裂盒框、滑过呈现深层指标） */}
-      <div className="flex-1 divide-y divide-line-subtle overflow-y-auto">
+      {/* 双层受控运维切换栏：全宽短标签，220px 窄栏完整可点不裁切 */}
+      <div className="shrink-0 border-b border-line-subtle bg-surface-1 px-2.5 py-1.5">
+        <SegmentedTabs<'overview' | 'proc-port' | 'svc-ctr'>
+          size="xs"
+          fullWidth
+          value={activeLayer}
+          onChange={setActiveLayer}
+          items={[
+            { value: 'overview', label: '总览' },
+            { value: 'proc-port', label: '进程' },
+            { value: 'svc-ctr', label: '服务' }
+          ]}
+        />
+      </div>
+
+      {activeLayer === 'proc-port' ? (
+        <MonitorProcPortTab sessionId={sessionId} />
+      ) : activeLayer === 'svc-ctr' ? (
+        <MonitorServiceContainerTab sessionId={sessionId} />
+      ) : (
+      /* 连贯指标流（发丝分隔、无硬割裂盒框、滑过呈现深层指标） */
+      <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
         {monitorError && (
-          <div className="bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-danger break-all">
+          <div className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-danger break-all">
             采集异常：{monitorError}
           </div>
         )}
 
         {/* 1. 精简主机概览（系统 + 运行时长 + 一键复制 IP + 负载评估） */}
-        <section className="space-y-1.5 px-3 py-2.5">
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-1.5')}>
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-foreground">
-              <Server className="size-3.5 shrink-0 text-muted-foreground" />
+              <SectionIcon colorVar="var(--brand)">
+                <Server className="size-3.5" />
+              </SectionIcon>
               <span className="truncate" title={osFullLabel}>
                 {osFullLabel}
               </span>
@@ -546,7 +656,7 @@ function MonitorPaneContent({
                   void copyTextCrossPlatform(displayIp)
                   toast.success(`已复制 ${displayIp}`)
                 }}
-                className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums transition-[color,background-color,transform] duration-150 active:scale-95 hover:bg-selected hover:text-foreground"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums transition-[color,background-color,transform] duration-150 active:scale-95 hover:bg-selected hover:text-foreground"
               >
                 <span>{displayIp}</span>
                 <Copy className="size-2.5 opacity-75" />
@@ -554,13 +664,13 @@ function MonitorPaneContent({
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-            <span className="text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs tabular-nums">
+            <span className="whitespace-nowrap text-muted-foreground">
               运行 <span className="text-foreground">{fmtUptime(snap?.uptimeSeconds ?? 0)}</span>
             </span>
             <Tooltip>
               <TooltipTrigger asChild>
-                <div className="inline-flex cursor-default items-center gap-1 rounded-sm px-1 py-0.5 transition-colors hover:bg-hover">
+                <div className="inline-flex cursor-default items-center gap-1 whitespace-nowrap rounded-sm px-1 py-0.5 transition-colors hover:bg-hover">
                   <span className="text-muted-foreground">负载</span>
                   <span className={snap ? loadLevelClass(snap.load1, cpuCoresCount) : 'text-subtle-foreground'}>
                     {snap ? snap.load1.toFixed(2) : '--'}
@@ -581,10 +691,12 @@ function MonitorPaneContent({
         </section>
 
         {/* 2. CPU：可交互全宽平滑面积曲线 + 紧凑核心热力矩阵 */}
-        <section className="space-y-2 px-3 py-2.5">
-          <div className="flex items-baseline justify-between gap-2">
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
+          <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <Cpu className="size-3.5 text-muted-foreground" />
+              <SectionIcon colorVar="var(--metric-cpu)">
+                <Cpu className="size-3.5" />
+              </SectionIcon>
               <span>CPU</span>
               <span className={cn('font-mono text-md font-semibold tabular-nums transition-colors duration-200', cpuColorClass)}>
                 {activeCpuPoint
@@ -606,7 +718,7 @@ function MonitorPaneContent({
           </div>
 
           {/* 交互面积波形图：鼠标滑过显示十字准线与历史采样点 */}
-          <div className="relative overflow-hidden rounded-md bg-surface-2/80 ring-1 ring-line-subtle">
+          <div className="relative overflow-hidden rounded-md bg-surface-1/85 dark:bg-surface-1/75">
             {cpuCoords.length > 0 ? (
               <svg
                 className="block h-[52px] w-full cursor-crosshair select-none"
@@ -617,8 +729,8 @@ function MonitorPaneContent({
               >
                 <defs>
                   <linearGradient id={`cpu-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={usageColorVar(cpuPct, 70, 90)} stopOpacity="0.28" />
-                    <stop offset="100%" stopColor={usageColorVar(cpuPct, 70, 90)} stopOpacity="0.01" />
+                    <stop offset="0%" stopColor={usageColorVar(cpuPct, 70, 90, 'var(--metric-cpu)')} stopOpacity="0.30" />
+                    <stop offset="100%" stopColor={usageColorVar(cpuPct, 70, 90, 'var(--metric-cpu)')} stopOpacity="0.02" />
                   </linearGradient>
                 </defs>
                 <line
@@ -634,8 +746,8 @@ function MonitorPaneContent({
                 <path
                   d={cpuLinePath}
                   fill="none"
-                  stroke={usageColorVar(cpuPct, 70, 90)}
-                  strokeWidth="1.6"
+                  stroke={usageColorVar(cpuPct, 70, 90, 'var(--metric-cpu)')}
+                  strokeWidth="1.65"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -654,8 +766,8 @@ function MonitorPaneContent({
                       cx={activeCpuPoint.x}
                       cy={activeCpuPoint.y}
                       r="3.2"
-                      fill={usageColorVar(activeCpuPoint.value, 70, 90)}
-                      stroke="var(--surface-1)"
+                      fill={usageColorVar(activeCpuPoint.value, 70, 90, 'var(--metric-cpu)')}
+                      stroke="var(--surface-3)"
                       strokeWidth="1.5"
                     />
                   </>
@@ -704,10 +816,12 @@ function MonitorPaneContent({
         </section>
 
         {/* 3. 内存：丝滑三段堆叠占比条 + 悬停任意段实时呈现精确字节说明（未启用 Swap 不占位） */}
-        <section className="space-y-2 px-3 py-2.5">
-          <div className="flex items-baseline justify-between gap-2 tabular-nums">
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
+          <div className="flex items-center justify-between gap-2 tabular-nums">
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <MemoryStick className="size-3.5 text-muted-foreground" />
+              <SectionIcon colorVar="var(--metric-mem)">
+                <MemoryStick className="size-3.5" />
+              </SectionIcon>
               <span>内存</span>
               {snap && snap.memTotalBytes > 0 && (
                 <span className={cn('font-mono text-md font-semibold transition-colors duration-200', memAlertClass)}>
@@ -724,7 +838,7 @@ function MonitorPaneContent({
 
           {/* 交互三段占比条 */}
           <div
-            className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-surface-2 p-0.5 ring-1 ring-line-subtle"
+            className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-meter-track p-0.5"
             onMouseLeave={() => setMemHoverSeg(null)}
           >
             <div
@@ -732,7 +846,7 @@ function MonitorPaneContent({
               style={{ width: `${memStats.usedPct}%` }}
               className={cn(
                 'h-full rounded-full transition-[width,opacity,filter] duration-300 ease-[var(--ease-spring)]',
-                usageBarBgClass(memStats.usedPct, 80, 90),
+                usageBarBgClass(memStats.usedPct, 80, 90, 'bg-metric-mem'),
                 memHoverSeg && memHoverSeg !== 'used' ? 'opacity-35' : 'opacity-100'
               )}
             />
@@ -740,7 +854,7 @@ function MonitorPaneContent({
               onMouseEnter={() => setMemHoverSeg('cached')}
               style={{ width: `${memStats.cachedPct}%` }}
               className={cn(
-                'h-full rounded-full bg-info/45 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
+                'h-full rounded-full bg-metric-cache/65 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
                 memHoverSeg && memHoverSeg !== 'cached' ? 'opacity-35' : 'opacity-100'
               )}
             />
@@ -748,7 +862,7 @@ function MonitorPaneContent({
               onMouseEnter={() => setMemHoverSeg('free')}
               style={{ width: `${memStats.freePct}%` }}
               className={cn(
-                'h-full rounded-full bg-success/40 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
+                'h-full rounded-full bg-metric-net-up/45 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
                 memHoverSeg && memHoverSeg !== 'free' ? 'opacity-35' : 'opacity-100'
               )}
             />
@@ -764,19 +878,19 @@ function MonitorPaneContent({
                 {
                   key: 'used' as const,
                   label: '已用',
-                  dotCls: usageBarBgClass(memStats.usedPct, 80, 90),
+                  dotCls: usageBarBgClass(memStats.usedPct, 80, 90, 'bg-metric-mem'),
                   val: snap ? fmtBytesCompact(snap.memUsedBytes) : '--'
                 },
                 {
                   key: 'cached' as const,
                   label: '缓存',
-                  dotCls: 'bg-info/60',
+                  dotCls: 'bg-metric-cache',
                   val: snap ? fmtBytesCompact(snap.memCachedBytes) : '--'
                 },
                 {
                   key: 'free' as const,
                   label: '空闲',
-                  dotCls: 'bg-success/70',
+                  dotCls: 'bg-metric-net-up/75',
                   val: snap ? fmtBytesCompact(snap.memFreeBytes) : '--'
                 }
               ] as const
@@ -785,15 +899,17 @@ function MonitorPaneContent({
                 key={seg.key}
                 onMouseEnter={() => setMemHoverSeg(seg.key)}
                 className={cn(
-                  'flex cursor-default items-center justify-between rounded-sm px-1.5 py-0.5 transition-colors duration-150',
+                  'flex min-w-0 cursor-default flex-col items-start gap-0.5 rounded-sm px-1.5 py-0.5 transition-colors duration-150 @[270px]:flex-row @[270px]:items-center @[270px]:justify-between',
                   memHoverSeg === seg.key ? 'bg-selected text-foreground' : 'hover:bg-hover'
                 )}
               >
-                <span className="inline-flex items-center gap-1 text-muted-foreground">
-                  <span className={cn('size-1.5 rounded-full', seg.dotCls)} />
+                <span className="inline-flex items-center gap-1 whitespace-nowrap text-muted-foreground">
+                  <span className={cn('size-1.5 shrink-0 rounded-full', seg.dotCls)} />
                   <span>{seg.label}</span>
                 </span>
-                <span className="font-mono font-medium text-foreground">{seg.val}</span>
+                <span className="font-mono font-medium whitespace-nowrap text-foreground">
+                  {seg.val}
+                </span>
               </div>
             ))}
           </div>
@@ -802,7 +918,7 @@ function MonitorPaneContent({
           <div className="arc-collapsible" data-open={memDetail ? 'true' : 'false'}>
             <div>
               {memDetail && (
-                <div className="flex items-center justify-between gap-2 rounded-md bg-surface-2 px-2 py-1 text-xs">
+                <div className="flex items-center justify-between gap-2 rounded-md bg-surface-1/85 px-2 py-1 text-xs dark:bg-surface-1/75">
                   <span className="truncate text-muted-foreground">{memDetail.note}</span>
                   <span className="shrink-0 font-mono font-medium text-foreground tabular-nums">
                     {memDetail.value}
@@ -831,11 +947,11 @@ function MonitorPaneContent({
                   {swapPct.toFixed(0)}%)
                 </span>
               </div>
-              <div className="h-1 w-full overflow-hidden rounded-full bg-surface-2">
+              <div className="h-1 w-full overflow-hidden rounded-full bg-meter-track">
                 <div
                   className={cn(
                     'h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
-                    usageBarBgClass(swapPct, 75, 90)
+                    usageBarBgClass(swapPct, 75, 90, 'bg-metric-mem/80')
                   )}
                   style={{ width: `${swapPct}%` }}
                 />
@@ -845,10 +961,12 @@ function MonitorPaneContent({
         </section>
 
         {/* 4. 网络：实时双速 + 全宽可交互双轨面积图（滑过即查瞬时速率） */}
-        <section className="space-y-2 px-3 py-2.5">
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
           <div className="flex items-center justify-between gap-2 tabular-nums">
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <Globe className="size-3.5 text-muted-foreground" />
+              <SectionIcon colorVar="var(--metric-net-down)">
+                <Globe className="size-3.5" />
+              </SectionIcon>
               <span>网络</span>
             </span>
             <span className="text-xs text-muted-foreground">
@@ -858,13 +976,13 @@ function MonitorPaneContent({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5 tabular-nums">
-            <div className="flex items-center justify-between rounded-md bg-surface-2/80 px-2 py-1 ring-1 ring-line-subtle">
-              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                <span className="size-1.5 rounded-full bg-success" />
+          <div className="grid grid-cols-1 gap-1.5 tabular-nums @[240px]:grid-cols-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded-md bg-surface-1/85 px-2 py-1 dark:bg-surface-1/75">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs text-muted-foreground">
+                <span className="size-1.5 shrink-0 rounded-full bg-metric-net-up" />
                 <span>上传</span>
               </span>
-              <span className="font-mono text-xs font-semibold text-foreground">
+              <span className="font-mono text-xs font-semibold whitespace-nowrap text-foreground">
                 {activeNetTx
                   ? fmtSpeed(activeNetTx.value)
                   : snap
@@ -872,12 +990,12 @@ function MonitorPaneContent({
                     : '--'}
               </span>
             </div>
-            <div className="flex items-center justify-between rounded-md bg-surface-2/80 px-2 py-1 ring-1 ring-line-subtle">
-              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                <span className="size-1.5 rounded-full bg-info" />
+            <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded-md bg-surface-1/85 px-2 py-1 dark:bg-surface-1/75">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs text-muted-foreground">
+                <span className="size-1.5 shrink-0 rounded-full bg-metric-net-down" />
                 <span>下载</span>
               </span>
-              <span className="font-mono text-xs font-semibold text-foreground">
+              <span className="font-mono text-xs font-semibold whitespace-nowrap text-foreground">
                 {activeNetRx
                   ? fmtSpeed(activeNetRx.value)
                   : snap
@@ -887,7 +1005,7 @@ function MonitorPaneContent({
             </div>
           </div>
 
-          <div className="relative overflow-hidden rounded-md bg-surface-2/80 ring-1 ring-line-subtle">
+          <div className="relative overflow-hidden rounded-md bg-surface-1/85 dark:bg-surface-1/75">
             {netRxCoords.length > 0 ? (
               <svg
                 className="block h-[46px] w-full cursor-crosshair select-none"
@@ -898,12 +1016,12 @@ function MonitorPaneContent({
               >
                 <defs>
                   <linearGradient id={`net-tx-${uid}`} x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--status-success-fg)" stopOpacity="0.22" />
-                    <stop offset="100%" stopColor="var(--status-success-fg)" stopOpacity="0.01" />
+                    <stop offset="0%" stopColor="var(--metric-net-up)" stopOpacity="0.24" />
+                    <stop offset="100%" stopColor="var(--metric-net-up)" stopOpacity="0.01" />
                   </linearGradient>
                   <linearGradient id={`net-rx-${uid}`} x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="var(--status-info-fg)" stopOpacity="0.22" />
-                    <stop offset="100%" stopColor="var(--status-info-fg)" stopOpacity="0.01" />
+                    <stop offset="0%" stopColor="var(--metric-net-down)" stopOpacity="0.24" />
+                    <stop offset="100%" stopColor="var(--metric-net-down)" stopOpacity="0.01" />
                   </linearGradient>
                 </defs>
                 <path d={netRxArea} fill={`url(#net-rx-${uid})`} />
@@ -911,16 +1029,16 @@ function MonitorPaneContent({
                 <path
                   d={netRxLine}
                   fill="none"
-                  stroke="var(--status-info-fg)"
-                  strokeWidth="1.5"
+                  stroke="var(--metric-net-down)"
+                  strokeWidth="1.55"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
                 <path
                   d={netTxLine}
                   fill="none"
-                  stroke="var(--status-success-fg)"
-                  strokeWidth="1.5"
+                  stroke="var(--metric-net-up)"
+                  strokeWidth="1.55"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -939,16 +1057,16 @@ function MonitorPaneContent({
                       cx={activeNetRx.x}
                       cy={activeNetRx.y}
                       r="3"
-                      fill="var(--status-info-fg)"
-                      stroke="var(--surface-1)"
+                      fill="var(--metric-net-down)"
+                      stroke="var(--surface-3)"
                       strokeWidth="1.4"
                     />
                     <circle
                       cx={activeNetTx.x}
                       cy={activeNetTx.y}
                       r="3"
-                      fill="var(--status-success-fg)"
-                      stroke="var(--surface-1)"
+                      fill="var(--metric-net-up)"
+                      stroke="var(--surface-3)"
                       strokeWidth="1.4"
                     />
                   </>
@@ -962,18 +1080,24 @@ function MonitorPaneContent({
           </div>
 
           {snap && (
-            <div className="flex items-center justify-between text-xs text-subtle-foreground tabular-nums">
-              <span>累计 ↑ {fmtBytes(snap.netTxTotalBytes)}</span>
-              <span>↓ {fmtBytes(snap.netRxTotalBytes)}</span>
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-subtle-foreground tabular-nums">
+              <span className="whitespace-nowrap">
+                累计 <span className="text-metric-net-up">↑</span> {fmtBytes(snap.netTxTotalBytes)}
+              </span>
+              <span className="whitespace-nowrap">
+                <span className="text-metric-net-down">↓</span> {fmtBytes(snap.netRxTotalBytes)}
+              </span>
             </div>
           )}
         </section>
 
-        {/* 5. 磁盘：精简高密度条 + 滑过平滑展开可用/已用/总容量精确详情 */}
-        <section className="space-y-2 px-3 py-2.5">
-          <div className="flex items-baseline justify-between gap-2 tabular-nums">
+        {/* 5. 磁盘：精简高密度条 + 伪文件系统分组折叠 + 滑过展开精确容量详情 */}
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
+          <div className="flex items-center justify-between gap-2 tabular-nums">
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <HardDrive className="size-3.5 text-muted-foreground" />
+              <SectionIcon colorVar="var(--metric-disk)">
+                <HardDrive className="size-3.5" />
+              </SectionIcon>
               <span>磁盘</span>
             </span>
             <span className="font-mono text-xs text-muted-foreground">
@@ -983,9 +1107,32 @@ function MonitorPaneContent({
             </span>
           </div>
 
-          {snap && snap.disks.length > 0 ? (
+          {snap && ((snap.diskReadBps ?? 0) > 0 || (snap.diskWriteBps ?? 0) > 0) && (
+            <div className="grid grid-cols-2 gap-1.5 font-mono text-xs tabular-nums">
+              <span className="inline-flex items-center justify-between gap-1 rounded-md bg-surface-1/85 px-2 py-1 text-muted-foreground dark:bg-surface-1/75">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span className="size-1.5 shrink-0 rounded-full bg-metric-disk" />
+                  <span>读取</span>
+                </span>
+                <span className="whitespace-nowrap font-medium text-foreground">
+                  {fmtSpeed(snap.diskReadBps ?? 0)}
+                </span>
+              </span>
+              <span className="inline-flex items-center justify-between gap-1 rounded-md bg-surface-1/85 px-2 py-1 text-muted-foreground dark:bg-surface-1/75">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span className="size-1.5 shrink-0 rounded-full bg-metric-proc" />
+                  <span>写入</span>
+                </span>
+                <span className="whitespace-nowrap font-medium text-foreground">
+                  {fmtSpeed(snap.diskWriteBps ?? 0)}
+                </span>
+              </span>
+            </div>
+          )}
+
+          {snap && primaryDisks.length > 0 ? (
             <div className="space-y-1.5" onMouseLeave={() => setDiskHoverMount(null)}>
-              {snap.disks.map((d) => {
+              {primaryDisks.map((d) => {
                 const pct = Math.min(100, Math.max(0, d.percent))
                 const freeBytes = Math.max(0, d.totalBytes - d.usedBytes)
                 const hovered = diskHoverMount === d.mountPoint
@@ -994,7 +1141,9 @@ function MonitorPaneContent({
                     ? 'font-semibold text-danger'
                     : pct >= 70
                       ? 'font-medium text-warning'
-                      : 'text-muted-foreground'
+                      : pct > 0
+                        ? 'font-medium text-foreground/85'
+                        : 'text-muted-foreground'
                 return (
                   <div
                     key={d.mountPoint}
@@ -1012,49 +1161,145 @@ function MonitorPaneContent({
                         {pct.toFixed(1)}%
                       </span>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-meter-track">
                       <div
                         className={cn(
                           'h-full rounded-full transition-[width] duration-300 ease-[var(--ease-spring)]',
-                          usageBarBgClass(pct, 70, 90)
+                          pct >= 90
+                            ? 'bg-danger'
+                            : pct >= 70
+                              ? 'bg-warning'
+                              : 'bg-gradient-to-r from-metric-disk/85 to-metric-disk'
                         )}
                         style={{ width: `${pct}%` }}
                       />
                     </div>
                     <div className="arc-collapsible" data-open={hovered ? 'true' : 'false'}>
                       <div>
-                        <div className="flex items-center justify-between pt-0.5 font-mono text-[11px] text-muted-foreground">
-                          <span>已用 {fmtBytes(d.usedBytes)}</span>
-                          <span>可用 {fmtBytes(freeBytes)}</span>
-                          <span>共 {fmtBytes(d.totalBytes)}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pt-0.5 font-mono text-[11px] text-muted-foreground">
+                          <span className="whitespace-nowrap">已用 {fmtBytes(d.usedBytes)}</span>
+                          <span className="whitespace-nowrap">可用 {fmtBytes(freeBytes)}</span>
+                          <span className="whitespace-nowrap">共 {fmtBytes(d.totalBytes)}</span>
                         </div>
                       </div>
                     </div>
                   </div>
                 )
               })}
+
+              {virtualDisks.length > 0 && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setVirtualDisksExpanded((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs text-subtle-foreground transition-colors hover:bg-hover hover:text-muted-foreground"
+                  >
+                    <ChevronRight
+                      className={cn(
+                        'size-3 transition-transform duration-160 ease-[var(--ease-spring)]',
+                        virtualDisksExpanded && 'rotate-90'
+                      )}
+                    />
+                    <span>系统虚拟挂载 ({virtualDisks.length})</span>
+                  </button>
+                  <div className="arc-collapsible" data-open={virtualDisksExpanded ? 'true' : 'false'}>
+                    <div>
+                      <div className="mt-1 space-y-1 pl-1">
+                        {virtualDisks.map((d) => {
+                          const pct = Math.min(100, Math.max(0, d.percent))
+                          return (
+                            <div
+                              key={d.mountPoint}
+                              title={`${d.mountPoint} · ${fmtBytes(d.usedBytes)} / ${fmtBytes(d.totalBytes)}`}
+                              className="flex items-center justify-between gap-2 rounded-sm px-1.5 py-0.5 font-mono text-[11px] text-subtle-foreground tabular-nums hover:bg-hover"
+                            >
+                              <span className="truncate">{d.mountPoint}</span>
+                              <span className="shrink-0">{pct.toFixed(1)}%</span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="text-xs text-subtle-foreground">等待磁盘采样...</div>
           )}
         </section>
 
+        {/* 5.5 GPU / 华为昇腾 NPU 加速卡监控（按需探测到时自动展现） */}
+        {snap?.gpus && snap.gpus.length > 0 && (
+          <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
+            <div className="flex items-center justify-between text-sm font-medium text-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <SectionIcon colorVar="var(--metric-mem)">
+                  <Cpu className="size-3.5" />
+                </SectionIcon>
+                <span>GPU / NPU</span>
+              </span>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {snap.gpus.length} 卡
+              </span>
+            </div>
+            <div className="space-y-2">
+              {snap.gpus.map((gpu, idx) => {
+                const memPct = gpu.memTotalMB > 0 ? (gpu.memUsedMB / gpu.memTotalMB) * 100 : 0
+                return (
+                  <div
+                    key={`${gpu.name}-${idx}`}
+                    className="space-y-1 rounded-md bg-surface-1/85 px-2 py-1.5 text-xs tabular-nums dark:bg-surface-1/75"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono font-medium text-foreground">
+                        {gpu.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-muted-foreground">
+                        {gpu.tempC > 0 ? `${gpu.tempC.toFixed(0)}°C` : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[11px] text-muted-foreground">
+                      <span>核心 {gpu.utilPct.toFixed(0)}%</span>
+                      <span>
+                        显存 {(gpu.memUsedMB / 1024).toFixed(1)} /{' '}
+                        {(gpu.memTotalMB / 1024).toFixed(1)} GB
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-meter-track">
+                      <div
+                        className={cn(
+                          'h-full rounded-full transition-[width] duration-300',
+                          usageBarBgClass(Math.max(gpu.utilPct, memPct), 70, 90, 'bg-metric-mem')
+                        )}
+                        style={{ width: `${Math.min(100, Math.max(0, gpu.utilPct))}%` }}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
         {/* 6. 热门进程：丝滑折叠 + 背景热力占比条 + 滑过底部呈现完整命令/PID/快捷操作 */}
-        <section className="space-y-2 px-3 py-2.5">
+        <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setProcsExpanded((v) => !v)}
-              className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-foreground transition-colors hover:text-foreground/85"
+              className="inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-foreground transition-colors hover:text-foreground/85"
             >
+              <SectionIcon colorVar="var(--metric-proc)">
+                <Activity className="size-3.5" />
+              </SectionIcon>
+              <span>热门进程</span>
               <ChevronRight
                 className={cn(
                   'size-3.5 shrink-0 text-muted-foreground transition-transform duration-180 ease-[var(--ease-spring)]',
                   procsExpanded && 'rotate-90'
                 )}
               />
-              <Activity className="size-3.5 shrink-0 text-muted-foreground" />
-              <span>热门进程</span>
             </button>
 
             {procsExpanded && (
@@ -1078,56 +1323,74 @@ function MonitorPaneContent({
                   {sortedProcs.map((proc) => {
                     const metricVal = procSortBy === 'cpu' ? proc.cpuPercent : proc.memPercent
                     const barWidth = Math.min(100, Math.max(0, metricVal))
+                    const visualBarWidth = metricVal > 0 ? Math.max(4, barWidth) : 0
                     const isHovered = procHover?.pid === proc.pid
+                    const dotClass =
+                      metricVal >= 75
+                        ? 'bg-danger'
+                        : metricVal >= 35
+                          ? 'bg-warning'
+                          : procSortBy === 'cpu'
+                            ? 'bg-metric-cpu/75'
+                            : 'bg-metric-mem/75'
                     return (
                       <div
                         key={`${proc.pid}-${proc.command}`}
                         onMouseEnter={() => setProcHover(proc)}
-                        className="group relative flex items-center gap-2 overflow-hidden rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-hover"
+                        className="group relative flex items-center gap-1.5 overflow-hidden rounded-md px-1.5 py-1 transition-colors duration-150 hover:bg-hover"
                       >
                         {/* 柔和占比热力底条 */}
                         <div
                           aria-hidden="true"
-                          style={{ width: `${barWidth}%` }}
+                          style={{ width: `${visualBarWidth}%` }}
                           className={cn(
                             'pointer-events-none absolute inset-y-0 left-0 rounded-md transition-[width] duration-300 ease-[var(--ease-spring)]',
                             metricVal >= 75
-                              ? 'bg-danger/14'
+                              ? 'bg-danger/16'
                               : metricVal >= 35
-                                ? 'bg-warning/12'
-                                : 'bg-info/10'
+                                ? 'bg-warning/14'
+                                : procSortBy === 'cpu'
+                                  ? 'bg-metric-cpu/14'
+                                  : 'bg-metric-mem/14'
                           )}
                         />
+                        <span className={cn('relative size-1.5 shrink-0 rounded-full', dotClass)} />
                         <span className="relative min-w-0 flex-1 truncate font-mono text-foreground">
                           {proc.command}
                         </span>
                         <span
                           className={cn(
-                            'relative shrink-0 font-mono transition-opacity duration-120',
+                            'relative w-11 shrink-0 text-right font-mono transition-opacity duration-120 group-focus-within:pointer-events-none group-focus-within:opacity-0',
                             isHovered ? 'opacity-0 pointer-events-none' : 'opacity-100',
                             proc.cpuPercent >= 80
                               ? 'font-semibold text-danger'
                               : proc.cpuPercent >= 40
                                 ? 'text-warning'
-                                : 'text-muted-foreground'
+                                : proc.cpuPercent > 0
+                                  ? 'text-metric-cpu/90'
+                                  : 'text-subtle-foreground'
                           )}
                         >
                           {proc.cpuPercent.toFixed(1)}%
                         </span>
                         <span
                           className={cn(
-                            'relative w-10 shrink-0 text-right font-mono transition-opacity duration-120',
+                            'relative w-10 shrink-0 text-right font-mono transition-opacity duration-120 group-focus-within:pointer-events-none group-focus-within:opacity-0',
                             isHovered ? 'opacity-0 pointer-events-none' : 'opacity-100',
-                            proc.memPercent >= 50 ? 'text-warning' : 'text-subtle-foreground'
+                            proc.memPercent >= 50
+                              ? 'text-warning'
+                              : proc.memPercent > 0
+                                ? 'text-metric-mem/90'
+                                : 'text-subtle-foreground'
                           )}
                         >
                           {proc.memPercent.toFixed(1)}%
                         </span>
 
-                        {/* 悬停时无抖动浮现的快捷操作 */}
+                        {/* 悬停或键盘聚焦时无抖动浮现的快捷操作 */}
                         <div
                           className={cn(
-                            'absolute right-1 flex items-center gap-0.5 transition-[opacity,transform] duration-140 ease-[var(--ease-spring)]',
+                            'absolute right-1 flex items-center gap-0.5 transition-[opacity,transform] duration-140 ease-[var(--ease-spring)] group-focus-within:pointer-events-auto group-focus-within:translate-x-0 group-focus-within:opacity-100',
                             isHovered
                               ? 'translate-x-0 opacity-100'
                               : 'pointer-events-none translate-x-1 opacity-0'
@@ -1136,7 +1399,8 @@ function MonitorPaneContent({
                           <button
                             type="button"
                             title={`复制 PID (${proc.pid})`}
-                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 active:scale-90 hover:text-foreground"
+                            aria-label={`复制 PID ${proc.pid}`}
+                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 outline-none active:scale-90 hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
                             onClick={() => {
                               void copyTextCrossPlatform(String(proc.pid))
                               toast.success(`已复制 PID ${proc.pid}`)
@@ -1147,7 +1411,8 @@ function MonitorPaneContent({
                           <button
                             type="button"
                             title={`在终端执行 ps -fp ${proc.pid}`}
-                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 active:scale-90 hover:text-foreground"
+                            aria-label={`在终端查看 PID ${proc.pid}`}
+                            className="inline-flex size-5 items-center justify-center rounded-sm bg-surface-3/90 text-muted-foreground shadow-xs transition-[color,background-color,transform] duration-120 outline-none active:scale-90 hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
                             onClick={() => inspectProcessInTerminal(proc.pid)}
                           >
                             <Terminal className="size-3" />
@@ -1161,8 +1426,8 @@ function MonitorPaneContent({
                   <div className="arc-collapsible" data-open={procHover ? 'true' : 'false'}>
                     <div>
                       {procHover && (
-                        <div className="mt-1.5 space-y-1 rounded-md bg-surface-2 px-2 py-1.5 ring-1 ring-line-subtle">
-                          <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground">
+                        <div className="mt-1.5 space-y-1 rounded-md bg-surface-1/85 px-2 py-1.5 dark:bg-surface-1/75">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
                             <span>PID {procHover.pid}</span>
                             <span>{procHover.user || 'root'}</span>
                             <span>
@@ -1185,6 +1450,7 @@ function MonitorPaneContent({
           </div>
         </section>
       </div>
+      )}
     </div>
   )
 }

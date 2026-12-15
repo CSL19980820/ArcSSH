@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -606,3 +607,108 @@ func TestInteractiveAuthCancelTimeoutAndShutdownZeroLeak(t *testing.T) {
 		t.Fatalf("goroutine leak after interactive auth tests: baseline=%d after=%d\n%s", baseline, n, buf[:runtime.Stack(buf, true)])
 	}
 }
+
+func TestExpandProxyCommandAndInjectionGuard(t *testing.T) {
+	got, err := expandProxyCommand("cloudflared access ssh --hostname %h --port %p --user %r %%ok", "db.internal", 2222, "ops")
+	if err != nil {
+		t.Fatalf("expandProxyCommand failed: %v", err)
+	}
+	want := "cloudflared access ssh --hostname db.internal --port 2222 --user ops %ok"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if _, err := expandProxyCommand("nc %h %p", "bad;whoami", 22, "root"); err == nil {
+		t.Fatal("expected shell metacharacter in host to be rejected")
+	}
+	if _, err := expandProxyCommand("nc %h %p", "ok.host", 22, "root$(id)"); err == nil {
+		t.Fatal("expected shell metacharacter in username to be rejected")
+	}
+}
+
+func TestDialProxyCommandStdioConn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmdTpl := "echo PROXY_READY_%h_%p"
+	conn, err := dialProxyCommand(ctx, cmdTpl, "edge.local", 2200, "admin")
+	if err != nil {
+		t.Fatalf("dialProxyCommand failed: %v", err)
+	}
+	defer conn.Close()
+
+	data, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read from ProxyCommand conn failed: %v", err)
+	}
+	if !strings.Contains(string(data), "PROXY_READY_edge.local_2200") {
+		t.Fatalf("unexpected ProxyCommand stdout: %q", string(data))
+	}
+}
+
+func TestDialWithInMemorySSHAgent(t *testing.T) {
+	_, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSigner, err := ssh.NewSignerFromKey(privKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedPub := pubSigner.PublicKey().Marshal()
+
+	keyring := agent.NewKeyring()
+	if err := keyring.Add(agent.AddedKey{PrivateKey: privKey, Comment: "test-fido-or-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	serverCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if string(key.Marshal()) == string(expectedPub) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unknown public key")
+		},
+	}
+	ln, hostSigner := startAuthTestSSHServer(t, serverCfg)
+	dir := t.TempDir()
+	line := knownhosts.Line([]string{ln.Addr().String()}, hostSigner.PublicKey())
+	if err := os.WriteFile(filepath.Join(dir, "known_hosts"), []byte(line+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var agentClosed atomic.Bool
+	dialer := &Dialer{
+		Keys: NewKnownHosts(dir, func(string, any) {}),
+		DialAgent: func() (agent.ExtendedAgent, io.Closer, error) {
+			ext, ok := keyring.(agent.ExtendedAgent)
+			if !ok {
+				return nil, nil, errors.New("keyring does not implement ExtendedAgent")
+			}
+			return ext, closeFunc(func() error {
+				agentClosed.Store(true)
+				return nil
+			}), nil
+		},
+	}
+	cfg := model.HostConfig{
+		Host:        "127.0.0.1",
+		Port:        ln.Addr().(*net.TCPAddr).Port,
+		UseSSHAgent: true,
+		Auth:        model.AuthConfig{Username: "agentuser", Method: "agent"},
+		Prefs:       model.HostPrefs{TimeoutMs: 5000},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := dialer.Connect(ctx, cfg, false, false)
+	if err != nil {
+		t.Fatalf("SSH Agent auth failed: %v", err)
+	}
+	conn.Close()
+	if !agentClosed.Load() {
+		t.Fatal("expected SSH Agent closer to be closed")
+	}
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }

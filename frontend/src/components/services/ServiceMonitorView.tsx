@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Copy,
   ExternalLink,
   FileCode2,
   FolderOpen,
+  Loader2,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -14,8 +15,11 @@ import {
   Server,
   Star,
   Terminal,
-  Trash2
+  Trash2,
+  Zap
 } from '@/components/icons'
+import { copyTextCrossPlatform } from '@/lib/platform'
+import { vaultOpsApi } from '@/lib/vaultOpsApi'
 import { useShallow } from 'zustand/react/shallow'
 import {
   APP_TYPE_OPTIONS,
@@ -74,12 +78,11 @@ function parentDirOf(raw: string): string {
   return p.slice(0, idx)
 }
 
-export function ServiceMonitorView() {
+export function ServiceMonitorView({ visible = true }: { visible?: boolean } = {}) {
   const hosts = useHostsStore((s) => s.hosts)
   const {
     services,
     probes,
-    loading,
     probing,
     filterHostId,
     setFilterHostId,
@@ -92,7 +95,6 @@ export function ServiceMonitorView() {
     useShallow((s) => ({
       services: s.services,
       probes: s.probes,
-      loading: s.loading,
       probing: s.probing,
       filterHostId: s.filterHostId,
       setFilterHostId: s.setFilterHostId,
@@ -105,6 +107,8 @@ export function ServiceMonitorView() {
   )
   const openSessionAtPath = useSessionsStore((s) => s.openSessionAtPath)
 
+  const [hasLoaded, setHasLoaded] = useState(() => useServicesStore.getState().services.length > 0)
+  const wasVisibleRef = useRef(visible)
   const [typeFilter, setTypeFilter] = useState('all')
   const [onlyAbnormal, setOnlyAbnormal] = useState(false)
   const [autoProbe, setAutoProbe] = useState(true)
@@ -127,23 +131,31 @@ export function ServiceMonitorView() {
         const ids = useServicesStore.getState().services.map((s) => s.id)
         if (ids.length > 0) {
           void probeOnce(ids)
-          if (autoProbe) void syncProbingLoop(ids, 10000)
         }
       })
       .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+      .finally(() => setHasLoaded(true))
     return () => {
       void syncProbingLoop([])
     }
   }, [])
 
   useEffect(() => {
+    const prev = wasVisibleRef.current
+    wasVisibleRef.current = visible
+    if (visible && !prev && hasLoaded) {
+      void refreshServices().catch(() => {})
+    }
+  }, [visible, hasLoaded, refreshServices])
+
+  useEffect(() => {
     const ids = services.map((s) => s.id)
-    if (autoProbe && ids.length > 0) {
+    if (visible && autoProbe && ids.length > 0) {
       void syncProbingLoop(ids, 10000).catch(() => {})
     } else {
       void syncProbingLoop([]).catch(() => {})
     }
-  }, [autoProbe, services.length])
+  }, [visible, autoProbe, services.length])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -175,6 +187,17 @@ export function ServiceMonitorView() {
       })
   }, [services, filterHostId, typeFilter, onlyAbnormal, query, probes, hostMap])
 
+  const hasActiveFilters = Boolean(
+    filterHostId || typeFilter !== 'all' || onlyAbnormal || query.trim()
+  )
+
+  const resetFilters = () => {
+    setFilterHostId('')
+    setTypeFilter('all')
+    setOnlyAbnormal(false)
+    setQuery('')
+  }
+
   const abnormalCount = useMemo(() => {
     let count = 0
     for (const svc of services) {
@@ -192,6 +215,61 @@ export function ServiceMonitorView() {
       return
     }
     window.open(url, '_blank', 'noopener,noreferrer')
+  }
+
+  const handleQuickTunnelService = async (svc: MountedService) => {
+    const probe = probes[svc.id]
+    const targetPort =
+      svc.frontendPort > 0
+        ? svc.frontendPort
+        : (probe?.activePorts?.[0] ?? svc.backendPorts?.[0] ?? 0)
+    if (!targetPort) {
+      toast.warning('该服务未配置或探测到可用监听端口')
+      return
+    }
+    const isDb = ['mysql', 'postgresql', 'redis', 'dameng'].includes(
+      (svc.appType || '').toLowerCase()
+    )
+    const scheme = isDb ? '' : svc.frontendUrl.startsWith('https://') ? 'https' : 'http'
+    try {
+      const res = await vaultOpsApi.startQuickServiceTunnel(
+        svc.hostId,
+        '127.0.0.1',
+        targetPort,
+        scheme,
+        `Service: ${svc.name}`,
+        !isDb
+      )
+      await copyTextCrossPlatform(isDb ? res.localAddr : res.url || res.localAddr)
+      toast.success(
+        isDb
+          ? `已建数据库隧道：${res.localAddr}（已复制连接地址）`
+          : res.launchedOs
+            ? `已建内网穿透隧道并打开浏览器：${res.url}`
+            : `已建内网穿透隧道：${res.url || res.localAddr}（已复制）`
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleLaunchRemoteDesktop = async (svc: MountedService, protocol: 'rdp' | 'vnc') => {
+    try {
+      const res = await vaultOpsApi.launchRemoteDesktopViaTunnel(
+        svc.hostId,
+        protocol,
+        '127.0.0.1',
+        protocol === 'rdp' ? 3389 : 5900
+      )
+      await copyTextCrossPlatform(res.localAddr)
+      toast.success(
+        res.launchedOs
+          ? `已通过 SSH 隧道拉起原生 ${protocol.toUpperCase()} (${res.localAddr})`
+          : `已建立 ${protocol.toUpperCase()} 隧道：${res.localAddr}（已复制）`
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    }
   }
 
   const handleJumpDir = async (svc: MountedService, mode: 'files' | 'tail' | 'terminal') => {
@@ -265,7 +343,7 @@ export function ServiceMonitorView() {
 
           <Button
             size="md"
-            variant="ghost"
+            variant="secondary"
             disabled={probing || services.length === 0}
             onClick={() => void probeOnce(filtered.map((s) => s.id))}
           >
@@ -345,44 +423,70 @@ export function ServiceMonitorView() {
       <div className="@container min-h-0 flex-1 overflow-auto bg-surface-2">
         {filtered.length === 0 ? (
           <div className="flex h-full items-center justify-center">
-            <EmptyState
-              icon={Server}
-              title={loading ? '正在加载服务列表' : '暂无已挂载服务'}
-              action={
-                <>
-                  <Button size="md" onClick={() => setDiscoveryOpen(true)}>
-                    <Radar className="size-4" />
-                    <span>识别服务</span>
+            {services.length > 0 && hasActiveFilters ? (
+              <EmptyState
+                icon={Search}
+                title="没有符合筛选条件的服务"
+                action={
+                  <Button size="md" variant="secondary" onClick={resetFilters}>
+                    <span>重置筛选</span>
                   </Button>
-                  <Button
-                    size="md"
-                    variant="secondary"
-                    onClick={() => {
-                      setEditInitial(null)
-                      setEditOpen(true)
-                    }}
-                  >
-                    <Plus className="size-4" />
-                    <span>挂载服务</span>
-                  </Button>
-                </>
-              }
-            />
+                }
+              />
+            ) : !hasLoaded && services.length === 0 ? (
+              <div className="flex h-48 w-full items-center justify-center">
+                <Loader2 className="size-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : (
+              <EmptyState
+                icon={Server}
+                title="暂无已挂载服务"
+                action={
+                  <>
+                    <Button size="md" onClick={() => setDiscoveryOpen(true)}>
+                      <Radar className="size-4" />
+                      <span>识别服务</span>
+                    </Button>
+                    <Button
+                      size="md"
+                      variant="secondary"
+                      onClick={() => {
+                        setEditInitial(null)
+                        setEditOpen(true)
+                      }}
+                    >
+                      <Plus className="size-4" />
+                      <span>挂载服务</span>
+                    </Button>
+                  </>
+                }
+              />
+            )}
           </div>
         ) : (
-          <table className="w-full min-w-[920px] border-collapse text-center">
+          <table className="w-full min-w-[960px] table-fixed border-collapse text-center">
+            <colgroup>
+              <col className="w-[144px]" />
+              <col />
+              <col className="w-[144px]" />
+              <col className="w-[172px]" />
+              <col className="w-[96px]" />
+              <col className="w-[164px]" />
+              <col className="hidden w-[176px] @[1020px]:table-column" />
+              <col className="w-[152px]" />
+            </colgroup>
             <thead className="sticky top-0 z-20 border-b border-line-subtle bg-surface-2 text-sm font-medium text-muted-foreground">
               <tr className="h-8">
-                <th className="w-28 px-3 text-center font-medium">状态</th>
-                <th className="min-w-44 px-3 text-center font-medium">服务</th>
-                <th className="w-40 px-3 text-center font-medium">主机</th>
-                <th className="w-32 px-3 text-center font-medium">内存 / CPU</th>
-                <th className="w-28 px-3 text-center font-medium">端口</th>
-                <th className="min-w-44 px-3 text-center font-medium">访问入口</th>
-                <th className="hidden min-w-44 px-3 text-center font-medium @[1140px]:table-cell">
+                <th className="px-3 text-center font-medium whitespace-nowrap">状态</th>
+                <th className="px-3 text-left font-medium whitespace-nowrap">服务</th>
+                <th className="px-3 text-left font-medium whitespace-nowrap">主机</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">内存 / CPU</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">端口</th>
+                <th className="px-3 text-left font-medium whitespace-nowrap">访问入口</th>
+                <th className="hidden px-3 text-left font-medium whitespace-nowrap @[1020px]:table-cell">
                   部署目录
                 </th>
-                <th className="sticky right-0 z-30 w-40 bg-surface-2 px-3 text-center font-medium">
+                <th className="sticky right-0 z-30 bg-surface-2 px-3 text-center font-medium whitespace-nowrap">
                   操作
                 </th>
               </tr>
@@ -397,34 +501,32 @@ export function ServiceMonitorView() {
                 const frontUrl = resolveFrontendUrl(svc, host?.host)
                 const displayPorts =
                   probe && probe.activePorts.length > 0 ? probe.activePorts : svc.backendPorts
+                const subMetaText = `${probe?.pid ? `PID ${probe.pid}` : svc.matchPattern}${probe?.uptimeSeconds != null ? ` / 运行 ${fmtUptime(probe.uptimeSeconds)}` : ''}`
+                const hostAddrText = host ? `${host.host}:${host.port}` : svc.hostId
 
                 return (
                   <tr
                     key={svc.id}
                     className="group h-12 bg-surface-2 transition-colors hover:bg-hover"
                   >
-                    <td className="px-3 text-center align-middle">
-                      <div className="flex items-center justify-center gap-1.5 text-base">
+                    <td className="px-3 text-center align-middle whitespace-nowrap">
+                      <div className="inline-flex items-center justify-center gap-1.5 text-base whitespace-nowrap">
                         <span className={cn('size-1.5 shrink-0 rounded-full', pMeta.dotCls)} />
                         <span className={cn('font-medium', pMeta.textCls)}>{pMeta.label}</span>
+                        {hMeta && <StatusBadge tone={hMeta.tone}>{hMeta.label}</StatusBadge>}
                       </div>
-                      {(hMeta || probe?.error) && (
-                        <div className="mt-0.5 flex items-center justify-center gap-1.5">
-                          {hMeta && <StatusBadge tone={hMeta.tone}>{hMeta.label}</StatusBadge>}
-                          {probe?.error && (
-                            <span
-                              title={probe.error}
-                              className="max-w-28 truncate text-xs text-danger"
-                            >
-                              {probe.error}
-                            </span>
-                          )}
+                      {probe?.error && (
+                        <div
+                          title={probe.error}
+                          className="mx-auto mt-0.5 max-w-32 truncate text-xs text-danger"
+                        >
+                          {probe.error}
                         </div>
                       )}
                     </td>
 
                     <td className="px-3 text-left align-middle">
-                      <div className="flex items-center justify-start gap-1.5">
+                      <div className="flex min-w-0 items-center justify-start gap-1.5">
                         <button
                           type="button"
                           onClick={() => void saveService({ ...svc, favorite: !svc.favorite })}
@@ -441,42 +543,56 @@ export function ServiceMonitorView() {
                         </button>
                         <span
                           className={cn(
-                            'inline-flex h-5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-xs font-medium',
+                            'inline-flex h-5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-xs font-medium whitespace-nowrap',
                             badge.cls
                           )}
                         >
                           <span className={cn('size-1.5 rounded-full', badge.dotCls)} />
                           <span>{badge.label}</span>
                         </span>
-                        <span className="max-w-44 truncate text-base font-medium text-foreground">
+                        <span
+                          className="min-w-0 flex-1 truncate text-base font-medium text-foreground"
+                          title={svc.name}
+                        >
                           {svc.name}
                         </span>
                       </div>
-                      <div className="mt-0.5 pl-6 text-sm text-muted-foreground tabular-nums">
-                        {probe?.pid ? `PID ${probe.pid}` : svc.matchPattern}
-                        {probe?.uptimeSeconds != null && ` / 运行 ${fmtUptime(probe.uptimeSeconds)}`}
+                      <div
+                        className="mt-0.5 truncate pl-6 text-sm text-muted-foreground tabular-nums"
+                        title={subMetaText}
+                      >
+                        {subMetaText}
                       </div>
                     </td>
 
-                    <td className="px-3 text-center align-middle">
-                      <div className="flex items-center justify-center gap-1.5">
-                        <span className="max-w-32 truncate text-base text-foreground">
+                    <td className="px-3 text-left align-middle">
+                      <div className="flex min-w-0 items-center justify-start gap-1.5">
+                        <span
+                          className="min-w-0 truncate text-base text-foreground"
+                          title={host?.name ?? '未知主机'}
+                        >
                           {host?.name ?? '未知主机'}
                         </span>
                         {host?.isProduction && <StatusBadge tone="danger">生产</StatusBadge>}
                       </div>
-                      <div className="font-mono text-sm text-muted-foreground tabular-nums">
-                        {host ? `${host.host}:${host.port}` : svc.hostId}
+                      <div
+                        className="truncate font-mono text-sm text-muted-foreground tabular-nums"
+                        title={hostAddrText}
+                      >
+                        {hostAddrText}
                       </div>
                     </td>
 
-                    <td className="px-3 text-center align-middle tabular-nums">
-                      <div className="text-base font-medium text-foreground">
-                        {fmtMemBytes(probe?.memBytes)}
-                      </div>
-                      <div className="text-sm text-muted-foreground">
-                        {probe?.memPercent != null ? `${probe.memPercent.toFixed(1)}%` : '—'}
-                        {probe?.cpuPercent != null ? ` / CPU ${probe.cpuPercent.toFixed(1)}%` : ''}
+                    <td className="px-3 text-center align-middle whitespace-nowrap tabular-nums">
+                      <div className="inline-flex items-center justify-center gap-1.5 text-sm whitespace-nowrap">
+                        <span className="font-medium text-foreground">{fmtMemBytes(probe?.memBytes)}</span>
+                        {(probe?.memPercent != null || probe?.cpuPercent != null) && (
+                          <span className="text-muted-foreground">
+                            {probe?.memPercent != null ? `${probe.memPercent.toFixed(1)}%` : ''}
+                            {probe?.memPercent != null && probe?.cpuPercent != null ? ' · ' : ''}
+                            {probe?.cpuPercent != null ? `CPU ${probe.cpuPercent.toFixed(1)}%` : ''}
+                          </span>
+                        )}
                       </div>
                     </td>
 
@@ -496,11 +612,11 @@ export function ServiceMonitorView() {
 
                     <td className="px-3 text-left align-middle">
                       {frontUrl ? (
-                        <div className="flex items-center gap-1">
+                        <div className="relative flex min-w-0 items-center justify-start pr-5">
                           <button
                             type="button"
                             onClick={() => handleOpenFrontend(frontUrl)}
-                            className="max-w-44 truncate text-left font-mono text-sm text-brand hover:underline"
+                            className="min-w-0 truncate text-left font-mono text-sm text-brand hover:underline"
                             title={frontUrl}
                           >
                             {frontUrl}
@@ -510,26 +626,27 @@ export function ServiceMonitorView() {
                             title="复制访问地址"
                             aria-label="复制访问地址"
                             onClick={() => {
-                              void navigator.clipboard.writeText(frontUrl)
-                              toast.success('已复制访问地址')
+                              void copyTextCrossPlatform(frontUrl).then((ok) => {
+                                if (ok) toast.success('已复制访问地址')
+                              })
                             }}
-                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity hover:bg-hover hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                            className="absolute top-1/2 right-0 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm bg-surface-2/90 text-muted-foreground opacity-0 backdrop-blur-xs transition-opacity hover:bg-hover hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
                           >
                             <Copy className="size-3" />
                           </button>
                         </div>
                       ) : svc.frontendPort > 0 ? (
-                        <div className="text-center">
+                        <div className="text-left">
                           <StatusBadge tone="neutral" mono>
                             :{svc.frontendPort}
                           </StatusBadge>
                         </div>
                       ) : (
-                        <div className="text-center text-sm text-subtle-foreground">—</div>
+                        <div className="text-left text-sm text-subtle-foreground">—</div>
                       )}
                     </td>
 
-                    <td className="hidden max-w-52 px-3 text-left align-middle @[1140px]:table-cell">
+                    <td className="hidden px-3 text-left align-middle @[1020px]:table-cell">
                       {svc.workDir ? (
                         <div
                           className="truncate font-mono text-sm text-foreground"
@@ -538,7 +655,7 @@ export function ServiceMonitorView() {
                           {svc.workDir}
                         </div>
                       ) : (
-                        <div className="text-center text-sm text-subtle-foreground">—</div>
+                        <div className="text-left text-sm text-subtle-foreground">—</div>
                       )}
                       {svc.note && (
                         <div className="truncate text-xs text-muted-foreground" title={svc.note}>
@@ -547,15 +664,32 @@ export function ServiceMonitorView() {
                       )}
                     </td>
 
-                    {/* 不透明粘性列：纯图标矩阵居中对齐「操作」表头 */}
-                    <td className="sticky right-0 z-10 bg-surface-2 px-3 text-center align-middle group-hover:bg-surface-3">
+                    {/* 不透明粘性列：悬停改用与整行一致的实色变量，消除浅色模式发白断层 */}
+                    <td className="sticky right-0 z-10 bg-surface-2 px-3 text-center align-middle whitespace-nowrap transition-colors group-hover:bg-[var(--row-hover-solid)]">
                       <div className="inline-flex items-center justify-center gap-0.5">
+                        {(svc.frontendPort > 0 ||
+                          displayPorts.length > 0) && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label="一键 SSH 隧道直达内网服务"
+                                onClick={() => void handleQuickTunnelService(svc)}
+                              >
+                                <Zap className="size-3.5 text-brand" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>一键 SSH 隧道直达内网服务</TooltipContent>
+                          </Tooltip>
+                        )}
                         {frontUrl && (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button
                                 variant="ghost"
                                 size="icon-sm"
+                                aria-label="打开前台页面"
                                 onClick={() => handleOpenFrontend(frontUrl)}
                               >
                                 <ExternalLink className="size-3.5" />
@@ -570,6 +704,7 @@ export function ServiceMonitorView() {
                             <Button
                               variant="ghost"
                               size="icon-sm"
+                              aria-label="定位服务目录"
                               onClick={() => void handleJumpDir(svc, 'files')}
                             >
                               <FolderOpen className="size-3.5" />
@@ -583,6 +718,7 @@ export function ServiceMonitorView() {
                             <Button
                               variant="ghost"
                               size="icon-sm"
+                              aria-label="查看实时日志"
                               onClick={() => void handleJumpDir(svc, 'tail')}
                             >
                               <Terminal className="size-3.5" />
@@ -591,7 +727,7 @@ export function ServiceMonitorView() {
                           <TooltipContent>查看实时日志</TooltipContent>
                         </Tooltip>
 
-                        <DropdownMenu>
+                        <DropdownMenu openOnHover>
                           <DropdownMenuTrigger asChild>
                             <Button variant="ghost" size="icon-sm" aria-label="更多操作">
                               <MoreHorizontal className="size-3.5" />
@@ -625,14 +761,28 @@ export function ServiceMonitorView() {
                             {svc.workDir && (
                               <DropdownMenuItem
                                 onSelect={() => {
-                                  void navigator.clipboard.writeText(svc.workDir)
-                                  toast.success('已复制部署目录')
+                                  void copyTextCrossPlatform(svc.workDir).then((ok) => {
+                                    if (ok) toast.success('已复制部署目录')
+                                  })
                                 }}
                               >
                                 <Copy className="size-3.5" />
                                 <span>复制部署目录</span>
                               </DropdownMenuItem>
                             )}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              onSelect={() => void handleLaunchRemoteDesktop(svc, 'rdp')}
+                            >
+                              <ExternalLink className="size-3.5" />
+                              <span>隧道启动原生 RDP (3389)</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onSelect={() => void handleLaunchRemoteDesktop(svc, 'vnc')}
+                            >
+                              <ExternalLink className="size-3.5" />
+                              <span>隧道启动原生 VNC (5900)</span>
+                            </DropdownMenuItem>
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               onSelect={() => {

@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +21,11 @@ type authPromptResp struct {
 	accepted bool
 }
 
+type SessionLogSink interface {
+	WriteChunk(data []byte)
+	Close()
+}
+
 type Manager struct {
 	mu                 sync.Mutex
 	sessions           map[string]*Session
@@ -30,6 +35,7 @@ type Manager struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	Dialer             *Dialer
+	LogSinkFactory     func(hostID, hostName, sessionID string, knownSecrets []string) SessionLogSink
 	emit               func(string, any)
 	shellInfo          func(string, string, int64) model.ShellInfo
 	baseURL            string
@@ -52,8 +58,15 @@ func NewManager(dialer *Dialer, emit func(string, any), baseURL, token string, s
 		shellInfo:          shellInfo,
 		pendingAuthPrompts: make(map[string]chan authPromptResp),
 	}
-	if dialer != nil && dialer.PromptAuth == nil {
-		dialer.PromptAuth = m.promptAuth
+	if dialer != nil {
+		if dialer.PromptAuth == nil {
+			dialer.PromptAuth = m.promptAuth
+		}
+		if dialer.OnHopProgress == nil && emit != nil {
+			dialer.OnHopProgress = func(progress HopProgress) {
+				emit("session:hop", progress)
+			}
+		}
 	}
 	return m
 }
@@ -126,6 +139,7 @@ type Session struct {
 	shells              map[string]*Shell
 	sftpInit            sync.Mutex
 	sftp                *fileChannel
+	sftpFast            atomic.Pointer[fileChannel]
 	homeDir             string
 	collector           monitor.Collector
 	monitorCancel       context.CancelFunc
@@ -137,6 +151,8 @@ type Session struct {
 	lastMonitorErr      error
 	emit                func(string, any)
 	shellInfo           func(string, string, int64) model.ShellInfo
+	logSinkFactory      func(hostID, hostName, sessionID string, knownSecrets []string) SessionLogSink
+	knownSecrets        []string
 }
 
 func (m *Manager) Connect(h model.HostConfig) (model.SessionInfo, error) {
@@ -215,7 +231,25 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 
 	conn.MarkShared()
 	ctx, cancel := context.WithCancelCause(m.ctx)
-	s := &Session{conn: conn, ctx: ctx, cancel: cancel, done: make(chan struct{}), prefs: h.Prefs, shells: make(map[string]*Shell), emit: m.emit, shellInfo: m.shellInfo}
+	var secrets []string
+	if h.Auth.Password != "" {
+		secrets = append(secrets, h.Auth.Password)
+	}
+	if h.Auth.Passphrase != "" {
+		secrets = append(secrets, h.Auth.Passphrase)
+	}
+	s := &Session{
+		conn:           conn,
+		ctx:            ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		prefs:          h.Prefs,
+		shells:         make(map[string]*Shell),
+		emit:           m.emit,
+		shellInfo:      m.shellInfo,
+		logSinkFactory: m.LogSinkFactory,
+		knownSecrets:   secrets,
+	}
 	s.info = model.SessionInfo{
 		SessionID: id, HostID: h.ID, HostName: h.Name, Host: h.Host, Port: h.Port, Username: h.Auth.Username,
 		Status: "connected", WSBaseURL: m.baseURL, WSToken: m.token,
@@ -236,14 +270,25 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 			s.info.Error = err.Error()
 		}
 		s.mu.Unlock()
+		cwd = monitor.NormalizeRemotePath(cwd)
 		if strings.HasPrefix(cwd, "/") {
 			s.applyHomeDir(cwd)
 			return
 		}
 		// Fallback to SFTP Getwd() when exec identity is unavailable or omits pwd.
 		if files, sftpErr := s.SFTP(); sftpErr == nil {
-			if wd, wdErr := files.Getwd(); wdErr == nil && strings.HasPrefix(wd, "/") {
-				s.applyHomeDir(wd)
+			wd, wdErr := files.Getwd()
+			if wdErr != nil && ctx.Err() == nil && isStaleSFTPChannelErr(wdErr) {
+				s.ResetSFTP(files)
+				if fresh, reopenErr := s.SFTP(); reopenErr == nil {
+					wd, wdErr = fresh.Getwd()
+				}
+			}
+			if wdErr == nil {
+				wd = monitor.NormalizeRemotePath(wd)
+				if strings.HasPrefix(wd, "/") {
+					s.applyHomeDir(wd)
+				}
 			}
 		}
 	})
@@ -282,6 +327,14 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 	}
 	m.emit("session:status", model.SessionStatus{SessionID: id, Status: "connected"})
 	s.startTransportWatch()
+	if !h.SudoSftp {
+		s.wg.Go(func() {
+			if s.ctx.Err() != nil {
+				return
+			}
+			_, _ = s.SFTP()
+		})
+	}
 	go func() {
 		defer m.lifecycle.Done()
 		<-s.ctx.Done()
@@ -332,6 +385,8 @@ func (s *Session) stop() {
 		shells := s.shells
 		s.shells = make(map[string]*Shell)
 		files := s.sftp
+		s.sftp = nil
+		s.sftpFast.Store(nil)
 		s.mu.Unlock()
 		s.conn.Close()
 		for _, shell := range shells {
@@ -344,6 +399,8 @@ func (s *Session) stop() {
 			files.join()
 		}
 		s.wg.Wait()
+		clear(s.knownSecrets)
+		s.knownSecrets = nil
 	})
 }
 
@@ -430,7 +487,7 @@ func (s *Session) emitCwd(shellID, cwd string) {
 }
 
 func (s *Session) applyHomeDir(home string) {
-	home = path.Clean(strings.TrimSpace(home))
+	home = monitor.NormalizeRemotePath(home)
 	if home == "" || !strings.HasPrefix(home, "/") {
 		return
 	}

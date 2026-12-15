@@ -22,7 +22,10 @@ const (
 		"; printf '@@cpu\\n'; cat /proc/stat" +
 		"; printf '@@mem\\n'; cat /proc/meminfo" +
 		"; printf '@@load\\n'; cat /proc/loadavg 2>/dev/null || :" +
-		"; printf '@@net\\n'; cat /proc/net/dev"
+		"; printf '@@net\\n'; cat /proc/net/dev" +
+		"; printf '@@diskio\\n'; cat /proc/diskstats 2>/dev/null || :" +
+		"; printf '@@gpu\\n'; if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || :; fi" +
+		"; printf '@@npu\\n'; if command -v npu-smi >/dev/null 2>&1; then npu-smi info 2>/dev/null || :; fi"
 
 	DiskCommand = "printf '@@disk\\n'; LC_ALL=C df -P -l -B1 2>/dev/null || LC_ALL=C df -P -l -k 2>/dev/null || LC_ALL=C df -P -k || :"
 
@@ -35,6 +38,7 @@ const (
 
 	ProbeMetricsCommand = "printf '@@cpu1\\n'; cat /proc/stat" +
 		"; printf '@@net1\\n'; cat /proc/net/dev" +
+		"; printf '@@diskio1\\n'; cat /proc/diskstats 2>/dev/null || :" +
 		"; sleep 0.2 2>/dev/null || sleep 1" +
 		"; " + StaticCommand +
 		"; " + FastCommand +
@@ -70,13 +74,27 @@ func run(ctx context.Context, client *ssh.Client, command string) ([]byte, error
 }
 
 func Identity(ctx context.Context, client *ssh.Client) (name, version, cwd string, err error) {
+	if IsWindowsServer(client) {
+		return windowsIdentity(ctx, client)
+	}
 	data, err := run(ctx, client, IdentityCommand)
 	if err != nil {
+		if wName, wVer, wCwd, wErr := windowsIdentity(ctx, client); wErr == nil && wName != "" {
+			return wName, wVer, wCwd, nil
+		}
 		return "", "", "", err
 	}
 	parts := parseSections(string(data))
 	name, version = osIdentity(parts)
 	cwd = strings.TrimSpace(parts["cwd"])
+	if cwd != "" {
+		cwd = NormalizeRemotePath(cwd)
+	}
+	if name == "" {
+		if wName, wVer, wCwd, wErr := windowsIdentity(ctx, client); wErr == nil && wName != "" {
+			return wName, wVer, wCwd, nil
+		}
+	}
 	return
 }
 
@@ -87,19 +105,24 @@ type counters struct {
 }
 
 type sample struct {
-	at        time.Time
-	hasTotal  bool
-	cpuTotal  counters
-	cpuCores  []counters
-	cpuExtras map[string]counters
-	network   bool
-	rx        uint64
-	tx        uint64
+	at            time.Time
+	hasTotal      bool
+	cpuTotal      counters
+	cpuCores      []counters
+	cpuExtras     map[string]counters
+	network       bool
+	rx            uint64
+	tx            uint64
+	diskIO        bool
+	diskReadSect  uint64
+	diskWriteSect uint64
 }
 
 type Collector struct {
 	mu           sync.Mutex
 	previous     sample
+	isWindows    bool
+	osChecked    bool
 	staticLoaded bool
 	osName       string
 	osVersion    string
@@ -114,6 +137,24 @@ func (c *Collector) Collect(ctx context.Context, client *ssh.Client, sessionID, 
 	return c.CollectWithOptions(ctx, client, sessionID, ip, CollectOptions{})
 }
 
+func (c *Collector) collectPOSIX(ctx context.Context, client *ssh.Client, needStatic, needDisk, includeProcs bool) (model.MonitorSnapshot, sample, bool, bool, error) {
+	cmd := buildCollectCommand(needStatic, needDisk, includeProcs)
+	data, err := run(ctx, client, cmd)
+	if err != nil {
+		return model.MonitorSnapshot{}, sample{}, false, false, err
+	}
+	return parseDetailed(string(data), time.Now(), c.previous)
+}
+
+func (c *Collector) collectWindows(ctx context.Context, client *ssh.Client, needStatic, needDisk, includeProcs bool) (model.MonitorSnapshot, sample, bool, bool, error) {
+	cmd := buildWindowsCollectCommand(needStatic, needDisk, includeProcs)
+	data, err := run(ctx, client, cmd)
+	if err != nil {
+		return model.MonitorSnapshot{}, sample{}, false, false, err
+	}
+	return parseWindowsSnapshot(string(data), time.Now(), c.previous)
+}
+
 func (c *Collector) CollectWithOptions(ctx context.Context, client *ssh.Client, sessionID, ip string, opts CollectOptions) (model.MonitorSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -122,16 +163,40 @@ func (c *Collector) CollectWithOptions(ctx context.Context, client *ssh.Client, 
 	needStatic := !c.staticLoaded
 	needDisk := opts.ForceDisk || c.diskAt.IsZero() || now.Sub(c.diskAt) >= diskCacheTTL
 
-	cmd := buildCollectCommand(needStatic, needDisk, opts.IncludeProcs)
-	data, err := run(ctx, client, cmd)
+	if !c.osChecked && IsWindowsServer(client) {
+		c.isWindows = true
+		c.osChecked = true
+	}
+
+	var (
+		snapshot  model.MonitorSnapshot
+		next      sample
+		hasStatic bool
+		hasDisk   bool
+		err       error
+	)
+
+	if c.isWindows {
+		snapshot, next, hasStatic, hasDisk, err = c.collectWindows(ctx, client, needStatic, needDisk, opts.IncludeProcs)
+	} else {
+		snapshot, next, hasStatic, hasDisk, err = c.collectPOSIX(ctx, client, needStatic, needDisk, opts.IncludeProcs)
+		if err == nil {
+			c.osChecked = true
+		} else if !c.osChecked {
+			if wSnap, wNext, wStatic, wDisk, wErr := c.collectWindows(ctx, client, needStatic, needDisk, opts.IncludeProcs); wErr == nil {
+				c.isWindows = true
+				c.osChecked = true
+				snapshot, next, hasStatic, hasDisk, err = wSnap, wNext, wStatic, wDisk, nil
+			}
+		}
+	}
 	if err != nil {
 		return model.MonitorSnapshot{}, err
 	}
 
-	collectedAt := time.Now()
-	snapshot, next, hasStatic, hasDisk, err := parseDetailed(string(data), collectedAt, c.previous)
-	if err != nil {
-		return model.MonitorSnapshot{}, err
+	collectedAt := next.at
+	if collectedAt.IsZero() {
+		collectedAt = time.Now()
 	}
 	c.previous = next
 
@@ -170,16 +235,36 @@ func (c *Collector) CollectWithOptions(ctx context.Context, client *ssh.Client, 
 // CollectProbeMetrics performs a single-session two-point sample (200ms delta)
 // for host list metric probing without opening a second SSH session.
 func CollectProbeMetrics(ctx context.Context, client *ssh.Client, ip string) (model.MonitorSnapshot, error) {
+	if IsWindowsServer(client) {
+		data, err := run(ctx, client, windowsProbeCommand())
+		if err != nil {
+			return model.MonitorSnapshot{}, err
+		}
+		snapshot, err := parseWindowsProbePair(string(data), time.Now())
+		if err != nil {
+			return model.MonitorSnapshot{}, err
+		}
+		snapshot.IP = ip
+		return snapshot, nil
+	}
+
 	data, err := run(ctx, client, ProbeMetricsCommand)
-	if err != nil {
-		return model.MonitorSnapshot{}, err
+	if err == nil {
+		snapshot, parseErr := parseProbePair(string(data), time.Now())
+		if parseErr == nil {
+			snapshot.IP = ip
+			return snapshot, nil
+		}
+		err = parseErr
 	}
-	snapshot, err := parseProbePair(string(data), time.Now())
-	if err != nil {
-		return model.MonitorSnapshot{}, err
+
+	if wData, wErr := run(ctx, client, windowsProbeCommand()); wErr == nil {
+		if wSnap, wParseErr := parseWindowsProbePair(string(wData), time.Now()); wParseErr == nil {
+			wSnap.IP = ip
+			return wSnap, nil
+		}
 	}
-	snapshot.IP = ip
-	return snapshot, nil
+	return model.MonitorSnapshot{}, err
 }
 
 func buildCollectCommand(needStatic, needDisk, includeProcs bool) string {
@@ -215,6 +300,13 @@ func parseProbePair(input string, now time.Time) (model.MonitorSnapshot, error) 
 		}
 		var dummy model.MonitorSnapshot
 		parseNetwork(net1, &dummy, &base, sample{})
+	}
+	if dio1, ok := parts["diskio1"]; ok {
+		if base.at.IsZero() {
+			base.at = now.Add(-200 * time.Millisecond)
+		}
+		var dummy model.MonitorSnapshot
+		parseDiskIO(dio1, &dummy, &base, sample{})
 	}
 	snapshot, _, _, _, err := parseFromParts(parts, now, base)
 	return snapshot, err
@@ -339,6 +431,15 @@ func parseFromParts(parts map[string]string, now time.Time, previous sample) (mo
 	parseMemory(parts["mem"], &result)
 	parseLoad(parts["load"], &result)
 	parseNetwork(parts["net"], &result, &next, previous)
+	if dioText, ok := parts["diskio"]; ok && dioText != "" {
+		parseDiskIO(dioText, &result, &next, previous)
+	}
+	if gpuText, ok := parts["gpu"]; ok && gpuText != "" {
+		parseNvidiaGPUs(gpuText, &result)
+	}
+	if npuText, ok := parts["npu"]; ok && npuText != "" {
+		parseAscendNPUs(npuText, &result)
+	}
 	diskText, hasDisk := parts["disk"]
 	if hasDisk {
 		parseDisks(diskText, &result)

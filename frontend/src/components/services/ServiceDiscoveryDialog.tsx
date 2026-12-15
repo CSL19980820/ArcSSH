@@ -171,7 +171,7 @@ export function ServiceDiscoveryDialog({
         </Button>
       }
     >
-      <div className="shrink-0 space-y-2.5 border-b border-line-subtle bg-surface-2 px-5 py-3">
+      <div className="shrink-0 space-y-2.5 border-b border-line-subtle bg-surface-2 px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <Select value={hostId} onValueChange={setHostId}>
             <SelectTrigger className="w-60">
@@ -240,15 +240,23 @@ export function ServiceDiscoveryDialog({
             <EmptyState icon={Radar} title="暂无扫描结果" />
           </div>
         ) : (
-          <table className="w-full border-collapse text-center">
+          <table className="w-full table-fixed border-collapse text-center">
+            <colgroup>
+              <col className="w-24" />
+              <col className="w-56" />
+              <col className="w-28" />
+              <col className="w-32" />
+              <col />
+              <col className="w-28" />
+            </colgroup>
             <thead className="sticky top-0 z-10 border-b border-line-subtle bg-surface-2 text-sm font-medium text-muted-foreground">
               <tr className="h-8">
-                <th className="w-24 px-4 text-center font-medium">类型</th>
-                <th className="min-w-40 px-3 text-center font-medium">服务 / PID</th>
-                <th className="w-32 px-3 text-center font-medium">监听端口</th>
-                <th className="w-24 px-3 text-center font-medium">内存</th>
-                <th className="min-w-52 px-3 text-center font-medium">路径与启动参数</th>
-                <th className="w-28 px-4 text-center font-medium">操作</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">类型</th>
+                <th className="px-3 text-left font-medium whitespace-nowrap">服务 / PID</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">监听端口</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">内存</th>
+                <th className="px-3 text-left font-medium whitespace-nowrap">路径与启动参数</th>
+                <th className="px-3 text-center font-medium whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line-subtle">
@@ -260,10 +268,10 @@ export function ServiceDiscoveryDialog({
                     key={`${svc.pid ?? 'nopid'}-${idx}`}
                     className="transition-colors hover:bg-hover"
                   >
-                    <td className="px-4 py-2.5 text-center align-middle">
+                    <td className="px-3 py-2.5 text-center align-middle whitespace-nowrap">
                       <span
                         className={cn(
-                          'inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-xs font-medium',
+                          'inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-xs font-medium whitespace-nowrap',
                           badge.cls
                         )}
                       >
@@ -271,34 +279,47 @@ export function ServiceDiscoveryDialog({
                         <span>{badge.label}</span>
                       </span>
                     </td>
-                    <td className="px-3 py-2.5 text-left align-middle">
-                      <div className="text-base font-medium text-foreground">
-                        {svc.javaAppName || svc.name}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center justify-start gap-1.5 text-sm text-muted-foreground tabular-nums">
-                        <span>{svc.pid != null ? `PID ${svc.pid}` : 'PID 受限'}</span>
-                        {svc.user && <span>{svc.user}</span>}
-                        {svc.javaXmx && <StatusBadge tone="neutral">Xmx {svc.javaXmx}</StatusBadge>}
+                    <td className="px-3 py-2 text-left align-middle">
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <span
+                          className="min-w-0 truncate text-base font-medium text-foreground"
+                          title={svc.javaAppName || svc.name}
+                        >
+                          {svc.javaAppName || svc.name}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground tabular-nums">
+                          <span className="whitespace-nowrap">
+                            {svc.pid != null ? `PID ${svc.pid}` : 'PID 受限'}
+                          </span>
+                          {svc.user && <span className="max-w-14 truncate">· {svc.user}</span>}
+                          {svc.javaXmx && (
+                            <StatusBadge tone="neutral" className="whitespace-nowrap">
+                              Xmx {svc.javaXmx}
+                            </StatusBadge>
+                          )}
+                        </div>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 text-center align-middle">
+                    <td className="px-3 py-2 text-center align-middle">
                       <div className="flex flex-wrap justify-center gap-1">
                         {(svc.listeners ?? []).map((l, i) => (
-                          <StatusBadge key={i} tone="neutral" mono title={`${l.addr}:${l.port}`}>
+                          <StatusBadge key={i} tone="neutral" mono className="whitespace-nowrap" title={`${l.addr}:${l.port}`}>
                             :{l.port}
                           </StatusBadge>
                         ))}
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 text-center align-middle tabular-nums">
-                      <div className="text-base text-foreground">{fmtMemBytes(svc.memBytes)}</div>
-                      {svc.memPercent != null && (
-                        <div className="text-sm text-muted-foreground">
-                          {svc.memPercent.toFixed(1)}%
-                        </div>
-                      )}
+                    <td className="px-3 py-2 text-center align-middle whitespace-nowrap tabular-nums">
+                      <div className="inline-flex items-baseline justify-center gap-1.5">
+                        <span className="text-base text-foreground">{fmtMemBytes(svc.memBytes)}</span>
+                        {svc.memPercent != null && (
+                          <span className="text-xs text-muted-foreground">
+                            {svc.memPercent.toFixed(1)}%
+                          </span>
+                        )}
+                      </div>
                     </td>
-                    <td className="max-w-72 px-3 py-2.5 text-left align-middle">
+                    <td className="px-3 py-2.5 text-left align-middle">
                       {svc.workDir && (
                         <div
                           className="truncate font-mono text-sm text-foreground"
@@ -314,7 +335,7 @@ export function ServiceDiscoveryDialog({
                         {svc.cmdline || svc.execPath || '—'}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 text-center align-middle">
+                    <td className="px-3 py-2.5 text-center align-middle whitespace-nowrap">
                       {already ? (
                         <Button
                           size="sm"

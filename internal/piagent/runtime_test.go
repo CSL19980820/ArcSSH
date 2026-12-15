@@ -169,14 +169,3 @@ func TestPiConfigMask(t *testing.T) {
 		t.Fatal("reserved setting accepted")
 	}
 }
-
-func TestExtensionEnvironmentAndFraming(t *testing.T) {
-	path := node("")
-	if path == "" {
-		t.Skip("Node unavailable")
-	}
-	cmd := exec.Command(path, "--test", "testdata/extension.test.mjs")
-	if data, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, data)
-	}
-}

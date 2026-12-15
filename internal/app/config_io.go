@@ -34,6 +34,9 @@ func (a *App) UpdateHostBookmarks(hostId string, bookmarks []string) (model.Host
 }
 
 func (a *App) ExportHostsJSON(includeSecrets bool) (string, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return "", err
+	}
 	groups, hosts, err := a.store.ExportVault(includeSecrets)
 	if err != nil {
 		return "", err
@@ -52,6 +55,9 @@ func (a *App) ExportHostsJSON(includeSecrets bool) (string, error) {
 }
 
 func (a *App) ImportHostsJSON(rawJSON string) (int, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return 0, err
+	}
 	trimmed := strings.TrimSpace(rawJSON)
 	if trimmed == "" {
 		return 0, errors.New("import JSON is empty")
@@ -121,10 +127,14 @@ func (a *App) ParseOpenSSHConfig() ([]model.SshConfigCandidate, error) {
 }
 
 func (a *App) ImportOpenSSHConfigs(items []model.SshConfigCandidate, groupId string) ([]model.HostSummary, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
 	if len(items) == 0 {
 		return []model.HostSummary{}, nil
 	}
 	configs := make([]model.HostConfig, 0, len(items))
+	jumpByIdx := make(map[int]string)
 	for _, item := range items {
 		host := strings.TrimSpace(item.Host)
 		if host == "" {
@@ -147,16 +157,11 @@ func (a *App) ImportOpenSSHConfigs(items []model.SshConfigCandidate, groupId str
 		if keyPath != "" {
 			method = "key"
 		}
-		note := ""
-		if pj := strings.TrimSpace(item.ProxyJump); pj != "" {
-			note = "OpenSSH ProxyJump: " + pj
-		}
 		cfg := model.HostConfig{
 			Name:    name,
 			GroupID: groupId,
 			Host:    host,
 			Port:    port,
-			Note:    note,
 			Auth: model.AuthConfig{
 				Method:         method,
 				Username:       username,
@@ -168,13 +173,24 @@ func (a *App) ImportOpenSSHConfigs(items []model.SshConfigCandidate, groupId str
 		if err := normalizeHost(&cfg, true); err != nil {
 			return nil, fmt.Errorf("invalid SSH config host %q: %w", name, err)
 		}
+		if pj := strings.TrimSpace(item.ProxyJump); pj != "" && !strings.EqualFold(pj, "none") {
+			jumpByIdx[len(configs)] = pj
+		}
 		configs = append(configs, cfg)
 	}
-	saved, err := a.store.SaveHostsBatch(configs)
-	if err == nil && len(saved) > 0 {
+	imported, _, err := a.saveImportedHostsWithJumpLinks(configs, jumpByIdx, groupId)
+	if err != nil {
+		return nil, err
+	}
+	if imported > 0 {
 		a.invalidateMcpApprovals("host_changed")
 	}
-	return saved, err
+	// Return freshly saved summaries matching the imported names/hosts.
+	all := a.store.ListHosts().Hosts
+	if imported > len(all) {
+		return all, nil
+	}
+	return all[len(all)-imported:], nil
 }
 
 func (a *App) defaultHostPrefs() model.HostPrefs {

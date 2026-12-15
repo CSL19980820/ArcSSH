@@ -57,11 +57,15 @@ type Args struct {
 	MaxBytes    int    `json:"maxBytes"`
 	TimeoutSec  int    `json:"timeoutSec"`
 	SrcHostID   string `json:"srcHostId"`
-	SrcHostName string `json:"srcHostName"`
-	SrcPath     string `json:"srcPath"`
-	DstHostID   string `json:"dstHostId"`
-	DstHostName string `json:"dstHostName"`
-	DstPath     string `json:"dstPath"`
+	SrcHostName    string   `json:"srcHostName"`
+	SrcPath        string   `json:"srcPath"`
+	DstHostID      string   `json:"dstHostId"`
+	DstHostName    string   `json:"dstHostName"`
+	DstPath        string   `json:"dstPath"`
+	JobID          string   `json:"jobId"`
+	HostIDs        []string `json:"hostIds"`
+	HostNames      []string `json:"hostNames"`
+	MaxConcurrency int      `json:"maxConcurrency"`
 }
 
 type grantKey struct {
@@ -75,14 +79,20 @@ type clientMeta struct {
 }
 
 type Engine struct {
-	Policy    *Policy
-	Approvals *Approvals
-	Audit     *Audit
-	Hosts     func() []model.HostSummary
-	Groups    func() []model.Group
-	Hash      func(string) (string, error)
-	Secrets   func(hostID string) []string
-	Run       func(context.Context, string, Args) (any, error)
+	Policy     *Policy
+	Approvals  *Approvals
+	Audit      *Audit
+	Jobs       *ExecJobManager
+	Pseudonyms *Pseudonymizer
+	Hosts      func() []model.HostSummary
+	Groups     func() []model.Group
+	Hash       func(string) (string, error)
+	Secrets    func(hostID string) []string
+	Run        func(context.Context, string, Args) (any, error)
+	// Optional streaming executor for arcssh_exec_start; falls back to Run("arcssh_exec") if nil.
+	StartExec func(ctx context.Context, args Args, onChunk func(chunk string)) (int, error)
+	// Optional toggle for reversible session IP pseudonymization (e.g. AppPrefs.McpPseudonymize).
+	PseudonymizeEnabled func() bool
 	// Optional hook for standalone offline arcssh-mcp to forward approvals to the running desktop bridge.
 	ApprovalHandler func(ctx context.Context, req model.McpApprovalRequest, timeoutSec int) (string, error)
 	mu              sync.Mutex
@@ -96,11 +106,13 @@ func NewEngine(dir string, emit func(string, any)) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{
-		Policy:    policy,
-		Approvals: NewApprovals(emit),
-		Audit:     &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
-		grants:    map[grantKey]time.Time{},
-		clients:   map[string]clientMeta{},
+		Policy:     policy,
+		Approvals:  NewApprovals(emit),
+		Audit:      &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
+		Jobs:       NewExecJobManager(),
+		Pseudonyms: NewPseudonymizer(),
+		grants:     map[grantKey]time.Time{},
+		clients:    map[string]clientMeta{},
 	}
 	policy.SetOnChange(func(int64) {
 		e.InvalidatePendingAndGrants("policy_changed")
@@ -115,11 +127,13 @@ func NewReadOnlyEngine(dir string) (*Engine, error) {
 		return nil, err
 	}
 	return &Engine{
-		Policy:    policy,
-		Approvals: NewApprovals(nil),
-		Audit:     &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
-		grants:    map[grantKey]time.Time{},
-		clients:   map[string]clientMeta{},
+		Policy:     policy,
+		Approvals:  NewApprovals(nil),
+		Audit:      &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
+		Jobs:       NewExecJobManager(),
+		Pseudonyms: NewPseudonymizer(),
+		grants:     map[grantKey]time.Time{},
+		clients:    map[string]clientMeta{},
 	}, nil
 }
 
@@ -135,6 +149,10 @@ var Tools = []string{
 	"arcssh_sftp_relay",
 	"arcssh_exec_readonly",
 	"arcssh_exec",
+	"arcssh_exec_start",
+	"arcssh_exec_poll",
+	"arcssh_exec_stop",
+	"arcssh_exec_batch_readonly",
 	"arcssh_open_terminal",
 }
 
@@ -151,14 +169,30 @@ func (e *Engine) lastClient(source string) (string, string) {
 	return m.name, m.version
 }
 
-// InvalidatePendingAndGrants clears all cached grants and rejects all in-flight approvals.
+// InvalidatePendingAndGrants clears all cached grants, resets IP pseudonym tables,
+// and rejects all in-flight approvals.
 func (e *Engine) InvalidatePendingAndGrants(reason string) {
 	e.mu.Lock()
 	clear(e.grants)
 	e.mu.Unlock()
+	if e.Pseudonyms != nil {
+		e.Pseudonyms.ResetAll()
+	}
 	if e.Approvals != nil {
 		e.Approvals.InvalidateAll(reason)
 	}
+}
+
+func (e *Engine) isPseudonymizeEnabled() bool {
+	return e.PseudonymizeEnabled != nil && e.PseudonymizeEnabled()
+}
+
+func (e *Engine) sanitizeResult(source string, v any, knownSecrets []string) any {
+	out := RedactAndCapResult(v, knownSecrets)
+	if e.isPseudonymizeEnabled() && e.Pseudonyms != nil {
+		out = e.Pseudonyms.PseudonymizeValue(source, out)
+	}
+	return out
 }
 
 func (e *Engine) groups() []model.Group {
@@ -210,8 +244,10 @@ func requiresConfirmation(p model.McpPolicy, h model.HostSummary, class Classifi
 
 func summarizeCall(tool string, args Args) string {
 	switch tool {
-	case "arcssh_exec", "arcssh_exec_readonly":
+	case "arcssh_exec", "arcssh_exec_readonly", "arcssh_exec_start", "arcssh_exec_batch_readonly":
 		return strings.TrimSpace(args.Command)
+	case "arcssh_exec_poll", "arcssh_exec_stop":
+		return tool + " " + strings.TrimSpace(args.JobID)
 	case "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail":
 		return args.Path
 	case "arcssh_sftp_write":
@@ -237,12 +273,23 @@ func summarizeCall(tool string, args Args) string {
 }
 
 func validateArgs(tool string, args Args) error {
-	isExec := tool == "arcssh_exec" || tool == "arcssh_exec_readonly"
+	isExec := tool == "arcssh_exec" || tool == "arcssh_exec_readonly" || tool == "arcssh_exec_start" || tool == "arcssh_exec_batch_readonly"
 	if !isExec && args.Command != "" {
 		return errors.New("unexpected command")
 	}
 	if isExec && strings.TrimSpace(args.Command) == "" {
 		return errors.New("command required")
+	}
+	if tool == "arcssh_exec_poll" || tool == "arcssh_exec_stop" {
+		if strings.TrimSpace(args.JobID) == "" {
+			return errors.New("jobId required")
+		}
+	}
+	if tool == "arcssh_exec_batch_readonly" {
+		total := len(args.HostIDs) + len(args.HostNames)
+		if total < 2 || total > 20 {
+			return errors.New("arcssh_exec_batch_readonly requires between 2 and 20 target hosts")
+		}
 	}
 	if tool == "arcssh_sftp_list" || tool == "arcssh_sftp_read" || tool == "arcssh_sftp_tail" || tool == "arcssh_sftp_write" {
 		if strings.TrimSpace(args.Path) == "" {
@@ -377,6 +424,9 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 	if err := dec.Decode(&args); err != nil {
 		return nil, err
 	}
+	if e.isPseudonymizeEnabled() && e.Pseudonyms != nil {
+		e.Pseudonyms.RestoreArgs(c.Source, &args)
+	}
 	if err := validateArgs(tool, args); err != nil {
 		return nil, err
 	}
@@ -396,7 +446,7 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 	if v, set := p.EnabledTools[tool]; set && !v {
 		return nil, errors.New("tool disabled by policy")
 	}
-	if args.TimeoutSec == 0 && (tool == "arcssh_exec" || tool == "arcssh_exec_readonly") {
+	if args.TimeoutSec == 0 && (tool == "arcssh_exec" || tool == "arcssh_exec_readonly" || tool == "arcssh_exec_batch_readonly") {
 		args.TimeoutSec = p.DefaultExecTimeoutSec
 	}
 	if tool == "arcssh_sftp_relay" {
@@ -404,6 +454,15 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 			extraSecretHostIDs = append(extraSecretHostIDs, args.SrcHostID)
 		}
 		return e.callRelay(ctx, c, p, args, class, raw, &log, &extraSecretHostIDs)
+	}
+	if tool == "arcssh_exec_poll" {
+		return e.callExecPoll(c, args, &log)
+	}
+	if tool == "arcssh_exec_stop" {
+		return e.callExecStop(c, args, &log)
+	}
+	if tool == "arcssh_exec_batch_readonly" {
+		return e.callExecBatchReadonly(ctx, c, p, args, class, &log, &extraSecretHostIDs)
 	}
 
 	hosts := e.Hosts()
@@ -454,6 +513,9 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 		current := args
 		current.HostID = h.ID
 		current.Binding = digest
+		if tool == "arcssh_exec_start" {
+			return e.callExecStart(ctx, c, h, current, &log)
+		}
 		value, runErr := e.Run(ctx, tool, current)
 		if runErr != nil {
 			log.Decision = "error"
@@ -463,7 +525,7 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 			log.Decision = "allowed"
 			log.ApprovalDecision = "auto"
 		}
-		return RedactAndCapResult(value, e.hostSecrets(h.ID)), nil
+		return e.sanitizeResult(c.Source, value, e.hostSecrets(h.ID)), nil
 	}
 
 	// List tools: optional hostId / hostName filter; otherwise enumerate all permitted visible hosts.
@@ -546,6 +608,9 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 	if log.Decision != "approved" {
 		log.Decision = "allowed"
 		log.ApprovalDecision = "auto"
+	}
+	if e.isPseudonymizeEnabled() && e.Pseudonyms != nil {
+		return e.Pseudonyms.PseudonymizeValue(c.Source, rows), nil
 	}
 	return rows, nil
 }
@@ -823,5 +888,223 @@ func (e *Engine) callRelay(ctx context.Context, c Caller, p model.McpPolicy, arg
 		log.ApprovalDecision = "auto"
 	}
 	relaySecrets := append(slices.Clone(e.hostSecrets(srcHost.ID)), e.hostSecrets(dstHost.ID)...)
-	return RedactAndCapResult(value, relaySecrets), nil
+	return e.sanitizeResult(c.Source, value, relaySecrets), nil
+}
+
+func (e *Engine) callExecStart(_ context.Context, c Caller, h model.HostSummary, args Args, log *model.McpAuditEntry) (any, error) {
+	if e.Jobs == nil {
+		e.Jobs = NewExecJobManager()
+	}
+	timeoutSec := args.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 600
+	}
+	if timeoutSec > 1800 {
+		timeoutSec = 1800
+	}
+	runner := func(jobCtx context.Context, emit func(chunk string)) (int, error) {
+		if e.StartExec != nil {
+			return e.StartExec(jobCtx, args, emit)
+		}
+		val, runErr := e.Run(jobCtx, "arcssh_exec", args)
+		if val != nil {
+			switch v := val.(type) {
+			case string:
+				emit(v)
+			case map[string]any:
+				if s, ok := v["stdout"].(string); ok && s != "" {
+					emit(s)
+				}
+				if s, ok := v["stderr"].(string); ok && s != "" {
+					emit(s)
+				}
+			default:
+				if raw, mErr := json.Marshal(v); mErr == nil {
+					emit(string(raw))
+				}
+			}
+		}
+		if runErr != nil {
+			return 1, runErr
+		}
+		return 0, nil
+	}
+	started, err := e.Jobs.Start(context.Background(), c.Source, h.ID, h.Name, args.Command, time.Duration(timeoutSec)*time.Second, runner)
+	if err != nil {
+		log.Decision = "error"
+		return nil, err
+	}
+	if log.Decision != "approved" {
+		log.Decision = "allowed"
+		log.ApprovalDecision = "auto"
+	}
+	return e.sanitizeResult(c.Source, started, e.hostSecrets(h.ID)), nil
+}
+
+func (e *Engine) callExecPoll(c Caller, args Args, log *model.McpAuditEntry) (any, error) {
+	if e.Jobs == nil {
+		return nil, errors.New("async exec jobs unavailable")
+	}
+	res, hostID, err := e.Jobs.Poll(c.Source, strings.TrimSpace(args.JobID), args.OffsetBytes, args.MaxBytes)
+	if err != nil {
+		log.Decision = "error"
+		return nil, err
+	}
+	log.HostID = hostID
+	if name, ok := res["hostName"].(string); ok {
+		log.HostName = name
+	}
+	log.Decision = "allowed"
+	log.ApprovalDecision = "auto"
+	return e.sanitizeResult(c.Source, res, e.hostSecrets(hostID)), nil
+}
+
+func (e *Engine) callExecStop(c Caller, args Args, log *model.McpAuditEntry) (any, error) {
+	if e.Jobs == nil {
+		return nil, errors.New("async exec jobs unavailable")
+	}
+	res, hostID, err := e.Jobs.Stop(c.Source, strings.TrimSpace(args.JobID))
+	if err != nil {
+		log.Decision = "error"
+		return nil, err
+	}
+	log.HostID = hostID
+	if name, ok := res["hostName"].(string); ok {
+		log.HostName = name
+	}
+	log.Decision = "allowed"
+	log.ApprovalDecision = "auto"
+	return e.sanitizeResult(c.Source, res, e.hostSecrets(hostID)), nil
+}
+
+func (e *Engine) callExecBatchReadonly(ctx context.Context, c Caller, p model.McpPolicy, args Args, class Classification, log *model.McpAuditEntry, extraSecretHostIDs *[]string) (any, error) {
+	hosts := e.Hosts()
+	groups := e.groups()
+	seen := make(map[string]bool, len(args.HostIDs)+len(args.HostNames))
+	targets := make([]model.HostSummary, 0, len(args.HostIDs)+len(args.HostNames))
+
+	addTarget := func(hostID, hostName string) error {
+		h, err := resolveTargetHost(hosts, hostID, hostName)
+		if err != nil {
+			return err
+		}
+		if seen[h.ID] {
+			return nil
+		}
+		eff := EvaluateHostAccess(p, h, groups, c.ReadOnly)
+		if !allowedEffective(p, eff, c, "arcssh_exec_batch_readonly", class) {
+			return fmt.Errorf("host %q (%s) access denied", h.Name, h.ID)
+		}
+		seen[h.ID] = true
+		targets = append(targets, h)
+		return nil
+	}
+
+	// Atomic all-or-nothing ACL pre-check before running on any host.
+	for _, id := range args.HostIDs {
+		if err := addTarget(id, ""); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range args.HostNames {
+		if err := addTarget("", name); err != nil {
+			return nil, err
+		}
+	}
+	if len(targets) < 2 || len(targets) > 20 {
+		return nil, errors.New("arcssh_exec_batch_readonly requires between 2 and 20 distinct authorized hosts")
+	}
+
+	digests := make([]string, len(targets))
+	var allSecrets []string
+	var hostNames []string
+	for i, h := range targets {
+		if e.Hash != nil {
+			d, err := e.Hash(h.ID)
+			if err != nil {
+				return nil, err
+			}
+			digests[i] = d
+		}
+		if extraSecretHostIDs != nil {
+			*extraSecretHostIDs = append(*extraSecretHostIDs, h.ID)
+		}
+		allSecrets = append(allSecrets, e.hostSecrets(h.ID)...)
+		hostNames = append(hostNames, h.Name)
+	}
+	log.HostID = targets[0].ID
+	log.HostName = strings.Join(hostNames, ", ")
+
+	concurrency := args.MaxConcurrency
+	if concurrency <= 0 {
+		concurrency = 6
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	sem := make(chan struct{}, concurrency)
+	items := make([]any, len(targets))
+	var wg sync.WaitGroup
+	var okCount int
+	var countMu sync.Mutex
+
+	for i, h := range targets {
+		wg.Add(1)
+		go func(idx int, target model.HostSummary, digest string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				items[idx] = map[string]any{
+					"hostId":   target.ID,
+					"hostName": target.Name,
+					"ok":       false,
+					"error":    ctx.Err().Error(),
+				}
+				return
+			}
+			t0 := time.Now()
+			cur := args
+			cur.HostID = target.ID
+			cur.HostName = ""
+			cur.HostIDs = nil
+			cur.HostNames = nil
+			cur.Binding = digest
+			val, runErr := e.Run(ctx, "arcssh_exec_readonly", cur)
+			dur := time.Since(t0).Milliseconds()
+			if runErr != nil {
+				items[idx] = map[string]any{
+					"hostId":     target.ID,
+					"hostName":   target.Name,
+					"ok":         false,
+					"error":      runErr.Error(),
+					"durationMs": dur,
+				}
+				return
+			}
+			countMu.Lock()
+			okCount++
+			countMu.Unlock()
+			items[idx] = map[string]any{
+				"hostId":     target.ID,
+				"hostName":   target.Name,
+				"ok":         true,
+				"result":     val,
+				"durationMs": dur,
+			}
+		}(i, h, digests[i])
+	}
+	wg.Wait()
+
+	log.Decision = "allowed"
+	log.ApprovalDecision = "auto"
+	out := map[string]any{
+		"command":   args.Command,
+		"total":     len(targets),
+		"succeeded": okCount,
+		"failed":    len(targets) - okCount,
+		"results":   items,
+	}
+	return e.sanitizeResult(c.Source, out, allSecrets), nil
 }

@@ -25,7 +25,7 @@ export function EmptyState({
     <div
       className={cn(
         'flex flex-col items-center justify-center text-center',
-        compact ? 'gap-2 px-4 py-8' : 'gap-3 px-6 py-12',
+        compact ? 'gap-2 px-4 py-6' : 'gap-2.5 px-5 py-9',
         className
       )}
     >

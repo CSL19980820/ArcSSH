@@ -290,6 +290,13 @@ func (s *Server) exec(channel ssh.Channel, command string) {
 		} else {
 			exit(channel, 0)
 		}
+	case strings.Contains(command, `tar -czf "$stage/`):
+		if code, err := s.execDemoStagedTar(command); err != nil {
+			fmt.Fprintln(channel.Stderr(), err)
+			exit(channel, code)
+		} else {
+			exit(channel, 0)
+		}
 	default:
 		if _, err := fmt.Fprintln(channel.Stderr(), "demo: unsupported command"); err == nil {
 			exit(channel, 127)
@@ -340,6 +347,42 @@ func parsePOSIXArgs(cmd string) ([]string, error) {
 		args = append(args, cur.String())
 	}
 	return args, nil
+}
+
+func (s *Server) execDemoStagedTar(command string) (uint32, error) {
+	tarIdx := strings.Index(command, "tar -czf ")
+	mvIdx := strings.Index(command, " && mv ")
+	if tarIdx < 0 || mvIdx <= tarIdx {
+		return 1, errors.New("invalid staged tar command")
+	}
+	tarPart := strings.TrimSpace(command[tarIdx:mvIdx])
+	mvPart := strings.TrimSpace(command[mvIdx+len(" && mv "):])
+	mvArgs, err := parsePOSIXArgs(mvPart)
+	if err != nil || len(mvArgs) < 3 {
+		return 1, errors.New("invalid staged mv clause")
+	}
+	dstArchive := mvArgs[len(mvArgs)-1]
+	tarArgs, err := parsePOSIXArgs(tarPart)
+	if err != nil || len(tarArgs) < 6 || tarArgs[0] != "tar" || tarArgs[1] != "-czf" || tarArgs[3] != "-C" {
+		return 1, errors.New("invalid staged tar args")
+	}
+	baseDir := tarArgs[4]
+	items := tarArgs[5:]
+	if len(items) > 0 && items[0] == "--" {
+		items = items[1:]
+	}
+	if len(items) == 0 {
+		return 1, errors.New("no archive entries")
+	}
+	if strings.Contains(command, "ARCHIVE_EXISTS:") {
+		if _, statErr := s.files.stat(dstArchive, true); statErr == nil {
+			return 17, fmt.Errorf("ARCHIVE_EXISTS:%s", path.Base(dstArchive))
+		}
+	}
+	if err := s.files.tarCreateGzip(dstArchive, baseDir, items); err != nil {
+		return 1, err
+	}
+	return 0, nil
 }
 
 func (s *Server) execDemoTar(command string) error {

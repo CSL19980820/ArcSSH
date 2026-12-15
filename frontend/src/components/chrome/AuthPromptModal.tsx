@@ -7,7 +7,7 @@ import type { AuthPromptChallenge } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { FormField } from '@/components/ui/surface'
+import { SectionCard, SettingRow } from '@/components/ui/surface'
 
 function resolvePromptHeading(title: string): { heading: string; icon: 'password' | 'key' | 'otp' } {
   const lower = title.trim().toLowerCase()
@@ -112,12 +112,16 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
           </div>
         )}
 
-        <div className="space-y-2.5">
+        <SectionCard padding="none">
           {questions.map((q, idx) => {
             const isHidden = !q.echo && !visibleMap[idx]
             return (
-              <FormField key={idx} label={q.prompt || `验证项 ${idx + 1}`}>
-                <div className="relative">
+              <SettingRow
+                key={idx}
+                label={q.prompt || `验证项 ${idx + 1}`}
+                controlClassName="w-48 shrink-0"
+              >
+                <div className="relative w-full">
                   <Input
                     type={isHidden ? 'password' : 'text'}
                     value={answers[idx] ?? ''}
@@ -147,10 +151,10 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
                     </button>
                   )}
                 </div>
-              </FormField>
+              </SettingRow>
             )
           })}
-        </div>
+        </SectionCard>
       </form>
     </AppModal>
   )

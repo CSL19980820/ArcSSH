@@ -11,6 +11,8 @@ export const EXPORT_TERMINAL_LOG_EVENT = 'arcssh:export-terminal-log'
 export const SFTP_REVEAL_EVENT = 'arcssh:sftp-reveal'
 export const SFTP_CD_TERMINAL_EVENT = 'arcssh:sftp-cd-terminal'
 export const ASK_AI_EVENT = 'arcssh:ask-ai'
+export const OSC_7337_EVENT = 'arcssh:osc-7337'
+export const OPEN_SESSION_LOGS_EVENT = 'arcssh:open-session-logs'
 
 const DEFAULT_TERMINAL_FONT_FAMILY =
   "'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'Sarasa Mono SC', 'SF Mono', Menlo, Consolas, monospace"
@@ -429,10 +431,92 @@ export function applyTerminalDisplayOptions(
   term.options.scrollback = prefs.scrollback || 3000
 }
 
+const ARCHIVE_EXT_RE = /\.(?:tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|tar|zip)$/i
+
+export function isSupportedArchiveName(raw: string): boolean {
+  const cleaned = stripPathDecorations(raw)
+  if (!cleaned || cleaned.endsWith('/') || /\s/.test(cleaned)) return false
+  return ARCHIVE_EXT_RE.test(cleaned)
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+
+export function resolveTerminalPathWithBase(
+  raw: string,
+  sessionId: string,
+  shellId: string,
+  baseCwdOverride?: string | null
+): string {
+  const cleaned = stripPathDecorations(raw)
+  if (!cleaned) return ''
+  const cwd =
+    baseCwdOverride && baseCwdOverride.startsWith('/')
+      ? baseCwdOverride
+      : getCurrentTrackedCwd(sessionId, shellId)
+  if (cleaned.startsWith('/')) return normalizePosixPath(cleaned)
+  if (cleaned === '~') return inferHomeDir(sessionId, cwd)
+  if (cleaned.startsWith('~/')) {
+    return normalizePosixPath(`${inferHomeDir(sessionId, cwd)}/${cleaned.slice(2)}`)
+  }
+  const base = cwd && cwd.startsWith('/') ? cwd : '/'
+  return normalizePosixPath(`${base}/${cleaned}`)
+}
+
+export function buildArchiveExtractCommand(absPath: string): string | null {
+  const cleaned = absPath.trim()
+  if (!cleaned || !cleaned.startsWith('/')) return null
+  const lower = cleaned.toLowerCase()
+  const parentDir = parentDirOf(cleaned)
+  const quotedFile = shellSingleQuote(cleaned)
+  const quotedDir = shellSingleQuote(parentDir)
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
+    return `tar -xvzf ${quotedFile} -C ${quotedDir}`
+  }
+  if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2')) {
+    return `tar -xvjf ${quotedFile} -C ${quotedDir}`
+  }
+  if (lower.endsWith('.tar.xz')) {
+    return `tar -xvJf ${quotedFile} -C ${quotedDir}`
+  }
+  if (lower.endsWith('.tar')) {
+    return `tar -xvf ${quotedFile} -C ${quotedDir}`
+  }
+  if (lower.endsWith('.zip')) {
+    return `unzip ${quotedFile} -d ${quotedDir}`
+  }
+  return null
+}
+
+/**
+ * 检查终端光标前一格是否有非空字符，按需补前导空格防止与已输入内容粘连。
+ */
+export function formatCommandInsertionWithSpacing(term: Terminal, cmd: string): string {
+  if (!cmd) return ''
+  try {
+    const buf = term.buffer.active
+    const line = buf.getLine(buf.baseY + buf.cursorY)
+    if (line && buf.cursorX > 0) {
+      const prevCell = line.getCell(buf.cursorX - 1)
+      const prevChars = prevCell?.getChars() || ''
+      if (prevChars && !/\s/.test(prevChars)) {
+        return ` ${cmd}`
+      }
+    }
+  } catch {
+    // 忽略只读缓冲区异常
+  }
+  return cmd
+}
+
 export function createTerminalPathLinkProvider(opts: {
   term: Terminal
   getSessionId: () => string
   getShellId: () => string
+  getLineCwd?: (bufferLineZeroBased: number) => string | null
+  isLocalSession?: () => boolean
+  onInsertCommand?: (cmd: string) => void
   onOpenPathMenu: (pos: { x: number; y: number; path: string }) => void
   onQuickBadge: (text: string) => void
   onHoverHint: (hint: string | null) => void
@@ -454,6 +538,7 @@ export function createTerminalPathLinkProvider(opts: {
         if (/https?:\/\/[^\s]*$/i.test(text.slice(Math.max(0, startIdx - 16), startIdx))) {
           continue
         }
+        const isArchive = isSupportedArchiveName(matchedToken)
         links.push({
           text: matchedToken,
           range: {
@@ -463,20 +548,39 @@ export function createTerminalPathLinkProvider(opts: {
           activate(event, linkText) {
             if (!event.ctrlKey && !event.metaKey) return
             event.preventDefault()
+            if (opts.isLocalSession?.()) return
             const sid = opts.getSessionId()
-            const resolved = resolveTerminalPath(linkText, sid, opts.getShellId())
+            const lineCwd = opts.getLineCwd?.(bufferLineNumber - 1)
+            const resolved = resolveTerminalPathWithBase(linkText, sid, opts.getShellId(), lineCwd)
             if (!resolved) return
             if (event.shiftKey) {
               const pos = clampMenuPosition(event.clientX + 4, event.clientY + 4, 196, 124)
               opts.onOpenPathMenu({ x: pos.x, y: pos.y, path: resolved })
               return
             }
+            if (
+              isArchive &&
+              opts.onInsertCommand &&
+              opts.term.buffer.active.type === 'normal'
+            ) {
+              const extractCmd = buildArchiveExtractCommand(resolved)
+              if (extractCmd) {
+                opts.onInsertCommand(formatCommandInsertionWithSpacing(opts.term, extractCmd))
+                opts.onQuickBadge('已填入解压命令（未回车）')
+                return
+              }
+            }
             const isFile = looksLikeRemoteFile(resolved)
             dispatchSftpReveal(sid, resolved, isFile)
             opts.onQuickBadge(isFile ? '正在打开编辑' : '已在左侧定位')
           },
           hover() {
-            opts.onHoverHint(`${modKeyLabel()}+点击 在左侧定位 / 打开`)
+            if (opts.isLocalSession?.()) return
+            if (isArchive && opts.onInsertCommand && opts.term.buffer.active.type === 'normal') {
+              opts.onHoverHint(`${modKeyLabel()}+点击 填入绝对路径解压命令（+Shift 打开菜单）`)
+            } else {
+              opts.onHoverHint(`${modKeyLabel()}+点击 在左侧定位 / 打开`)
+            }
           },
           leave() {
             opts.onHoverHint(null)

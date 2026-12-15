@@ -13,12 +13,12 @@ import { Slot } from "radix-ui"
  * 尺寸：xs/sm = 24px（字 12、图标 14），md/default = 28px（字 13、图标 16），lg = 32px（字 13、图标 16）
  */
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap select-none transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-125 ease-[var(--ease-press)] outline-none active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 aria-invalid:ring-2 aria-invalid:ring-danger/30 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap select-none transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-125 ease-[var(--ease-press)] outline-none active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-brand/35 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100 aria-invalid:ring-2 aria-invalid:ring-danger/30 [&_svg]:pointer-events-none [&_svg]:shrink-0",
   {
     variants: {
       variant: {
         default:
-          "bg-primary text-primary-foreground shadow-[var(--btn-primary-shadow)] hover:bg-primary/90 active:bg-primary/82",
+          "bg-primary text-primary-foreground shadow-[var(--btn-primary-shadow)] hover:bg-primary/92 active:bg-primary/84",
         secondary:
           "border border-line bg-[var(--control-bg)] text-foreground shadow-[var(--btn-secondary-shadow)] hover:bg-[var(--control-bg-hover)] hover:border-line-strong active:bg-pressed aria-pressed:border-brand/35 aria-pressed:bg-brand/12 aria-pressed:text-brand data-[state=open]:border-line-strong data-[state=open]:bg-[var(--control-bg-hover)]",
         outline:

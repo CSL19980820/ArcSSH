@@ -5,32 +5,119 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/sys/windows"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 )
 
-type process struct {
-	in, out *os.File
-	kill    func()
-	done    chan struct{}
-	err     error
+func hideWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 
-func (p *process) close() error { p.kill(); p.in.Close(); p.out.Close(); <-p.done; return p.err }
+func quoteCmdArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(arg, " \t\"&|<>^()%!") {
+		return arg
+	}
+	escaped := strings.ReplaceAll(arg, `"`, `\"`)
+	return `"` + escaped + `"`
+}
+
+func resolveProcessCommand(exe string, args []string) (string, string) {
+	ext := strings.ToLower(filepath.Ext(exe))
+	if ext != ".cmd" && ext != ".bat" {
+		return exe, windows.ComposeCommandLine(append([]string{exe}, args...))
+	}
+	comspec := strings.TrimSpace(os.Getenv("COMSPEC"))
+	if comspec == "" {
+		sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		comspec = filepath.Join(sysRoot, "System32", "cmd.exe")
+	}
+	parts := make([]string, 0, len(args)+1)
+	parts = append(parts, `"`+strings.ReplaceAll(exe, `"`, `\"`)+`"`)
+	for _, a := range args {
+		parts = append(parts, quoteCmdArg(a))
+	}
+	inner := strings.Join(parts, " ")
+	cmdLine := quoteCmdArg(comspec) + ` /d /s /c "` + inner + `"`
+	return comspec, cmdLine
+}
+
+type process struct {
+	in, out    *os.File
+	kill       func()
+	done       chan struct{}
+	stderrDone chan struct{}
+	stderrTail *tailBuffer
+	err        error
+}
+
+func (p *process) stderrSummary() string {
+	if p == nil || p.stderrTail == nil {
+		return ""
+	}
+	select {
+	case <-p.stderrDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	return p.stderrTail.String()
+}
+
+func (p *process) waitExitError() error {
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return p.err
+	case <-time.After(200 * time.Millisecond):
+		return nil
+	}
+}
+
+func (p *process) close() error {
+	p.kill()
+	_ = p.in.Close()
+	_ = p.out.Close()
+	<-p.done
+	select {
+	case <-p.stderrDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	return p.err
+}
+
 func startProcess(ctx context.Context, exe string, args, env []string, dir string) (*process, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	app, err := windows.UTF16PtrFromString(exe)
+	launchApp, launchCmd := resolveProcessCommand(exe, args)
+	app, err := windows.UTF16PtrFromString(launchApp)
 	if err != nil {
 		return nil, err
 	}
-	command, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{exe}, args...)))
+	command, err := windows.UTF16PtrFromString(launchCmd)
 	if err != nil {
 		return nil, err
 	}
@@ -45,7 +132,11 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 			return nil, errors.New("invalid environment")
 		}
 	}
-	block := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
+	var blockPtr *uint16
+	if len(env) > 0 {
+		block := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
+		blockPtr = &block[0]
+	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -82,18 +173,23 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 			out.Close()
 		}
 	}()
-	stderr, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	errRead, childErr, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	defer stderr.Close()
+	defer childErr.Close()
+	defer func() {
+		if !started {
+			errRead.Close()
+		}
+	}()
 	attrs, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
 		return nil, err
 	}
 	defer attrs.Delete()
 	handles := [3]windows.Handle{}
-	for i, f := range []*os.File{childIn, childOut, stderr} {
+	for i, f := range []*os.File{childIn, childOut, childErr} {
 		err = windows.DuplicateHandle(windows.CurrentProcess(), windows.Handle(f.Fd()), windows.CurrentProcess(), &handles[i], 0, true, windows.DUPLICATE_SAME_ACCESS)
 		if err != nil {
 			return nil, err
@@ -113,14 +209,27 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[2]
 	si.ProcThreadAttributeList = attrs.List()
 	var pi windows.ProcessInformation
-	err = windows.CreateProcess(app, command, nil, nil, true, windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_NO_WINDOW, &block[0], cwd, &si.StartupInfo, &pi)
+	err = windows.CreateProcess(app, command, nil, nil, true, windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_NO_WINDOW, blockPtr, cwd, &si.StartupInfo, &pi)
 	runtime.KeepAlive(handles)
 	if err != nil {
 		return nil, err
 	}
 	started = true
 	windows.CloseHandle(pi.Thread)
-	p := &process{in: in, out: out, kill: kill, done: make(chan struct{})}
+	tail := &tailBuffer{}
+	p := &process{
+		in:         in,
+		out:        out,
+		kill:       kill,
+		done:       make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		stderrTail: tail,
+	}
+	go func() {
+		defer close(p.stderrDone)
+		defer errRead.Close()
+		_, _ = io.Copy(tail, errRead)
+	}()
 	stop := context.AfterFunc(ctx, kill)
 	go func() {
 		defer close(p.done)

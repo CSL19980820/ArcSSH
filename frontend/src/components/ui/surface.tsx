@@ -38,13 +38,13 @@ export function SectionCard({
   children
 }: SectionCardProps) {
   const padClass =
-    padding === 'compact' ? 'p-3' : padding === 'default' ? 'p-4' : ''
+    padding === 'compact' ? 'p-2.5' : padding === 'default' ? 'p-3.5' : ''
   const isDivided = divided ?? padding === 'none'
 
   return (
-    <section className={cn('space-y-2', className)}>
+    <section className={cn('space-y-1.5', className)}>
       {(title || description || action) && (
-        <div className="flex min-h-6 items-end justify-between gap-3 px-0.5">
+        <div className="flex min-h-5 items-end justify-between gap-3 px-0.5">
           <div className="min-w-0">
             {title && (
               <h3 className="text-base font-semibold text-foreground">{title}</h3>
@@ -58,7 +58,7 @@ export function SectionCard({
       )}
       <div
         className={cn(
-          'overflow-hidden rounded-lg bg-group',
+          'overflow-hidden rounded-lg border border-line-subtle bg-group',
           padClass,
           isDivided && 'arc-group-divided',
           contentClassName
@@ -78,6 +78,8 @@ interface SettingRowProps {
   labelWidth?: 'sm' | 'md' | 'lg'
   /** 宽控件（字体多选、文本域、代码框）：标题在上，控件占满整行 */
   wide?: boolean
+  /** 宽控件是否撑满父级弹性容器剩余高度 */
+  fillHeight?: boolean
   htmlFor?: string
   className?: string
   /** 右侧控件区类名（如需要更宽的网格时覆盖默认的 max-w-[60%]） */
@@ -92,7 +94,7 @@ const ROW_LABEL_MIN_WIDTHS = {
 } as const
 
 /**
- * 设置行：左标题（可带一行短说明）+ 右侧定宽控件，最小高 44px。
+ * 设置行：左标题（可带一行短说明）+ 右侧定宽控件，最小高 40px。
  * 右侧控件宽度请用 SETTING_CONTROL_WIDTH。
  */
 export function SettingRow({
@@ -101,6 +103,7 @@ export function SettingRow({
   align = 'center',
   labelWidth,
   wide = false,
+  fillHeight = false,
   htmlFor,
   className,
   controlClassName,
@@ -123,9 +126,17 @@ export function SettingRow({
 
   if (wide) {
     return (
-      <div className={cn('space-y-2 px-4 py-3', className)}>
+      <div
+        className={cn(
+          'space-y-1.5 px-3.5 py-2.5',
+          fillHeight && 'flex min-h-0 flex-1 flex-col',
+          className
+        )}
+      >
         {labelNode}
-        <div className="min-w-0">{children}</div>
+        <div className={cn('min-w-0', fillHeight && 'flex min-h-0 flex-1 flex-col')}>
+          {children}
+        </div>
       </div>
     )
   }
@@ -133,7 +144,7 @@ export function SettingRow({
   return (
     <div
       className={cn(
-        'flex min-h-11 justify-between gap-6 px-4 py-2',
+        'flex min-h-10 justify-between gap-4 px-3.5 py-2',
         align === 'start' ? 'items-start' : 'items-center',
         className
       )}
@@ -243,11 +254,11 @@ export function KeyValueGrid({ items, columns = 2, bare = false, className }: Ke
         <div
           key={`${item.label}-${idx}`}
           className={cn(
-            'group/kv flex min-h-9 min-w-0 items-center gap-4 px-4 py-1.5',
+            'group/kv flex min-h-9 min-w-0 items-center gap-3 px-3.5 py-1.5',
             twoCol && item.span === 2 && 'sm:col-span-2'
           )}
         >
-          <div className="w-35 shrink-0 text-base text-muted-foreground">{item.label}</div>
+          <div className="w-32 shrink-0 text-base text-muted-foreground">{item.label}</div>
           <div
             className={cn(
               'min-w-0 flex-1 text-base break-all text-foreground select-text',

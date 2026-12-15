@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -15,10 +16,189 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
 )
+
+// ConfigValidationResult holds the output of remote syntax pre-check after saving config files.
+type ConfigValidationResult struct {
+	Supported bool   `json:"supported"`
+	Passed    bool   `json:"passed"`
+	Tool      string `json:"tool"`
+	Command   string `json:"command"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	ExitCode  int    `json:"exitCode"`
+}
+
+type sudoSftpEntry struct {
+	client  *sftp.Client
+	cleanup func()
+}
+
+var (
+	sftpExtMu        sync.Mutex
+	sftpExtInitApps  = make(map[*App]bool)
+	sudoSftpCache    = make(map[*App]map[string]*sudoSftpEntry)
+	sessionEncodings = make(map[*App]map[string]string)
+)
+
+// InitSftpEnhancements binds <dataDir>/transfers.json persistence, default conflict policy,
+// and starts the in-process native SSH Bridge. Safe to call multiple times or lazily.
+func (a *App) InitSftpEnhancements() {
+	if a == nil {
+		return
+	}
+	sftpExtMu.Lock()
+	already := sftpExtInitApps[a]
+	sftpExtInitApps[a] = true
+	sftpExtMu.Unlock()
+	if !already {
+		if a.files != nil && a.dataDir != "" {
+			a.files.SetDataDir(a.dataDir)
+		}
+		a.syncFileServicePrefs()
+		_ = a.ensureSSHBridgeStarted()
+	}
+}
+
+// CloseSftpEnhancements tears down cached sudo SFTP channels, external file watchers, and SSH Bridge.
+func (a *App) CloseSftpEnhancements() {
+	if a == nil {
+		return
+	}
+	sftpExtMu.Lock()
+	delete(sftpExtInitApps, a)
+	sudos := sudoSftpCache[a]
+	delete(sudoSftpCache, a)
+	delete(sessionEncodings, a)
+	sftpExtMu.Unlock()
+	for _, entry := range sudos {
+		if entry != nil && entry.cleanup != nil {
+			entry.cleanup()
+		}
+	}
+	a.CloseExternalOpenWatchers()
+	a.CloseSshBridge()
+	a.dirCache.clearAll()
+}
+
+func (a *App) syncFileServicePrefs() {
+	if a == nil || a.files == nil || a.store == nil {
+		return
+	}
+	sftpExtMu.Lock()
+	if !sftpExtInitApps[a] {
+		sftpExtInitApps[a] = true
+		if a.dataDir != "" {
+			a.files.SetDataDir(a.dataDir)
+		}
+	}
+	sftpExtMu.Unlock()
+
+	prefs := a.store.AppPrefs()
+	if prefs.SftpDefaultConflict != "" {
+		a.files.SetDefaultConflictPolicy(prefs.SftpDefaultConflict)
+	}
+}
+
+func (a *App) sessionHostConfig(sessionID string) (model.HostConfig, bool) {
+	sess, err := a.sessions.Session(sessionID)
+	if err != nil {
+		return model.HostConfig{}, false
+	}
+	hostID := sess.Info().HostID
+	if hostID == "" {
+		return model.HostConfig{}, false
+	}
+	if h, err := a.store.GetHostForEdit(hostID); err == nil {
+		return h, true
+	}
+	a.ephemeralMu.Lock()
+	h, ok := a.ephemeralHosts[hostID]
+	a.ephemeralMu.Unlock()
+	return h, ok
+}
+
+// SftpSetSessionFilenameEncoding overrides the filename encoding ("utf-8" | "gb18030") for a live session.
+func (a *App) SftpSetSessionFilenameEncoding(sessionId, encoding string) error {
+	norm := fileops.NormalizeFilenameEncoding(encoding)
+	sftpExtMu.Lock()
+	if sessionEncodings[a] == nil {
+		sessionEncodings[a] = make(map[string]string)
+	}
+	sessionEncodings[a][sessionId] = norm
+	sftpExtMu.Unlock()
+	a.dirCache.clearSession(sessionId)
+	return nil
+}
+
+func (a *App) effectiveFilenameEncoding(sessionID string) string {
+	sftpExtMu.Lock()
+	if m := sessionEncodings[a]; m != nil {
+		if enc := m[sessionID]; enc != "" {
+			sftpExtMu.Unlock()
+			return enc
+		}
+	}
+	sftpExtMu.Unlock()
+	if h, ok := a.sessionHostConfig(sessionID); ok && strings.TrimSpace(h.RemoteFilenameEncoding) != "" {
+		return fileops.NormalizeFilenameEncoding(h.RemoteFilenameEncoding)
+	}
+	return "utf-8"
+}
+
+func (a *App) openSudoClient(ctx context.Context, sessionID string, host model.HostConfig) (*sftp.Client, error) {
+	sftpExtMu.Lock()
+	if m := sudoSftpCache[a]; m != nil {
+		if entry := m[sessionID]; entry != nil && entry.client != nil {
+			sftpExtMu.Unlock()
+			return entry.client, nil
+		}
+	}
+	sftpExtMu.Unlock()
+
+	sshClient, release, ok := a.sessions.HostClient(host.ID)
+	if !ok {
+		return nil, errors.New("SSH session is not connected for sudo SFTP")
+	}
+	client, cleanup, err := fileops.OpenRequiredSudoSFTP(ctx, sshClient, host.Auth.Password)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	wrappedCleanup := func() {
+		cleanup()
+		release()
+	}
+	sftpExtMu.Lock()
+	if sudoSftpCache[a] == nil {
+		sudoSftpCache[a] = make(map[string]*sudoSftpEntry)
+	}
+	sudoSftpCache[a][sessionID] = &sudoSftpEntry{client: client, cleanup: wrappedCleanup}
+	sftpExtMu.Unlock()
+	return client, nil
+}
+
+func (a *App) resetSudoClient(sessionID string) {
+	sftpExtMu.Lock()
+	var old *sudoSftpEntry
+	if m := sudoSftpCache[a]; m != nil {
+		old = m[sessionID]
+		delete(m, sessionID)
+	}
+	sftpExtMu.Unlock()
+	if old != nil {
+		if old.client != nil {
+			fileops.CloseClientLargeFileHandles(old.client)
+		}
+		if old.cleanup != nil {
+			old.cleanup()
+		}
+	}
+}
 
 func isStaleSftpChannelErr(err error) bool {
 	if err == nil {
@@ -32,39 +212,93 @@ func isStaleSftpChannelErr(err error) bool {
 }
 
 func (a *App) withFiles(id string, action func(*sftp.Client) error) error {
+	if err := a.AppLockGuard(); err != nil {
+		return err
+	}
 	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
+		if h, ok := a.sessionHostConfig(id); ok && h.SudoSftp {
+			c, err := a.openSudoClient(ctx, id, h)
+			if err != nil {
+				return err // Contract: explicit sudo SFTP never downgrades silently.
+			}
+			err = action(c)
+			if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
+				a.resetSudoClient(id)
+			}
+			return err
+		}
 		files, err := session.SFTP()
 		if err != nil {
 			return err
 		}
 		err = action(files)
 		if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
+			fileops.CloseClientLargeFileHandles(files)
 			session.ResetSFTP(files)
 		}
 		return err
 	})
 }
 
-func (a *App) withFilesIdempotent(id string, action func(*sftp.Client) error) error {
-	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
-		files, err := session.SFTP()
+func (a *App) runFilesIdempotentOnSession(ctx context.Context, id string, session *sshclient.Session, action func(*sftp.Client) error) error {
+	if h, ok := a.sessionHostConfig(id); ok && h.SudoSftp {
+		c, err := a.openSudoClient(ctx, id, h)
 		if err != nil {
 			return err
 		}
-		err = action(files)
+		err = action(c)
 		if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
-			session.ResetSFTP(files)
-			fresh, reopenErr := session.SFTP()
+			a.resetSudoClient(id)
+			fresh, reopenErr := a.openSudoClient(ctx, id, h)
 			if reopenErr != nil {
 				return err
 			}
 			return action(fresh)
 		}
 		return err
+	}
+	files, err := session.SFTP()
+	if err != nil {
+		return err
+	}
+	err = action(files)
+	if err != nil && ctx.Err() == nil && isStaleSftpChannelErr(err) {
+		fileops.CloseClientLargeFileHandles(files)
+		session.ResetSFTP(files)
+		fresh, reopenErr := session.SFTP()
+		if reopenErr != nil {
+			return err
+		}
+		return action(fresh)
+	}
+	return err
+}
+
+func (a *App) withFilesIdempotent(id string, action func(*sftp.Client) error) error {
+	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
+		return a.runFilesIdempotentOnSession(ctx, id, session, action)
+	})
+}
+
+func (a *App) withScpFallback(id string, fn func(context.Context, *fileops.ScpClient) error) error {
+	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
+		client, release, ok := a.sessions.HostClient(session.Info().HostID)
+		if !ok {
+			return errors.New("SSH transport unavailable for SCP fallback")
+		}
+		defer release()
+		scpClient := &fileops.ScpClient{
+			Client:           client,
+			FilenameEncoding: a.effectiveFilenameEncoding(id),
+		}
+		return fn(ctx, scpClient)
 	})
 }
 
 func (a *App) withSession(id string, action func(context.Context, *sshclient.Session) error) error {
+	if err := a.AppLockGuard(); err != nil {
+		return err
+	}
 	session, err := a.sessions.Session(id)
 	if err != nil {
 		return err
@@ -102,46 +336,214 @@ func parseOctalMode(modeOctal string) (os.FileMode, error) {
 	return perm, nil
 }
 
-func (a *App) SftpList(sessionId, path string, showHidden bool) ([]model.SftpEntry, error) {
-	if err := validRemote(path); err != nil {
+func (a *App) SftpList(sessionId, remotePath string, showHidden bool) ([]model.SftpEntry, error) {
+	if err := validRemote(remotePath); err != nil {
 		return nil, err
 	}
-	var result []model.SftpEntry
-	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
-		var err error
-		result, err = fileops.List(c, path, showHidden)
-		return err
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	if a.dirCache != nil {
+		defer a.dirCache.beginForeground(sessionId)()
+	}
+	enc := a.effectiveFilenameEncoding(sessionId)
+	normPath := normalizeRemoteCachePath(remotePath)
+	var allEntries []model.SftpEntry
+	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		loader := func() ([]model.SftpEntry, error) {
+			var entries []model.SftpEntry
+			lErr := a.runFilesIdempotentOnSession(ctx, sessionId, session, func(c *sftp.Client) error {
+				var e error
+				entries, e = fileops.ListAllWithEncoding(c, normPath, enc)
+				return e
+			})
+			if lErr != nil && fileops.IsSftpSubsystemDenied(lErr) {
+				if client, release, ok := a.sessions.HostClient(session.Info().HostID); ok {
+					defer release()
+					scp := &fileops.ScpClient{
+						Client:           client,
+						FilenameEncoding: enc,
+					}
+					if scpEntries, sErr := scp.List(ctx, normPath, true); sErr == nil {
+						return scpEntries, nil
+					}
+				}
+			}
+			return entries, lErr
+		}
+		if a.dirCache == nil {
+			var lErr error
+			allEntries, lErr = loader()
+			return lErr
+		}
+		var fErr error
+		allEntries, fErr = a.dirCache.fetchSingleflight(ctx, sessionId, enc, normPath, false, 0, loader)
+		return fErr
 	})
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	return fileops.FilterHiddenEntries(allEntries, showHidden), nil
+}
+
+// SftpListBatch prefetches multiple remote directories concurrently on a single session SFTP channel.
+func (a *App) SftpListBatch(sessionId string, remotePaths []string, showHidden bool) (map[string][]model.SftpEntry, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	result := make(map[string][]model.SftpEntry)
+	if strings.TrimSpace(sessionId) == "" || len(remotePaths) == 0 {
+		return result, nil
+	}
+
+	seen := make(map[string]struct{}, min(len(remotePaths), sftpBatchMaxDirs))
+	ordered := make([]string, 0, min(len(remotePaths), sftpBatchMaxDirs))
+	for _, raw := range remotePaths {
+		if validRemote(raw) != nil {
+			continue
+		}
+		norm := normalizeRemoteCachePath(raw)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		ordered = append(ordered, norm)
+		if len(ordered) >= sftpBatchMaxDirs {
+			break
+		}
+	}
+	if len(ordered) == 0 {
+		return result, nil
+	}
+
+	enc := a.effectiveFilenameEncoding(sessionId)
+	missing := make([]string, 0, len(ordered))
+	for _, dir := range ordered {
+		if a.dirCache != nil {
+			if cached, ok := a.dirCache.lookupFresh(sessionId, enc, dir, sftpDirCacheTTL); ok {
+				result[dir] = fileops.FilterHiddenEntries(cached, showHidden)
+				continue
+			}
+		}
+		missing = append(missing, dir)
+	}
+	if len(missing) == 0 {
+		return result, nil
+	}
+
+	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		workerCount := min(sftpBatchWorkers, len(missing))
+		var (
+			nextIdx    atomic.Int64
+			sftpDenied atomic.Bool
+			outMu      sync.Mutex
+			wg         sync.WaitGroup
+		)
+		for range workerCount {
+			wg.Go(func() {
+				for {
+					if ctx.Err() != nil || sftpDenied.Load() {
+						return
+					}
+					if a.dirCache != nil {
+						a.dirCache.waitForegroundYield(ctx, sessionId)
+					}
+					if ctx.Err() != nil || sftpDenied.Load() {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(missing) {
+						return
+					}
+					dir := missing[idx]
+					loader := func() ([]model.SftpEntry, error) {
+						var entries []model.SftpEntry
+						lErr := a.runFilesIdempotentOnSession(ctx, sessionId, session, func(c *sftp.Client) error {
+							var e error
+							entries, e = fileops.ListAllWithEncoding(c, dir, enc)
+							return e
+						})
+						if lErr != nil && fileops.IsSftpSubsystemDenied(lErr) {
+							sftpDenied.Store(true)
+						}
+						return entries, lErr
+					}
+					var (
+						entries []model.SftpEntry
+						fErr    error
+					)
+					if a.dirCache != nil {
+						entries, fErr = a.dirCache.fetchSingleflight(ctx, sessionId, enc, dir, true, sftpDirCacheTTL, loader)
+					} else {
+						entries, fErr = loader()
+					}
+					if fErr == nil {
+						filtered := fileops.FilterHiddenEntries(entries, showHidden)
+						outMu.Lock()
+						result[dir] = filtered
+						outMu.Unlock()
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (a *App) SftpStat(sessionId, remotePath string) (model.SftpEntry, error) {
 	if err := validRemote(remotePath); err != nil {
 		return model.SftpEntry{}, err
 	}
+	enc := a.effectiveFilenameEncoding(sessionId)
+	rawPath := fileops.EncodeRemoteFilename(remotePath, enc)
 	var result model.SftpEntry
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
-		result, err = fileops.Stat(c, remotePath)
+		result, err = fileops.Stat(c, rawPath)
+		if err == nil && enc != "utf-8" {
+			result.Name = fileops.DecodeRemoteFilename(result.Name, enc)
+			result.Path = remotePath
+			result.LinkTarget = fileops.DecodeRemoteFilename(result.LinkTarget, enc)
+		}
 		return err
 	})
 	return result, err
 }
 
-func (a *App) SftpMkdir(sessionId, path string) error {
-	if err := validRemote(path); err != nil {
+func (a *App) SftpMkdir(sessionId, remotePath string) error {
+	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Mkdir(path) })
+	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	err := a.withFiles(sessionId, func(c *sftp.Client) error { return c.Mkdir(rawPath) })
+	if err != nil && fileops.IsSftpSubsystemDenied(err) {
+		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			return scp.Mkdir(ctx, rawPath)
+		})
+	}
+	if err == nil {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+	}
+	return err
 }
 
-func (a *App) SftpCreateFile(sessionId, path string) error {
-	if err := validRemote(path); err != nil {
+func (a *App) SftpCreateFile(sessionId, remotePath string) error {
+	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error {
-		return fileops.CreateFile(c, path)
+	rawPath := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.CreateFile(c, rawPath)
 	})
+	if err == nil {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+	}
+	return err
 }
 
 func (a *App) SftpRename(sessionId, oldPath, newPath string) error {
@@ -151,30 +553,145 @@ func (a *App) SftpRename(sessionId, oldPath, newPath string) error {
 	if err := validRemote(newPath); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error { return c.Rename(oldPath, newPath) })
+	enc := a.effectiveFilenameEncoding(sessionId)
+	rawOld := fileops.EncodeRemoteFilename(oldPath, enc)
+	rawNew := fileops.EncodeRemoteFilename(newPath, enc)
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		fileops.InvalidateLargeFileHandle(c, rawOld)
+		fileops.InvalidateLargeFileHandle(c, rawNew)
+		return c.Rename(rawOld, rawNew)
+	})
+	if err != nil && fileops.IsSftpSubsystemDenied(err) {
+		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			return scp.Rename(ctx, rawOld, rawNew)
+		})
+	}
+	if err == nil {
+		a.dirCache.invalidateTree(sessionId, oldPath)
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(newPath))
+	}
+	return err
+}
+
+// SftpMove moves a remote file or directory into dstDir.
+func (a *App) SftpMove(sessionId, srcPath, dstDir string) (string, error) {
+	if err := validRemote(srcPath); err != nil {
+		return "", err
+	}
+	if err := validRemote(dstDir); err != nil {
+		return "", err
+	}
+	cleanSrc := path.Clean(strings.TrimRight(srcPath, "/"))
+	cleanDstDir := path.Clean(strings.TrimRight(dstDir, "/"))
+	if cleanDstDir == "" {
+		cleanDstDir = "/"
+	}
+	target := path.Join(cleanDstDir, path.Base(cleanSrc))
+	if cleanSrc == target {
+		return target, nil
+	}
+	if err := a.SftpRename(sessionId, cleanSrc, target); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// SftpDuplicate creates an in-place copy (`name (1).ext`) in the same directory using zero-network `cp -a` first.
+func (a *App) SftpDuplicate(sessionId, remotePath string) (string, error) {
+	if err := validRemote(remotePath); err != nil {
+		return "", err
+	}
+	cleanSrc := path.Clean(strings.TrimRight(remotePath, "/"))
+	var targetPath string
+	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
+		targetPath = fileops.NextCopyPathRemote(cleanSrc, func(cand string) bool {
+			_, e := c.Lstat(cand)
+			return e == nil
+		})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	var copiedFast bool
+	_ = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		if client, release, ok := a.sessions.HostClient(session.Info().HostID); ok {
+			defer release()
+			if cpErr := fileops.TryRemoteSameHostCopy(ctx, client, cleanSrc, targetPath, false); cpErr == nil {
+				copiedFast = true
+			}
+		}
+		return nil
+	})
+	if copiedFast {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(targetPath))
+		return targetPath, nil
+	}
+	if _, err := a.SftpRelayTransferOverwrite(sessionId, cleanSrc, sessionId, targetPath, false); err != nil {
+		return "", err
+	}
+	a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(targetPath))
+	return targetPath, nil
 }
 
 func (a *App) SftpDelete(sessionId, target string) error {
 	if err := validRemote(target); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error { return fileops.Delete(c, target) })
+	raw := fileops.EncodeRemoteFilename(target, a.effectiveFilenameEncoding(sessionId))
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		fileops.InvalidateLargeFileHandle(c, raw)
+		return fileops.Delete(c, raw)
+	})
+	if err != nil && fileops.IsSftpSubsystemDenied(err) {
+		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			return scp.Remove(ctx, raw)
+		})
+	}
+	if err == nil {
+		a.dirCache.invalidateTree(sessionId, target)
+	}
+	return err
 }
 
 func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
 	if len(remotePaths) == 0 {
 		return nil
 	}
-	for _, p := range remotePaths {
+	enc := a.effectiveFilenameEncoding(sessionId)
+	encoded := make([]string, len(remotePaths))
+	for i, p := range remotePaths {
 		if err := validRemote(p); err != nil {
 			return err
 		}
+		encoded[i] = fileops.EncodeRemoteFilename(p, enc)
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error { return fileops.DeletePaths(c, remotePaths) })
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		for _, p := range encoded {
+			fileops.InvalidateLargeFileHandle(c, p)
+		}
+		return fileops.DeletePaths(c, encoded)
+	})
+	if err != nil && fileops.IsSftpSubsystemDenied(err) {
+		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			for _, p := range encoded {
+				if rErr := scp.Remove(ctx, p); rErr != nil {
+					return rErr
+				}
+			}
+			return nil
+		})
+	}
+	if err == nil {
+		for _, p := range remotePaths {
+			a.dirCache.invalidateTree(sessionId, p)
+		}
+	}
+	return err
 }
 
-func (a *App) SftpChmod(sessionId, path, modeOctal string) error {
-	return a.SftpChmodRecursive(sessionId, path, modeOctal, false)
+func (a *App) SftpChmod(sessionId, remotePath, modeOctal string) error {
+	return a.SftpChmodRecursive(sessionId, remotePath, modeOctal, false)
 }
 
 func (a *App) SftpChmodRecursive(sessionId, remotePath, permOctal string, recursive bool) error {
@@ -185,31 +702,52 @@ func (a *App) SftpChmodRecursive(sessionId, remotePath, permOctal string, recurs
 	if err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error {
-		return fileops.ChmodRecursive(c, remotePath, perm, recursive)
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	err = a.withFiles(sessionId, func(c *sftp.Client) error {
+		return fileops.ChmodRecursive(c, raw, perm, recursive)
 	})
+	if err != nil && fileops.IsSftpSubsystemDenied(err) {
+		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			return scp.Chmod(ctx, raw, permOctal, recursive)
+		})
+	}
+	if err == nil {
+		if recursive {
+			a.dirCache.invalidateTree(sessionId, remotePath)
+		} else {
+			a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+		}
+	}
+	return err
 }
 
-func (a *App) SftpReadText(sessionId, path string) (string, error) {
-	if err := validRemote(path); err != nil {
+func (a *App) SftpReadText(sessionId, remotePath string) (string, error) {
+	if err := validRemote(remotePath); err != nil {
 		return "", err
 	}
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
 	var content string
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
-		content, err = fileops.ReadText(c, path, a.store.AppPrefs().MaxEditFileSizeMB)
+		content, err = fileops.ReadText(c, raw, a.store.AppPrefs().MaxEditFileSizeMB)
 		return err
 	})
 	return content, err
 }
 
-func (a *App) SftpWriteText(sessionId, path, content string) error {
-	if err := validRemote(path); err != nil {
+func (a *App) SftpWriteText(sessionId, remotePath, content string) error {
+	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error {
-		return fileops.WriteText(c, path, content, a.store.AppPrefs().MaxEditFileSizeMB)
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		fileops.InvalidateLargeFileHandle(c, raw)
+		return fileops.WriteText(c, raw, content, a.store.AppPrefs().MaxEditFileSizeMB)
 	})
+	if err == nil {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+	}
+	return err
 }
 
 func (a *App) SftpReadEditableFile(sessionId, remotePath string, force bool) (model.EditableFile, error) {
@@ -221,9 +759,11 @@ func (a *App) SftpReadEditableFileWithEncoding(sessionId, remotePath string, for
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
 	err := a.withFilesIdempotent(sessionId, func(c *sftp.Client) error {
 		var err error
-		result, err = fileops.ReadEditableWithEncoding(c, remotePath, force, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
+		result, err = fileops.ReadEditableWithEncoding(c, raw, force, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
+		result.Path = remotePath
 		return err
 	})
 	return result, err
@@ -233,9 +773,15 @@ func (a *App) SftpWriteEditableFile(sessionId, remotePath, content, encoding str
 	if err := validRemote(remotePath); err != nil {
 		return err
 	}
-	return a.withFiles(sessionId, func(c *sftp.Client) error {
-		return fileops.WriteEditable(c, remotePath, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
+	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		fileops.InvalidateLargeFileHandle(c, raw)
+		return fileops.WriteEditable(c, raw, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB)
 	})
+	if err == nil {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+	}
+	return err
 }
 
 func (a *App) SftpSaveEditableFile(sessionId, remotePath, content, encoding string, expectedModTime, expectedSize int64) (model.SftpSaveResult, error) {
@@ -243,12 +789,84 @@ func (a *App) SftpSaveEditableFile(sessionId, remotePath, content, encoding stri
 	if err := validRemote(remotePath); err != nil {
 		return result, err
 	}
+	raw := fileops.EncodeRemoteFilename(remotePath, a.effectiveFilenameEncoding(sessionId))
 	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+		fileops.InvalidateLargeFileHandle(c, raw)
 		var err error
-		result, err = fileops.WriteEditableChecked(c, remotePath, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB, expectedModTime, expectedSize)
+		result, err = fileops.WriteEditableChecked(c, raw, content, encoding, a.store.AppPrefs().MaxEditFileSizeMB, expectedModTime, expectedSize)
 		return err
 	})
+	if err == nil && result.Saved {
+		a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
+	}
 	return result, err
+}
+
+// buildConfigValidationCommand infers a safe read-only syntax check command for well-known ops config files.
+func buildConfigValidationCommand(remotePath string) (tool, command string, ok bool) {
+	clean := path.Clean(strings.TrimSpace(remotePath))
+	base := strings.ToLower(path.Base(clean))
+	lowerPath := strings.ToLower(clean)
+	quoted := shellQuote(clean)
+	switch {
+	case base == "nginx.conf" || strings.Contains(lowerPath, "/nginx/") && strings.HasSuffix(base, ".conf"):
+		return "nginx", "nginx -t", true
+	case strings.HasSuffix(base, ".service") || strings.HasSuffix(base, ".timer") || strings.HasSuffix(base, ".socket"):
+		return "systemd-analyze", "systemd-analyze verify " + quoted, true
+	case base == "docker-compose.yml" || base == "docker-compose.yaml" || base == "compose.yml" || base == "compose.yaml" ||
+		(strings.HasPrefix(base, "docker-compose.") && (strings.HasSuffix(base, ".yml") || strings.HasSuffix(base, ".yaml"))):
+		return "docker compose", "(docker compose -f " + quoted + " config -q 2>&1 || docker-compose -f " + quoted + " config -q 2>&1)", true
+	case base == "caddyfile":
+		return "caddy", "caddy validate --config " + quoted, true
+	case base == "haproxy.cfg":
+		return "haproxy", "haproxy -c -f " + quoted, true
+	case base == "sshd_config" || strings.Contains(lowerPath, "/sshd_config.d/"):
+		return "sshd", "sshd -t -f " + quoted, true
+	default:
+		return "", "", false
+	}
+}
+
+// SftpValidateRemoteConfig runs a read-only syntax check for recognized ops configs (nginx/systemd/compose/caddy/haproxy/sshd).
+func (a *App) SftpValidateRemoteConfig(sessionId, remotePath string) (ConfigValidationResult, error) {
+	if err := validRemote(remotePath); err != nil {
+		return ConfigValidationResult{}, err
+	}
+	tool, cmd, ok := buildConfigValidationCommand(remotePath)
+	if !ok {
+		return ConfigValidationResult{Supported: false}, nil
+	}
+	var out ConfigValidationResult
+	out.Supported = true
+	out.Tool = tool
+	out.Command = cmd
+	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		res, execErr := session.ExecCommand(execCtx, cmd)
+		if execErr != nil {
+			return execErr
+		}
+		out.Stdout = strings.TrimSpace(res.Stdout)
+		out.Stderr = strings.TrimSpace(res.Stderr)
+		out.ExitCode = res.ExitCode
+		out.Passed = res.ExitCode == 0
+		return nil
+	})
+	return out, err
+}
+
+// SftpRestoreFromBackup atomically restores `<remotePath>` from `<remotePath>.bak` after a failed config check.
+func (a *App) SftpRestoreFromBackup(sessionId, remotePath string) error {
+	if err := validRemote(remotePath); err != nil {
+		return err
+	}
+	bakPath := remotePath + ".bak"
+	content, err := a.SftpReadEditableFileWithEncoding(sessionId, bakPath, true, "")
+	if err != nil {
+		return fmt.Errorf("未找到备份文件 %s 或读取失败: %w", path.Base(bakPath), err)
+	}
+	return a.SftpWriteEditableFile(sessionId, remotePath, content.Content, content.Encoding)
 }
 
 func (a *App) SftpUploadDialog(sessionId, remoteDir string) ([]string, error) {
@@ -269,12 +887,34 @@ func (a *App) SftpUploadPaths(sessionId, remoteDir string, localPaths []string) 
 	if err := validRemote(remoteDir); err != nil {
 		return nil, err
 	}
+	a.syncFileServicePrefs()
 	var result []string
 	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		var err error
-		result, err = a.files.UploadPaths(ctx, session.TransferFiles, session.RemoveUploadTemp, sessionId, remoteDir, localPaths)
+		result, err = a.files.UploadPathsWithPolicy(ctx, session.TransferFiles, session.RemoveUploadTemp, sessionId, remoteDir, localPaths, a.store.AppPrefs().SftpDefaultConflict)
+		if err != nil && fileops.IsSftpSubsystemDenied(err) {
+			client, release, ok := a.sessions.HostClient(session.Info().HostID)
+			if !ok {
+				return err
+			}
+			defer release()
+			scp := &fileops.ScpClient{Client: client, FilenameEncoding: a.effectiveFilenameEncoding(sessionId)}
+			uploaded := make([]string, 0, len(localPaths))
+			for _, lp := range localPaths {
+				dst := path.Join(remoteDir, filepath.Base(lp))
+				if sErr := scp.UploadFile(ctx, lp, dst, nil); sErr != nil {
+					return sErr
+				}
+				uploaded = append(uploaded, dst)
+			}
+			result = uploaded
+			return nil
+		}
 		return err
 	})
+	if err == nil {
+		a.dirCache.invalidateDir(sessionId, remoteDir)
+	}
 	return result, err
 }
 
@@ -292,6 +932,7 @@ func (a *App) SftpUploadBytes(sessionId, remotePath, base64Data string) (string,
 	if err != nil {
 		return "", err
 	}
+	a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(remotePath))
 	return remotePath, nil
 }
 
@@ -306,13 +947,50 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 	if err != nil || target == "" {
 		return "", err
 	}
+	a.syncFileServicePrefs()
 	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
-		return a.files.DownloadToPath(ctx, session.TransferFiles, sessionId, remotePath, target)
+		dErr := a.files.DownloadToPathWithPolicy(ctx, session.TransferFiles, sessionId, remotePath, target, a.store.AppPrefs().SftpDefaultConflict)
+		if dErr != nil && fileops.IsSftpSubsystemDenied(dErr) {
+			client, release, ok := a.sessions.HostClient(session.Info().HostID)
+			if !ok {
+				return dErr
+			}
+			defer release()
+			scp := &fileops.ScpClient{Client: client}
+			return scp.DownloadFile(ctx, remotePath, target, nil)
+		}
+		return dErr
 	})
 	if err != nil {
 		return "", err
 	}
 	return target, nil
+}
+
+func (a *App) resolveDownloadDestDir(localDir string, firstRemote string) (string, error) {
+	destDir := strings.TrimSpace(localDir)
+	if destDir == "" {
+		destDir = strings.TrimSpace(a.store.AppPrefs().DefaultDownloadDir)
+	}
+	if destDir == "" {
+		switch {
+		case a.dialogs.SelectDirectory != nil:
+			chosen, err := a.dialogs.SelectDirectory()
+			if err != nil || strings.TrimSpace(chosen) == "" {
+				return "", err
+			}
+			destDir = chosen
+		case a.dialogs.SelectDownload != nil:
+			chosen, err := a.dialogs.SelectDownload(path.Base(strings.TrimRight(firstRemote, "/")))
+			if err != nil || strings.TrimSpace(chosen) == "" {
+				return "", err
+			}
+			destDir = filepath.Dir(chosen)
+		default:
+			return "", errors.New("native directory dialog is unavailable")
+		}
+	}
+	return destDir, nil
 }
 
 // SftpDownloadPaths downloads one or more remote files/directories into localDir.
@@ -326,36 +1004,86 @@ func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir
 			return err
 		}
 	}
-	destDir := strings.TrimSpace(localDir)
-	if destDir == "" {
-		destDir = strings.TrimSpace(a.store.AppPrefs().DefaultDownloadDir)
+	destDir, err := a.resolveDownloadDestDir(localDir, remotePaths[0])
+	if err != nil || destDir == "" {
+		return err
 	}
-	if destDir == "" {
-		switch {
-		case a.dialogs.SelectDirectory != nil:
-			chosen, err := a.dialogs.SelectDirectory()
-			if err != nil || strings.TrimSpace(chosen) == "" {
-				return err
-			}
-			destDir = chosen
-		case a.dialogs.SelectDownload != nil:
-			chosen, err := a.dialogs.SelectDownload(path.Base(strings.TrimRight(remotePaths[0], "/")))
-			if err != nil || strings.TrimSpace(chosen) == "" {
-				return err
-			}
-			destDir = filepath.Dir(chosen)
-		default:
-			return errors.New("native directory dialog is unavailable")
+	a.syncFileServicePrefs()
+	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+		return a.files.DownloadPathsWithPolicy(ctx, session.TransferFiles, sessionId, remotePaths, destDir, a.store.AppPrefs().SftpDefaultConflict)
+	})
+}
+
+// SftpPackedDownloadPaths streams remote directories/files as tar(.gz) directly into local staging
+// and atomically extracts into destDir on all platforms (including Windows), leaving zero archive on the server.
+func (a *App) SftpPackedDownloadPaths(sessionId string, remotePaths []string, localDir string) error {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	for _, p := range remotePaths {
+		if err := validRemote(p); err != nil {
+			return err
 		}
 	}
+	destDir, err := a.resolveDownloadDestDir(localDir, remotePaths[0])
+	if err != nil || destDir == "" {
+		return err
+	}
+	a.syncFileServicePrefs()
 	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
-		return a.files.DownloadPaths(ctx, session.TransferFiles, sessionId, remotePaths, destDir)
+		if client, release, ok := a.sessions.HostClient(session.Info().HostID); ok {
+			defer release()
+			return a.files.PackedDownloadPaths(ctx, client, session.TransferFiles, a.dataDir, sessionId, remotePaths, destDir)
+		}
+		return a.files.DownloadPathsWithPolicy(ctx, session.TransferFiles, sessionId, remotePaths, destDir, a.store.AppPrefs().SftpDefaultConflict)
 	})
 }
 
 func (a *App) GetTransfer(id string) (model.TransferProgress, error) {
 	return a.files.GetTransfer(id)
 }
+
+func (a *App) SftpListTransfers() ([]model.TransferRecord, error) {
+	a.syncFileServicePrefs()
+	return a.files.ListTransfers(), nil
+}
+
+func (a *App) SftpListTransferChildren(parentId string) ([]model.TransferRecord, error) {
+	return a.files.ListTransferChildren(parentId), nil
+}
+
+func (a *App) SftpPauseTransfer(transferId string) error {
+	return a.files.Pause(transferId)
+}
+
+func (a *App) SftpResumeTransfer(transferId string) error {
+	a.syncFileServicePrefs()
+	rec, err := a.files.GetTransferRecord(transferId)
+	if err != nil {
+		return err
+	}
+	return a.withSession(rec.SessionID, func(ctx context.Context, session *sshclient.Session) error {
+		return a.files.ResumeTransfer(ctx, session.TransferFiles, session.RemoveUploadTemp, transferId)
+	})
+}
+
+func (a *App) SftpClearCompletedTransfers() error {
+	a.files.ClearCompletedTransfers()
+	return nil
+}
+
+func (a *App) SftpRemoveTransfer(transferId string) error {
+	return a.files.RemoveTransfer(transferId)
+}
+
+func (a *App) SftpResolveConflict(transferId, action string, applyToAll bool) error {
+	return a.files.ResolveConflict(transferId, action, applyToAll)
+}
+
+func (a *App) SftpPendingConflicts() ([]model.SftpConflictItem, error) {
+	return a.files.PendingConflicts(), nil
+}
+
 func (a *App) SftpRelayTransfer(srcID, srcPath, dstID, dstPath string) (string, error) {
 	return a.SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath, false)
 }
@@ -379,6 +1107,23 @@ func (a *App) SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, 
 	if err != nil {
 		return "", err
 	}
+	from, to := src.Info(), dst.Info()
+	sameEndpoint := from.HostID == to.HostID || (strings.EqualFold(from.Host, to.Host) && from.Port == to.Port)
+
+	// Same-host fast path: try zero-network remote `cp -a` before falling back to SFTP memory relay.
+	if sameEndpoint {
+		if client, release, ok := a.sessions.HostClient(from.HostID); ok {
+			cpCtx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
+			cpErr := fileops.TryRemoteSameHostCopy(cpCtx, client, srcPath, dstPath, overwrite)
+			cancel()
+			release()
+			if cpErr == nil {
+				a.dirCache.invalidateDir(dstID, parentRemoteCachePath(dstPath))
+				return "fast-cp-" + strconv.FormatInt(time.Now().UnixMilli(), 10), nil
+			}
+		}
+	}
+
 	parent, done, err := a.backgroundWork()
 	if err != nil {
 		return "", err
@@ -418,13 +1163,16 @@ func (a *App) SftpRelayTransferOverwrite(srcID, srcPath, dstID, dstPath string, 
 	}
 	closeChannels := sync.OnceFunc(func() { closeDst(); closeSrc() })
 	progress := model.TransferProgress{SessionID: dstID, SrcSessionID: srcID, DstSessionID: dstID, SrcPath: srcPath, RemotePath: dstPath, FileName: base, Direction: "relay"}
-	from, to := src.Info(), dst.Info()
-	sameEndpoint := from.HostID == to.HostID || (strings.EqualFold(from.Host, to.Host) && from.Port == to.Port)
-	return a.files.StartRelay(ctx, cancel, sc, dc, sameEndpoint, overwrite, progress, func() { closeChannels(); release() }, func(remove func(*sftp.Client) error) error {
+	return a.files.StartRelay(ctx, cancel, sc, dc, sameEndpoint, overwrite, progress, func() {
+		a.dirCache.invalidateDir(dstID, parentRemoteCachePath(dstPath))
+		closeChannels()
+		release()
+	}, func(remove func(*sftp.Client) error) error {
 		closeChannels()
 		return dst.CleanupTransfer(30*time.Second, remove)
 	})
 }
+
 func (a *App) SftpCancelTransfer(transferId string) error {
 	return a.files.Cancel(transferId)
 }

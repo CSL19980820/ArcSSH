@@ -12,6 +12,10 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+func isSystemLightTheme() (bool, bool) {
+	return false, false
+}
+
 func applyPlatformOptions(appOpts *options.App, _ bootAppearance, icon []byte) {
 	appOpts.Frameless = false
 	appOpts.Linux = &linux.Options{

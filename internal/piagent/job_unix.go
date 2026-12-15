@@ -6,21 +6,50 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+func hideWindow(_ *exec.Cmd) {}
+
 type process struct {
-	in, out *os.File
-	kill    func()
-	done    chan struct{}
-	err     error
+	in, out    *os.File
+	kill       func()
+	done       chan struct{}
+	stderrDone chan struct{}
+	stderrTail *tailBuffer
+	err        error
+}
+
+func (p *process) stderrSummary() string {
+	if p == nil || p.stderrTail == nil {
+		return ""
+	}
+	select {
+	case <-p.stderrDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	return p.stderrTail.String()
+}
+
+func (p *process) waitExitError() error {
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return p.err
+	case <-time.After(200 * time.Millisecond):
+		return nil
+	}
 }
 
 func (p *process) close() error {
@@ -28,6 +57,10 @@ func (p *process) close() error {
 	_ = p.in.Close()
 	_ = p.out.Close()
 	<-p.done
+	select {
+	case <-p.stderrDone:
+	case <-time.After(200 * time.Millisecond):
+	}
 	return p.err
 }
 
@@ -51,7 +84,7 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 		_ = in.Close()
 		return nil, err
 	}
-	stderr, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	errRead, childErr, err := os.Pipe()
 	if err != nil {
 		_ = childIn.Close()
 		_ = in.Close()
@@ -65,16 +98,17 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 	cmd.Env = env
 	cmd.Stdin = childIn
 	cmd.Stdout = childOut
-	cmd.Stderr = stderr
+	cmd.Stderr = childErr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	err = cmd.Start()
 	_ = childIn.Close()
 	_ = childOut.Close()
-	_ = stderr.Close()
+	_ = childErr.Close()
 	if err != nil {
 		_ = in.Close()
 		_ = out.Close()
+		_ = errRead.Close()
 		return nil, err
 	}
 
@@ -83,7 +117,20 @@ func startProcess(ctx context.Context, exe string, args, env []string, dir strin
 		// Kill the entire process group (child and all descendants).
 		_ = unix.Kill(-pgid, unix.SIGKILL)
 	})
-	p := &process{in: in, out: out, kill: kill, done: make(chan struct{})}
+	tail := &tailBuffer{}
+	p := &process{
+		in:         in,
+		out:        out,
+		kill:       kill,
+		done:       make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		stderrTail: tail,
+	}
+	go func() {
+		defer close(p.stderrDone)
+		defer errRead.Close()
+		_, _ = io.Copy(tail, errRead)
+	}()
 	stop := context.AfterFunc(ctx, kill)
 	go func() {
 		defer close(p.done)

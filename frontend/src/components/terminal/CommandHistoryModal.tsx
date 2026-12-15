@@ -297,6 +297,7 @@ function CommandHistoryModalBody() {
       <DialogContent
         showCloseButton={false}
         instant
+        placement="top"
         onKeyDown={handleKeyDown}
         className="flex h-[min(560px,74vh)] w-[min(680px,92vw)] max-w-none flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
       >
@@ -437,10 +438,10 @@ function CommandHistoryModalBody() {
                       </span>
                     )}
 
-                    <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    <div className="flex items-center gap-1">
                       <Button
                         variant="ghost"
-                        size="icon-xs"
+                        size="xs"
                         title="填入终端 (Enter)"
                         onClick={(e) => {
                           e.stopPropagation()
@@ -448,10 +449,11 @@ function CommandHistoryModalBody() {
                         }}
                       >
                         <Send className="size-3.5" />
+                        <span>填入</span>
                       </Button>
                       <Button
-                        variant={risky ? 'destructive-ghost' : 'ghost'}
-                        size="icon-xs"
+                        variant="ghost"
+                        size="xs"
                         title={
                           risky
                             ? '执行高危命令（需二次确认）'
@@ -463,15 +465,17 @@ function CommandHistoryModalBody() {
                         }}
                       >
                         <Play className="size-3.5" />
+                        <span>执行</span>
                       </Button>
                       {!entry.isRemote && (
                         <Button
-                          variant="destructive-ghost"
-                          size="icon-xs"
+                          variant="ghost"
+                          size="xs"
                           title="删除该条历史"
                           onClick={(e) => handleDeleteEntry(entry.command, e)}
                         >
                           <Trash2 className="size-3.5" />
+                          <span>删除</span>
                         </Button>
                       )}
                     </div>

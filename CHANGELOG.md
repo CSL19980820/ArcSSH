@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-15
+
+### Large-Log Engine & Editor Ergonomics
+- **Single-Round-Trip Smart Open & Prefetch**: Added `SftpOpenFileSmart` to combine file metadata inspection with full editable document loading or a boundary-aligned `96 KiB` initial window (`tail` for logs, `head` for plain files) in one SFTP sequence, followed by silent background prefetch of the adjacent `256 KiB` chunk right after first paint.
+- **Pooled SFTP Handles & 1-RTT Paging**: Added `largeReadPool` read-only SFTP handle caching (auto-invalidated on write/rename/delete and self-healing on truncation) paired with `SkipStat` offset/percent paging and a 16-chunk / 4 MiB client-side `LargeChunkCache`.
+- **Faster Search & Jump Benchmarks**: Upgraded SFTP streaming search and line-jump to 64-way concurrent `f.WriteTo` with byte prefiltering (`50 MiB` `net.Pipe` benchmark: `0.27 ms` smart open, `47.85 ms` streaming search vs `70.12 ms` baseline, `27.04 ms` exact line jump vs `38.84 ms` baseline), consolidated remote `stat` + `rg`/`grep` into a single `exec`, and optimized 20,000-line frontend window merging (`1.43 ms`), O(chunks) log-level counting (`0.60 µs`), and ASCII fold search (`1.58 ms`).
+- **JetBrains / VS Code Find & Replace**: Added unified `Ctrl+F` / `Ctrl+R` / `Ctrl+G` find, regex, case-sensitive, whole-word, case-preserving, and selection-scoped replacement across CodeMirror 6 (with `view.state.doc` text caching) and the virtualized large-log viewer (`160 ms` throttled slider live preview, `120 ms` scroll cursor throttling, live tailing, and rotation recovery).
+
+### Workbench, Terminal, SFTP & Security Upgrades
+- **Visual Clarity & Multi-View Host Vault**: Added Grid / List / Tree / Live Monitor views, **25 vector distro & device avatars**, Chinese Pinyin search, full **Simplified Chinese / English** UI switching, **15 UI themes** (8 dark, 5 light, 2 eye-care), **34 terminal color palettes** with a 21-slot theme editor, bundled `Symbols Nerd Font Mono` & `Noto Color Emoji Flags`, and removed decorative AI-style side stripes and top accent lines.
+- **Complete Ops & Tunnel Workflows**: Added Local PTY terminal tabs, visual `-L / -R / -D` port forwarding & SOCKS5 tunnel management, native SSH Agent / forwarding, persistent rotating session logs with modal search, standalone Keychain / Identity / Proxy profiles, and 6-format preview & deduplicated import (**MobaXterm, FinalShell, PuTTY, SecureCRT, CSV, `~/.ssh/config`**).
+- **Dual-Pane SFTP & SSH Bridge**: Added standalone **Local ↔ Remote Dual-Pane SFTP** with conflict diff dialogs, resumable transfers, SCP fallback, and **SSH Bridge** to open remote files directly in locally installed IDEs (VS Code, Cursor, Windsurf, JetBrains).
+- **4-Backend E2EE Sync & App Lock**: Added end-to-end encrypted vault sync across **WebDAV, S3, GitHub Gist, and Gitee Gist** with snapshot rollback and Master Password App Lock.
+
+### Governed SSH MCP (16 Tools) & Zero-Bundle ACP AI Drawer
+- **Expanded MCP Toolset & Privacy**: Expanded `arcssh-mcp` to **16 tools**—adding asynchronous job orchestration (`arcssh_exec_start`, `arcssh_exec_poll`, `arcssh_exec_stop`) and concurrent multi-host diagnostics (`arcssh_exec_batch_readonly` across 2–20 hosts)—alongside optional hostname/IP pseudonymization (`mcpPseudonymize`) on top of the 7-layer fail-closed approval pipeline.
+- **Zero-Bundle ACP AI Drawer**: Replaced bundled RPC assumptions with auto-detection and standard **ACP (`acp-stdio`)** integration for **7 locally installed CLI agents** (OpenAI Codex CLI, Antigravity CLI, Claude Code CLI, Gemini CLI, OpenCode CLI, Kiro CLI, Qwen Code CLI) with persistent multi-turn sessions.
+
+### Documentation
+- Updated [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) with Light-mode (`paper-light`, `2160 × 1350`) screenshots, full feature breakdown, 7-tool peer comparison, and design inspirations/credits.
+
 ## [0.11.0] - 2026-12-14
 
 ### Performance & Resilience

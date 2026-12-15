@@ -1,21 +1,34 @@
 import { create } from 'zustand'
 import { onEvent } from '@/api/backend'
 import { useHostsStore } from '@/stores/hostsStore'
-import type { AuthPromptChallenge } from '@/types/arcssh'
+import type { AppLockStatus, AuthPromptChallenge, SftpConflictItem } from '@/types/arcssh'
+
+export type GlobalActiveView =
+  | 'hosts'
+  | 'session'
+  | 'services'
+  | 'sftp-dual'
+  | 'tunnels'
+  | 'keychain'
+  | 'logs'
 
 export type SettingsTab =
   | 'appearance'
   | 'terminal'
   | 'shortcuts'
   | 'files'
+  | 'sync'
+  | 'security'
   | 'mcp'
   | 'about'
   | 'extensions'
   | 'pi'
 
-export type ImportExportTab = 'ssh-config' | 'json'
+export type ImportExportTab = 'ssh-config' | 'third-party' | 'json'
 
 export type EditorRightPaneMode = 'editor' | 'monitor'
+
+export type ViewerOpenMode = 'auto' | 'large' | 'edit'
 
 export interface PasteConfirmRequest {
   text: string
@@ -45,6 +58,7 @@ export interface FileEditorTarget {
   sessionId: string
   remotePath: string
   fileName?: string
+  viewerMode?: ViewerOpenMode
 }
 
 export interface EditorTabItem {
@@ -55,6 +69,7 @@ export interface EditorTabItem {
   preview: boolean
   dirty: boolean
   readOnly: boolean
+  viewerMode?: ViewerOpenMode
 }
 
 export interface SessionEditorState {
@@ -70,6 +85,8 @@ export interface OpenFileEditorOptions {
   preview?: boolean
   /** 显式覆盖打开模式；未传时遵循 AppPrefs.editorOpenMode */
   mode?: 'split' | 'modal'
+  /** 指定内置查看/编辑模式；默认 'auto' 由编辑器自动根据文件大小/类型分流 */
+  viewerMode?: ViewerOpenMode
 }
 
 const EMPTY_SESSION_EDITOR: SessionEditorState = {
@@ -87,6 +104,13 @@ function deriveFileName(remotePath: string, fileName?: string): string {
 }
 
 interface UiState {
+  activeView: GlobalActiveView
+  quickThemeOpen: boolean
+  sftpConflictQueue: SftpConflictItem[]
+  globalTransferOpen: boolean
+  appLockStatus: AppLockStatus
+  hostDetailDrawerId: string | null
+
   editModalOpen: boolean
   editingHostId: string | null
   editingDefaultGroupId: string
@@ -118,6 +142,18 @@ interface UiState {
 
   /** 当前会话 Ctrl+P 快速打开远端文件浮层（非空时对应该 sessionId） */
   quickOpenFileSessionId: string | null
+
+  setActiveView: (view: GlobalActiveView) => void
+  setQuickThemeOpen: (open: boolean) => void
+  toggleQuickThemeOpen: () => void
+  enqueueSftpConflict: (item: SftpConflictItem) => void
+  shiftSftpConflict: (transferId?: string) => void
+  clearSftpConflicts: () => void
+  setGlobalTransferOpen: (open: boolean) => void
+  toggleGlobalTransferOpen: () => void
+  setAppLockStatus: (status: AppLockStatus) => void
+  openHostDetailDrawer: (hostId: string) => void
+  closeHostDetailDrawer: () => void
 
   openNewHostModal: (defaultGroupId?: string) => void
   openEditHostModal: (hostId: string) => void
@@ -162,7 +198,12 @@ interface UiState {
     fileName?: string,
     options?: OpenFileEditorOptions
   ) => void
-  openFileEditorInModal: (sessionId: string, remotePath: string, fileName?: string) => void
+  openFileEditorInModal: (
+    sessionId: string,
+    remotePath: string,
+    fileName?: string,
+    viewerMode?: ViewerOpenMode
+  ) => void
   closeFileEditor: () => void
 
   setActiveEditorTab: (sessionId: string, remotePath: string) => void
@@ -172,6 +213,7 @@ interface UiState {
     remotePath: string,
     patch: Partial<Pick<EditorTabItem, 'dirty' | 'readOnly' | 'preview'>>
   ) => void
+  setEditorTabViewerMode: (sessionId: string, remotePath: string, viewerMode: ViewerOpenMode) => void
   closeEditorTab: (sessionId: string, remotePath: string) => void
   setEditorPanelOpen: (sessionId: string, open: boolean) => void
   toggleEditorPanel: (sessionId: string) => void
@@ -248,6 +290,18 @@ export async function saveAllDirtyEditors(sessionIds?: string[]): Promise<boolea
 }
 
 export const useUiStore = create<UiState>((set, get) => ({
+  activeView: 'hosts',
+  quickThemeOpen: false,
+  sftpConflictQueue: [],
+  globalTransferOpen: false,
+  appLockStatus: {
+    enabled: false,
+    locked: false,
+    idleTimeoutMin: 0,
+    failedAttempts: 0
+  },
+  hostDetailDrawerId: null,
+
   editModalOpen: false,
   editingHostId: null,
   editingDefaultGroupId: '',
@@ -275,11 +329,91 @@ export const useUiStore = create<UiState>((set, get) => ({
   editorBySession: {},
   quickOpenFileSessionId: null,
 
+  setActiveView: (activeView) => set({ activeView }),
+
+  setQuickThemeOpen: (quickThemeOpen) =>
+    set((s) => ({
+      quickThemeOpen,
+      ...(quickThemeOpen ? { editModalOpen: false, globalTransferOpen: false } : {}),
+      ...(quickThemeOpen === s.quickThemeOpen ? {} : {})
+    })),
+
+  toggleQuickThemeOpen: () =>
+    set((s) => {
+      const next = !s.quickThemeOpen
+      return {
+        quickThemeOpen: next,
+        ...(next ? { editModalOpen: false, globalTransferOpen: false } : {})
+      }
+    }),
+
+  enqueueSftpConflict: (item) => {
+    if (!item?.transferId) return
+    set((s) => {
+      if (s.sftpConflictQueue.some((c) => c.transferId === item.transferId && c.dstPath === item.dstPath)) {
+        return s
+      }
+      return { sftpConflictQueue: [...s.sftpConflictQueue, item] }
+    })
+  },
+
+  shiftSftpConflict: (transferId) => {
+    set((s) => {
+      if (s.sftpConflictQueue.length === 0) return s
+      if (!transferId) {
+        return { sftpConflictQueue: s.sftpConflictQueue.slice(1) }
+      }
+      const idx = s.sftpConflictQueue.findIndex((c) => c.transferId === transferId)
+      if (idx < 0) return s
+      return {
+        sftpConflictQueue: [
+          ...s.sftpConflictQueue.slice(0, idx),
+          ...s.sftpConflictQueue.slice(idx + 1)
+        ]
+      }
+    })
+  },
+
+  clearSftpConflicts: () => set({ sftpConflictQueue: [] }),
+
+  setGlobalTransferOpen: (globalTransferOpen) =>
+    set({
+      globalTransferOpen,
+      ...(globalTransferOpen ? { quickThemeOpen: false, editModalOpen: false } : {})
+    }),
+
+  toggleGlobalTransferOpen: () =>
+    set((s) => {
+      const next = !s.globalTransferOpen
+      return {
+        globalTransferOpen: next,
+        ...(next ? { quickThemeOpen: false, editModalOpen: false } : {})
+      }
+    }),
+
+  setAppLockStatus: (appLockStatus) => set({ appLockStatus }),
+
+  openHostDetailDrawer: (hostId) => set({ hostDetailDrawerId: hostId }),
+
+  closeHostDetailDrawer: () => set({ hostDetailDrawerId: null }),
+
   openNewHostModal: (defaultGroupId = '') =>
-    set({ editModalOpen: true, editingHostId: null, editingDefaultGroupId: defaultGroupId }),
+    set({
+      editModalOpen: true,
+      editingHostId: null,
+      editingDefaultGroupId: defaultGroupId,
+      quickThemeOpen: false,
+      globalTransferOpen: false
+    }),
 
   openEditHostModal: (hostId) =>
-    set({ editModalOpen: true, editingHostId: hostId, editingDefaultGroupId: '' }),
+    set({
+      editModalOpen: true,
+      editingHostId: hostId,
+      editingDefaultGroupId: '',
+      quickThemeOpen: false,
+      globalTransferOpen: false
+    }),
 
   closeEditHostModal: () => set({ editModalOpen: false }),
 
@@ -382,11 +516,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     const resolvedName = deriveFileName(remotePath, fileName)
 
     if (mode === 'modal') {
-      set({ fileEditorTarget: { sessionId, remotePath, fileName: resolvedName } })
+      set({
+        fileEditorTarget: {
+          sessionId,
+          remotePath,
+          fileName: resolvedName,
+          viewerMode: options?.viewerMode
+        }
+      })
       return
     }
 
     const preview = Boolean(options?.preview)
+    const explicitViewerMode = options?.viewerMode
 
     set((s) => {
       const cur = s.editorBySession[sessionId] ?? EMPTY_SESSION_EDITOR
@@ -395,8 +537,12 @@ export const useUiStore = create<UiState>((set, get) => ({
 
       if (existingIdx >= 0) {
         const existing = cur.tabs[existingIdx]
-        if (!preview && existing.preview) {
-          nextTabs = cur.tabs.map((t, i) => (i === existingIdx ? { ...t, preview: false } : t))
+        const nextPreview = !preview && existing.preview ? false : existing.preview
+        const nextViewerMode = explicitViewerMode !== undefined ? explicitViewerMode : existing.viewerMode
+        if (nextPreview !== existing.preview || nextViewerMode !== existing.viewerMode) {
+          nextTabs = cur.tabs.map((t, i) =>
+            i === existingIdx ? { ...t, preview: nextPreview, viewerMode: nextViewerMode } : t
+          )
         } else {
           nextTabs = cur.tabs
         }
@@ -408,7 +554,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           fileName: resolvedName,
           preview,
           dirty: false,
-          readOnly: false
+          readOnly: false,
+          viewerMode: explicitViewerMode ?? 'auto'
         }
         if (preview) {
           const previewIdx = cur.tabs.findIndex((t) => t.preview && !t.dirty)
@@ -437,10 +584,17 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
   },
 
-  openFileEditorInModal: (sessionId, remotePath, fileName) => {
+  openFileEditorInModal: (sessionId, remotePath, fileName, viewerMode) => {
     if (!sessionId || !remotePath) return
     const resolvedName = deriveFileName(remotePath, fileName)
-    set({ fileEditorTarget: { sessionId, remotePath, fileName: resolvedName } })
+    set({
+      fileEditorTarget: {
+        sessionId,
+        remotePath,
+        fileName: resolvedName,
+        ...(viewerMode !== undefined ? { viewerMode } : {})
+      }
+    })
   },
 
   closeFileEditor: () => set({ fileEditorTarget: null }),
@@ -507,6 +661,24 @@ export const useUiStore = create<UiState>((set, get) => ({
           [sessionId]: {
             ...cur,
             tabs: cur.tabs.map((t, i) => (i === idx ? nextTab : t))
+          }
+        }
+      }
+    })
+  },
+
+  setEditorTabViewerMode: (sessionId, remotePath, viewerMode) => {
+    set((s) => {
+      const cur = s.editorBySession[sessionId]
+      if (!cur) return s
+      const idx = cur.tabs.findIndex((t) => t.remotePath === remotePath)
+      if (idx < 0 || cur.tabs[idx].viewerMode === viewerMode) return s
+      return {
+        editorBySession: {
+          ...s.editorBySession,
+          [sessionId]: {
+            ...cur,
+            tabs: cur.tabs.map((t, i) => (i === idx ? { ...t, viewerMode } : t))
           }
         }
       }

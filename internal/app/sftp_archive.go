@@ -28,7 +28,7 @@ func validateArchiveName(name string) (string, error) {
 		return "", fmt.Errorf("invalid archive name %q", name)
 	}
 	lower := strings.ToLower(trimmed)
-	if !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
+	if !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") && !strings.HasSuffix(lower, ".zip") {
 		trimmed += ".tar.gz"
 	}
 	return trimmed, nil
@@ -107,7 +107,20 @@ func buildCompressCommand(remotePaths []string, archiveName string) (archivePath
 			return "", "", fmt.Errorf("archive path %q conflicts with source path", archivePath)
 		}
 	}
+	lower := strings.ToLower(safeName)
 	var b strings.Builder
+	if strings.HasSuffix(lower, ".zip") {
+		b.WriteString("cd ")
+		b.WriteString(shellQuote(parent))
+		b.WriteString(" && zip -r ")
+		b.WriteString(shellQuote(archivePath))
+		b.WriteString(" --")
+		for _, rel := range rels {
+			b.WriteByte(' ')
+			b.WriteString(shellQuote(rel))
+		}
+		return archivePath, b.String(), nil
+	}
 	b.WriteString("tar -czf ")
 	b.WriteString(shellQuote(archivePath))
 	b.WriteString(" -C ")
@@ -118,6 +131,60 @@ func buildCompressCommand(remotePaths []string, archiveName string) (archivePath
 		b.WriteString(shellQuote(rel))
 	}
 	return archivePath, b.String(), nil
+}
+
+// buildStagedCompressCommand builds a crash-safe remote compression script using mktemp -d
+// and trap cleanup so interrupted compressions never leave truncated archives in the target directory.
+func buildStagedCompressCommand(remotePaths []string, archiveName string, overwrite bool) (archivePath string, command string, err error) {
+	parent, rels, err := commonRemoteParent(remotePaths)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.TrimSpace(archiveName) == "" {
+		archiveName = path.Base(rels[0]) + ".tar.gz"
+	}
+	safeName, err := validateArchiveName(archiveName)
+	if err != nil {
+		return "", "", err
+	}
+	archivePath = path.Join(parent, safeName)
+	for _, rel := range rels {
+		if path.Join(parent, rel) == archivePath {
+			return "", "", fmt.Errorf("archive path %q conflicts with source path", archivePath)
+		}
+	}
+
+	var args strings.Builder
+	for _, rel := range rels {
+		args.WriteByte(' ')
+		args.WriteString(shellQuote(rel))
+	}
+	lower := strings.ToLower(safeName)
+	var packCmd string
+	if strings.HasSuffix(lower, ".zip") {
+		packCmd = fmt.Sprintf(`(cd %s && zip -qr "$stage/%s" --%s)`, shellQuote(parent), safeName, args.String())
+	} else {
+		packCmd = fmt.Sprintf(`tar -czf "$stage/%s" -C %s --%s`, safeName, shellQuote(parent), args.String())
+	}
+
+	var guard string
+	if !overwrite {
+		guard = fmt.Sprintf(`if [ -e %s ]; then echo "ARCHIVE_EXISTS:%s" >&2; exit 17; fi; `, shellQuote(archivePath), safeName)
+	}
+	mvFlag := "-f"
+	if !overwrite {
+		mvFlag = "-n"
+	}
+	script := fmt.Sprintf(
+		`%sstage=$(mktemp -d %s/.arcssh-arc-XXXXXX 2>/dev/null || mktemp -d) || exit 1; trap 'rm -rf "$stage"' EXIT INT TERM; %s && mv %s "$stage/%s" %s`,
+		guard,
+		shellQuote(parent),
+		packCmd,
+		mvFlag,
+		safeName,
+		shellQuote(archivePath),
+	)
+	return archivePath, script, nil
 }
 
 func buildExtractCommand(remotePath string) (string, error) {
@@ -154,8 +221,15 @@ func buildExtractCommand(remotePath string) (string, error) {
 	}
 }
 
+// SftpCompress creates a .tar.gz or .zip archive using crash-safe temporary staging.
+// Fails with ARCHIVE_EXISTS if target already exists; use SftpCompressWithOverwrite to force replace.
 func (a *App) SftpCompress(sessionId string, remotePaths []string, archiveName string) (string, error) {
-	archivePath, cmd, err := buildCompressCommand(remotePaths, archiveName)
+	return a.SftpCompressWithOverwrite(sessionId, remotePaths, archiveName, false)
+}
+
+// SftpCompressWithOverwrite creates a .tar.gz or .zip archive using mktemp -d staging + trap cleanup.
+func (a *App) SftpCompressWithOverwrite(sessionId string, remotePaths []string, archiveName string, overwrite bool) (string, error) {
+	archivePath, cmd, err := buildStagedCompressCommand(remotePaths, archiveName, overwrite)
 	if err != nil {
 		return "", err
 	}
@@ -166,13 +240,16 @@ func (a *App) SftpCompress(sessionId string, remotePaths []string, archiveName s
 		if execErr != nil {
 			return execErr
 		}
+		if res.ExitCode == 17 && strings.Contains(res.Stderr, "ARCHIVE_EXISTS:") {
+			return fmt.Errorf("ARCHIVE_EXISTS: 归档文件 %q 已存在，请确认覆盖或更改文件名", path.Base(archivePath))
+		}
 		if res.ExitCode != 0 {
 			msg := strings.TrimSpace(res.Stderr)
 			if msg == "" {
 				msg = strings.TrimSpace(res.Stdout)
 			}
 			if msg == "" {
-				msg = fmt.Sprintf("tar exited with status %d", res.ExitCode)
+				msg = fmt.Sprintf("compress exited with status %d", res.ExitCode)
 			}
 			return errors.New(msg)
 		}
@@ -181,6 +258,7 @@ func (a *App) SftpCompress(sessionId string, remotePaths []string, archiveName s
 	if err != nil {
 		return "", err
 	}
+	a.dirCache.invalidateDir(sessionId, parentRemoteCachePath(archivePath))
 	return archivePath, nil
 }
 
@@ -189,7 +267,7 @@ func (a *App) SftpExtract(sessionId, remotePath string) error {
 	if err != nil {
 		return err
 	}
-	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		execCtx, cancel := context.WithTimeout(ctx, archiveExecTimeout)
 		defer cancel()
 		res, execErr := session.ExecCommand(execCtx, cmd)
@@ -208,4 +286,8 @@ func (a *App) SftpExtract(sessionId, remotePath string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		a.dirCache.invalidateTree(sessionId, parentRemoteCachePath(remotePath))
+	}
+	return err
 }

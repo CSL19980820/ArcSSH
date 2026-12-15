@@ -1,6 +1,12 @@
 import { create } from 'zustand'
 import { backendApi, onEvent } from '@/api/backend'
 import type {
+  AgentDriverConfig,
+  AgentEnvironmentCheck,
+  AgentModelListResult,
+  AiMessage,
+  AiSessionSummary,
+  AutoDetectDriversResult,
   PiConfigSaveRequest,
   PiConfigView,
   PiModelInfo,
@@ -30,6 +36,7 @@ export interface PiChatMessage {
   outputTokens?: number
   error?: string
   status: 'streaming' | 'done' | 'aborted' | 'error'
+  createdAt?: number
 }
 
 export interface AskAiPayload {
@@ -41,10 +48,87 @@ export interface AskAiPayload {
   autoSend?: boolean
 }
 
+export interface AgentInstallGuide {
+  toolId: string
+  installCmd: string
+  hint: string
+}
+
+interface WailsBridgeWindow {
+  go?: {
+    main?: {
+      App?: Record<string, (...args: unknown[]) => Promise<unknown>>
+    }
+  }
+}
+
+async function invokeBackend<T>(method: string, ...args: unknown[]): Promise<T> {
+  const app = (window as unknown as WailsBridgeWindow).go?.main?.App
+  if (app && typeof app[method] === 'function') {
+    return (await app[method](...args)) as T
+  }
+  const resp = await fetch(`/api/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ args })
+  })
+  const rawText = await resp.text()
+  let parsed: { data?: T; error?: string } = {}
+  if (rawText) {
+    parsed = JSON.parse(rawText) as { data?: T; error?: string }
+  }
+  if (!resp.ok || parsed.error) {
+    throw new Error(parsed.error || `请求失败 (${resp.status})`)
+  }
+  return parsed.data as T
+}
+
+function mapPersistedMessages(list: AiMessage[] | null | undefined): PiChatMessage[] {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    .map((m, idx) => ({
+      id: m.id || `hist-${idx}-${m.createdAt || Date.now()}`,
+      role: m.role === 'user' ? 'user' : 'assistant',
+      text: m.content ?? '',
+      thinking: m.thinking ?? '',
+      toolCalls: (m.toolCalls ?? []).map((tc, tIdx) => ({
+        toolCallId: tc.id || `tc-${idx}-${tIdx}`,
+        toolName: tc.name || 'tool',
+        argsJson: tc.argsJson || '{}',
+        resultText: tc.resultText || '',
+        isError: Boolean(tc.isError || tc.status === 'error'),
+        done: tc.status !== 'running'
+      })),
+      status: 'done',
+      createdAt: m.createdAt
+    }))
+}
+
+function deriveSessionTitle(prompt: string): string {
+  const firstLine = prompt
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((s) => s.trim())
+    .find(Boolean)
+  if (!firstLine) return '新对话'
+  return firstLine.length > 26 ? `${firstLine.slice(0, 26)}…` : firstLine
+}
+
 interface PiState {
   config: PiConfigView | null
   status: PiStatus | null
+  envCheck: AgentEnvironmentCheck | null
+  envLoading: boolean
+  autoDetecting: boolean
+  drivers: AgentDriverConfig[]
+  activeDriverId: string
+  sessions: AiSessionSummary[]
+  sessionsLoading: boolean
+  activeSessionId: string | null
+  sessionSearch: string
   models: PiModelInfo[]
+  modelResult: AgentModelListResult | null
   modelsLoading: boolean
   skills: PiSkillInfo[]
   skillsLoading: boolean
@@ -61,10 +145,25 @@ interface PiState {
   toggleHostId: (id: string) => void
   setSelectedModel: (model: string) => void
   setSelectedThinking: (level: string) => void
+  setSessionSearch: (query: string) => void
   loadStatusAndConfig: () => Promise<void>
+  detectEnvironment: () => Promise<AgentEnvironmentCheck>
+  autoDetectDrivers: () => Promise<AutoDetectDriversResult>
+  getInstallGuide: (toolId: string) => Promise<AgentInstallGuide>
+  loadDrivers: () => Promise<AgentDriverConfig[]>
+  saveDriver: (driver: AgentDriverConfig) => Promise<PiConfigView>
+  deleteDriver: (id: string) => Promise<PiConfigView>
+  setActiveDriver: (id: string) => Promise<PiConfigView>
+  saveDriverModel: (driverId: string, model: string, thinking?: string) => Promise<PiConfigView>
+  loadSessions: (query?: string) => Promise<AiSessionSummary[]>
+  createSession: (title?: string, hostId?: string, driverId?: string) => Promise<AiSessionSummary>
+  selectSession: (id: string) => Promise<void>
+  renameSession: (id: string, title: string) => Promise<AiSessionSummary>
+  deleteSession: (id: string) => Promise<void>
+  undoLastTurn: () => Promise<void>
   saveConfig: (req: PiConfigSaveRequest) => Promise<PiConfigView>
   setAllowWrites: (allowWrites: boolean) => Promise<PiConfigView>
-  loadModels: () => Promise<PiModelInfo[]>
+  loadModels: (driverId?: string, forceRefresh?: boolean) => Promise<AgentModelListResult>
   loadSkills: () => Promise<PiSkillInfo[]>
   setSkillEnabled: (id: string, enabled: boolean) => Promise<PiSkillInfo[]>
   importSkillDialog: () => Promise<PiSkillInfo[]>
@@ -72,7 +171,7 @@ interface PiState {
   readSkillContent: (id: string) => Promise<string>
   queueAskAi: (payload: AskAiPayload) => void
   consumePendingAskAi: () => AskAiPayload | null
-  startRun: (prompt: string, activeHostId: string, contextSummary: string) => Promise<void>
+  startRun: (prompt: string, activeHostId: string, contextSummary: string, hostIdsOverride?: string[]) => Promise<void>
   abortRun: () => Promise<void>
   clearMessages: () => void
 }
@@ -136,7 +235,17 @@ function applyEventToMessage(msg: PiChatMessage, ev: PiRunEvent): PiChatMessage 
 export const usePiStore = create<PiState>((set, get) => ({
   config: null,
   status: null,
+  envCheck: null,
+  envLoading: false,
+  autoDetecting: false,
+  drivers: [],
+  activeDriverId: '',
+  sessions: [],
+  sessionsLoading: false,
+  activeSessionId: null,
+  sessionSearch: '',
   models: [],
+  modelResult: null,
   modelsLoading: false,
   skills: [],
   skillsLoading: false,
@@ -159,17 +268,20 @@ export const usePiStore = create<PiState>((set, get) => ({
           earlyEventBuffer.set(ev.runId, list)
           return
         }
+        const settled = ev.type === 'agent_end' || ev.type === 'error'
         set((s) => {
           const nextMsgs = s.messages.map((m) =>
             m.role === 'assistant' && m.runId === ev.runId ? applyEventToMessage(m, ev) : m
           )
-          const settled = ev.type === 'agent_end' || ev.type === 'error'
           return {
             messages: nextMsgs,
             running: settled && s.activeRunId === ev.runId ? false : s.running,
             activeRunId: settled && s.activeRunId === ev.runId ? null : s.activeRunId
           }
         })
+        if (settled) {
+          void get().loadSessions(get().sessionSearch).catch(() => {})
+        }
       })
     )
   },
@@ -191,18 +303,205 @@ export const usePiStore = create<PiState>((set, get) => ({
 
   setSelectedModel: (selectedModel) => set({ selectedModel }),
   setSelectedThinking: (selectedThinking) => set({ selectedThinking }),
+  setSessionSearch: (sessionSearch) => set({ sessionSearch }),
 
   loadStatusAndConfig: async () => {
     const [config, status] = await Promise.all([
       backendApi.getPiConfig(),
       backendApi.checkPiStatus()
     ])
+    const nextDrivers = config.drivers ?? []
+    const nextActiveId = config.activeDriverId || ''
+    const activeDrv = nextDrivers.find((d) => d.id === nextActiveId)
     set((s) => ({
       config,
       status,
-      selectedModel: s.selectedModel || config.model || 'default',
-      selectedThinking: s.selectedThinking || config.thinkingLevel || 'medium'
+      drivers: nextDrivers,
+      activeDriverId: nextActiveId,
+      selectedModel: activeDrv?.model || s.selectedModel || config.model || 'default',
+      selectedThinking: activeDrv?.thinkingLevel || s.selectedThinking || config.thinkingLevel || 'medium'
     }))
+  },
+
+  detectEnvironment: async () => {
+    set({ envLoading: true })
+    try {
+      const envCheck = await invokeBackend<AgentEnvironmentCheck>('DetectAgentEnvironment')
+      set({ envCheck, envLoading: false })
+      return envCheck
+    } catch (err) {
+      set({ envLoading: false })
+      throw err
+    }
+  },
+
+  autoDetectDrivers: async () => {
+    set({ autoDetecting: true, envLoading: true })
+    try {
+      const res = await backendApi.autoDetectAgentDrivers()
+      const status = await backendApi.checkPiStatus().catch(() => get().status)
+      const nextDrivers = res.config.drivers ?? []
+      const nextActiveId = res.config.activeDriverId || ''
+      const activeDrv = nextDrivers.find((d) => d.id === nextActiveId)
+      set((s) => ({
+        config: res.config,
+        envCheck: res.env,
+        status,
+        drivers: nextDrivers,
+        activeDriverId: nextActiveId,
+        selectedModel: activeDrv?.model || s.selectedModel || 'default',
+        selectedThinking: activeDrv?.thinkingLevel || s.selectedThinking || 'medium',
+        autoDetecting: false,
+        envLoading: false
+      }))
+      return res
+    } catch (err) {
+      set({ autoDetecting: false, envLoading: false })
+      throw err
+    }
+  },
+
+  getInstallGuide: async (toolId) => {
+    return invokeBackend<AgentInstallGuide>('GetAgentInstallGuide', toolId)
+  },
+
+  loadDrivers: async () => {
+    const list = (await invokeBackend<AgentDriverConfig[]>('ListAgentDrivers')) ?? []
+    set({ drivers: list })
+    return list
+  },
+
+  saveDriver: async (driver) => {
+    const saved = await invokeBackend<PiConfigView>('SaveAgentDriver', driver)
+    const status = await backendApi.checkPiStatus().catch(() => get().status)
+    const nextDrivers = saved.drivers ?? []
+    const nextActiveId = saved.activeDriverId || ''
+    const activeDrv = nextDrivers.find((d) => d.id === nextActiveId)
+    set({
+      config: saved,
+      status,
+      drivers: nextDrivers,
+      activeDriverId: nextActiveId,
+      selectedModel: activeDrv?.model || 'default',
+      selectedThinking: activeDrv?.thinkingLevel || saved.thinkingLevel || 'medium'
+    })
+    return saved
+  },
+
+  deleteDriver: async (id) => {
+    const saved = await invokeBackend<PiConfigView>('DeleteAgentDriver', id)
+    const status = await backendApi.checkPiStatus().catch(() => get().status)
+    const nextDrivers = saved.drivers ?? []
+    const nextActiveId = saved.activeDriverId || ''
+    const activeDrv = nextDrivers.find((d) => d.id === nextActiveId)
+    set({
+      config: saved,
+      status,
+      drivers: nextDrivers,
+      activeDriverId: nextActiveId,
+      modelResult: nextActiveId ? get().modelResult : null,
+      models: nextActiveId ? get().models : [],
+      selectedModel: activeDrv?.model || 'default',
+      selectedThinking: activeDrv?.thinkingLevel || saved.thinkingLevel || 'medium'
+    })
+    return saved
+  },
+
+  setActiveDriver: async (id) => {
+    const saved = await invokeBackend<PiConfigView>('SetActiveAgentDriver', id)
+    const status = await backendApi.checkPiStatus().catch(() => get().status)
+    const nextDrivers = saved.drivers ?? []
+    const nextActiveId = saved.activeDriverId || id || ''
+    const activeDrv = nextDrivers.find((d) => d.id === nextActiveId)
+    set({
+      config: saved,
+      status,
+      drivers: nextDrivers,
+      activeDriverId: nextActiveId,
+      selectedModel: activeDrv?.model || 'default',
+      selectedThinking: activeDrv?.thinkingLevel || saved.thinkingLevel || 'medium'
+    })
+    return saved
+  },
+
+  saveDriverModel: async (driverId, model, thinking = '') => {
+    const saved = await backendApi.setAgentDriverModel(driverId, model, thinking)
+    const nextDrivers = saved.drivers ?? get().drivers
+    set((s) => ({
+      config: saved,
+      drivers: nextDrivers,
+      selectedModel: model || s.selectedModel,
+      selectedThinking: thinking || s.selectedThinking
+    }))
+    return saved
+  },
+
+  loadSessions: async (query) => {
+    const effectiveQuery = query !== undefined ? query : get().sessionSearch
+    set({ sessionsLoading: true })
+    try {
+      const list = (await invokeBackend<AiSessionSummary[]>('ListAiSessions', effectiveQuery)) ?? []
+      set({ sessions: list, sessionsLoading: false })
+      return list
+    } catch (err) {
+      set({ sessionsLoading: false })
+      throw err
+    }
+  },
+
+  createSession: async (title = '', hostId = '', driverId) => {
+    const effDriver = driverId || get().activeDriverId || ''
+    const summary = await invokeBackend<AiSessionSummary>(
+      'CreateAiSession',
+      title,
+      hostId,
+      effDriver
+    )
+    set((s) => ({
+      activeSessionId: summary.id,
+      messages: [],
+      sessions: [summary, ...s.sessions.filter((item) => item.id !== summary.id)]
+    }))
+    return summary
+  },
+
+  selectSession: async (id) => {
+    if (!id || get().running) return
+    const rawMsgs = await invokeBackend<AiMessage[]>('GetAiSessionMessages', id)
+    set({
+      activeSessionId: id,
+      messages: mapPersistedMessages(rawMsgs)
+    })
+  },
+
+  renameSession: async (id, title) => {
+    const updated = await invokeBackend<AiSessionSummary>('RenameAiSession', id, title)
+    set((s) => ({
+      sessions: s.sessions.map((item) => (item.id === id ? updated : item))
+    }))
+    return updated
+  },
+
+  deleteSession: async (id) => {
+    if (get().running && get().activeSessionId === id) return
+    await invokeBackend<void>('DeleteAiSession', id)
+    set((s) => {
+      const remaining = s.sessions.filter((item) => item.id !== id)
+      const deletedActive = s.activeSessionId === id
+      return {
+        sessions: remaining,
+        activeSessionId: deletedActive ? null : s.activeSessionId,
+        messages: deletedActive ? [] : s.messages
+      }
+    })
+  },
+
+  undoLastTurn: async () => {
+    const sid = get().activeSessionId
+    if (!sid || get().running) return
+    const rawMsgs = await invokeBackend<AiMessage[]>('UndoAiSessionLastTurn', sid)
+    set({ messages: mapPersistedMessages(rawMsgs) })
+    void get().loadSessions(get().sessionSearch).catch(() => {})
   },
 
   saveConfig: async (req) => {
@@ -211,6 +510,8 @@ export const usePiStore = create<PiState>((set, get) => ({
     set({
       config: saved,
       status,
+      drivers: saved.drivers ?? get().drivers,
+      activeDriverId: saved.activeDriverId || get().activeDriverId || '',
       selectedModel: saved.model || 'default',
       selectedThinking: saved.thinkingLevel || 'medium'
     })
@@ -224,22 +525,42 @@ export const usePiStore = create<PiState>((set, get) => ({
       model: current.model || 'default',
       thinkingLevel: current.thinkingLevel || 'medium',
       allowWrites,
+      activeDriverId: current.activeDriverId || get().activeDriverId || '',
       env: (current.env ?? []).map((item) => ({
         key: item.key,
         action: 'keep'
       }))
     }
     const saved = await backendApi.savePiConfig(req)
-    set({ config: saved })
+    set({
+      config: saved,
+      drivers: saved.drivers ?? get().drivers,
+      activeDriverId: saved.activeDriverId || get().activeDriverId || ''
+    })
     return saved
   },
 
-  loadModels: async () => {
+  loadModels: async (driverId, forceRefresh = false) => {
+    const targetId = driverId ?? get().activeDriverId
+    if (!targetId) {
+      const empty: AgentModelListResult = { driverId: '', models: [], source: 'preset' }
+      set({ models: [], modelResult: empty, modelsLoading: false })
+      return empty
+    }
     set({ modelsLoading: true })
     try {
-      const models = await backendApi.listPiModels()
-      set({ models: models ?? [], modelsLoading: false })
-      return models ?? []
+      const result = await backendApi.listAgentModels(targetId, forceRefresh)
+      const list = result?.models ?? []
+      set((s) => ({
+        models: list,
+        modelResult: result,
+        modelsLoading: false,
+        selectedModel:
+          s.selectedModel && s.selectedModel !== 'default'
+            ? s.selectedModel
+            : result.currentModel || 'default'
+      }))
+      return result
     } catch (err) {
       set({ modelsLoading: false })
       throw err
@@ -301,12 +622,33 @@ export const usePiStore = create<PiState>((set, get) => ({
     return current
   },
 
-  startRun: async (prompt, activeHostId, contextSummary) => {
+  startRun: async (prompt, activeHostId, contextSummary, hostIdsOverride) => {
     const trimmed = prompt.trim()
     if (!trimmed || get().running) return
 
-    // Ensure streaming event listener is active even when extensions are disabled.
     get().initEvents()
+
+    const effectiveHostIds = hostIdsOverride ?? get().selectedHostIds
+    const driverId = get().activeDriverId || get().config?.activeDriverId || ''
+    let sessionId = get().activeSessionId
+    if (!sessionId) {
+      try {
+        const created = await invokeBackend<AiSessionSummary>(
+          'CreateAiSession',
+          deriveSessionTitle(trimmed),
+          activeHostId || effectiveHostIds[0] || '',
+          driverId
+        )
+        sessionId = created.id
+        set((s) => ({
+          activeSessionId: created.id,
+          sessions: [created, ...s.sessions.filter((item) => item.id !== created.id)]
+        }))
+      } catch {
+        // 创建持久化会话失败时不阻断单次提问执行
+        sessionId = null
+      }
+    }
 
     const assistantMsgId = `pi-a-${Date.now()}`
     const userMsgId = `pi-u-${Date.now()}`
@@ -321,7 +663,8 @@ export const usePiStore = create<PiState>((set, get) => ({
           text: trimmed,
           thinking: '',
           toolCalls: [],
-          status: 'done'
+          status: 'done',
+          createdAt: Date.now()
         },
         {
           id: assistantMsgId,
@@ -330,18 +673,21 @@ export const usePiStore = create<PiState>((set, get) => ({
           text: '',
           thinking: '',
           toolCalls: [],
-          status: 'streaming'
+          status: 'streaming',
+          createdAt: Date.now()
         }
       ]
     }))
 
     const req: PiRunRequest = {
       prompt: trimmed,
-      hostIds: get().selectedHostIds,
+      hostIds: effectiveHostIds,
       activeHostId,
       contextSummary,
       model: get().selectedModel || get().config?.model || 'default',
-      thinkingLevel: get().selectedThinking || get().config?.thinkingLevel || 'medium'
+      thinkingLevel: get().selectedThinking || get().config?.thinkingLevel || 'medium',
+      sessionId: sessionId || undefined,
+      driverId
     }
 
     try {
@@ -367,7 +713,9 @@ export const usePiStore = create<PiState>((set, get) => ({
         }
       })
 
-      if (!settled) {
+      if (settled) {
+        void get().loadSessions(get().sessionSearch).catch(() => {})
+      } else {
         const view = await backendApi.getPiRun(runId).catch(() => null)
         if (view && view.status !== 'running') {
           set((s) => ({
@@ -384,6 +732,7 @@ export const usePiStore = create<PiState>((set, get) => ({
                 : m
             )
           }))
+          void get().loadSessions(get().sessionSearch).catch(() => {})
         }
       }
     } catch (err) {
@@ -413,6 +762,6 @@ export const usePiStore = create<PiState>((set, get) => ({
 
   clearMessages: () => {
     if (get().running) return
-    set({ messages: [] })
+    set({ messages: [], activeSessionId: null })
   }
 }))

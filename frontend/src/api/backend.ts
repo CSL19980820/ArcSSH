@@ -1,12 +1,29 @@
 import type {
+  AgentDriverConfig,
+  AgentEnvironmentCheck,
+  AgentModelListResult,
+  AiMessage,
+  AiSessionSummary,
+  AppLockStatus,
   AppPrefs,
+  AutoDetectDriversResult,
+  BackupEntry,
   BuildInfo,
+  CredentialKey,
   EditableFile,
+  FileChunkRequest,
+  FileChunkResponse,
   Group,
   HostConfig,
   HostListPayload,
   HostProbeResult,
   HostSummary,
+  Identity,
+  LargeFileMeta,
+  LargeFileSearchRequest,
+  LargeFileSearchResponse,
+  LocalFsEntry,
+  LocalShellProfile,
   McpApprovalRequest,
   McpAuditEntry,
   McpBinaryInstallResult,
@@ -25,18 +42,30 @@ import type {
   PiRunView,
   PiSkillInfo,
   PiStatus,
+  ProxyProfile,
   QuickConnectRequest,
   ServiceDiscovery,
   ServiceProbeResult,
   SessionInfo,
+  SessionLogEntry,
+  SessionLogSearchHit,
+  SftpConflictItem,
   SftpEntry,
   SftpSaveEditableResult,
   ShellInfo,
+  SmartOpenFileRequest,
+  SmartOpenFileResponse,
   Snippet,
   SshConfigCandidate,
+  SyncConfig,
+  SyncStatus,
   TestConnectResult,
   TransferProgress,
-  UpdateCheckResult
+  TransferRecord,
+  TunnelRule,
+  TunnelStatus,
+  UpdateCheckResult,
+  WorkspaceTemplate
 } from '@/types/arcssh'
 
 interface WailsRuntime {
@@ -119,7 +148,15 @@ export function subscribeWailsFileDrop(
   }
 }
 
-async function callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
+async function callBackendWithSignal<T>(
+  method: string,
+  args: unknown[],
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new DOMException('请求已取消', 'AbortError')
+  }
+
   const wailsApp = getWailsApp()
   if (wailsApp && typeof wailsApp[method] === 'function') {
     return (await wailsApp[method](...args)) as T
@@ -128,18 +165,30 @@ async function callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
   const resp = await fetch(`/api/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ args })
+    body: JSON.stringify({ args }),
+    signal
   })
 
   const rawText = await resp.text()
   let parsed: { data?: T; error?: string } = {}
   if (rawText) {
-    parsed = JSON.parse(rawText) as { data?: T; error?: string }
+    try {
+      parsed = JSON.parse(rawText) as { data?: T; error?: string }
+    } catch {
+      if (!resp.ok) {
+        throw new Error(`请求失败 (${resp.status})`)
+      }
+      throw new Error(`后端返回数据格式异常 (${method})`)
+    }
   }
   if (!resp.ok || parsed.error) {
     throw new Error(parsed.error || `请求失败 (${resp.status})`)
   }
   return parsed.data as T
+}
+
+async function callBackend<T>(method: string, ...args: unknown[]): Promise<T> {
+  return callBackendWithSignal<T>(method, args)
 }
 
 // Single shared SSE multiplexer when running in browser devserver mode
@@ -213,6 +262,7 @@ export const backendApi = {
     callBackend<string>('ExportHostsJSON', includeSecrets),
   importHostsJSON: (rawJSON: string) => callBackend<number>('ImportHostsJSON', rawJSON),
   saveAppPrefs: (prefs: AppPrefs) => callBackend<void>('SaveAppPrefs', prefs),
+  notifyUIReady: () => callBackend<void>('NotifyUIReady'),
   selectPrivateKeyFile: () => callBackend<string>('SelectPrivateKeyFile'),
   listLocalSSHKeys: () => callBackend<string[]>('ListLocalSSHKeys'),
   saveTextFileDialog: (defaultName: string, content: string) =>
@@ -254,6 +304,8 @@ export const backendApi = {
 
   sftpList: (sessionId: string, path: string, showHidden: boolean) =>
     callBackend<SftpEntry[]>('SftpList', sessionId, path, showHidden),
+  sftpListBatch: (sessionId: string, paths: string[], showHidden: boolean) =>
+    callBackend<Record<string, SftpEntry[]>>('SftpListBatch', sessionId, paths, showHidden),
   sftpMkdir: (sessionId: string, path: string) => callBackend<void>('SftpMkdir', sessionId, path),
   sftpCreateFile: (sessionId: string, path: string) =>
     callBackend<void>('SftpCreateFile', sessionId, path),
@@ -406,5 +458,307 @@ export const backendApi = {
     callBackend<PiSkillInfo[]>('SetPiSkillEnabled', id, enabled),
   importPiSkillDialog: () => callBackend<PiSkillInfo[]>('ImportPiSkillDialog'),
   deleteCustomPiSkill: (id: string) => callBackend<PiSkillInfo[]>('DeleteCustomPiSkill', id),
-  readPiSkillContent: (id: string) => callBackend<string>('ReadPiSkillContent', id)
+  readPiSkillContent: (id: string) => callBackend<string>('ReadPiSkillContent', id),
+
+  // 启动命令行意图消费（--open-dir / ssh://）
+  consumePendingLaunchIntent: () =>
+    callBackend<{ openDir?: string; sshReq?: QuickConnectRequest } | null>(
+      'ConsumePendingLaunchIntent'
+    ),
+
+  // 战线 B：本地终端、流式会话日志、工作区模板与重启恢复、资源管理器右键
+  listLocalShells: () => callBackend<LocalShellProfile[]>('ListLocalShells'),
+  openLocalTerminal: (profileId = '', cwd = '', cols = 100, rows = 30) =>
+    callBackend<SessionInfo>('OpenLocalTerminal', profileId, cwd, cols, rows),
+  closeLocalTerminal: (sessionId: string) =>
+    callBackend<void>('CloseLocalTerminal', sessionId),
+  listSessionLogs: (hostId = '', limit = 200) =>
+    callBackend<SessionLogEntry[]>('ListSessionLogs', hostId, limit),
+  readSessionLog: (logId: string, offset = 0, maxBytes = 256 * 1024, tailBytes = 0) =>
+    callBackend<{
+      content: string
+      offset: number
+      nextOffset: number
+      totalSize: number
+      hasMore: boolean
+    }>('ReadSessionLog', logId, offset, maxBytes, tailBytes),
+  searchSessionLogs: (query: string, hostId = '', limit = 120) =>
+    callBackend<SessionLogSearchHit[]>('SearchSessionLogs', query, hostId, limit),
+  deleteSessionLog: (logId: string) => callBackend<void>('DeleteSessionLog', logId),
+  clearSessionLogs: (hostId = '') => callBackend<number>('ClearSessionLogs', hostId),
+  openSessionLogsDir: () => callBackend<void>('OpenSessionLogsDir'),
+  syncSessionLogPolicy: (enabled: boolean, maxMB: number, retentionDays: number) =>
+    callBackend<void>('SyncSessionLogPolicy', enabled, maxMB, retentionDays),
+  listWorkspaceTemplates: () => callBackend<WorkspaceTemplate[]>('ListWorkspaceTemplates'),
+  saveWorkspaceTemplate: (tpl: WorkspaceTemplate) =>
+    callBackend<WorkspaceTemplate>('SaveWorkspaceTemplate', tpl),
+  deleteWorkspaceTemplate: (id: string) => callBackend<void>('DeleteWorkspaceTemplate', id),
+  saveSessionRestoreSnapshot: (snapshotJSON: string) =>
+    callBackend<void>('SaveSessionRestoreSnapshot', snapshotJSON),
+  loadSessionRestoreSnapshot: () => callBackend<string>('LoadSessionRestoreSnapshot'),
+  getExplorerContextMenuEnabled: () => callBackend<boolean>('GetExplorerContextMenuEnabled'),
+  setExplorerContextMenuEnabled: (enabled: boolean) =>
+    callBackend<boolean>('SetExplorerContextMenuEnabled', enabled),
+
+  // 战线 C：本地文件系统、SFTP 冲突守卫、持久化传输中心、打包/外部打开与原生 SSH Bridge
+  localFsHomeDir: () => callBackend<string>('LocalFsHomeDir'),
+  localFsRoots: () => callBackend<LocalFsEntry[]>('LocalFsRoots'),
+  localFsList: (dir: string, showHidden: boolean) =>
+    callBackend<LocalFsEntry[]>('LocalFsList', dir, showHidden),
+  localFsMkdir: (target: string) => callBackend<void>('LocalFsMkdir', target),
+  localFsRename: (oldPath: string, newPath: string) =>
+    callBackend<void>('LocalFsRename', oldPath, newPath),
+  localFsDelete: (target: string) => callBackend<void>('LocalFsDelete', target),
+  localFsDeletePaths: (targets: string[]) => callBackend<void>('LocalFsDeletePaths', targets),
+  localFsReadClipboardFiles: () => callBackend<string[]>('LocalFsReadClipboardFiles'),
+  sftpResolveConflict: (transferId: string, action: string, applyToAll: boolean) =>
+    callBackend<void>('SftpResolveConflict', transferId, action, applyToAll),
+  sftpPendingConflicts: () => callBackend<SftpConflictItem[]>('SftpPendingConflicts'),
+  sftpListTransfers: () => callBackend<TransferRecord[]>('SftpListTransfers'),
+  sftpListTransferChildren: (parentId: string) =>
+    callBackend<TransferRecord[]>('SftpListTransferChildren', parentId),
+  sftpPauseTransfer: (transferId: string) => callBackend<void>('SftpPauseTransfer', transferId),
+  sftpResumeTransfer: (transferId: string) => callBackend<void>('SftpResumeTransfer', transferId),
+  sftpClearCompletedTransfers: () => callBackend<void>('SftpClearCompletedTransfers'),
+  sftpRemoveTransfer: (transferId: string) => callBackend<void>('SftpRemoveTransfer', transferId),
+  sftpPackedDownloadPaths: (sessionId: string, remotePaths: string[], localDir: string) =>
+    callBackend<void>('SftpPackedDownloadPaths', sessionId, remotePaths, localDir),
+  sftpUploadDirectoryPath: (
+    sessionId: string,
+    remoteDir: string,
+    localDir: string,
+    packed: boolean
+  ) => callBackend<string[]>('SftpUploadDirectoryPath', sessionId, remoteDir, localDir, packed),
+  sftpCompressWithOverwrite: (
+    sessionId: string,
+    remotePaths: string[],
+    archiveName: string,
+    overwrite: boolean
+  ) =>
+    callBackend<string>('SftpCompressWithOverwrite', sessionId, remotePaths, archiveName, overwrite),
+  sftpDuplicate: (sessionId: string, remotePath: string) =>
+    callBackend<string>('SftpDuplicate', sessionId, remotePath),
+  sftpMove: (sessionId: string, srcPath: string, dstDir: string) =>
+    callBackend<string>('SftpMove', sessionId, srcPath, dstDir),
+  sftpSetSessionFilenameEncoding: (sessionId: string, encoding: string) =>
+    callBackend<void>('SftpSetSessionFilenameEncoding', sessionId, encoding),
+  sftpOpenExternal: (sessionId: string, remotePath: string, appPath: string) =>
+    callBackend<unknown>('SftpOpenExternal', sessionId, remotePath, appPath),
+  sftpListExternalWatches: () => callBackend<unknown[]>('SftpListExternalWatches'),
+  sftpStopExternalWatch: (watchId: string) => callBackend<void>('SftpStopExternalWatch', watchId),
+  sftpListLocalEditors: () => callBackend<unknown[]>('SftpListLocalEditors'),
+  sftpGetBridgeStatus: () => callBackend<unknown>('SftpGetBridgeStatus'),
+  sftpSetBridgeReadOnly: (readOnly: boolean) =>
+    callBackend<void>('SftpSetBridgeReadOnly', readOnly),
+  sftpSetupBridgeSSHConfig: () => callBackend<string>('SftpSetupBridgeSSHConfig'),
+  sftpOpenInLocalIDE: (
+    sessionId: string,
+    remotePath: string,
+    editorId: string,
+    isDir: boolean
+  ) => callBackend<string>('SftpOpenInLocalIDE', sessionId, remotePath, editorId, isDir),
+  sftpHandleOsc7337: (sessionId: string, payload: string) =>
+    callBackend<string>('SftpHandleOsc7337', sessionId, payload),
+  sftpValidateRemoteConfig: (sessionId: string, remotePath: string) =>
+    callBackend<unknown>('SftpValidateRemoteConfig', sessionId, remotePath),
+  sftpRestoreFromBackup: (sessionId: string, remotePath: string) =>
+    callBackend<void>('SftpRestoreFromBackup', sessionId, remotePath),
+  sftpInspectFile: (sessionId: string, remotePath: string, signal?: AbortSignal) =>
+    callBackendWithSignal<LargeFileMeta>('SftpInspectFile', [sessionId, remotePath], signal),
+  sftpOpenFileSmart: (
+    sessionId: string,
+    remotePath: string,
+    req: SmartOpenFileRequest,
+    signal?: AbortSignal
+  ) =>
+    callBackendWithSignal<SmartOpenFileResponse>(
+      'SftpOpenFileSmart',
+      [sessionId, remotePath, req],
+      signal
+    ),
+  sftpReadFileChunk: (
+    sessionId: string,
+    remotePath: string,
+    req: FileChunkRequest,
+    signal?: AbortSignal
+  ) => callBackendWithSignal<FileChunkResponse>('SftpReadFileChunk', [sessionId, remotePath, req], signal),
+  sftpSearchLargeFile: (
+    sessionId: string,
+    remotePath: string,
+    req: LargeFileSearchRequest,
+    signal?: AbortSignal
+  ) =>
+    callBackendWithSignal<LargeFileSearchResponse>(
+      'SftpSearchLargeFile',
+      [sessionId, remotePath, req],
+      signal
+    ),
+  sftpJumpToLine: (
+    sessionId: string,
+    remotePath: string,
+    lineNumber: number,
+    windowBytes: number,
+    encoding: string,
+    signal?: AbortSignal
+  ) =>
+    callBackendWithSignal<FileChunkResponse>(
+      'SftpJumpToLine',
+      [sessionId, remotePath, lineNumber, windowBytes, encoding],
+      signal
+    ),
+
+  // 战线 D：钥匙串/身份/代理、5 大搬家导入、端口转发、云同步与快照、应用锁与受控运维
+  listCredentialKeys: () => callBackend<CredentialKey[]>('ListCredentialKeys'),
+  saveCredentialKey: (key: CredentialKey) => callBackend<CredentialKey>('SaveCredentialKey', key),
+  deleteCredentialKey: (id: string) => callBackend<void>('DeleteCredentialKey', id),
+  generateCredentialKey: (req: unknown) => callBackend<CredentialKey>('GenerateCredentialKey', req),
+  deployPublicKeyToHost: (keyId: string, hostId: string, switchHostAuth: boolean) =>
+    callBackend<unknown>('DeployPublicKeyToHost', keyId, hostId, switchHostAuth),
+  listIdentities: () => callBackend<Identity[]>('ListIdentities'),
+  saveIdentity: (item: Identity) => callBackend<Identity>('SaveIdentity', item),
+  deleteIdentity: (id: string) => callBackend<void>('DeleteIdentity', id),
+  listProxyProfiles: () => callBackend<ProxyProfile[]>('ListProxyProfiles'),
+  saveProxyProfile: (item: ProxyProfile) => callBackend<ProxyProfile>('SaveProxyProfile', item),
+  deleteProxyProfile: (id: string) => callBackend<void>('DeleteProxyProfile', id),
+  getCSVImportTemplate: () => callBackend<string>('GetCSVImportTemplate'),
+  previewThirdPartyImport: (format: string, content: string, fileName = '') =>
+    callBackend<unknown>('PreviewThirdPartyImport', format, content, fileName),
+  importThirdPartyHosts: (format: string, content: string, fileName = '', targetGroupId = '') =>
+    callBackend<unknown>('ImportThirdPartyHosts', format, content, fileName, targetGroupId),
+  listTunnelRules: () => callBackend<TunnelRule[]>('ListTunnelRules'),
+  saveTunnelRule: (rule: TunnelRule) => callBackend<TunnelRule>('SaveTunnelRule', rule),
+  deleteTunnelRule: (id: string) => callBackend<void>('DeleteTunnelRule', id),
+  startTunnel: (ruleId: string) => callBackend<TunnelStatus>('StartTunnel', ruleId),
+  stopTunnel: (ruleId: string) => callBackend<void>('StopTunnel', ruleId),
+  listTunnelStatuses: () => callBackend<TunnelStatus[]>('ListTunnelStatuses'),
+  startQuickServiceTunnel: (
+    hostId: string,
+    remoteHost: string,
+    remotePort: number,
+    scheme: string,
+    name: string,
+    openInBrowser: boolean
+  ) =>
+    callBackend<unknown>(
+      'StartQuickServiceTunnel',
+      hostId,
+      remoteHost,
+      remotePort,
+      scheme,
+      name,
+      openInBrowser
+    ),
+  launchRemoteDesktopViaTunnel: (
+    hostId: string,
+    protocol: 'rdp' | 'vnc',
+    remoteHost: string,
+    remotePort: number
+  ) =>
+    callBackend<unknown>(
+      'LaunchRemoteDesktopViaTunnel',
+      hostId,
+      protocol,
+      remoteHost,
+      remotePort
+    ),
+  getSyncConfig: () => callBackend<SyncConfig>('GetSyncConfig'),
+  saveSyncConfig: (cfg: SyncConfig, masterPassword = '') =>
+    callBackend<SyncConfig>('SaveSyncConfig', cfg, masterPassword),
+  getSyncStatus: () => callBackend<SyncStatus>('GetSyncStatus'),
+  testSyncConnection: () => callBackend<void>('TestSyncConnection'),
+  runCloudSync: (masterPassword: string, forcePushShrink = false, pullOnly = false) =>
+    callBackend<SyncStatus>('RunCloudSync', masterPassword, forcePushShrink, pullOnly),
+  listLocalBackups: () => callBackend<BackupEntry[]>('ListLocalBackups'),
+  createLocalBackup: (reason = 'manual') => callBackend<BackupEntry>('CreateLocalBackup', reason),
+  restoreLocalBackup: (backupId: string) => callBackend<BackupEntry>('RestoreLocalBackup', backupId),
+  exportSyncMobileQRPayload: (pin: string) =>
+    callBackend<string>('ExportSyncMobileQRPayload', pin),
+  getAppLockStatus: () => callBackend<AppLockStatus>('GetAppLockStatus'),
+  setupAppLock: (currentPassword: string, newPassword: string, idleTimeoutMin: number) =>
+    callBackend<AppLockStatus>('SetupAppLock', currentPassword, newPassword, idleTimeoutMin),
+  setAppLockIdleTimeout: (idleTimeoutMin: number) =>
+    callBackend<AppLockStatus>('SetAppLockIdleTimeout', idleTimeoutMin),
+  disableAppLock: (currentPassword: string) =>
+    callBackend<AppLockStatus>('DisableAppLock', currentPassword),
+  lockApp: () => callBackend<AppLockStatus>('LockApp'),
+  unlockApp: (password: string) => callBackend<AppLockStatus>('UnlockApp', password),
+  unlockAppBiometricVerified: () => callBackend<AppLockStatus>('UnlockAppBiometricVerified'),
+  touchAppLockActivity: () => callBackend<void>('TouchAppLockActivity'),
+  listSessionProcesses: (sessionId: string, limit = 100) =>
+    callBackend<unknown[]>('ListSessionProcesses', sessionId, limit),
+  signalSessionProcess: (
+    sessionId: string,
+    pid: number,
+    signal: string,
+    confirmProduction: boolean
+  ) => callBackend<void>('SignalSessionProcess', sessionId, pid, signal, confirmProduction),
+  listSessionListeningPorts: (sessionId: string) =>
+    callBackend<unknown[]>('ListSessionListeningPorts', sessionId),
+  listSessionSystemdUnits: (sessionId: string) =>
+    callBackend<unknown[]>('ListSessionSystemdUnits', sessionId),
+  controlSessionSystemdUnit: (
+    sessionId: string,
+    unit: string,
+    action: 'start' | 'stop' | 'restart' | 'reload',
+    confirmProduction: boolean
+  ) => callBackend<void>('ControlSessionSystemdUnit', sessionId, unit, action, confirmProduction),
+  listSessionContainers: (sessionId: string) =>
+    callBackend<unknown[]>('ListSessionContainers', sessionId),
+  controlSessionContainer: (
+    sessionId: string,
+    runtimeName: string,
+    containerId: string,
+    action: 'start' | 'stop' | 'restart',
+    confirmProduction: boolean
+  ) =>
+    callBackend<void>(
+      'ControlSessionContainer',
+      sessionId,
+      runtimeName,
+      containerId,
+      action,
+      confirmProduction
+    ),
+  fetchSessionContainerLogs: (
+    sessionId: string,
+    runtimeName: string,
+    containerId: string,
+    tailLines = 200
+  ) =>
+    callBackend<string>(
+      'FetchSessionContainerLogs',
+      sessionId,
+      runtimeName,
+      containerId,
+      tailLines
+    ),
+
+  // 战线 E：AI/ACP 自动探测、协助安装、多驱动配置、多轮持久化会话与 MCP 假名脱敏
+  setMcpPseudonymize: (enabled: boolean) =>
+    callBackend<AppPrefs>('SetMcpPseudonymize', enabled),
+  detectAgentEnvironment: () => callBackend<AgentEnvironmentCheck>('DetectAgentEnvironment'),
+  getAgentInstallGuide: (toolId: string) =>
+    callBackend<{ toolId: string; installCmd: string; hint: string }>(
+      'GetAgentInstallGuide',
+      toolId
+    ),
+  listAgentDrivers: () => callBackend<AgentDriverConfig[]>('ListAgentDrivers'),
+  saveAgentDriver: (driver: AgentDriverConfig) =>
+    callBackend<PiConfigView>('SaveAgentDriver', driver),
+  deleteAgentDriver: (id: string) => callBackend<PiConfigView>('DeleteAgentDriver', id),
+  setActiveAgentDriver: (id: string) => callBackend<PiConfigView>('SetActiveAgentDriver', id),
+  autoDetectAgentDrivers: () =>
+    callBackend<AutoDetectDriversResult>('AutoDetectAgentDrivers'),
+  listAgentModels: (driverId = '', forceRefresh = false) =>
+    callBackend<AgentModelListResult>('ListAgentModels', driverId, forceRefresh),
+  setAgentDriverModel: (driverId: string, modelId: string, thinking = '') =>
+    callBackend<PiConfigView>('SetAgentDriverModel', driverId, modelId, thinking),
+  listAiSessions: (query = '') => callBackend<AiSessionSummary[]>('ListAiSessions', query),
+  createAiSession: (title: string, hostId = '', driverId = '') =>
+    callBackend<AiSessionSummary>('CreateAiSession', title, hostId, driverId),
+  getAiSessionMessages: (id: string) => callBackend<AiMessage[]>('GetAiSessionMessages', id),
+  renameAiSession: (id: string, title: string) =>
+    callBackend<AiSessionSummary>('RenameAiSession', id, title),
+  deleteAiSession: (id: string) => callBackend<void>('DeleteAiSession', id),
+  undoAiSessionLastTurn: (id: string) => callBackend<AiMessage[]>('UndoAiSessionLastTurn', id)
 }

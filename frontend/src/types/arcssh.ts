@@ -1,9 +1,61 @@
+export interface GroupDefaults {
+  username?: string
+  port?: number
+  identityId?: string
+  proxyProfileId?: string
+  jumpHostId?: string
+}
+
 export interface Group {
   id: string
   name: string
   parentId?: string
   sortOrder: number
+  defaults?: GroupDefaults
   createdAt: number
+}
+
+export type CredentialKeyType = 'ed25519' | 'rsa' | 'ecdsa' | 'dsa' | string
+export type IdentityAuthType = 'password' | 'key' | 'keyboard-interactive' | 'agent' | string
+export type ProxyProfileType = 'socks5' | 'http' | 'command' | string
+
+export interface CredentialKey {
+  id: string
+  name: string
+  keyType: CredentialKeyType
+  publicKey: string
+  privateKeyRef: string
+  passphraseRef?: string
+  fingerprint?: string
+  note?: string
+  createdAt: number
+  updatedAt?: number
+}
+
+export interface Identity {
+  id: string
+  name: string
+  username: string
+  authType: IdentityAuthType
+  passwordRef?: string
+  keyId?: string
+  note?: string
+  createdAt: number
+  updatedAt?: number
+}
+
+export interface ProxyProfile {
+  id: string
+  name: string
+  type: ProxyProfileType
+  host?: string
+  port?: number
+  username?: string
+  passwordRef?: string
+  command?: string
+  note?: string
+  createdAt?: number
+  updatedAt?: number
 }
 
 export type HostColor = '' | 'red' | 'orange' | 'blue' | 'green' | 'purple'
@@ -24,6 +76,11 @@ export type TerminalFontWeight =
 export type EditorOpenMode = 'split' | 'modal'
 export type EditorSplitLayout = 'top' | 'right'
 export type EditorTabSize = 2 | 4 | 8
+
+export type AppLanguage = '' | 'zh-CN' | 'en'
+export type ThemeMode = 'dark' | 'light' | 'eye-care' | 'system'
+export type HostViewMode = 'grid' | 'list' | 'tree' | 'monitor'
+export type SftpConflictStrategy = 'ask' | 'skip' | 'keep-both' | 'merge' | 'overwrite'
 
 export type AuthMethod = 'password' | 'key' | 'keyboard-interactive'
 export type ProxyType = 'none' | 'socks5' | 'http'
@@ -80,6 +137,15 @@ export interface HostConfig {
   bookmarks?: string[]
   readOnly?: boolean
   isProduction?: boolean
+  credentialKeyId?: string
+  identityId?: string
+  proxyProfileId?: string
+  terminalThemeId?: string
+  sudoSftp?: boolean
+  remoteFilenameEncoding?: string
+  useSshAgent?: boolean
+  forwardAgent?: boolean
+  proxyCommand?: string
   auth: AuthConfig
   jump: JumpConfig
   proxy: ProxyConfig
@@ -106,6 +172,15 @@ export interface HostSummary {
   bookmarks?: string[]
   readOnly?: boolean
   isProduction?: boolean
+  credentialKeyId?: string
+  identityId?: string
+  proxyProfileId?: string
+  terminalThemeId?: string
+  sudoSftp?: boolean
+  remoteFilenameEncoding?: string
+  useSshAgent?: boolean
+  forwardAgent?: boolean
+  proxyCommand?: string
   openFilesByDefault: boolean
   openMonitorByDefault: boolean
   followCwd: boolean
@@ -137,7 +212,51 @@ export interface TerminalHighlightRule {
   builtin?: boolean
 }
 
+export interface CustomTerminalTheme {
+  id: string
+  name: string
+  mode?: 'dark' | 'light'
+  foreground: string
+  background: string
+  cursor: string
+  cursorAccent?: string
+  selectionBackground: string
+  black: string
+  red: string
+  green: string
+  yellow: string
+  blue: string
+  magenta: string
+  cyan: string
+  white: string
+  brightBlack: string
+  brightRed: string
+  brightGreen: string
+  brightYellow: string
+  brightBlue: string
+  brightMagenta: string
+  brightCyan: string
+  brightWhite: string
+}
+
 export interface AppPrefs {
+  language?: AppLanguage
+  themeMode?: ThemeMode
+  darkTheme?: string
+  lightTheme?: string
+  eyeCareTheme?: string
+  terminalThemeId?: string
+  hostViewMode?: HostViewMode
+  customTerminalThemes?: CustomTerminalTheme[]
+  globalHotkey?: string
+  explorerContextMenu?: boolean
+  sessionLogEnabled?: boolean
+  sessionLogMaxMB?: number
+  sessionLogRetentionDays?: number
+  packedTransferEnabled?: boolean
+  sftpDefaultConflict?: SftpConflictStrategy
+  bridgeReadOnly?: boolean
+  mcpPseudonymize?: boolean
   theme: string
   accentColor: string
   uiFontFamily: string
@@ -165,6 +284,14 @@ export interface AppPrefs {
   autoReconnect: boolean
   sftpDockMode: SftpDockMode
   sftpSidebarWidth: number
+  vaultSidebarWidth: number
+  sftpBottomHeight: number
+  monitorSidebarWidth: number
+  aiDrawerWidth: number
+  focusSidebarWidth: number
+  editorRightWidth: number
+  editorBottomTerminalHeight: number
+  terminalMinHeight: number
   defaultDownloadDir: string
   showExtensions: boolean
   showSnippetBar: boolean
@@ -209,6 +336,100 @@ export interface SftpSaveEditableResult {
   size: number
   mode: string
   permOctal: string
+}
+
+export type LargeFileChunkMode = 'head' | 'tail' | 'offset' | 'percent'
+export type LargeFileChunkDirection = 'forward' | 'backward' | 'around'
+export type LargeFileSearchEngine = 'rg' | 'grep' | 'sftp-stream' | string
+
+export interface LargeFileMeta {
+  path: string
+  size: number
+  modTime: number
+  mode: string
+  permOctal: string
+  isBinary: boolean
+  encoding: string
+  isLikelyLog: boolean
+  recommendLargeMode: boolean
+  editableLimitBytes: number
+}
+
+export interface FileChunkRequest {
+  mode: LargeFileChunkMode
+  offset?: number
+  percent?: number
+  windowBytes?: number
+  encoding?: string
+  direction?: LargeFileChunkDirection
+  knownFileSize?: number
+  skipStat?: boolean
+}
+
+export type SmartOpenFileMode = 'auto' | 'edit' | 'large'
+
+export interface SmartOpenFileRequest {
+  modeHint?: SmartOpenFileMode
+  encoding?: string
+  forceBinary?: boolean
+  initialWindowBytes?: number
+}
+
+export interface SmartOpenFileResponse {
+  mode: 'edit' | 'large' | string
+  meta: LargeFileMeta
+  editable?: EditableFile
+  chunk?: FileChunkResponse
+  durationMs: number
+}
+
+export interface FileChunkResponse {
+  path: string
+  content: string
+  fileSize: number
+  modTime: number
+  encoding: string
+  isBinary: boolean
+  startOffset: number
+  endOffset: number
+  bytesRead: number
+  lineCount: number
+  startLine: number
+  lineNumberExact: boolean
+  hasPrev: boolean
+  hasNext: boolean
+  rotated: boolean
+  durationMs: number
+  targetByteOffset: number
+  targetLineNumber: number
+}
+
+export interface LargeFileSearchRequest {
+  query: string
+  isRegex?: boolean
+  caseSensitive?: boolean
+  wholeWord?: boolean
+  maxHits?: number
+  encoding?: string
+  timeoutMs?: number
+}
+
+export interface LargeFileHit {
+  lineNumber: number
+  byteOffset: number
+  text: string
+  matchStart: number
+  matchLength: number
+}
+
+export interface LargeFileSearchResponse {
+  path: string
+  engine: LargeFileSearchEngine
+  durationMs: number
+  totalHits: number
+  truncated: boolean
+  fileSize: number
+  hits: LargeFileHit[]
 }
 
 export interface HostListPayload {
@@ -295,6 +516,8 @@ export interface SessionInfo {
   osVersion: string
   initialCwd: string
   encoding?: string
+  isLocal?: boolean
+  localShell?: string
   shells: ShellInfo[]
   wsBaseUrl: string
   wsToken: string
@@ -331,10 +554,64 @@ export interface TransferProgress {
   srcPath?: string
   bytesDone: number
   bytesTotal: number
-  status: 'running' | 'done' | 'error' | 'cancelled'
+  status: 'running' | 'paused' | 'done' | 'error' | 'cancelled'
   error: string
   startedAt?: number
   updatedAt?: number
+  paused?: boolean
+  resumable?: boolean
+  parentId?: string
+  childrenCount?: number
+  etaSec?: number
+}
+
+export interface LocalFsEntry {
+  name: string
+  path: string
+  isDir: boolean
+  isSymlink?: boolean
+  linkTarget?: string
+  size: number
+  mode?: string
+  modTime: number
+  isHidden?: boolean
+}
+
+export interface SftpConflictItem {
+  transferId: string
+  direction: 'upload' | 'download' | 'relay' | string
+  srcPath: string
+  dstPath: string
+  isDir: boolean
+  srcSize: number
+  dstSize: number
+  dstMtime: number
+}
+
+export interface TransferRecord {
+  transferId: string
+  sessionId: string
+  hostId?: string
+  hostName?: string
+  direction: 'upload' | 'download' | 'relay' | string
+  fileName: string
+  remotePath: string
+  localPath: string
+  srcSessionId?: string
+  dstSessionId?: string
+  srcPath?: string
+  bytesDone: number
+  bytesTotal: number
+  bytesPerSec?: number
+  status: 'running' | 'paused' | 'done' | 'error' | 'cancelled' | string
+  error?: string
+  startedAt?: number
+  updatedAt?: number
+  paused?: boolean
+  resumable?: boolean
+  parentId?: string
+  childrenCount?: number
+  etaSec?: number
 }
 
 export interface DiskMount {
@@ -351,6 +628,15 @@ export interface ProcInfo {
   cpuPercent: number
   memPercent: number
   command: string
+}
+
+export interface GpuMetric {
+  name: string
+  utilPct: number
+  memUsedMB: number
+  memTotalMB: number
+  tempC: number
+  vendor: string
 }
 
 export interface MonitorSnapshot {
@@ -379,7 +665,10 @@ export interface MonitorSnapshot {
   netRxTotalBytes: number
   diskTotalBytes: number
   diskUsedBytes: number
+  diskReadBps?: number
+  diskWriteBps?: number
   disks: DiskMount[]
+  gpus?: GpuMetric[]
 }
 
 export interface QuickConnectRequest {
@@ -505,6 +794,9 @@ export interface Snippet {
   body: string
   shell: 'linux' | 'powershell'
   tags: string[]
+  folder?: string
+  shortkey?: string
+  lineDelayMs?: number
   pinned?: boolean
   dangerous?: boolean
   createdAt: number
@@ -717,6 +1009,8 @@ export interface PiConfigView {
   thinkingLevel: string
   allowWrites: boolean
   env: PiEnvItemView[]
+  activeDriverId?: string
+  drivers?: AgentDriverConfig[]
 }
 
 export interface PiConfigSaveRequest {
@@ -725,6 +1019,8 @@ export interface PiConfigSaveRequest {
   thinkingLevel: string
   allowWrites: boolean
   env: PiEnvMutation[]
+  activeDriverId?: string
+  drivers?: AgentDriverConfig[]
 }
 
 export interface PiStatus {
@@ -750,6 +1046,8 @@ export interface PiRunRequest {
   contextSummary: string
   model: string
   thinkingLevel: string
+  sessionId?: string
+  driverId?: string
 }
 
 export interface PiRunEvent {
@@ -792,4 +1090,229 @@ export interface PiSkillInfo {
   path: string
   enabled: boolean
   editable: boolean
+}
+
+// ============================================================================
+// 端口转发 / 云同步与容灾 / 应用锁 / 本地终端与日志 / AI-ACP 扩展模型
+// ============================================================================
+
+export type TunnelType = 'local' | 'remote' | 'dynamic'
+export type TunnelState = 'stopped' | 'starting' | 'running' | 'reconnecting' | 'error'
+
+export interface TunnelRule {
+  id: string
+  name: string
+  hostId: string
+  type: TunnelType
+  localHost: string
+  localPort: number
+  remoteHost?: string
+  remotePort?: number
+  autoStart?: boolean
+  enabled: boolean
+  createdAt?: number
+  updatedAt?: number
+}
+
+export interface TunnelStatus {
+  ruleId: string
+  state: TunnelState | string
+  error?: string
+  activeConns: number
+  bytesIn: number
+  bytesOut: number
+  startedAt?: number
+}
+
+export type SyncProvider = 'none' | 'webdav' | 's3' | 'github-gist' | 'gitee-gist'
+export type SyncState = 'idle' | 'syncing' | 'ok' | 'error' | 'blocked'
+
+export interface SyncConfig {
+  provider: SyncProvider
+  endpoint?: string
+  bucket?: string
+  region?: string
+  path?: string
+  username?: string
+  tokenRef?: string
+  gistId?: string
+  autoSync?: boolean
+  intervalSec?: number
+  lastSyncAt?: number
+}
+
+export interface SyncStatus {
+  provider?: SyncProvider | string
+  state: SyncState | string
+  lastSyncAt?: number
+  lastPullAt?: number
+  lastPushAt?: number
+  error?: string
+  shrinkBlocked?: boolean
+  shrinkReason?: string
+  localCount?: number
+  remoteCount?: number
+  lastBackupPath?: string
+}
+
+export interface BackupEntry {
+  id: string
+  name: string
+  path: string
+  size: number
+  createdAt: number
+  reason?: string
+  hostCount?: number
+}
+
+export interface AppLockStatus {
+  enabled: boolean
+  locked: boolean
+  idleTimeoutMin: number
+  failedAttempts: number
+  lockedUntil?: number
+  biometricSupported?: boolean
+}
+
+export interface LocalShellProfile {
+  id: string
+  name: string
+  path: string
+  args?: string[]
+  icon?: string
+  isDefault?: boolean
+}
+
+export interface SessionLogEntry {
+  id: string
+  hostId?: string
+  hostName: string
+  sessionId?: string
+  path: string
+  size: number
+  startedAt: number
+  updatedAt: number
+}
+
+export interface SessionLogSearchHit {
+  logId: string
+  hostId?: string
+  hostName: string
+  path: string
+  lineNumber: number
+  content: string
+  matchStart?: number
+  matchLength?: number
+}
+
+export interface WorkspaceTemplate {
+  id: string
+  name: string
+  hostIds: string[]
+  viewMode?: 'split' | 'focus'
+  layoutJson?: string
+  createdAt: number
+  updatedAt?: number
+}
+
+export interface WindowState {
+  x: number
+  y: number
+  width: number
+  height: number
+  maximized?: boolean
+}
+
+export type AgentProtocol = 'acp-stdio'
+
+export interface AgentDriverConfig {
+  id: string
+  name: string
+  protocol: AgentProtocol | string
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+  workDir?: string
+  model?: string
+  thinkingLevel?: string
+  adapterKind?: 'native' | 'adapter' | 'npx' | 'custom' | string
+  enabled: boolean
+  isDefault?: boolean
+  builtin?: boolean
+}
+
+export interface AgentDetectedTool {
+  id: string
+  name: string
+  protocol: AgentProtocol | string
+  command: string
+  resolvedPath?: string
+  acpCommand?: string
+  acpArgs?: string[]
+  adapterKind?: 'native' | 'adapter' | 'npx' | string
+  acpReady?: boolean
+  needsNode?: boolean
+  loginCmd?: string
+  recommendedModels?: PiModelInfo[]
+  version?: string
+  installed: boolean
+  installHint?: string
+  installCmd?: string
+}
+
+export interface AgentModelListResult {
+  driverId: string
+  models: PiModelInfo[]
+  currentModel?: string
+  thinkingLevels?: string[]
+  source: 'acp-live' | 'preset' | 'cached' | string
+  authRequired?: boolean
+  loginCmd?: string
+  warning?: string
+}
+
+export interface AutoDetectDriversResult {
+  config: PiConfigView
+  env: AgentEnvironmentCheck
+  added: string[]
+  updated: string[]
+}
+
+export interface AgentEnvironmentCheck {
+  hasNode: boolean
+  nodeVersion?: string
+  hasNpm: boolean
+  hasPnpm: boolean
+  hasBrew: boolean
+  hasWinget: boolean
+  detectedTools: AgentDetectedTool[]
+}
+
+export interface AiSessionSummary {
+  id: string
+  title: string
+  hostId?: string
+  driverId?: string
+  createdAt?: number
+  updatedAt: number
+  messageCount: number
+}
+
+export interface AiToolCall {
+  id: string
+  name: string
+  argsJson?: string
+  resultText?: string
+  isError?: boolean
+  status?: 'running' | 'done' | 'error' | string
+}
+
+export interface AiMessage {
+  id: string
+  role: 'user' | 'assistant' | 'system' | 'tool' | string
+  content: string
+  thinking?: string
+  createdAt: number
+  toolCalls?: AiToolCall[]
+  approvalId?: string
 }

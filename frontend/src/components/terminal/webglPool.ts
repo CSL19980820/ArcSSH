@@ -3,17 +3,18 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import { isAndroidApp, isTouchDevice } from '@/lib/platform'
 
 /**
- * 全局 WebGL 渲染上下文 LRU 池。
- * Chromium / WebView2 单页活跃 WebGL 上下文硬上限通常为 8~16 个；
- * 通过统一池化并按平台限额（桌面端 4 个，Android / 触控移动端 1 个）：
- * 1. 桌面多分屏（最多 4 屏）全部享受 GPU 加速，移动端严格限 1 槽避免中低端 GPU 黑屏闪退；
- * 2. 切走的热标签暂留池内实现 0ms 零闪烁切回；
- * 3. 超限时仅淘汰不可见且最久未用的实例，绝不抢占可见窗格；
- * 4. 捕获 onContextLoss 后自动清理标记，下次激活时自动重建，杜绝永久退化 DOM 渲染。
+ * 全局 WebGL 渲染上下文池（桌面 8 槽 / 移动 1 槽 + 3s/15s 双时间窗闲置回收 + DPR 切换清图集防花屏）。
+ * 1. 桌面端 8 槽可覆盖满编 6 分屏 + 2 个热切标签，移动端严格限 1 槽保护中低端 GPU；
+ * 2. 双时间窗策略：切到后台 3 秒内绝不回收保证快切 0 闪烁；隐藏满 15 秒后仅保留 1 个最近热后台，释放其余 GPU 显存；
+ * 3. 监听窗口 DPR 变化（如笔记本外接高低分屏切换）并自动调用 clearTextureAtlas() 杜绝字形图集花屏；
+ * 4. 捕获 onContextLoss 后自动标记，下次激活时自动重建。
  */
 
-export const MAX_WEBGL_CONTEXTS = 4
+export const MAX_WEBGL_CONTEXTS = 8
 export const MOBILE_MAX_WEBGL_CONTEXTS = 1
+const HIDDEN_GRACE_MS = 3_000
+const HIDDEN_RECLAIM_MS = 15_000
+const MAX_WARM_HIDDEN_SLOTS = 1
 
 export function getMaxWebglContexts(): number {
   return isTouchDevice() || isAndroidApp() ? MOBILE_MAX_WEBGL_CONTEXTS : MAX_WEBGL_CONTEXTS
@@ -25,11 +26,14 @@ interface PoolEntry {
   addon: WebglAddon | null
   visible: boolean
   lastUsedAt: number
+  hiddenAt: number | null
   contextLost: boolean
 }
 
 const pool = new Map<string, PoolEntry>()
 let seqCounter = 0
+let reclaimTimer: ReturnType<typeof setTimeout> | null = null
+let dprWatcherCleanup: (() => void) | null = null
 
 function nextTick(): number {
   seqCounter += 1
@@ -55,15 +59,117 @@ function disposeEntryAddon(entry: PoolEntry): void {
   }
 }
 
+/**
+ * 清空全部活跃 WebGL 终端字形图集，修复外接显示器 DPR 切换或缩放变化导致的偶发花屏。
+ */
+export function clearAllWebglTextureAtlases(): void {
+  for (const entry of pool.values()) {
+    if (!entry.addon || entry.contextLost) continue
+    try {
+      entry.addon.clearTextureAtlas()
+    } catch {
+      // 忽略已失效上下文
+    }
+  }
+}
+
+function ensureDprWatcher(): void {
+  if (dprWatcherCleanup || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return
+  }
+
+  let currentMql: MediaQueryList | null = null
+
+  const bindNext = () => {
+    if (currentMql) {
+      currentMql.removeEventListener('change', onDprChange)
+      currentMql = null
+    }
+    const dpr = window.devicePixelRatio || 1
+    currentMql = window.matchMedia(`(resolution: ${dpr}dppx)`)
+    currentMql.addEventListener('change', onDprChange)
+  }
+
+  const onDprChange = () => {
+    clearAllWebglTextureAtlases()
+    bindNext()
+  }
+
+  bindNext()
+  dprWatcherCleanup = () => {
+    if (currentMql) {
+      currentMql.removeEventListener('change', onDprChange)
+      currentMql = null
+    }
+    dprWatcherCleanup = null
+  }
+}
+
+function teardownDprWatcherIfEmpty(): void {
+  if (pool.size === 0 && dprWatcherCleanup) {
+    dprWatcherCleanup()
+  }
+}
+
+function runIdleReclaim(): void {
+  reclaimTimer = null
+  const now = Date.now()
+
+  const hiddenActive: PoolEntry[] = []
+  for (const entry of pool.values()) {
+    if (!entry.visible && entry.addon && entry.hiddenAt !== null) {
+      hiddenActive.push(entry)
+    }
+  }
+  if (hiddenActive.length <= MAX_WARM_HIDDEN_SLOTS) {
+    return
+  }
+
+  // 按最近使用时间降序，保留最热的 MAX_WARM_HIDDEN_SLOTS 个后台标签
+  hiddenActive.sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+  let nextWakeDelay = Number.POSITIVE_INFINITY
+
+  for (let i = MAX_WARM_HIDDEN_SLOTS; i < hiddenActive.length; i += 1) {
+    const candidate = hiddenActive[i]
+    const hiddenFor = now - (candidate.hiddenAt ?? now)
+    if (hiddenFor >= HIDDEN_RECLAIM_MS) {
+      disposeEntryAddon(candidate)
+    } else {
+      nextWakeDelay = Math.min(nextWakeDelay, HIDDEN_RECLAIM_MS - hiddenFor)
+    }
+  }
+
+  if (Number.isFinite(nextWakeDelay) && nextWakeDelay > 0) {
+    reclaimTimer = setTimeout(runIdleReclaim, Math.max(250, nextWakeDelay + 50))
+  }
+}
+
+function scheduleIdleReclaim(): void {
+  if (reclaimTimer !== null) return
+  reclaimTimer = setTimeout(runIdleReclaim, HIDDEN_RECLAIM_MS + 50)
+}
+
 function evictLeastRecentlyUsedHidden(excludeShellId: string): boolean {
-  let victim: PoolEntry | null = null
+  const now = Date.now()
+  let fallbackVictim: PoolEntry | null = null
+  let graceExpiredVictim: PoolEntry | null = null
+
   for (const entry of pool.values()) {
     if (entry.shellId === excludeShellId) continue
     if (entry.visible || !entry.addon) continue
-    if (!victim || entry.lastUsedAt < victim.lastUsedAt) {
-      victim = entry
+
+    const hiddenFor = entry.hiddenAt !== null ? now - entry.hiddenAt : HIDDEN_GRACE_MS
+    if (hiddenFor >= HIDDEN_GRACE_MS) {
+      if (!graceExpiredVictim || entry.lastUsedAt < graceExpiredVictim.lastUsedAt) {
+        graceExpiredVictim = entry
+      }
+    }
+    if (!fallbackVictim || entry.lastUsedAt < fallbackVictim.lastUsedAt) {
+      fallbackVictim = entry
     }
   }
+
+  const victim = graceExpiredVictim ?? fallbackVictim
   if (!victim) return false
   disposeEntryAddon(victim)
   return true
@@ -77,12 +183,12 @@ function attachAddon(entry: PoolEntry): boolean {
   const maxContexts = getMaxWebglContexts()
   while (countActiveAddons() >= maxContexts) {
     if (!evictLeastRecentlyUsedHidden(entry.shellId)) {
-      // 当前已有 >= maxContexts 个同样可见的窗格在占用上下文，本窗格优雅回退默认渲染器
       return false
     }
   }
 
   try {
+    ensureDprWatcher()
     const addon = new WebglAddon()
     addon.onContextLoss(() => {
       if (entry.addon === addon) {
@@ -121,6 +227,7 @@ export function acquireWebgl(shellId: string, term: Terminal): boolean {
       existing.contextLost = false
     }
     existing.visible = true
+    existing.hiddenAt = null
     existing.lastUsedAt = nextTick()
     if (existing.addon && !existing.contextLost) {
       return true
@@ -134,6 +241,7 @@ export function acquireWebgl(shellId: string, term: Terminal): boolean {
     addon: null,
     visible: true,
     lastUsedAt: nextTick(),
+    hiddenAt: null,
     contextLost: false
   }
   pool.set(shellId, entry)
@@ -141,7 +249,7 @@ export function acquireWebgl(shellId: string, term: Terminal): boolean {
 }
 
 /**
- * 更新指定终端的可见状态；切回可见且上下文曾被淘汰/丢失时自动重建。
+ * 更新指定终端的可见状态；切回可见且上下文曾被淘汰/丢失时自动重建；隐藏时触发双时间窗回收。
  */
 export function setVisible(shellId: string, visible: boolean): void {
   if (!shellId) return
@@ -151,8 +259,16 @@ export function setVisible(shellId: string, visible: boolean): void {
   entry.visible = visible
   entry.lastUsedAt = nextTick()
 
-  if (visible && (!entry.addon || entry.contextLost)) {
-    attachAddon(entry)
+  if (visible) {
+    entry.hiddenAt = null
+    if (!entry.addon || entry.contextLost) {
+      attachAddon(entry)
+    }
+  } else {
+    if (entry.hiddenAt === null) {
+      entry.hiddenAt = Date.now()
+    }
+    scheduleIdleReclaim()
   }
 }
 
@@ -165,6 +281,7 @@ export function releaseWebgl(shellId: string): void {
   if (!entry) return
   pool.delete(shellId)
   disposeEntryAddon(entry)
+  teardownDprWatcherIfEmpty()
 }
 
 /**

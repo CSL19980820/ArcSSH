@@ -2,18 +2,20 @@ package sshclient
 
 import (
 	"arcssh/internal/model"
+	"arcssh/internal/monitor"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 )
@@ -28,7 +30,7 @@ const (
 
 	defaultPTYCols = 80
 	defaultPTYRows = 24
-	cwdDebounce    = 60 * time.Millisecond
+	cwdDebounce    = 40 * time.Millisecond
 )
 
 var ErrInputEncoding = errors.New("terminal input cannot be represented in GBK")
@@ -407,19 +409,20 @@ type Shell struct {
 	exitReason string
 	mu         sync.Mutex
 	attached   bool
+	isWindows  bool
 	cwd        string
 	prevCwd    string
 	homeDir    string
 }
 
 func (s *Shell) setCwd(next string) bool {
-	next = path.Clean(strings.TrimSpace(next))
+	next = monitor.NormalizeRemotePath(next)
 	if next == "" || !strings.HasPrefix(next, "/") {
 		return false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cwd == next {
+		s.mu.Unlock()
 		return false
 	}
 	if s.cwd != "" {
@@ -427,24 +430,35 @@ func (s *Shell) setCwd(next string) bool {
 	}
 	s.cwd = next
 	s.Info.Cwd = next
+	out := s.outPipe
+	s.mu.Unlock()
+	if out != nil {
+		out.tracker.onCwdConfirmed(next)
+	}
 	return true
 }
 
 func (s *Shell) setHomeDir(home string) bool {
-	home = path.Clean(strings.TrimSpace(home))
+	home = monitor.NormalizeRemotePath(home)
 	if home == "" || !strings.HasPrefix(home, "/") {
 		return false
 	}
 	s.mu.Lock()
 	s.homeDir = home
-	assignedInitial := false
-	if s.cwd == "" {
-		s.cwd = home
-		s.Info.Cwd = home
-		assignedInitial = true
-	}
 	out := s.outPipe
 	s.mu.Unlock()
+
+	suppressInitial := out != nil && out.tracker.hasActiveNonHomeTransition(home)
+	assignedInitial := false
+	if !suppressInitial {
+		s.mu.Lock()
+		if s.cwd == "" {
+			s.cwd = home
+			s.Info.Cwd = home
+			assignedInitial = true
+		}
+		s.mu.Unlock()
+	}
 	if out != nil {
 		out.tracker.onHomeDirReady(home)
 	}
@@ -494,21 +508,32 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 	shellCtx, cancel := context.WithCancel(context.Background())
 	shellID := uuid.NewString()
 	shellInfo := s.shellInfo(s.info.SessionID, shellID, time.Now().UnixMilli())
+	s.mu.Lock()
+	isWin := (s.conn != nil && monitor.IsWindowsServer(s.conn.Client)) ||
+		strings.Contains(strings.ToLower(s.info.OSName), "windows")
+	s.mu.Unlock()
+
 	shell := &Shell{
-		Info:   shellInfo,
-		remote: remote,
-		Input:  stdin,
-		Output: outBuf,
-		ctx:    shellCtx,
-		cancel: cancel,
-		done:   make(chan struct{}),
-		ready:  make(chan struct{}),
+		Info:      shellInfo,
+		remote:    remote,
+		Input:     stdin,
+		Output:    outBuf,
+		ctx:       shellCtx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		ready:     make(chan struct{}),
+		isWindows: isWin,
+	}
+	var logSink SessionLogSink
+	if s.logSinkFactory != nil {
+		logSink = s.logSinkFactory(s.info.HostID, s.info.HostName, s.info.SessionID, s.knownSecrets)
 	}
 	out := &ptyOutput{
 		shell:     shell,
 		sessionID: s.info.SessionID,
 		shellID:   shellID,
 		cwdDelay:  cwdDebounce,
+		logSink:   logSink,
 		onCwd: func(sessionID, shellID, cwd string) {
 			s.emitCwd(shellID, cwd)
 		},
@@ -527,6 +552,13 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 		textOutputs = []*transform.Writer{stdOut, stdErr}
 	}
 	shell.Input = newTrackedInput(baseInput, &out.tracker)
+	// Forward system SSH Agent when enabled on the host connection (best-effort).
+	if s.conn != nil && s.conn.forwardAgent && s.conn.agentClient != nil {
+		s.conn.forwardAgentOnce.Do(func() {
+			_ = agent.ForwardToAgent(s.conn.Client, s.conn.agentClient)
+		})
+		_ = agent.RequestAgentForwarding(remote)
+	}
 	// Servers may decline environment requests while allowing PTY allocation.
 	_ = remote.Setenv("COLORTERM", "truecolor")
 	if err := remote.RequestPty(s.prefs.TermType, rows, cols, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
@@ -558,10 +590,17 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 		}
 	}
 	shellInfoSnap := shell.Info
+	defaultDir := strings.TrimSpace(s.prefs.DefaultRemoteDir)
 	shell.mu.Unlock()
 	s.shells[shell.Info.ShellID] = shell
 	s.wg.Add(2)
 	s.mu.Unlock()
+	if initHome != "" {
+		out.tracker.rememberDir(initHome)
+	}
+	if defaultDir != "" {
+		out.tracker.prepareDefaultRemoteDir(defaultDir, initHome)
+	}
 	if shellInfoSnap.Cwd != "" {
 		out.emitInitialCwd(shellInfoSnap.Cwd)
 	}
@@ -590,10 +629,20 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 }
 
 func (s *Shell) initialize(prefs model.HostPrefs) error {
-	if dir := prefs.DefaultRemoteDir; dir != "" {
-		quoted := "'" + strings.ReplaceAll(dir, "'", "'\"'\"'") + "'"
-		if _, err := io.WriteString(s.Input, "cd -- "+quoted+"\r"); err != nil {
-			return err
+	if dir := strings.TrimSpace(prefs.DefaultRemoteDir); dir != "" {
+		if s.isWindows || isWindowsDrivePath(dir) {
+			winDir := strings.ReplaceAll(toWindowsNativePath(dir), `"`, "")
+			if _, err := io.WriteString(s.Input, `cd "`+winDir+`"`+"\r"); err != nil {
+				return err
+			}
+		} else {
+			quoted := "'" + strings.ReplaceAll(dir, "'", "'\"'\"'") + "'"
+			if _, err := io.WriteString(s.Input, "cd -- "+quoted+"\r"); err != nil {
+				return err
+			}
+		}
+		if s.outPipe != nil {
+			s.outPipe.tracker.markDefaultRemoteDirApplied(dir)
 		}
 	}
 	for _, command := range prefs.InitCommands {
@@ -725,13 +774,39 @@ func (s *Session) ShellCwd(id string) (string, error) {
 		return "", err
 	}
 	wd, err := files.Getwd()
-	if err == nil && strings.HasPrefix(wd, "/") {
-		s.applyHomeDir(wd)
+	if err != nil && isStaleSFTPChannelErr(err) {
+		s.ResetSFTP(files)
+		if fresh, reopenErr := s.SFTP(); reopenErr == nil {
+			wd, err = fresh.Getwd()
+		}
+	}
+	if err == nil {
+		wd = monitor.NormalizeRemotePath(wd)
+		if strings.HasPrefix(wd, "/") {
+			s.applyHomeDir(wd)
+		}
 	}
 	return wd, err
 }
 
+func isStaleSFTPChannelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection lost") ||
+		strings.Contains(msg, "closed network connection") ||
+		strings.Contains(msg, "channel closed")
+}
+
 func (s *Session) verifyRemoteDir(ctx context.Context, candidate string) bool {
+	candidate = monitor.NormalizeRemotePath(candidate)
 	if candidate == "" || !strings.HasPrefix(candidate, "/") {
 		return false
 	}
@@ -752,6 +827,14 @@ func (s *Session) verifyRemoteDir(ctx context.Context, candidate string) bool {
 		return false
 	}
 	info, err := files.Stat(candidate)
+	if err != nil && checkCtx.Err() == nil && isStaleSFTPChannelErr(err) {
+		s.ResetSFTP(files)
+		files, err = s.SFTP()
+		if err != nil || checkCtx.Err() != nil {
+			return false
+		}
+		info, err = files.Stat(candidate)
+	}
 	return err == nil && info.IsDir()
 }
 
@@ -764,6 +847,8 @@ type ptyOutput struct {
 	tracker     cwdTracker
 	sessionID   string
 	shellID     string
+	logSink     SessionLogSink
+	logClosed   atomic.Bool
 	onCwd       func(sessionID, shellID, cwd string)
 	cwdDelay    time.Duration
 	cwdMu       sync.Mutex
@@ -776,6 +861,10 @@ type ptyOutput struct {
 }
 
 func (p *ptyOutput) Write(data []byte) (int, error) {
+	// Non-blocking session log tap runs before buffer write and never stalls PTY echo.
+	if p.logSink != nil && !p.logClosed.Load() {
+		p.logSink.WriteChunk(data)
+	}
 	p.mu.Lock()
 	p.observe(data)
 	p.mu.Unlock()
@@ -859,6 +948,9 @@ func (p *ptyOutput) flushCwd() {
 }
 
 func (p *ptyOutput) close() {
+	if p.logSink != nil && !p.logClosed.Swap(true) {
+		p.logSink.Close()
+	}
 	p.tracker.close()
 	p.cwdMu.Lock()
 	p.closed = true

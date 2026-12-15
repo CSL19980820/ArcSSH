@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -8,14 +8,60 @@
     />
     <title>ArcSSH</title>
     <script>
-      try {
-        var bg = localStorage.getItem('arcssh.bootBg') || '#111214';
-        document.documentElement.style.backgroundColor = bg;
-        if (localStorage.getItem('arcssh.bootMode') === 'light') {
-          document.documentElement.classList.remove('dark');
-          document.documentElement.classList.add('light');
+      (function () {
+        var root = document.documentElement;
+        function applySnap(s) {
+          if (!s || typeof s !== 'object') return false;
+          var mode = s.mode === 'light' ? 'light' : 'dark';
+          root.classList.remove('dark', 'light');
+          root.classList.add(mode);
+          if (s.themeId) root.dataset.theme = s.themeId;
+          if (s.prefs && s.prefs.uiDensity) root.dataset.density = s.prefs.uiDensity;
+          if (s.eyeCare) root.dataset.eyeCare = 'true';
+          else delete root.dataset.eyeCare;
+          var vars = s.cssVars;
+          if (vars && typeof vars === 'object') {
+            for (var k in vars) {
+              if (Object.prototype.hasOwnProperty.call(vars, k) && vars[k]) {
+                root.style.setProperty(k, vars[k]);
+              }
+            }
+            if (vars['--surface-1']) {
+              root.style.backgroundColor = vars['--surface-1'];
+            }
+          }
+          return true;
         }
-      } catch (e) {}
+        try {
+          if (window.__ARCSSH_BOOT__ && applySnap(window.__ARCSSH_BOOT__)) {
+            try {
+              localStorage.setItem('arcssh.bootSnapshot', JSON.stringify(window.__ARCSSH_BOOT__));
+              var bootVars = window.__ARCSSH_BOOT__.cssVars || {};
+              if (bootVars['--surface-1']) localStorage.setItem('arcssh.bootBg', bootVars['--surface-1']);
+              localStorage.setItem('arcssh.bootMode', window.__ARCSSH_BOOT__.mode === 'light' ? 'light' : 'dark');
+            } catch (e) {}
+            return;
+          }
+          var rawSnap = localStorage.getItem('arcssh.bootSnapshot');
+          if (rawSnap && applySnap(JSON.parse(rawSnap))) {
+            return;
+          }
+          var storedMode = localStorage.getItem('arcssh.bootMode');
+          var storedBg = localStorage.getItem('arcssh.bootBg');
+          if (storedMode === 'light' || storedMode === 'dark') {
+            root.classList.remove('dark', 'light');
+            root.classList.add(storedMode);
+            root.style.backgroundColor = storedBg || (storedMode === 'light' ? '#edf1f7' : '#111214');
+            return;
+          }
+          var sysLight =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: light)').matches;
+          root.classList.remove('dark', 'light');
+          root.classList.add(sysLight ? 'light' : 'dark');
+          root.style.backgroundColor = sysLight ? '#edf1f7' : '#111214';
+        } catch (e) {}
+      })();
     </script>
   </head>
   <body class="bg-surface-1 text-foreground antialiased">

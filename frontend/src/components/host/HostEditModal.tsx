@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent
+} from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
@@ -21,6 +28,9 @@ import {
   X
 } from '@/components/icons'
 import { backendApi, isWailsRuntime } from '@/api/backend'
+import { DistroAvatar } from '@/components/host/DistroAvatar'
+import { useI18n } from '@/lib/i18n'
+import { listAllTerminalThemes } from '@/lib/terminalThemes'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useUiStore } from '@/stores/uiStore'
@@ -46,6 +56,61 @@ import {
 import { SectionCard, SETTING_CONTROL_WIDTH, SettingRow } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+
+const FIELD_CONTROL_ROW = 'min-w-0 flex-1 max-w-72'
+const FIELD_SELECT_ROW = 'min-w-0 flex-1 max-w-60'
+const FIELD_TEXT_CLS = 'w-full max-w-72'
+const FIELD_SELECT_CLS = 'w-full max-w-60'
+
+const OS_HINT_OPTIONS: Array<{ value: string; labelZh: string; labelEn: string }> = [
+  { value: '', labelZh: '自动识别', labelEn: 'Auto Detect' },
+  { value: 'linux', labelZh: 'Linux 通用', labelEn: 'Linux (Generic)' },
+  { value: 'ubuntu', labelZh: 'Ubuntu', labelEn: 'Ubuntu' },
+  { value: 'debian', labelZh: 'Debian', labelEn: 'Debian' },
+  { value: 'rocky', labelZh: 'Rocky Linux', labelEn: 'Rocky Linux' },
+  { value: 'centos', labelZh: 'CentOS', labelEn: 'CentOS' },
+  { value: 'redhat', labelZh: 'Red Hat', labelEn: 'Red Hat' },
+  { value: 'alma', labelZh: 'AlmaLinux', labelEn: 'AlmaLinux' },
+  { value: 'fedora', labelZh: 'Fedora', labelEn: 'Fedora' },
+  { value: 'arch', labelZh: 'Arch Linux', labelEn: 'Arch Linux' },
+  { value: 'alpine', labelZh: 'Alpine Linux', labelEn: 'Alpine Linux' },
+  { value: 'opensuse', labelZh: 'openSUSE', labelEn: 'openSUSE' },
+  { value: 'openeuler', labelZh: 'openEuler', labelEn: 'openEuler' },
+  { value: 'kylin', labelZh: '麒麟 Kylin', labelEn: 'Kylin' },
+  { value: 'uos', labelZh: '统信 UOS', labelEn: 'UOS' },
+  { value: 'anolis', labelZh: '龙蜥 Anolis', labelEn: 'Anolis' },
+  { value: 'windows', labelZh: 'Windows (OpenSSH)', labelEn: 'Windows (OpenSSH)' },
+  { value: 'macos', labelZh: 'macOS', labelEn: 'macOS' },
+  { value: 'freebsd', labelZh: 'FreeBSD', labelEn: 'FreeBSD' }
+]
+
+interface NumericDrafts {
+  port: string
+  proxyPort: string
+  timeoutMs: string
+  keepaliveMs: string
+  keepaliveMaxCount: string
+  monitorIntervalMs: string
+}
+
+function numericDraftsFromConfig(cfg: HostConfig): NumericDrafts {
+  return {
+    port: String(cfg.port || 22),
+    proxyPort: String(cfg.proxy?.port || 1080),
+    timeoutMs: String(cfg.prefs?.timeoutMs ?? 10000),
+    keepaliveMs: String(cfg.prefs?.keepaliveMs ?? 5000),
+    keepaliveMaxCount: String(cfg.prefs?.keepaliveMaxCount ?? 3),
+    monitorIntervalMs: String(cfg.prefs?.monitorIntervalMs ?? 2000)
+  }
+}
+
+function resolveIntDraft(raw: string, fallback: number, min: number, max: number): number {
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  const n = Number.parseInt(trimmed, 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
 
 type SectionKey = 'basic' | 'connection' | 'jump' | 'proxy' | 'other' | 'init'
 
@@ -141,6 +206,15 @@ function createEmptyConfig(defaultGroupId = '', appPrefs?: AppPrefs): HostConfig
     bookmarks: [],
     readOnly: false,
     isProduction: false,
+    credentialKeyId: '',
+    identityId: '',
+    proxyProfileId: '',
+    terminalThemeId: '',
+    sudoSftp: false,
+    remoteFilenameEncoding: 'utf-8',
+    useSshAgent: false,
+    forwardAgent: false,
+    proxyCommand: '',
     auth: {
       method: 'password',
       username: 'root',
@@ -183,10 +257,23 @@ export function HostEditModal() {
 }
 
 function HostEditModalContent() {
-  const { groups, hosts, appPrefs, saveHost, enqueueChallenge } = useHostsStore(
+  const { t, isZh } = useI18n()
+  const {
+    groups,
+    hosts,
+    keychains,
+    identities,
+    proxyProfiles,
+    appPrefs,
+    saveHost,
+    enqueueChallenge
+  } = useHostsStore(
     useShallow((s) => ({
       groups: s.groups,
       hosts: s.hosts,
+      keychains: s.keychains,
+      identities: s.identities,
+      proxyProfiles: s.proxyProfiles,
       appPrefs: s.prefs,
       saveHost: s.saveHost,
       enqueueChallenge: s.enqueueChallenge
@@ -200,9 +287,17 @@ function HostEditModalContent() {
     }))
   )
 
+  const allTerminalThemes = useMemo(
+    () => listAllTerminalThemes(appPrefs.customTerminalThemes),
+    [appPrefs.customTerminalThemes]
+  )
+
   const [section, setSection] = useState<SectionKey>('basic')
   const [form, setForm] = useState<HostConfig>(() =>
     createEmptyConfig(editingDefaultGroupId, appPrefs)
+  )
+  const [numDrafts, setNumDrafts] = useState<NumericDrafts>(() =>
+    numericDraftsFromConfig(createEmptyConfig(editingDefaultGroupId, appPrefs))
   )
   const [initCmdsText, setInitCmdsText] = useState('')
   const [tagDraft, setTagDraft] = useState('')
@@ -240,7 +335,7 @@ function HostEditModalContent() {
         .then((cfg) => {
           if (!active) return
           const empty = createEmptyConfig('', useHostsStore.getState().prefs)
-          setForm({
+          const merged: HostConfig = {
             ...empty,
             ...cfg,
             color: cfg.color ?? '',
@@ -260,7 +355,9 @@ function HostEditModalContent() {
               ...(cfg.prefs ?? {}),
               initCommands: Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []
             }
-          })
+          }
+          setForm(merged)
+          setNumDrafts(numericDraftsFromConfig(merged))
           setShowInlineKey(Boolean(cfg.auth?.privateKeyPem && !cfg.auth?.privateKeyPath))
           setInitCmdsText(
             (Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []).join('\n')
@@ -275,7 +372,9 @@ function HostEditModalContent() {
           if (active) setLoadingHost(false)
         })
     } else {
-      setForm(createEmptyConfig(editingDefaultGroupId, useHostsStore.getState().prefs))
+      const empty = createEmptyConfig(editingDefaultGroupId, useHostsStore.getState().prefs)
+      setForm(empty)
+      setNumDrafts(numericDraftsFromConfig(empty))
       setInitCmdsText('')
       setLoadingHost(false)
     }
@@ -328,6 +427,57 @@ function HostEditModalContent() {
     [form.auth?.authOrder]
   )
 
+  const commitNumericField = (key: keyof NumericDrafts) => {
+    if (key === 'port') {
+      const next = resolveIntDraft(numDrafts.port, 22, 1, 65535)
+      setNumDrafts((d) => ({ ...d, port: String(next) }))
+      setForm((f) => ({ ...f, port: next }))
+      return
+    }
+    if (key === 'proxyPort') {
+      const next = resolveIntDraft(numDrafts.proxyPort, 1080, 1, 65535)
+      setNumDrafts((d) => ({ ...d, proxyPort: String(next) }))
+      setForm((f) => ({ ...f, proxy: { ...f.proxy, port: next } }))
+      return
+    }
+    if (key === 'timeoutMs') {
+      const next = resolveIntDraft(
+        numDrafts.timeoutMs,
+        appPrefs.defaultHostTimeoutMs ?? 10000,
+        1000,
+        300000
+      )
+      setNumDrafts((d) => ({ ...d, timeoutMs: String(next) }))
+      setForm((f) => ({ ...f, prefs: { ...f.prefs, timeoutMs: next } }))
+      return
+    }
+    if (key === 'keepaliveMs') {
+      const next = resolveIntDraft(
+        numDrafts.keepaliveMs,
+        appPrefs.defaultHostKeepaliveMs ?? 5000,
+        0,
+        300000
+      )
+      setNumDrafts((d) => ({ ...d, keepaliveMs: String(next) }))
+      setForm((f) => ({ ...f, prefs: { ...f.prefs, keepaliveMs: next } }))
+      return
+    }
+    if (key === 'keepaliveMaxCount') {
+      const next = resolveIntDraft(
+        numDrafts.keepaliveMaxCount,
+        appPrefs.defaultHostKeepaliveMaxCount ?? 3,
+        1,
+        30
+      )
+      setNumDrafts((d) => ({ ...d, keepaliveMaxCount: String(next) }))
+      setForm((f) => ({ ...f, prefs: { ...f.prefs, keepaliveMaxCount: next } }))
+      return
+    }
+    const next = resolveIntDraft(numDrafts.monitorIntervalMs, 2000, 1000, 30000)
+    setNumDrafts((d) => ({ ...d, monitorIntervalMs: String(next) }))
+    setForm((f) => ({ ...f, prefs: { ...f.prefs, monitorIntervalMs: next } }))
+  }
+
   const buildPayload = (): HostConfig => {
     const cmds = initCmdsText
       .split(/\r?\n/)
@@ -335,11 +485,32 @@ function HostEditModalContent() {
       .filter(Boolean)
     const pendingTags = parseTagTokens(tagDraft)
     const mergedTags = Array.from(new Set([...(form.tags ?? []), ...pendingTags])).slice(0, 12)
+    const port = resolveIntDraft(numDrafts.port, 22, 1, 65535)
+    const proxyPort = resolveIntDraft(numDrafts.proxyPort, 1080, 1, 65535)
+    const timeoutMs = resolveIntDraft(
+      numDrafts.timeoutMs,
+      appPrefs.defaultHostTimeoutMs ?? 10000,
+      1000,
+      300000
+    )
+    const keepaliveMs = resolveIntDraft(
+      numDrafts.keepaliveMs,
+      appPrefs.defaultHostKeepaliveMs ?? 5000,
+      0,
+      300000
+    )
+    const keepaliveMaxCount = resolveIntDraft(
+      numDrafts.keepaliveMaxCount,
+      appPrefs.defaultHostKeepaliveMaxCount ?? 3,
+      1,
+      30
+    )
+    const monitorIntervalMs = resolveIntDraft(numDrafts.monitorIntervalMs, 2000, 1000, 30000)
     return {
       ...form,
-      name: form.name.trim() || `${form.host.trim()}:${Number(form.port) || 22}`,
+      name: form.name.trim() || `${form.host.trim()}:${port}`,
       host: form.host.trim(),
-      port: Number(form.port) || 22,
+      port,
       color: (form.color ?? '') as HostColor,
       tags: mergedTags,
       readOnly: Boolean(form.readOnly),
@@ -348,8 +519,16 @@ function HostEditModalContent() {
         ...form.auth,
         authOrder: normalizeAuthOrder(form.auth?.authOrder)
       },
+      proxy: {
+        ...form.proxy,
+        port: proxyPort
+      },
       prefs: {
         ...form.prefs,
+        timeoutMs,
+        keepaliveMs,
+        keepaliveMaxCount,
+        monitorIntervalMs,
         initCommands: cmds
       }
     }
@@ -443,19 +622,43 @@ function HostEditModalContent() {
     if (saving || loadingHost) return
     if (!form.host.trim()) {
       setSection('basic')
-      toast.warning('请填写 SSH 主机地址')
+      toast.warning(isZh ? '请填写 SSH 主机地址' : 'Please enter the SSH host address')
       return
     }
     if (!form.auth.username.trim()) {
       setSection('basic')
-      toast.warning('请填写登录用户名')
+      toast.warning(isZh ? '请填写登录用户名' : 'Please enter the login username')
       return
+    }
+    if (numDrafts.port.trim()) {
+      const parsedPort = Number.parseInt(numDrafts.port.trim(), 10)
+      if (!Number.isFinite(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        setSection('basic')
+        toast.warning(isZh ? 'SSH 端口需在 1–65535 之间' : 'SSH port must be between 1 and 65535')
+        return
+      }
+    }
+    if (form.proxy.type !== 'none' && numDrafts.proxyPort.trim()) {
+      const parsedProxyPort = Number.parseInt(numDrafts.proxyPort.trim(), 10)
+      if (!Number.isFinite(parsedProxyPort) || parsedProxyPort < 1 || parsedProxyPort > 65535) {
+        setSection('proxy')
+        toast.warning(isZh ? '代理端口需在 1–65535 之间' : 'Proxy port must be between 1 and 65535')
+        return
+      }
     }
     setSaving(true)
     try {
       await saveHost(buildPayload())
       closeEditHostModal()
-      toast.success(editingHostId ? '主机配置已更新' : '已添加 SSH 主机')
+      toast.success(
+        editingHostId
+          ? isZh
+            ? '主机配置已更新'
+            : 'Host updated'
+          : isZh
+            ? '已添加 SSH 主机'
+            : 'Host created'
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -485,75 +688,29 @@ function HostEditModalContent() {
 
   const tags = form.tags ?? []
 
-  return (
-    <TabbedModal
-      open
-      onOpenChange={(open) => {
-        if (!open) closeEditHostModal()
-      }}
-      title={editingHostId ? '编辑 SSH 主机' : '新建 SSH 主机'}
-      size="md"
-      tabs={HOST_TABS}
-      activeTab={section}
-      onTabChange={setSection}
-      footerLeft={
-        <div className="flex min-w-0 items-center gap-2.5">
-          <Button
-            variant="secondary"
-            size="lg"
-            disabled={testing || loadingHost}
-            onClick={handleTestConnection}
-          >
-            <Play className="size-4" />
-            <span>{testing ? '测试中...' : '测试连接'}</span>
-          </Button>
-          {testResult && (
-            <span
-              className={cn(
-                'max-w-72 truncate text-sm tabular-nums',
-                testResult.ok ? 'text-success' : 'text-danger'
-              )}
-            >
-              {testResult.ok
-                ? `连接成功 ${testResult.latencyMs} ms${testResult.osName ? `（${testResult.osName} ${testResult.osVersion}）` : ''}`
-                : testResult.hostKeyPending
-                  ? '需要确认主机指纹'
-                  : testResult.error}
-            </span>
-          )}
-        </div>
-      }
-      footerRight={
-        <>
-          <Button variant="secondary" size="lg" onClick={closeEditHostModal}>
-            取消
-          </Button>
-          <Button size="lg" disabled={saving || loadingHost} onClick={handleSave}>
-            {saving ? '保存中' : editingHostId ? '保存主机' : '创建主机'}
-          </Button>
-        </>
-      }
+  const formContent = loadingHost ? (
+    <div className="flex h-48 items-center justify-center text-base text-muted-foreground">
+      {t('common.loading')}
+    </div>
+  ) : (
+    <div
+      className={cn('space-y-4', section === 'init' && 'flex min-h-0 flex-1 flex-col')}
+      onKeyDown={handleFormKeyDown}
     >
-      {loadingHost ? (
-        <div className="flex h-48 items-center justify-center text-base text-muted-foreground">
-          正在读取主机配置
-        </div>
-      ) : (
-        <div className="space-y-5" onKeyDown={handleFormKeyDown}>
           {section === 'basic' && (
             <>
               <SectionCard title="基础信息">
-                <SettingRow label="名称">
+                <SettingRow label="名称" controlClassName={FIELD_CONTROL_ROW}>
                   <Input
                     value={form.name}
                     onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                     placeholder="生产-网关-01"
                     autoFocus={!editingHostId}
-                    className={SETTING_CONTROL_WIDTH.text}
+                    className={FIELD_TEXT_CLS}
                   />
                 </SettingRow>
 
-                <SettingRow label="分组">
+                <SettingRow label="分组" controlClassName={FIELD_SELECT_ROW}>
                   <Select
                     value={form.groupId || NONE_SENTINEL}
                     onValueChange={(v) =>
@@ -563,7 +720,7 @@ function HostEditModalContent() {
                       }))
                     }
                   >
-                    <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                    <SelectTrigger className={FIELD_SELECT_CLS}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -588,8 +745,8 @@ function HostEditModalContent() {
                   </Select>
                 </SettingRow>
 
-                <SettingRow label="地址与端口">
-                  <div className={cn('flex items-center gap-2', SETTING_CONTROL_WIDTH.text)}>
+                <SettingRow label="地址与端口" controlClassName={FIELD_CONTROL_ROW}>
+                  <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
                     <Input
                       value={form.host}
                       onChange={(e) => setForm((f) => ({ ...f, host: e.target.value }))}
@@ -600,13 +757,57 @@ function HostEditModalContent() {
                       type="number"
                       min={1}
                       max={65535}
-                      value={form.port}
-                      onChange={(e) =>
-                        setForm((f) => ({ ...f, port: Number(e.target.value) || 22 }))
-                      }
-                      className="w-18 shrink-0 font-mono tabular-nums"
+                      value={numDrafts.port}
+                      onChange={(e) => {
+                        const raw = e.target.value
+                        setNumDrafts((d) => ({ ...d, port: raw }))
+                        const parsed = Number.parseInt(raw, 10)
+                        if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+                          setForm((f) => ({ ...f, port: parsed }))
+                        }
+                      }}
+                      onBlur={() => commitNumericField('port')}
+                      placeholder="22"
+                      className="w-20 shrink-0 font-mono tabular-nums"
                     />
                   </div>
+                </SettingRow>
+
+                <SettingRow label={isZh ? '系统类型' : 'OS Type'} controlClassName={FIELD_SELECT_ROW}>
+                  <Select
+                    value={form.osHint || NONE_SENTINEL}
+                    onValueChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        osHint: v === NONE_SENTINEL ? '' : v
+                      }))
+                    }
+                  >
+                    <SelectTrigger className={FIELD_SELECT_CLS}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {OS_HINT_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value || 'auto'} value={opt.value || NONE_SENTINEL}>
+                          <span className="inline-flex items-center gap-2">
+                            {opt.value && (
+                              <DistroAvatar osHint={opt.value} size={16} showTitle={false} />
+                            )}
+                            <span>{isZh ? opt.labelZh : opt.labelEn}</span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                      {form.osHint &&
+                        !OS_HINT_OPTIONS.some((opt) => opt.value === form.osHint) && (
+                          <SelectItem value={form.osHint}>
+                            <span className="inline-flex items-center gap-2">
+                              <DistroAvatar osHint={form.osHint} size={16} showTitle={false} />
+                              <span>{form.osHint}</span>
+                            </span>
+                          </SelectItem>
+                        )}
+                    </SelectContent>
+                  </Select>
                 </SettingRow>
 
                 <SettingRow label="环境色标">
@@ -621,7 +822,7 @@ function HostEditModalContent() {
                             title="无环境色标"
                             onClick={() => setForm((f) => ({ ...f, color: '' }))}
                             className={cn(
-                              'inline-flex h-6 shrink-0 items-center rounded-md px-2 text-sm transition-colors duration-150',
+                              'inline-flex h-6 shrink-0 items-center rounded-md px-2 text-sm transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                               active
                                 ? 'bg-selected font-medium text-foreground'
                                 : 'bg-hover text-muted-foreground hover:text-foreground'
@@ -640,9 +841,9 @@ function HostEditModalContent() {
                           aria-pressed={active}
                           onClick={() => setForm((f) => ({ ...f, color: opt.value }))}
                           className={cn(
-                            'inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 hover:scale-105',
+                            'inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-transform duration-150 outline-none hover:scale-105 focus-visible:ring-2 focus-visible:ring-brand/60 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-2',
                             opt.dotClass,
-                            active && 'ring-2 ring-foreground/70 ring-offset-2 ring-offset-popover'
+                            active && 'ring-2 ring-foreground/70 ring-offset-2 ring-offset-surface-2'
                           )}
                         >
                           {active && <Check className="size-3 text-white" />}
@@ -654,8 +855,72 @@ function HostEditModalContent() {
               </SectionCard>
 
               <SectionCard title="认证凭据">
-                <SettingRow label="验证方式">
-                  <div className="flex items-center gap-2">
+                {identities.length > 0 && (
+                  <SettingRow label={t('hosts.identity')} controlClassName={FIELD_SELECT_ROW}>
+                    <Select
+                      value={form.identityId || NONE_SENTINEL}
+                      onValueChange={(v) => {
+                        const nextId = v === NONE_SENTINEL ? '' : v
+                        const picked = identities.find((item) => item.id === nextId)
+                        setForm((f) => ({
+                          ...f,
+                          identityId: nextId,
+                          auth: picked
+                            ? {
+                                ...f.auth,
+                                username: picked.username || f.auth.username
+                              }
+                            : f.auth
+                        }))
+                      }}
+                    >
+                      <SelectTrigger className={FIELD_SELECT_CLS}>
+                        <SelectValue placeholder={isZh ? '不使用复用身份' : 'No shared identity'} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE_SENTINEL}>
+                          {isZh ? '独立填写凭据' : 'Custom credentials'}
+                        </SelectItem>
+                        {identities.map((idItem) => (
+                          <SelectItem key={idItem.id} value={idItem.id}>
+                            {idItem.name} ({idItem.username})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+                )}
+
+                {keychains.length > 0 && (
+                  <SettingRow label={t('hosts.credentialKey')} controlClassName={FIELD_SELECT_ROW}>
+                    <Select
+                      value={form.credentialKeyId || NONE_SENTINEL}
+                      onValueChange={(v) =>
+                        setForm((f) => ({
+                          ...f,
+                          credentialKeyId: v === NONE_SENTINEL ? '' : v
+                        }))
+                      }
+                    >
+                      <SelectTrigger className={FIELD_SELECT_CLS}>
+                        <SelectValue placeholder={isZh ? '不绑定钥匙串密钥' : 'No keychain key'} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE_SENTINEL}>
+                          {isZh ? '不使用钥匙串密钥' : 'None'}
+                        </SelectItem>
+                        {keychains.map((k) => (
+                          <SelectItem key={k.id} value={k.id}>
+                            {k.name} ({k.keyType})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+                )}
+
+                <SettingRow label="验证方式" controlClassName={FIELD_CONTROL_ROW}>
+                  <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
                     <Select
                       value={form.auth.method}
                       onValueChange={(v) =>
@@ -665,7 +930,7 @@ function HostEditModalContent() {
                         }))
                       }
                     >
-                      <SelectTrigger className="w-40">
+                      <SelectTrigger className="min-w-0 flex-1">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -722,7 +987,7 @@ function HostEditModalContent() {
                   </div>
                 </SettingRow>
 
-                <SettingRow label="登录用户名">
+                <SettingRow label="登录用户名" controlClassName={FIELD_CONTROL_ROW}>
                   <Input
                     value={form.auth.username}
                     onChange={(e) =>
@@ -732,13 +997,13 @@ function HostEditModalContent() {
                       }))
                     }
                     placeholder="root"
-                    className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+                    className={cn(FIELD_TEXT_CLS, 'font-mono')}
                   />
                 </SettingRow>
 
                 {form.auth.method !== 'key' ? (
-                  <SettingRow label="登录密码">
-                    <div className={cn('relative', SETTING_CONTROL_WIDTH.text)}>
+                  <SettingRow label="登录密码" controlClassName={FIELD_CONTROL_ROW}>
+                    <div className={cn('relative', FIELD_TEXT_CLS)}>
                       <Input
                         type={showPwd ? 'text' : 'password'}
                         value={form.auth.password}
@@ -756,7 +1021,7 @@ function HostEditModalContent() {
                         tabIndex={-1}
                         aria-label={showPwd ? '隐藏密码' : '显示密码'}
                         onClick={() => setShowPwd((v) => !v)}
-                        className="absolute right-1 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+                        className="absolute right-1 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors outline-none hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
                       >
                         {showPwd ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                       </button>
@@ -764,69 +1029,71 @@ function HostEditModalContent() {
                   </SettingRow>
                 ) : (
                   <>
-                    <SettingRow label="私钥文件" wide>
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-2">
-                          <Input
-                            value={form.auth.privateKeyPath}
-                            onChange={(e) =>
-                              setForm((f) => ({
-                                ...f,
-                                auth: { ...f.auth, privateKeyPath: e.target.value }
-                              }))
-                            }
-                            placeholder="~/.ssh/id_ed25519"
-                            className="min-w-0 flex-1 font-mono"
-                          />
-                          <input
-                            ref={keyFileInputRef}
-                            type="file"
-                            className="hidden"
-                            onChange={handleLocalKeyFilePicked}
-                          />
-                          <Button variant="secondary" size="md" onClick={pickPrivateKey}>
-                            <FolderOpen className="size-4" />
-                            <span>{isWailsRuntime() ? '浏览' : '导入文件'}</span>
-                          </Button>
-                        </div>
-
-                        {localKeys.length > 0 && (
-                          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-subtle-foreground">
-                              <KeyRound className="size-3" />
-                              <span>本机私钥</span>
-                            </span>
-                            {localKeys.map((keyPath) => {
-                              const active = form.auth.privateKeyPath === keyPath
-                              return (
-                                <button
-                                  key={keyPath}
-                                  type="button"
-                                  title={keyPath}
-                                  onClick={() =>
-                                    setForm((f) => ({
-                                      ...f,
-                                      auth: { ...f.auth, privateKeyPath: keyPath }
-                                    }))
-                                  }
-                                  className={cn(
-                                    'inline-flex h-6 shrink-0 items-center rounded-md px-2 font-mono text-xs transition-colors duration-150',
-                                    active
-                                      ? 'bg-selected font-medium text-foreground'
-                                      : 'bg-hover text-muted-foreground hover:bg-selected hover:text-foreground'
-                                  )}
-                                >
-                                  {basenamePath(keyPath)}
-                                </button>
-                              )
-                            })}
-                          </div>
-                        )}
+                    <SettingRow
+                      label="私钥文件"
+                      align={localKeys.length > 0 ? 'start' : 'center'}
+                      controlClassName="w-full max-w-[68%] flex-col items-end gap-1.5"
+                    >
+                      <div className="flex w-full items-center gap-2">
+                        <Input
+                          value={form.auth.privateKeyPath}
+                          onChange={(e) =>
+                            setForm((f) => ({
+                              ...f,
+                              auth: { ...f.auth, privateKeyPath: e.target.value }
+                            }))
+                          }
+                          placeholder="~/.ssh/id_ed25519"
+                          className="min-w-0 flex-1 font-mono"
+                        />
+                        <input
+                          ref={keyFileInputRef}
+                          type="file"
+                          className="hidden"
+                          onChange={handleLocalKeyFilePicked}
+                        />
+                        <Button variant="secondary" size="md" onClick={pickPrivateKey}>
+                          <FolderOpen className="size-4" />
+                          <span>{isWailsRuntime() ? '浏览' : '导入文件'}</span>
+                        </Button>
                       </div>
+
+                      {localKeys.length > 0 && (
+                        <div className="no-scrollbar flex w-full flex-wrap items-center justify-end gap-1.5">
+                          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-subtle-foreground">
+                            <KeyRound className="size-3" />
+                            <span>本机私钥</span>
+                          </span>
+                          {localKeys.map((keyPath) => {
+                            const active = form.auth.privateKeyPath === keyPath
+                            return (
+                              <button
+                                key={keyPath}
+                                type="button"
+                                title={keyPath}
+                                onClick={() =>
+                                  setForm((f) => ({
+                                    ...f,
+                                    auth: { ...f.auth, privateKeyPath: keyPath }
+                                  }))
+                                }
+                                className={cn(
+                                  'inline-flex h-6 shrink-0 items-center rounded-md px-2 font-mono text-xs transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                                  active
+                                    ? 'bg-selected font-medium text-foreground'
+                                    : 'bg-hover text-muted-foreground hover:bg-selected hover:text-foreground'
+                                )}
+                              >
+                                {basenamePath(keyPath)}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
                     </SettingRow>
 
-                    <SettingRow label="私钥口令">
-                      <div className="flex items-center gap-2">
+                    <SettingRow label="私钥口令" controlClassName={FIELD_CONTROL_ROW}>
+                      <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
                         <Input
                           type="password"
                           value={form.auth.passphrase}
@@ -837,7 +1104,7 @@ function HostEditModalContent() {
                             }))
                           }
                           placeholder="留空无口令"
-                          className="w-44 font-mono"
+                          className="min-w-0 flex-1 font-mono"
                         />
                         <Button
                           variant="ghost"
@@ -867,78 +1134,110 @@ function HostEditModalContent() {
                     )}
                   </>
                 )}
+
+                <div className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+                  <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                    <span className="text-base font-medium text-foreground">
+                      {t('hosts.useSshAgent')}
+                    </span>
+                    <Switch
+                      checked={Boolean(form.useSshAgent)}
+                      onCheckedChange={(v) => setForm((f) => ({ ...f, useSshAgent: v }))}
+                    />
+                  </div>
+                  <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                    <span className="text-base font-medium text-foreground">
+                      {t('hosts.forwardAgent')}
+                    </span>
+                    <Switch
+                      checked={Boolean(form.forwardAgent)}
+                      onCheckedChange={(v) => setForm((f) => ({ ...f, forwardAgent: v }))}
+                    />
+                  </div>
+                </div>
               </SectionCard>
 
               <SectionCard title="标签与备注">
-                <SettingRow label="标签" wide>
-                  <div className="space-y-2">
-                    {tags.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="inline-flex items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 text-xs font-medium text-foreground"
+                <SettingRow
+                  label="标签"
+                  align={tags.length > 0 ? 'start' : 'center'}
+                  controlClassName="w-full max-w-[68%] flex-col items-end gap-1.5"
+                >
+                  <Input
+                    value={tagDraft}
+                    onChange={(e) => setTagDraft(e.target.value)}
+                    onBlur={() => {
+                      if (tagDraft.trim()) commitTagsFromDraft(tagDraft)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return
+                      if (
+                        (e.key === 'Enter' || e.key === ',' || e.key === '，') &&
+                        tagDraft.trim()
+                      ) {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        commitTagsFromDraft(tagDraft)
+                      } else if (e.key === 'Backspace' && !tagDraft && tags.length > 0) {
+                        removeTag(tags[tags.length - 1])
+                      }
+                    }}
+                    placeholder="回车或逗号添加，如 网关"
+                    className={FIELD_TEXT_CLS}
+                  />
+                  {tags.length > 0 && (
+                    <div className="flex w-full flex-wrap items-center justify-end gap-1.5">
+                      {tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="inline-flex items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 text-xs font-medium text-foreground"
+                        >
+                          <span>{tag}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeTag(tag)}
+                            className="inline-flex size-3.5 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                            aria-label={`移除标签 ${tag}`}
                           >
-                            <span>{tag}</span>
-                            <button
-                              type="button"
-                              onClick={() => removeTag(tag)}
-                              className="inline-flex size-3.5 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-                              aria-label={`移除标签 ${tag}`}
-                            >
-                              <X className="size-3" />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <Input
-                      value={tagDraft}
-                      onChange={(e) => setTagDraft(e.target.value)}
-                      onBlur={() => {
-                        if (tagDraft.trim()) commitTagsFromDraft(tagDraft)
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing) return
-                        if (
-                          (e.key === 'Enter' || e.key === ',' || e.key === '，') &&
-                          tagDraft.trim()
-                        ) {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          commitTagsFromDraft(tagDraft)
-                        } else if (e.key === 'Backspace' && !tagDraft && tags.length > 0) {
-                          removeTag(tags[tags.length - 1])
-                        }
-                      }}
-                      placeholder="回车或逗号添加，如 网关"
-                    />
-                  </div>
+                            <X className="size-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </SettingRow>
 
-                <SettingRow label="备注" wide>
-                  <Textarea
-                    rows={2}
+                <SettingRow label="备注" controlClassName="w-full max-w-[68%]">
+                  <Input
                     value={form.note}
                     onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
                     placeholder="用途或值班说明"
+                    className="w-full max-w-80"
                   />
                 </SettingRow>
               </SectionCard>
 
               <SectionCard title="安全保护">
-                <SettingRow label="只读保护（禁外部写入）">
-                  <Switch
-                    checked={Boolean(form.readOnly)}
-                    onCheckedChange={(v) => setForm((f) => ({ ...f, readOnly: v }))}
-                  />
-                </SettingRow>
-                <SettingRow label="生产保护（高危强制审核）">
-                  <Switch
-                    checked={Boolean(form.isProduction)}
-                    onCheckedChange={(v) => setForm((f) => ({ ...f, isProduction: v }))}
-                  />
-                </SettingRow>
+                <div className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+                  <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                    <span className="text-base font-medium text-foreground">
+                      {isZh ? '只读保护' : 'Read-Only Protection'}
+                    </span>
+                    <Switch
+                      checked={Boolean(form.readOnly)}
+                      onCheckedChange={(v) => setForm((f) => ({ ...f, readOnly: v }))}
+                    />
+                  </div>
+                  <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                    <span className="text-base font-medium text-foreground">
+                      {isZh ? '生产保护' : 'Production Guard'}
+                    </span>
+                    <Switch
+                      checked={Boolean(form.isProduction)}
+                      onCheckedChange={(v) => setForm((f) => ({ ...f, isProduction: v }))}
+                    />
+                  </div>
+                </div>
               </SectionCard>
             </>
           )}
@@ -950,13 +1249,17 @@ function HostEditModalContent() {
                   type="number"
                   min={1000}
                   step={1000}
-                  value={form.prefs.timeoutMs}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: { ...f.prefs, timeoutMs: Number(e.target.value) || 10000 }
-                    }))
-                  }
+                  value={numDrafts.timeoutMs}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setNumDrafts((d) => ({ ...d, timeoutMs: raw }))
+                    const parsed = Number.parseInt(raw, 10)
+                    if (Number.isFinite(parsed) && parsed >= 1000) {
+                      setForm((f) => ({ ...f, prefs: { ...f.prefs, timeoutMs: parsed } }))
+                    }
+                  }}
+                  onBlur={() => commitNumericField('timeoutMs')}
+                  placeholder="10000"
                   className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
@@ -965,13 +1268,16 @@ function HostEditModalContent() {
                   type="number"
                   min={0}
                   step={1000}
-                  value={form.prefs.keepaliveMs}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: { ...f.prefs, keepaliveMs: Number(e.target.value) || 0 }
-                    }))
-                  }
+                  value={numDrafts.keepaliveMs}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setNumDrafts((d) => ({ ...d, keepaliveMs: raw }))
+                    const parsed = Number.parseInt(raw, 10)
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      setForm((f) => ({ ...f, prefs: { ...f.prefs, keepaliveMs: parsed } }))
+                    }
+                  }}
+                  onBlur={() => commitNumericField('keepaliveMs')}
                   placeholder="5000"
                   className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
@@ -981,24 +1287,28 @@ function HostEditModalContent() {
                   type="number"
                   min={1}
                   max={30}
-                  value={form.prefs.keepaliveMaxCount}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: { ...f.prefs, keepaliveMaxCount: Number(e.target.value) || 3 }
-                    }))
-                  }
+                  value={numDrafts.keepaliveMaxCount}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setNumDrafts((d) => ({ ...d, keepaliveMaxCount: raw }))
+                    const parsed = Number.parseInt(raw, 10)
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 30) {
+                      setForm((f) => ({ ...f, prefs: { ...f.prefs, keepaliveMaxCount: parsed } }))
+                    }
+                  }}
+                  onBlur={() => commitNumericField('keepaliveMaxCount')}
+                  placeholder="3"
                   className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
-              <SettingRow label="终端类型">
+              <SettingRow label="终端类型" controlClassName={FIELD_SELECT_ROW}>
                 <Select
                   value={form.prefs.termType}
                   onValueChange={(v) =>
                     setForm((f) => ({ ...f, prefs: { ...f.prefs, termType: v } }))
                   }
                 >
-                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1008,14 +1318,14 @@ function HostEditModalContent() {
                   </SelectContent>
                 </Select>
               </SettingRow>
-              <SettingRow label="字符编码">
+              <SettingRow label="字符编码" controlClassName={FIELD_SELECT_ROW}>
                 <Select
                   value={form.prefs.encoding}
                   onValueChange={(v) =>
                     setForm((f) => ({ ...f, prefs: { ...f.prefs, encoding: v } }))
                   }
                 >
-                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1045,7 +1355,7 @@ function HostEditModalContent() {
                   }
                 />
               </SettingRow>
-              <SettingRow label="选择跳板主机">
+              <SettingRow label="选择跳板主机" controlClassName={FIELD_SELECT_ROW}>
                 <Select
                   disabled={!form.jump.enabled}
                   value={form.jump.hostId || NONE_SENTINEL}
@@ -1056,7 +1366,7 @@ function HostEditModalContent() {
                     }))
                   }
                 >
-                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
                     <SelectValue placeholder="请选择跳板机" />
                   </SelectTrigger>
                   <SelectContent>
@@ -1074,7 +1384,35 @@ function HostEditModalContent() {
 
           {section === 'proxy' && (
             <SectionCard>
-              <SettingRow label="代理协议">
+              {proxyProfiles.length > 0 && (
+                <SettingRow label={t('hosts.proxyProfile')} controlClassName={FIELD_SELECT_ROW}>
+                  <Select
+                    value={form.proxyProfileId || NONE_SENTINEL}
+                    onValueChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        proxyProfileId: v === NONE_SENTINEL ? '' : v
+                      }))
+                    }
+                  >
+                    <SelectTrigger className={FIELD_SELECT_CLS}>
+                      <SelectValue placeholder={isZh ? '不使用代理档案' : 'No proxy profile'} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={NONE_SENTINEL}>
+                        {isZh ? '下方自定义配置' : 'Custom below'}
+                      </SelectItem>
+                      {proxyProfiles.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name} ({p.type.toUpperCase()})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </SettingRow>
+              )}
+
+              <SettingRow label="代理协议" controlClassName={FIELD_SELECT_ROW}>
                 <Select
                   value={form.proxy.type}
                   onValueChange={(v) =>
@@ -1084,7 +1422,7 @@ function HostEditModalContent() {
                     }))
                   }
                 >
-                  <SelectTrigger className={SETTING_CONTROL_WIDTH.select}>
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1096,8 +1434,8 @@ function HostEditModalContent() {
               </SettingRow>
               {form.proxy.type !== 'none' && (
                 <>
-                  <SettingRow label="代理地址与端口">
-                    <div className={cn('flex items-center gap-2', SETTING_CONTROL_WIDTH.text)}>
+                  <SettingRow label="代理地址与端口" controlClassName={FIELD_CONTROL_ROW}>
+                    <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
                       <Input
                         value={form.proxy.host}
                         onChange={(e) =>
@@ -1113,18 +1451,22 @@ function HostEditModalContent() {
                         type="number"
                         min={1}
                         max={65535}
-                        value={form.proxy.port}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            proxy: { ...f.proxy, port: Number(e.target.value) || 1080 }
-                          }))
-                        }
-                        className="w-18 shrink-0 font-mono tabular-nums"
+                        value={numDrafts.proxyPort}
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setNumDrafts((d) => ({ ...d, proxyPort: raw }))
+                          const parsed = Number.parseInt(raw, 10)
+                          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+                            setForm((f) => ({ ...f, proxy: { ...f.proxy, port: parsed } }))
+                          }
+                        }}
+                        onBlur={() => commitNumericField('proxyPort')}
+                        placeholder="1080"
+                        className="w-20 shrink-0 font-mono tabular-nums"
                       />
                     </div>
                   </SettingRow>
-                  <SettingRow label="代理用户名">
+                  <SettingRow label="代理用户名" controlClassName={FIELD_CONTROL_ROW}>
                     <Input
                       value={form.proxy.username}
                       onChange={(e) =>
@@ -1134,10 +1476,10 @@ function HostEditModalContent() {
                         }))
                       }
                       placeholder="可选"
-                      className={SETTING_CONTROL_WIDTH.text}
+                      className={FIELD_TEXT_CLS}
                     />
                   </SettingRow>
-                  <SettingRow label="代理密码">
+                  <SettingRow label="代理密码" controlClassName={FIELD_CONTROL_ROW}>
                     <Input
                       type="password"
                       value={form.proxy.password}
@@ -1148,17 +1490,78 @@ function HostEditModalContent() {
                         }))
                       }
                       placeholder="可选"
-                      className={SETTING_CONTROL_WIDTH.text}
+                      className={FIELD_TEXT_CLS}
                     />
                   </SettingRow>
                 </>
               )}
+              <SettingRow label={t('hosts.proxyCommand')} controlClassName="w-full max-w-[68%]">
+                <Input
+                  value={form.proxyCommand || ''}
+                  onChange={(e) => setForm((f) => ({ ...f, proxyCommand: e.target.value }))}
+                  placeholder="如：cloudflared access ssh --hostname %h"
+                  className="w-full max-w-80 font-mono text-sm"
+                />
+              </SettingRow>
             </SectionCard>
           )}
 
           {section === 'other' && (
             <SectionCard>
-              <SettingRow label="默认 SFTP 目录">
+              <SettingRow label={t('hosts.terminalTheme')} controlClassName={FIELD_SELECT_ROW}>
+                <Select
+                  value={form.terminalThemeId || NONE_SENTINEL}
+                  onValueChange={(v) =>
+                    setForm((f) => ({
+                      ...f,
+                      terminalThemeId: v === NONE_SENTINEL ? '' : v
+                    }))
+                  }
+                >
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NONE_SENTINEL}>
+                      {isZh ? '跟随全局终端配色' : 'Follow Global Terminal Theme'}
+                    </SelectItem>
+                    {allTerminalThemes.map((preset) => (
+                      <SelectItem key={preset.id} value={preset.id}>
+                        <span className="inline-flex items-center gap-2">
+                          <span
+                            className="inline-block size-2.5 shrink-0 rounded-xs border border-line"
+                            style={{ backgroundColor: preset.colors.background }}
+                          />
+                          <span>{preset.name}</span>
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </SettingRow>
+              <SettingRow label={t('hosts.sudoSftp')}>
+                <Switch
+                  checked={Boolean(form.sudoSftp)}
+                  onCheckedChange={(v) => setForm((f) => ({ ...f, sudoSftp: v }))}
+                />
+              </SettingRow>
+              <SettingRow label={t('hosts.remoteFilenameEncoding')} controlClassName={FIELD_SELECT_ROW}>
+                <Select
+                  value={form.remoteFilenameEncoding || 'utf-8'}
+                  onValueChange={(v) =>
+                    setForm((f) => ({ ...f, remoteFilenameEncoding: v }))
+                  }
+                >
+                  <SelectTrigger className={FIELD_SELECT_CLS}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="utf-8">UTF-8（默认）</SelectItem>
+                    <SelectItem value="gb18030">GB18030 / GBK</SelectItem>
+                  </SelectContent>
+                </Select>
+              </SettingRow>
+              <SettingRow label="默认 SFTP 目录" controlClassName={FIELD_CONTROL_ROW}>
                 <Input
                   value={form.prefs.defaultRemoteDir}
                   onChange={(e) =>
@@ -1168,7 +1571,7 @@ function HostEditModalContent() {
                     }))
                   }
                   placeholder="/etc/nginx，留空为家目录"
-                  className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
+                  className={cn(FIELD_TEXT_CLS, 'font-mono')}
                 />
               </SettingRow>
               <SettingRow label="文件栏跟随终端目录">
@@ -1185,59 +1588,164 @@ function HostEditModalContent() {
                   min={1000}
                   max={30000}
                   step={500}
-                  value={form.prefs.monitorIntervalMs}
-                  onChange={(e) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: {
-                        ...f.prefs,
-                        monitorIntervalMs: Number(e.target.value) || 2000
-                      }
-                    }))
-                  }
+                  value={numDrafts.monitorIntervalMs}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setNumDrafts((d) => ({ ...d, monitorIntervalMs: raw }))
+                    const parsed = Number.parseInt(raw, 10)
+                    if (Number.isFinite(parsed) && parsed >= 1000 && parsed <= 30000) {
+                      setForm((f) => ({ ...f, prefs: { ...f.prefs, monitorIntervalMs: parsed } }))
+                    }
+                  }}
+                  onBlur={() => commitNumericField('monitorIntervalMs')}
+                  placeholder="2000"
                   className={cn(SETTING_CONTROL_WIDTH.number, 'tabular-nums')}
                 />
               </SettingRow>
-              <SettingRow label="建连后默认展开文件栏">
-                <Switch
-                  checked={form.prefs.openFilesByDefault}
-                  onCheckedChange={(v) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: { ...f.prefs, openFilesByDefault: v }
-                    }))
-                  }
-                />
-              </SettingRow>
-              <SettingRow label="建连后默认展开监控栏">
-                <Switch
-                  checked={form.prefs.openMonitorByDefault}
-                  onCheckedChange={(v) =>
-                    setForm((f) => ({
-                      ...f,
-                      prefs: { ...f.prefs, openMonitorByDefault: v }
-                    }))
-                  }
-                />
-              </SettingRow>
+              <div className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+                <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                  <span className="text-base font-medium text-foreground">
+                    建连后默认展开文件栏
+                  </span>
+                  <Switch
+                    checked={form.prefs.openFilesByDefault}
+                    onCheckedChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        prefs: { ...f.prefs, openFilesByDefault: v }
+                      }))
+                    }
+                  />
+                </div>
+                <div className="flex min-h-10 items-center justify-between gap-4 px-3.5 py-2">
+                  <span className="text-base font-medium text-foreground">
+                    建连后默认展开监控栏
+                  </span>
+                  <Switch
+                    checked={form.prefs.openMonitorByDefault}
+                    onCheckedChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        prefs: { ...f.prefs, openMonitorByDefault: v }
+                      }))
+                    }
+                  />
+                </div>
+              </div>
             </SectionCard>
           )}
 
           {section === 'init' && (
-            <SectionCard>
-              <SettingRow label="登录后自动执行" wide>
+            <SectionCard
+              className="flex min-h-0 flex-1 flex-col"
+              contentClassName="flex min-h-0 flex-1 flex-col"
+            >
+              <SettingRow label="登录后自动执行" wide fillHeight>
                 <Textarea
-                  rows={8}
+                  rows={10}
                   value={initCmdsText}
                   onChange={(e) => setInitCmdsText(e.target.value)}
                   placeholder={'每行一条命令，如：\ncd /var/log/nginx'}
-                  className="font-mono text-sm"
+                  className="min-h-60 flex-1 resize-none font-mono text-sm leading-relaxed"
                 />
               </SettingRow>
             </SectionCard>
           )}
-        </div>
+    </div>
+  )
+
+  const footerLeftNode = (
+    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <Button
+        variant="secondary"
+        size="md"
+        disabled={testing || loadingHost}
+        onClick={handleTestConnection}
+      >
+        <Play className="size-3.5" />
+        <span>{testing ? (isZh ? '测试中…' : 'Testing…') : t('common.test')}</span>
+      </Button>
+      {testResult && (
+        <span
+          className={cn(
+            'min-w-0 flex-1 truncate text-xs tabular-nums',
+            testResult.ok ? 'text-success' : 'text-danger'
+          )}
+          title={
+            testResult.ok
+              ? `${testResult.latencyMs} ms${testResult.osName ? ` (${testResult.osName})` : ''}`
+              : testResult.error
+          }
+        >
+          {testResult.ok
+            ? `${testResult.latencyMs} ms${testResult.osName ? ` (${testResult.osName})` : ''}`
+            : testResult.hostKeyPending
+              ? isZh
+                ? '需要确认主机指纹'
+                : 'Host key pending'
+              : testResult.error}
+        </span>
       )}
+    </div>
+  )
+
+  const footerRightNode = (
+    <>
+      <Button variant="secondary" size="md" onClick={closeEditHostModal}>
+        {t('common.cancel')}
+      </Button>
+      <Button size="md" disabled={saving || loadingHost} onClick={handleSave}>
+        {saving
+          ? isZh
+            ? '保存中'
+            : 'Saving'
+          : editingHostId
+            ? t('common.save')
+            : t('common.create')}
+      </Button>
+    </>
+  )
+
+  const trimmedHost = form.host.trim()
+  const headerTarget = trimmedHost
+    ? `${form.auth.username.trim() || 'root'}@${trimmedHost}:${form.port || 22}`
+    : ''
+
+  return (
+    <TabbedModal
+      open
+      onOpenChange={(open) => {
+        if (!open) closeEditHostModal()
+      }}
+      title={editingHostId ? t('hosts.editHost') : t('hosts.createHost')}
+      icon={
+        <DistroAvatar
+          osHint={form.osHint}
+          hostName={form.name || form.host}
+          tags={form.tags}
+          size={22}
+        />
+      }
+      headerExtra={
+        headerTarget ? (
+          <span
+            title={headerTarget}
+            className="max-w-60 truncate rounded-md bg-hover px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums"
+          >
+            {headerTarget}
+          </span>
+        ) : undefined
+      }
+      size="md"
+      navWidthClass="w-40"
+      contentFillHeight={section === 'init'}
+      tabs={HOST_TABS}
+      activeTab={section}
+      onTabChange={setSection}
+      footerLeft={footerLeftNode}
+      footerRight={footerRightNode}
+    >
+      {formContent}
     </TabbedModal>
   )
 }

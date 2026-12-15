@@ -18,7 +18,7 @@ const (
 	hostProbeBatchInterval  = 150 * time.Millisecond
 	hostProbeTCPTimeout     = 3 * time.Second
 	hostProbeDialTimeout    = 10 * time.Second
-	hostProbeMetricsTimeout = 6 * time.Second
+	hostProbeMetricsTimeout = 8 * time.Second
 )
 
 func (a *App) backgroundWork() (context.Context, func(), error) {

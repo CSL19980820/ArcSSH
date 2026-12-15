@@ -3,10 +3,13 @@ import { createPortal } from 'react-dom'
 import {
   Archive,
   ArrowLeftRight,
-  ChevronRight,
+  ClipboardPaste,
+  Code2,
   Copy,
+  CopyPlus,
   Download,
   Edit3,
+  ExternalLink,
   FileCode2,
   FilePlus,
   FolderInput,
@@ -22,8 +25,16 @@ import {
   Trash2,
   Upload
 } from '@/components/icons'
+import {
+  ARC_FLOATING_MENU_ATTR,
+  FloatingContextSubMenu,
+  useSubmenuController,
+  type MenuAnchorRect
+} from '@/components/ui/hover-menu'
+import { isMacOS, modKeyLabel } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import type { SftpEntry } from '@/types/arcssh'
+import type { DetectedEditor } from '@/components/sftp/sftpApi'
 import { parentDir } from '@/components/sftp/sftpCache'
 
 const EXTRACTABLE_ARCHIVE_RE = /\.(tar\.gz|tgz|tar|tar\.bz2|tar\.xz|zip)$/i
@@ -39,6 +50,8 @@ export interface ContextMenuState {
   x: number
   y: number
   entry: SftpEntry | null
+  source?: 'context' | 'hover' | 'click'
+  anchorRect?: MenuAnchorRect
 }
 
 interface MenuItemSpec {
@@ -59,92 +72,9 @@ interface SubMenuSpec {
 }
 
 const MENU_ITEM_CLS =
-  'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-sm text-foreground outline-none select-none transition-colors duration-150 hover:bg-hover disabled:opacity-45 [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted-foreground'
+  'flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-base text-popover-foreground outline-none select-none transition-[color,background-color,transform] duration-115 active:scale-[0.985] hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-45 [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted-foreground'
 const DANGER_ITEM_CLS =
-  'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-sm text-danger outline-none select-none transition-colors duration-150 hover:bg-[var(--status-danger-bg)] [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-danger'
-
-function ContextSubMenu({
-  icon,
-  label,
-  children
-}: {
-  icon: React.ReactNode
-  label: string
-  children: React.ReactNode
-}) {
-  const [open, setOpen] = useState(false)
-  const [flipLeft, setFlipLeft] = useState(false)
-  const [shiftUp, setShiftUp] = useState(0)
-  const triggerRef = useRef<HTMLDivElement | null>(null)
-  const panelRef = useRef<HTMLDivElement | null>(null)
-  const closeTimerRef = useRef<number | null>(null)
-
-  const clearTimer = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current)
-      closeTimerRef.current = null
-    }
-  }
-
-  useEffect(() => clearTimer, [])
-
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current || !panelRef.current) return
-    const tr = triggerRef.current.getBoundingClientRect()
-    const pr = panelRef.current.getBoundingClientRect()
-    const pad = 8
-    setFlipLeft(tr.right + pr.width + pad > window.innerWidth && tr.left - pr.width >= pad)
-    const overflowBottom = tr.top + pr.height + pad - window.innerHeight
-    setShiftUp(overflowBottom > 0 ? Math.min(overflowBottom, tr.top - pad) : 0)
-  }, [open])
-
-  return (
-    <div
-      ref={triggerRef}
-      className="relative"
-      onMouseEnter={() => {
-        clearTimer()
-        setOpen(true)
-      }}
-      onMouseLeave={() => {
-        clearTimer()
-        closeTimerRef.current = window.setTimeout(() => {
-          setOpen(false)
-          closeTimerRef.current = null
-        }, 110)
-      }}
-    >
-      <button
-        type="button"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={(e) => {
-          e.stopPropagation()
-          setOpen((v) => !v)
-        }}
-        className={cn(MENU_ITEM_CLS, open && 'bg-hover')}
-      >
-        {icon}
-        <span className="flex-1 truncate">{label}</span>
-        <ChevronRight className="size-3 shrink-0 text-subtle-foreground" />
-      </button>
-
-      {open && (
-        <div
-          ref={panelRef}
-          role="menu"
-          style={shiftUp > 0 ? { top: -shiftUp } : undefined}
-          className={cn(
-            'absolute top-0 z-50 min-w-44 rounded-lg border border-line bg-popover p-1 shadow-[var(--shadow-popover)]',
-            flipLeft ? 'right-full mr-1' : 'left-full ml-1'
-          )}
-        >
-          {children}
-        </div>
-      )}
-    </div>
-  )
-}
+  'flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-base text-danger outline-none select-none transition-[color,background-color,transform] duration-115 active:scale-[0.985] hover:bg-[var(--status-danger-bg)] focus-visible:bg-[var(--status-danger-bg)] [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-danger'
 
 export interface SftpContextMenuProps {
   menu: ContextMenuState | null
@@ -152,12 +82,22 @@ export interface SftpContextMenuProps {
   selectedEntries: SftpEntry[]
   selectedPaths: Set<string>
   relayAction?: SftpRelayAction
+  detectedEditors?: DetectedEditor[]
   onClose: () => void
+  onMenuPointerEnter?: () => void
+  onMenuPointerLeave?: () => void
   onOpenFile: (entry: SftpEntry) => void
+  onOpenLargeFile?: (entry: SftpEntry) => void
   onOpenDir: (dirPath: string) => void
+  onOpenExternal?: (entry: SftpEntry) => void
+  onOpenInIDE?: (remotePath: string, editorId: string, isDir: boolean) => void
   onDownload: (entries: SftpEntry[]) => void
+  onPackedDownload?: (entries: SftpEntry[]) => void
   onCopyPaths: (paths: string[]) => void
   onRename: (entry: SftpEntry) => void
+  onDuplicate?: (entry: SftpEntry) => void
+  onMoveTo?: (entry: SftpEntry) => void
+  onPasteUpload?: (dirPath: string) => void
   onTailFile: (path: string) => void
   onExtract: (entry: SftpEntry) => void
   onUploadFile: (dirPath: string) => void
@@ -173,33 +113,94 @@ export interface SftpContextMenuProps {
 }
 
 export function SftpContextMenu(props: SftpContextMenuProps) {
-  const { menu, currentDir, selectedEntries, selectedPaths, relayAction, onClose } = props
+  const {
+    menu,
+    currentDir,
+    selectedEntries,
+    selectedPaths,
+    relayAction,
+    onClose,
+    onMenuPointerEnter,
+    onMenuPointerLeave
+  } = props
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const [layout, setLayout] = useState<{ left: number; top: number; flippedUp: boolean; ready: boolean }>({
+    left: -9999,
+    top: -9999,
+    flippedUp: false,
+    ready: false
+  })
+  const submenu = useSubmenuController()
+
+  useEffect(() => {
+    submenu.resetSubmenu()
+  }, [menu, submenu.resetSubmenu])
 
   useLayoutEffect(() => {
-    if (!menu || !menuRef.current) return
-    const el = menuRef.current
-    const rect = el.getBoundingClientRect()
+    if (!menu || !menuRef.current) {
+      setLayout((prev) =>
+        !prev.ready && prev.left === -9999
+          ? prev
+          : { left: -9999, top: -9999, flippedUp: false, ready: false }
+      )
+      return
+    }
+    const rect = menuRef.current.getBoundingClientRect()
     const pad = 8
-    el.style.left = `${Math.max(pad, Math.min(menu.x, window.innerWidth - rect.width - pad))}px`
-    el.style.top = `${Math.max(pad, Math.min(menu.y, window.innerHeight - rect.height - pad))}px`
+
+    if (menu.anchorRect) {
+      const a = menu.anchorRect
+      const left = Math.max(pad, Math.min(a.right - rect.width, window.innerWidth - rect.width - pad))
+      const fitsBelow = a.bottom + 4 + rect.height + pad <= window.innerHeight
+      const fitsAbove = a.top - 4 - rect.height >= pad
+      const flippedUp = !fitsBelow && fitsAbove
+      const top = flippedUp
+        ? Math.max(pad, a.top - 4 - rect.height)
+        : Math.max(pad, Math.min(a.bottom + 4, window.innerHeight - rect.height - pad))
+      setLayout({ left, top, flippedUp, ready: true })
+      return
+    }
+
+    setLayout({
+      left: Math.max(pad, Math.min(menu.x, window.innerWidth - rect.width - pad)),
+      top: Math.max(pad, Math.min(menu.y, window.innerHeight - rect.height - pad)),
+      flippedUp: false,
+      ready: true
+    })
   }, [menu])
 
   useEffect(() => {
     if (!menu) return
     const onPointerDown = (e: PointerEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : null
+      if (targetEl?.closest(`[${ARC_FLOATING_MENU_ATTR}="true"]`)) return
+      if (targetEl?.closest('[data-sftp-context-menu="true"]')) return
+      const triggerEl = targetEl?.closest('[data-sftp-menu-trigger]')
+      if (triggerEl && menu.entry && triggerEl.getAttribute('data-sftp-menu-trigger') === menu.entry.path) {
+        return
+      }
       if (menuRef.current && menuRef.current.contains(e.target as Node)) return
       onClose()
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
+    const onScroll = (e: Event) => {
+      if (menu.source !== 'hover') return
+      const targetEl = e.target instanceof Element ? e.target : null
+      if (targetEl?.closest(`[${ARC_FLOATING_MENU_ATTR}="true"]`)) return
+      onClose()
+    }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('resize', onClose)
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', onClose)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('resize', onClose)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('blur', onClose)
     }
   }, [menu, onClose])
@@ -208,25 +209,30 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
 
   const target = menu.entry
   const isMulti = Boolean(target && selectedPaths.size > 1 && selectedPaths.has(target.path))
+  const installedEditors = (props.detectedEditors ?? []).filter((e) => e.installed)
+  const pasteShortcut = isMacOS() ? `${modKeyLabel()}V` : `${modKeyLabel()}+V`
   const run = (fn: () => void) => {
     onClose()
     fn()
   }
 
-  const renderItem = (item: MenuItemSpec) => (
+  const renderItem = (item: MenuItemSpec, insideSub = false) => (
     <button
       key={item.id}
       type="button"
+      role="menuitem"
+      title={item.label}
       disabled={item.disabled}
+      onPointerEnter={!insideSub ? submenu.handleItemPointerEnter : undefined}
       className={item.danger ? DANGER_ITEM_CLS : MENU_ITEM_CLS}
       onClick={() => run(item.onClick)}
     >
       {item.icon}
-      <span>{item.label}</span>
+      <span className="min-w-0 flex-1 truncate">{item.label}</span>
       {item.shortcut && (
         <span
           className={cn(
-            'ml-auto pl-3 font-mono text-xs',
+            'ml-auto shrink-0 pl-3 font-mono text-xs',
             item.danger ? 'text-danger/70' : 'text-subtle-foreground'
           )}
         >
@@ -237,9 +243,22 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
   )
 
   const renderSub = (sub: SubMenuSpec) => (
-    <ContextSubMenu key={sub.id} icon={sub.icon} label={sub.label}>
-      {sub.items.map(renderItem)}
-    </ContextSubMenu>
+    <FloatingContextSubMenu
+      key={sub.id}
+      icon={sub.icon}
+      label={sub.label}
+      open={submenu.activeSubId === sub.id}
+      onOpen={() => submenu.openSubmenuImmediate(sub.id)}
+      onClose={() => submenu.closeSubmenuById(sub.id)}
+      onTriggerPointerEnter={(e) => submenu.handleSubTriggerPointerEnter(sub.id, e)}
+      onMenuPointerEnter={onMenuPointerEnter}
+      onMenuPointerLeave={onMenuPointerLeave}
+      onAnchorPointerMove={(pt) => submenu.handleTriggerPointerMove(sub.id, pt)}
+      onSubmenuRectChange={submenu.handleSubmenuRectChange}
+      onPanelPointerEnter={submenu.handleSubPanelPointerEnter}
+    >
+      {sub.items.map((subItem) => renderItem(subItem, true))}
+    </FloatingContextSubMenu>
   )
 
   const sep = <div className="my-1 h-px bg-line-subtle" />
@@ -263,7 +282,18 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
         icon: <FolderInput />,
         label: target?.isDir ? '上传文件夹到此目录' : '上传文件夹',
         onClick: () => props.onUploadDir(uploadTargetDir)
-      }
+      },
+      ...(props.onPasteUpload
+        ? [
+            {
+              id: 'up-paste',
+              icon: <ClipboardPaste />,
+              label: '粘贴剪贴板文件上传',
+              shortcut: pasteShortcut,
+              onClick: () => props.onPasteUpload!(uploadTargetDir)
+            }
+          ]
+        : [])
     ]
   }
 
@@ -307,14 +337,60 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
     ]
   }
 
+  const buildIdeSub = (remotePath: string, isDir: boolean): SubMenuSpec | null => {
+    if (!props.onOpenInIDE || installedEditors.length === 0) return null
+    return {
+      id: 'open-ide',
+      icon: <Code2 />,
+      label: isDir ? '用本机 IDE 打开目录' : '用本机 IDE 打开文件',
+      items: installedEditors.map((ed) => ({
+        id: `ide-${ed.id}`,
+        icon: <Code2 />,
+        label: ed.name,
+        onClick: () => props.onOpenInIDE!(remotePath, ed.id, isDir)
+      }))
+    }
+  }
+
+  const singleIdeSub = target ? buildIdeSub(target.path, target.isDir) : buildIdeSub(currentDir, true)
+  const showHoverBridge = menu.source === 'hover' && Boolean(menu.anchorRect) && layout.ready
+
   return createPortal(
     <div
-      ref={menuRef}
-      role="menu"
-      style={{ left: menu.x, top: menu.y }}
-      className="fixed z-50 min-w-48 rounded-lg border border-line bg-popover p-1 shadow-[var(--shadow-popover)]"
+      {...{ [ARC_FLOATING_MENU_ATTR]: 'true' }}
+      data-sftp-context-menu="true"
+      style={{
+        left: layout.left,
+        top: layout.top,
+        visibility: layout.ready ? 'visible' : 'hidden'
+      }}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'mouse') return
+        onMenuPointerEnter?.()
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType !== 'mouse') return
+        onMenuPointerLeave?.()
+      }}
+      onPointerMove={(e) => {
+        if (e.pointerType !== 'mouse') return
+        submenu.handleMenuPointerMove({ x: e.clientX, y: e.clientY })
+      }}
       onContextMenu={(e) => e.preventDefault()}
+      className="fixed z-50 overflow-visible"
     >
+      {showHoverBridge && (
+        <div
+          aria-hidden="true"
+          className={cn('absolute inset-x-0 h-2', layout.flippedUp ? '-bottom-2' : '-top-2')}
+        />
+      )}
+      <div
+        ref={menuRef}
+        role="menu"
+        data-state={layout.ready ? 'open' : undefined}
+        className="max-h-[calc(100vh-16px)] min-w-52 max-w-64 overflow-y-auto rounded-lg p-1 text-popover-foreground shadow-[var(--shadow-popover)] arc-glass-popover arc-popover-anim"
+      >
       {isMulti ? (
         <>
           {renderItem({
@@ -323,6 +399,13 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
             label: `下载选中 (${selectedEntries.length})`,
             onClick: () => props.onDownload(selectedEntries)
           })}
+          {props.onPackedDownload &&
+            renderItem({
+              id: 'multi-packed-dl',
+              icon: <PackageOpen />,
+              label: `流式打包下载 (${selectedEntries.length})`,
+              onClick: () => props.onPackedDownload!(selectedEntries)
+            })}
           {renderItem({
             id: 'multi-cp',
             icon: <Copy />,
@@ -338,7 +421,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
               {
                 id: 'multi-zip',
                 icon: <Archive />,
-                label: `压缩为 .tar.gz (${selectedEntries.length})`,
+                label: `压缩为 .tar.gz / .zip (${selectedEntries.length})`,
                 onClick: () => props.onCompress(selectedEntries)
               },
               {
@@ -378,12 +461,21 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
                   onClick: () => props.onOpenFile(target)
                 }
           )}
+          {singleIdeSub && renderSub(singleIdeSub)}
           {renderItem({
             id: 'dl-one',
             icon: <Download />,
             label: target.isDir ? '下载文件夹' : '下载文件',
             onClick: () => props.onDownload([target])
           })}
+          {target.isDir &&
+            props.onPackedDownload &&
+            renderItem({
+              id: 'packed-dl-one',
+              icon: <PackageOpen />,
+              label: '流式打包下载',
+              onClick: () => props.onPackedDownload!([target])
+            })}
           {renderItem({
             id: 'cp-one',
             icon: <Copy />,
@@ -397,6 +489,20 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
             shortcut: 'F2',
             onClick: () => props.onRename(target)
           })}
+          {props.onDuplicate &&
+            renderItem({
+              id: 'dup-one',
+              icon: <CopyPlus />,
+              label: '同目录复制副本',
+              onClick: () => props.onDuplicate!(target)
+            })}
+          {props.onMoveTo &&
+            renderItem({
+              id: 'move-one',
+              icon: <FolderInput />,
+              label: '移动到...',
+              onClick: () => props.onMoveTo!(target)
+            })}
           {sep}
           {!target.isDir &&
             renderSub({
@@ -407,9 +513,29 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
                 {
                   id: 'sub-edit',
                   icon: <FileCode2 />,
-                  label: '在线编辑',
+                  label: '内置编辑器',
                   onClick: () => props.onOpenFile(target)
                 },
+                ...(props.onOpenLargeFile
+                  ? [
+                      {
+                        id: 'sub-large-viewer',
+                        icon: <ScrollText />,
+                        label: '大文件极速阅读器',
+                        onClick: () => props.onOpenLargeFile!(target)
+                      }
+                    ]
+                  : []),
+                ...(props.onOpenExternal
+                  ? [
+                      {
+                        id: 'sub-ext',
+                        icon: <ExternalLink />,
+                        label: '外部程序打开',
+                        onClick: () => props.onOpenExternal!(target)
+                      }
+                    ]
+                  : []),
                 {
                   id: 'sub-tail',
                   icon: <ScrollText />,
@@ -445,7 +571,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
               {
                 id: 'single-zip',
                 icon: <Archive />,
-                label: '压缩为 .tar.gz',
+                label: '压缩为 .tar.gz / .zip',
                 onClick: () => props.onCompress([target])
               },
               ...(relayAction
@@ -485,6 +611,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
             label: '刷新目录',
             onClick: props.onRefresh
           })}
+          {singleIdeSub && renderSub(singleIdeSub)}
           {renderSub(uploadSub)}
           {renderSub(createSub)}
           {sep}
@@ -497,6 +624,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
           })}
         </>
       )}
+      </div>
     </div>,
     document.body
   )

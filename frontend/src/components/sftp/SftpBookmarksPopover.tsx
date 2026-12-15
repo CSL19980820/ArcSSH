@@ -251,7 +251,7 @@ export function SftpBookmarksPopover({
         align={isBottom ? 'end' : 'start'}
         sideOffset={6}
         collisionPadding={12}
-        className="flex h-[min(420px,64vh)] w-[390px] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line bg-popover p-2.5 shadow-[var(--shadow-popover)]"
+        className="flex h-[min(420px,64vh)] w-[440px] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line bg-popover p-2.5 shadow-[var(--shadow-popover)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between gap-2">
@@ -353,14 +353,14 @@ export function SftpBookmarksPopover({
                 <div
                   key={item.id}
                   className={cn(
-                    'group flex h-8 items-center justify-between gap-2 rounded-md px-2 transition-colors duration-150 hover:bg-hover',
+                    'flex items-center justify-between gap-2 rounded-md px-2 py-1.5 transition-colors duration-150 hover:bg-hover',
                     isCurrent && 'bg-selected'
                   )}
                 >
                   <button
                     type="button"
                     title={`${item.name} — ${item.path}`}
-                    className="flex min-w-0 flex-1 items-baseline gap-2 text-left"
+                    className="flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left"
                     onClick={() => {
                       setOpen(false)
                       onNavigate(item.path)
@@ -368,23 +368,23 @@ export function SftpBookmarksPopover({
                   >
                     <span
                       className={cn(
-                        'shrink-0 max-w-[44%] truncate text-sm text-foreground',
+                        'max-w-full truncate text-sm text-foreground',
                         isCurrent && 'font-medium'
                       )}
                     >
                       {item.name}
                     </span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-xs text-subtle-foreground">
+                    <span className="w-full truncate font-mono text-xs text-subtle-foreground">
                       {item.path}
                     </span>
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-                    <button
-                      type="button"
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="xs"
                       title="终端进入"
                       aria-label={`终端进入 ${item.name}`}
-                      className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-selected hover:text-foreground"
                       onClick={(e) => {
                         e.stopPropagation()
                         setOpen(false)
@@ -392,31 +392,34 @@ export function SftpBookmarksPopover({
                       }}
                     >
                       <Terminal className="size-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="编辑"
+                      <span>终端</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="编辑书签"
                       aria-label={`编辑 ${item.name}`}
-                      className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-selected hover:text-foreground"
                       onClick={(e) => {
                         e.stopPropagation()
                         openEditForm(item)
                       }}
                     >
                       <Pencil className="size-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="删除"
+                      <span>编辑</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="删除书签"
                       aria-label={`删除 ${item.name}`}
-                      className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--status-danger-bg)] hover:text-danger"
                       onClick={(e) => {
                         e.stopPropagation()
                         void handleDelete(item)
                       }}
                     >
                       <Trash2 className="size-3.5" />
-                    </button>
+                      <span>删除</span>
+                    </Button>
                   </div>
                 </div>
               )

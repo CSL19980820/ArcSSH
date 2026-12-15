@@ -1,23 +1,34 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
+  Check,
+  Crosshair,
   Download,
+  Edit3,
   ExternalLink,
   GitCompareArrows,
   Lock,
   Maximize2,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  ScrollText,
   Search,
+  ShieldCheck,
   Undo2,
   WrapText,
   X
 } from '@/components/icons'
 import { backendApi, isWailsRuntime } from '@/api/backend'
+import {
+  type ConfigValidationResult,
+  isValidatableOpsConfig,
+  sftpExtApi
+} from '@/components/sftp/sftpApi'
 import { copyTextCrossPlatform, isMacOS, modKeyLabel } from '@/lib/platform'
 import { focusTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
@@ -50,6 +61,13 @@ import {
 } from '@/components/ui/alert-dialog'
 import { AppModal, ConfirmDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import {
   Select,
   SelectContent,
@@ -113,7 +131,10 @@ const DEFAULT_DOC_STATUS: CodeMirrorDocumentStatus = {
   cursorCol: 1,
   isLargeFile: false,
   canUndo: false,
-  canRedo: false
+  canRedo: false,
+  viewerMode: 'edit',
+  canSwitchToEdit: false,
+  isLikelyLog: false
 }
 
 interface UnsavedDiffModalState {
@@ -141,18 +162,51 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
     [tabs, activePath]
   )
 
+  const paneRef = useRef<HTMLDivElement | null>(null)
+  const [paneWidth, setPaneWidth] = useState<number>(0)
   const docRefs = useRef<Map<string, CodeMirrorDocumentHandle>>(new Map())
+  const [pathCopied, setPathCopied] = useState(false)
+  const pathCopiedTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (pathCopiedTimerRef.current !== null) {
+        window.clearTimeout(pathCopiedTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const el = paneRef.current
+    if (!el) return
+    const update = () => {
+      if (el.clientWidth > 0) setPaneWidth(el.clientWidth)
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const [statusByPath, setStatusByPath] = useState<Record<string, CodeMirrorDocumentStatus>>({})
   const [confirmCloseTab, setConfirmCloseTab] = useState<EditorTabItem | null>(null)
   const [closingBusy, setClosingBusy] = useState(false)
   const [confirmRevertOpen, setConfirmRevertOpen] = useState(false)
   const [diffModal, setDiffModal] = useState<UnsavedDiffModalState | null>(null)
   const [diffOnlyChanges, setDiffOnlyChanges] = useState(true)
+  const [validatingConfig, setValidatingConfig] = useState(false)
+  const [validationFailure, setValidationFailure] = useState<{
+    remotePath: string
+    fileName: string
+    result: ConfigValidationResult
+  } | null>(null)
+  const [rollingBack, setRollingBack] = useState(false)
 
   const modLabel = modKeyLabel()
   const mac = isMacOS()
   const saveKey = mac ? `${modLabel}S` : `${modLabel}+S`
   const findKey = mac ? `${modLabel}F` : `${modLabel}+F`
+  const replaceKey = mac ? `${modLabel}R` : `${modLabel}+R`
+  const gotoKey = mac ? `${modLabel}G` : `${modLabel}+G`
   const undoKey = mac ? `${modLabel}Z` : `${modLabel}+Z`
   const redoKey = mac ? `⇧${modLabel}Z` : `${modLabel}+Y`
 
@@ -172,7 +226,12 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       const activeEl = document.activeElement
-      if (activeEl && activeEl.closest('.cm-search')) return
+      if (
+        (activeEl && activeEl.closest('[data-editor-find-bar], [data-editor-goto-bar], .cm-search')) ||
+        paneRef.current?.querySelector('[data-editor-find-bar], [data-editor-goto-bar]')
+      ) {
+        return
+      }
       if (confirmCloseTab || document.querySelector('[role="dialog"], [role="alertdialog"]')) return
       e.preventDefault()
       e.stopPropagation()
@@ -204,7 +263,14 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
           cur.cursorCol === status.cursorCol &&
           cur.isLargeFile === status.isLargeFile &&
           cur.canUndo === status.canUndo &&
-          cur.canRedo === status.canRedo
+          cur.canRedo === status.canRedo &&
+          cur.viewerMode === status.viewerMode &&
+          cur.canSwitchToEdit === status.canSwitchToEdit &&
+          cur.followingTail === status.followingTail &&
+          cur.byteProgressPct === status.byteProgressPct &&
+          cur.isLikelyLog === status.isLikelyLog &&
+          cur.lineCount === status.lineCount &&
+          cur.startLine === status.startLine
         ) {
           return prev
         }
@@ -332,6 +398,94 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
 
   const activeStatus = statusByPath[activeTab.remotePath] ?? DEFAULT_DOC_STATUS
   const activeHandle = docRefs.current.get(activeTab.remotePath)
+  const canValidateConfig = isValidatableOpsConfig(activeTab.remotePath)
+
+  const handleValidateConfig = async () => {
+    if (!activeTab || validatingConfig) return
+    if (activeStatus.dirty && activeHandle) {
+      const saved = await activeHandle.save()
+      if (!saved) return
+    }
+    setValidatingConfig(true)
+    try {
+      const res = await sftpExtApi.sftpValidateRemoteConfig(sessionId, activeTab.remotePath)
+      if (!res.supported) {
+        toast.info('当前文件类型暂不支持自动语法预检')
+        return
+      }
+      if (res.passed) {
+        toast.success(`${res.tool} 配置预检通过`)
+      } else {
+        setValidationFailure({
+          remotePath: activeTab.remotePath,
+          fileName: activeTab.fileName,
+          result: res
+        })
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setValidatingConfig(false)
+    }
+  }
+
+  const handleRollbackFromBackup = async () => {
+    if (!validationFailure || rollingBack) return
+    setRollingBack(true)
+    try {
+      await sftpExtApi.sftpRestoreFromBackup(sessionId, validationFailure.remotePath)
+      toast.success(`已从 .bak 备份无损回滚 ${validationFailure.fileName}`)
+      const targetHandle = docRefs.current.get(validationFailure.remotePath)
+      setValidationFailure(null)
+      targetHandle?.reload()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRollingBack(false)
+    }
+  }
+
+  const isCompactToolbar = paneWidth > 0 && paneWidth < (headerPrefix ? 780 : 680)
+  const isCompactFooter = paneWidth > 0 && paneWidth < 560
+  const lastSlashIdx = activeTab.remotePath.lastIndexOf('/')
+  const pathDirPart = lastSlashIdx >= 0 ? activeTab.remotePath.slice(0, lastSlashIdx + 1) : ''
+  const pathBasePart = lastSlashIdx >= 0 ? activeTab.remotePath.slice(lastSlashIdx + 1) : activeTab.remotePath
+
+  const saveDisabled =
+    activeStatus.loading ||
+    activeStatus.saving ||
+    activeStatus.binaryGuard ||
+    Boolean(activeStatus.loadError) ||
+    !activeStatus.dirty ||
+    activeStatus.readOnly
+  const undoDisabled = !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canUndo
+  const redoDisabled = !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canRedo
+  const revertDisabled =
+    !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.dirty || activeStatus.saving
+  const diffDisabled = !activeStatus.editorReady || !activeStatus.dirty
+  const openDiffModal = () => {
+    const snapshot = docRefs.current.get(activeTab.remotePath)?.getDiffData()
+    if (snapshot) {
+      setDiffModal({ fileName: activeTab.fileName, remotePath: activeTab.remotePath, snapshot })
+    }
+  }
+  const isLargeViewerMode = activeStatus.viewerMode === 'large'
+  const canSwitchToLargeMode =
+    !isLargeViewerMode &&
+    !activeStatus.dirty &&
+    !activeStatus.loading &&
+    !activeStatus.binaryGuard &&
+    !activeStatus.loadError
+
+  const openInModalAction = () => {
+    if (activeStatus.dirty) {
+      toast.info('请先保存修改后再在弹窗中打开')
+      return
+    }
+    useUiStore
+      .getState()
+      .openFileEditorInModal(sessionId, activeTab.remotePath, activeTab.fileName, activeTab.viewerMode)
+  }
 
   const toolbarGroups: Array<
     Array<{
@@ -345,78 +499,108 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
       onClick: (e: React.MouseEvent<HTMLButtonElement>) => void
     }>
   > = [
-    [
-      {
-        key: 'save',
-        label: '保存',
-        tip: `保存 (${saveKey})`,
-        icon: <Save className="size-3.5" />,
-        disabled:
-          activeStatus.loading ||
-          activeStatus.saving ||
-          activeStatus.binaryGuard ||
-          Boolean(activeStatus.loadError) ||
-          !activeStatus.dirty ||
-          activeStatus.readOnly,
-        className: activeStatus.dirty && !activeStatus.readOnly ? 'text-foreground' : undefined,
-        onClick: () => void activeHandle?.save()
-      },
-      {
-        key: 'undo',
-        label: '撤销',
-        tip: `撤销 (${undoKey})`,
-        icon: <Undo2 className="size-3.5" />,
-        disabled: !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canUndo,
-        onClick: () => activeHandle?.undo()
-      },
-      {
-        key: 'redo',
-        label: '重做',
-        tip: `重做 (${redoKey})`,
-        icon: <Undo2 className="size-3.5 scale-x-[-1]" />,
-        disabled: !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.canRedo,
-        onClick: () => activeHandle?.redo()
-      },
-      {
-        key: 'revert',
-        label: '复原',
-        tip: '复原未保存改动',
-        icon: <RotateCcw className="size-3.5" />,
-        disabled: !activeStatus.editorReady || activeStatus.readOnly || !activeStatus.dirty || activeStatus.saving,
-        onClick: () => setConfirmRevertOpen(true)
-      },
-      {
-        key: 'diff',
-        label: '对比改动',
-        tip: '对比未保存改动',
-        icon: <GitCompareArrows className="size-3.5" />,
-        disabled: !activeStatus.editorReady || !activeStatus.dirty,
-        className: activeStatus.dirty ? 'text-foreground' : undefined,
-        onClick: () => {
-          const snapshot = docRefs.current.get(activeTab.remotePath)?.getDiffData()
-          if (snapshot) {
-            setDiffModal({ fileName: activeTab.fileName, remotePath: activeTab.remotePath, snapshot })
-          }
-        }
-      }
-    ],
+    ...(isLargeViewerMode
+      ? []
+      : [
+          [
+            {
+              key: 'save',
+              label: '保存',
+              tip: `保存 (${saveKey})`,
+              icon: <Save className="size-3.5" />,
+              disabled: saveDisabled,
+              className: activeStatus.dirty && !activeStatus.readOnly ? 'text-foreground' : undefined,
+              onClick: () => void activeHandle?.save()
+            },
+            {
+              key: 'undo',
+              label: '撤销',
+              tip: `撤销 (${undoKey})`,
+              icon: <Undo2 className="size-3.5" />,
+              disabled: undoDisabled,
+              onClick: () => activeHandle?.undo()
+            },
+            {
+              key: 'redo',
+              label: '重做',
+              tip: `重做 (${redoKey})`,
+              icon: <Undo2 className="size-3.5 scale-x-[-1]" />,
+              disabled: redoDisabled,
+              onClick: () => activeHandle?.redo()
+            },
+            {
+              key: 'revert',
+              label: '复原',
+              tip: '复原未保存改动',
+              icon: <RotateCcw className="size-3.5" />,
+              disabled: revertDisabled,
+              onClick: () => setConfirmRevertOpen(true)
+            },
+            {
+              key: 'diff',
+              label: '对比改动',
+              tip: '对比未保存改动',
+              icon: <GitCompareArrows className="size-3.5" />,
+              disabled: diffDisabled,
+              className: activeStatus.dirty ? 'text-foreground' : undefined,
+              onClick: openDiffModal
+            },
+            ...(canValidateConfig
+              ? [
+                  {
+                    key: 'validate-cfg',
+                    label: '预检配置',
+                    tip: '执行远端语法预检（失败可一键从 .bak 回滚）',
+                    icon: <ShieldCheck className={cn('size-3.5', validatingConfig && 'animate-pulse')} />,
+                    disabled: activeStatus.loading || activeStatus.saving || validatingConfig,
+                    className: 'text-success',
+                    onClick: () => void handleValidateConfig()
+                  }
+                ]
+              : [])
+          ]
+        ]),
     [
       {
         key: 'search',
         label: '查找',
-        tip: `查找与替换 (${findKey})`,
+        tip: `查找 (${findKey})`,
         icon: <Search className="size-3.5" />,
         disabled: !activeStatus.editorReady,
         onClick: () => activeHandle?.openSearch()
       },
+      ...(!isLargeViewerMode && !activeStatus.readOnly
+        ? [
+            {
+              key: 'replace',
+              label: '替换',
+              tip: `替换 (${replaceKey})`,
+              icon: <Edit3 className="size-3.5" />,
+              disabled: !activeStatus.editorReady,
+              onClick: () => activeHandle?.openReplace?.()
+            }
+          ]
+        : []),
       {
-        key: 'wrap',
-        label: '自动换行',
-        tip: editorWordWrap ? '自动换行：已开启' : '自动换行：已关闭',
-        icon: <WrapText className="size-3.5" />,
-        pressed: editorWordWrap,
-        onClick: () => void useHostsStore.getState().updatePrefs({ editorWordWrap: !editorWordWrap })
+        key: 'goto',
+        label: '跳行',
+        tip: `跳行 (${gotoKey})`,
+        icon: <Crosshair className="size-3.5" />,
+        disabled: !activeStatus.editorReady,
+        onClick: () => activeHandle?.openGotoLine?.()
       },
+      ...(!isLargeViewerMode
+        ? [
+            {
+              key: 'wrap',
+              label: '自动换行',
+              tip: editorWordWrap ? '自动换行：已开启' : '自动换行：已关闭',
+              icon: <WrapText className="size-3.5" />,
+              pressed: editorWordWrap,
+              onClick: () => void useHostsStore.getState().updatePrefs({ editorWordWrap: !editorWordWrap })
+            }
+          ]
+        : []),
       {
         key: 'font-down',
         label: '缩小字号',
@@ -435,6 +619,27 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
       }
     ],
     [
+      ...(isLargeViewerMode && activeStatus.canSwitchToEdit
+        ? [
+            {
+              key: 'switch-edit',
+              label: '切换可编辑',
+              tip: '文件在编辑上限内，切换可编辑模式',
+              icon: <Edit3 className="size-3.5 text-brand" />,
+              onClick: () => activeHandle?.switchViewerMode?.('edit')
+            }
+          ]
+        : canSwitchToLargeMode
+          ? [
+              {
+                key: 'switch-large',
+                label: '极速阅读模式',
+                tip: '切到极速只读阅读模式（流式分段 + 追尾）',
+                icon: <ScrollText className="size-3.5" />,
+                onClick: () => activeHandle?.switchViewerMode?.('large')
+              }
+            ]
+          : []),
       {
         key: 'download',
         label: '下载文件',
@@ -456,13 +661,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
         label: '在弹窗中打开',
         tip: '在弹窗中打开',
         icon: <ExternalLink className="size-3.5" />,
-        onClick: () => {
-          if (activeStatus.dirty) {
-            toast.info('请先保存修改后再在弹窗中打开')
-            return
-          }
-          useUiStore.getState().openFileEditorInModal(sessionId, activeTab.remotePath, activeTab.fileName)
-        }
+        onClick: openInModalAction
       },
       {
         key: 'max',
@@ -490,18 +689,22 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
 
   return (
     <div
+      ref={paneRef}
       data-inline-editor-session={sessionId}
-      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-surface-2"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-terminal"
     >
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-line-subtle bg-surface-1 select-none">
-        <div className="flex h-full min-w-0 flex-1 items-center overflow-hidden">
+        <div className="flex h-full min-w-0 flex-1 items-center overflow-visible">
           {headerPrefix && (
-            <div className="flex shrink-0 items-center border-r border-line-subtle px-2">
+            <div className="flex h-full shrink-0 items-center border-r border-line-subtle px-2">
               {headerPrefix}
             </div>
           )}
 
-          <div role="tablist" className="no-scrollbar flex h-full min-w-0 flex-1 items-center overflow-x-auto">
+          <div
+            role="tablist"
+            className="no-scrollbar flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-visible"
+          >
             {tabs.map((tabItem) => {
               const isActive = tabItem.remotePath === activeTab.remotePath
               return (
@@ -519,13 +722,20 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
                     }
                   }}
                   className={cn(
-                    'group relative flex h-full max-w-[200px] shrink-0 cursor-pointer items-center gap-1.5 border-r border-line-subtle px-2.5 text-base transition-colors duration-150',
+                    'group relative flex h-full max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 border-r border-line-subtle px-3 text-base transition-[background-color,color] duration-150',
                     isActive
-                      ? 'bg-surface-2 font-medium text-foreground'
-                      : 'text-muted-foreground hover:bg-hover hover:text-foreground'
+                      ? 'bg-terminal font-medium text-foreground after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:z-10 after:h-px after:bg-terminal'
+                      : cn(
+                          'hover:bg-hover/70 hover:text-foreground',
+                          tabItem.dirty ? 'text-foreground/90' : 'text-muted-foreground'
+                        )
                   )}
                 >
-                  {tabItem.readOnly && <Lock className="size-3 shrink-0 text-warning" aria-label="只读" />}
+                  {tabItem.viewerMode === 'large' || (isActive && isLargeViewerMode) ? (
+                    <ScrollText className="size-3 shrink-0 text-info" aria-label="极速阅读模式" />
+                  ) : tabItem.readOnly ? (
+                    <Lock className="size-3 shrink-0 text-warning" aria-label="只读" />
+                  ) : null}
                   <span className={cn('min-w-0 truncate', tabItem.preview && 'pr-0.5 italic')}>
                     {tabItem.fileName}
                   </span>
@@ -536,12 +746,12 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
                       e.stopPropagation()
                       requestCloseTab(tabItem)
                     }}
-                    className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-selected hover:text-foreground"
+                    className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
                   >
                     {tabItem.dirty && (
                       <span
                         aria-hidden="true"
-                        className="size-1.5 rounded-full bg-warning group-hover:hidden"
+                        className="size-[7px] rounded-full bg-warning ring-2 ring-warning/18 group-hover:hidden"
                       />
                     )}
                     <X
@@ -562,29 +772,228 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5 border-l border-line-subtle px-1.5">
-          {toolbarGroups.map((group, gIdx) => (
-            <React.Fragment key={gIdx}>
-              {gIdx > 0 && <div className="mx-0.5 h-3.5 w-px bg-line-subtle" aria-hidden="true" />}
-              {group.map((btn) => (
-                <Tooltip key={btn.key}>
+          {isCompactToolbar ? (
+            <>
+              {!isLargeViewerMode && (
+                <Tooltip>
                   <TooltipTrigger asChild>
+                    <span className="inline-flex">
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="保存"
+                        disabled={saveDisabled}
+                        className={activeStatus.dirty && !activeStatus.readOnly ? 'text-foreground' : undefined}
+                        onClick={() => void activeHandle?.save()}
+                      >
+                        <Save className="size-3.5" />
+                      </Button>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>{`保存 (${saveKey})`}</TooltipContent>
+                </Tooltip>
+              )}
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">
                     <Button
                       variant="ghost"
                       size="icon-xs"
-                      aria-label={btn.label}
-                      aria-pressed={btn.pressed}
-                      disabled={btn.disabled}
-                      className={btn.className}
-                      onClick={btn.onClick}
+                      aria-label="查找"
+                      disabled={!activeStatus.editorReady}
+                      onClick={() => activeHandle?.openSearch()}
                     >
-                      {btn.icon}
+                      <Search className="size-3.5" />
                     </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{btn.tip}</TooltipContent>
-                </Tooltip>
-              ))}
-            </React.Fragment>
-          ))}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{`查找 (${findKey})`}</TooltipContent>
+              </Tooltip>
+
+              <DropdownMenu openOnHover>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-xs" aria-label="更多操作">
+                    <MoreHorizontal className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52">
+                  {!isLargeViewerMode && !activeStatus.readOnly && (
+                    <DropdownMenuItem
+                      disabled={!activeStatus.editorReady}
+                      onClick={() => activeHandle?.openReplace?.()}
+                    >
+                      <Edit3 />
+                      <span className="flex-1">替换</span>
+                      <span className="font-mono text-xs text-subtle-foreground">{replaceKey}</span>
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    disabled={!activeStatus.editorReady}
+                    onClick={() => activeHandle?.openGotoLine?.()}
+                  >
+                    <Crosshair />
+                    <span className="flex-1">跳行</span>
+                    <span className="font-mono text-xs text-subtle-foreground">{gotoKey}</span>
+                  </DropdownMenuItem>
+                  {!isLargeViewerMode && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem disabled={undoDisabled} onClick={() => activeHandle?.undo()}>
+                        <Undo2 />
+                        <span className="flex-1">撤销</span>
+                        <span className="font-mono text-xs text-subtle-foreground">{undoKey}</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem disabled={redoDisabled} onClick={() => activeHandle?.redo()}>
+                        <Undo2 className="scale-x-[-1]" />
+                        <span className="flex-1">重做</span>
+                        <span className="font-mono text-xs text-subtle-foreground">{redoKey}</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem disabled={diffDisabled} onClick={openDiffModal}>
+                        <GitCompareArrows />
+                        <span>对比未保存改动</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem disabled={revertDisabled} onClick={() => setConfirmRevertOpen(true)}>
+                        <RotateCcw />
+                        <span>复原未保存改动</span>
+                      </DropdownMenuItem>
+                      {canValidateConfig && (
+                        <DropdownMenuItem
+                          disabled={activeStatus.loading || activeStatus.saving || validatingConfig}
+                          onClick={() => void handleValidateConfig()}
+                        >
+                          <ShieldCheck className="text-success" />
+                          <span>远端配置预检</span>
+                        </DropdownMenuItem>
+                      )}
+                    </>
+                  )}
+                  <DropdownMenuSeparator />
+                  {!isLargeViewerMode && (
+                    <DropdownMenuItem
+                      onClick={() =>
+                        void useHostsStore.getState().updatePrefs({ editorWordWrap: !editorWordWrap })
+                      }
+                    >
+                      <WrapText />
+                      <span className="flex-1">自动换行</span>
+                      <Check className={cn('size-3.5', editorWordWrap ? 'text-foreground' : 'opacity-0')} />
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    disabled={effectiveFontSize <= 11}
+                    onClick={() => handleStepFontSize(-1)}
+                  >
+                    <Minus />
+                    <span>缩小字号 ({effectiveFontSize}px)</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={effectiveFontSize >= 20}
+                    onClick={() => handleStepFontSize(1)}
+                  >
+                    <Plus />
+                    <span>放大字号 ({effectiveFontSize}px)</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  {isLargeViewerMode && activeStatus.canSwitchToEdit && (
+                    <DropdownMenuItem onClick={() => activeHandle?.switchViewerMode?.('edit')}>
+                      <Edit3 className="text-brand" />
+                      <span>切换可编辑</span>
+                    </DropdownMenuItem>
+                  )}
+                  {canSwitchToLargeMode && (
+                    <DropdownMenuItem onClick={() => activeHandle?.switchViewerMode?.('large')}>
+                      <ScrollText />
+                      <span>极速阅读模式</span>
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    disabled={activeStatus.loading}
+                    onClick={() => void handleDownloadActiveFile()}
+                  >
+                    <Download />
+                    <span>下载文件</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={activeStatus.loading || activeStatus.saving}
+                    onClick={() => activeHandle?.reload()}
+                  >
+                    <RefreshCw />
+                    <span>重新加载</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={openInModalAction}>
+                    <ExternalLink />
+                    <span>在弹窗中打开</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={maximized ? '还原分栏' : '放大铺满'}
+                    aria-pressed={maximized}
+                    onClick={(e) => {
+                      e.currentTarget.blur()
+                      useUiStore.getState().toggleEditorMaximized(sessionId)
+                    }}
+                  >
+                    {maximized ? (
+                      <Minimize2 className="size-3.5" />
+                    ) : (
+                      <Maximize2 className="size-3.5" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{maximized ? '还原分栏 (Esc)' : '放大铺满'}</TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="收起编辑器"
+                    onClick={() => {
+                      useUiStore.getState().setEditorPanelOpen(sessionId, false)
+                      if (shellId) requestAnimationFrame(() => focusTerminal(shellId))
+                    }}
+                  >
+                    <X className="size-3" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>收起编辑器</TooltipContent>
+              </Tooltip>
+            </>
+          ) : (
+            toolbarGroups.map((group, gIdx) => (
+              <React.Fragment key={gIdx}>
+                {gIdx > 0 && <div className="mx-0.5 h-3.5 w-px bg-line-subtle" aria-hidden="true" />}
+                {group.map((btn) => (
+                  <Tooltip key={btn.key}>
+                    <TooltipTrigger asChild>
+                      <span className="inline-flex">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={btn.label}
+                          aria-pressed={btn.pressed}
+                          disabled={btn.disabled}
+                          className={btn.className}
+                          onClick={btn.onClick}
+                        >
+                          {btn.icon}
+                        </Button>
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>{btn.tip}</TooltipContent>
+                  </Tooltip>
+                ))}
+              </React.Fragment>
+            ))
+          )}
         </div>
       </div>
 
@@ -600,6 +1009,10 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
             remotePath={tabItem.remotePath}
             fileName={tabItem.fileName}
             active={tabItem.remotePath === activeTab.remotePath}
+            viewerMode={tabItem.viewerMode}
+            onViewerModeChange={(next) =>
+              useUiStore.getState().setEditorTabViewerMode(sessionId, tabItem.remotePath, next)
+            }
             onStatusChange={(st) => handleDocStatus(tabItem.remotePath, st)}
             onRequestClose={() => requestCloseTab(tabItem)}
             onCancelBinary={() => finishCloseTab(tabItem)}
@@ -607,75 +1020,138 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
         ))}
       </div>
 
-      <div className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line-subtle bg-surface-1 px-2.5 text-xs text-muted-foreground select-none">
-        <button
-          type="button"
-          title={`复制路径：${activeTab.remotePath}`}
-          onClick={() => {
-            void copyTextCrossPlatform(activeTab.remotePath).then((ok) => {
-              if (ok) toast.success('已复制远端路径')
-            })
-          }}
-          className="min-w-0 truncate font-mono text-xs text-subtle-foreground transition-colors hover:text-foreground"
-        >
-          {activeTab.remotePath}
-        </button>
-
-        <div className="flex shrink-0 items-center gap-2.5 tabular-nums">
-          <span>
-            行 {activeStatus.cursorLine}:列 {activeStatus.cursorCol}
-          </span>
-
-          <Select
-            value={activeStatus.encoding}
-            onValueChange={(val) => activeHandle?.changeEncoding(normalizeFileEncoding(val))}
-            disabled={activeStatus.loading || activeStatus.saving}
-          >
-            <SelectTrigger
-              size="xs"
-              className="h-5 w-auto gap-1 border-0 bg-transparent px-1 font-mono text-xs text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:ring-1"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="utf-8">UTF-8</SelectItem>
-              <SelectItem value="gbk">GBK</SelectItem>
-            </SelectContent>
-          </Select>
-
+      <div className="flex h-7 shrink-0 items-center justify-between gap-3 overflow-hidden border-t border-line-subtle bg-surface-1 px-2.5 text-xs text-muted-foreground select-none">
+        <div className="flex min-w-0 flex-1 items-center overflow-hidden">
           <button
             type="button"
-            disabled={activeStatus.loading || activeStatus.saving || activeStatus.readOnly}
-            title={`切换换行符 (${activeStatus.lineEnding})`}
-            onClick={() => activeHandle?.toggleLineEnding()}
-            className="rounded-sm px-1 py-0.5 font-mono transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50"
-          >
-            {activeStatus.lineEnding}
-          </button>
-
-          <span>{activeStatus.langLabel}</span>
-
-          <button
-            type="button"
-            title="切换缩进宽度"
+            title={`点击复制路径：${activeTab.remotePath}`}
             onClick={() => {
-              const next: EditorTabSize = editorTabSize === 2 ? 4 : editorTabSize === 4 ? 8 : 2
-              void useHostsStore.getState().updatePrefs({ editorTabSize: next })
+              void copyTextCrossPlatform(activeTab.remotePath).then((ok) => {
+                if (!ok) return
+                setPathCopied(true)
+                if (pathCopiedTimerRef.current !== null) {
+                  window.clearTimeout(pathCopiedTimerRef.current)
+                }
+                pathCopiedTimerRef.current = window.setTimeout(() => {
+                  pathCopiedTimerRef.current = null
+                  setPathCopied(false)
+                }, 1100)
+                toast.success('已复制远端路径')
+              })
             }}
-            className="rounded-sm px-1 py-0.5 transition-colors hover:bg-hover hover:text-foreground"
+            className="inline-flex h-5 min-w-0 max-w-full items-center gap-1 rounded px-1.5 text-left font-mono text-xs transition-colors hover:bg-hover"
           >
-            空格 {editorTabSize || 2}
+            {pathCopied && <Check className="size-3 shrink-0 text-success" />}
+            {pathDirPart && (
+              <span className="min-w-0 truncate text-subtle-foreground">{pathDirPart}</span>
+            )}
+            <span className="shrink-0 font-medium text-foreground/85">{pathBasePart}</span>
           </button>
+        </div>
 
-          {activeStatus.fileSize > 0 && (
-            <span className="hidden font-mono sm:inline">
-              {formatEditorFileSize(activeStatus.fileSize)}
-            </span>
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap tabular-nums">
+          {isLargeViewerMode ? (
+            <>
+              <span className="shrink-0 whitespace-nowrap font-mono text-muted-foreground">
+                行 {activeStatus.cursorLine}
+                {typeof activeStatus.byteProgressPct === 'number'
+                  ? ` · ${activeStatus.byteProgressPct.toFixed(1)}%`
+                  : ''}
+              </span>
+
+              {!isCompactFooter && (
+                <>
+                  <span className="h-2.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+                  <span className="shrink-0 whitespace-nowrap text-subtle-foreground">
+                    {activeStatus.isLikelyLog ? `${activeStatus.langLabel} · 大日志` : activeStatus.langLabel}
+                  </span>
+                  {activeStatus.fileSize > 0 && (
+                    <span className="hidden shrink-0 whitespace-nowrap font-mono text-subtle-foreground sm:inline">
+                      {formatEditorFileSize(activeStatus.fileSize)}
+                    </span>
+                  )}
+                </>
+              )}
+
+              <span className="h-2.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+
+              <span className="shrink-0 whitespace-nowrap font-medium text-info">极速只读</span>
+            </>
+          ) : (
+            <>
+              <span className="shrink-0 whitespace-nowrap font-mono text-muted-foreground">
+                {activeStatus.cursorLine}:{activeStatus.cursorCol}
+              </span>
+
+              <span className="h-2.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+
+              <Select
+                value={activeStatus.encoding}
+                onValueChange={(val) => activeHandle?.changeEncoding(normalizeFileEncoding(val))}
+                disabled={activeStatus.loading || activeStatus.saving}
+              >
+                <SelectTrigger
+                  size="xs"
+                  className="h-5 w-auto shrink-0 gap-1 border-0 bg-transparent px-1 font-mono text-xs whitespace-nowrap text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:ring-1"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="utf-8">UTF-8</SelectItem>
+                  <SelectItem value="gbk">GBK</SelectItem>
+                </SelectContent>
+              </Select>
+
+              {!isCompactFooter && (
+                <>
+                  <button
+                    type="button"
+                    disabled={activeStatus.loading || activeStatus.saving || activeStatus.readOnly}
+                    title={`切换换行符 (${activeStatus.lineEnding})`}
+                    onClick={() => activeHandle?.toggleLineEnding()}
+                    className="h-5 shrink-0 whitespace-nowrap rounded px-1.5 font-mono transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50"
+                  >
+                    {activeStatus.lineEnding}
+                  </button>
+
+                  <button
+                    type="button"
+                    title="切换缩进宽度"
+                    onClick={() => {
+                      const next: EditorTabSize = editorTabSize === 2 ? 4 : editorTabSize === 4 ? 8 : 2
+                      void useHostsStore.getState().updatePrefs({ editorTabSize: next })
+                    }}
+                    className="h-5 shrink-0 whitespace-nowrap rounded px-1.5 font-mono transition-colors hover:bg-hover hover:text-foreground"
+                  >
+                    {editorTabSize || 2} 空格
+                  </button>
+
+                  <span className="h-2.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+
+                  <span className="shrink-0 whitespace-nowrap text-subtle-foreground">
+                    {activeStatus.langLabel}
+                  </span>
+
+                  {activeStatus.fileSize > 0 && (
+                    <span className="hidden shrink-0 whitespace-nowrap font-mono text-subtle-foreground sm:inline">
+                      {formatEditorFileSize(activeStatus.fileSize)}
+                    </span>
+                  )}
+                </>
+              )}
+
+              <span className="h-2.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
+
+              <span
+                className={cn(
+                  'shrink-0 whitespace-nowrap font-medium',
+                  activeStatus.readOnly ? 'text-warning' : 'text-subtle-foreground'
+                )}
+              >
+                {activeStatus.readOnly ? '只读' : '可写'}
+              </span>
+            </>
           )}
-
-          <span className={activeStatus.readOnly ? 'text-warning' : 'text-subtle-foreground'}>
-            {activeStatus.readOnly ? '只读' : '可写'}
-          </span>
         </div>
       </div>
 
@@ -693,6 +1169,48 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
       />
 
       <AppModal
+        open={validationFailure !== null}
+        onOpenChange={(open) => {
+          if (!open) setValidationFailure(null)
+        }}
+        tone="danger"
+        title={
+          validationFailure
+            ? `${validationFailure.result.tool} 语法预检未通过 · ${validationFailure.fileName}`
+            : '配置预检失败'
+        }
+        icon={<ShieldCheck className="size-4" />}
+        size="lg"
+        footerRight={
+          <>
+            <Button variant="secondary" size="lg" onClick={() => setValidationFailure(null)}>
+              留待手动修正
+            </Button>
+            <Button
+              variant="destructive"
+              size="lg"
+              disabled={rollingBack}
+              onClick={() => void handleRollbackFromBackup()}
+            >
+              <RotateCcw className="size-3.5" />
+              <span>{rollingBack ? '回滚中...' : '一键从 .bak 回滚'}</span>
+            </Button>
+          </>
+        }
+      >
+        {validationFailure && (
+          <div className="space-y-2.5 text-xs">
+            <div className="rounded-md bg-surface-2 px-3 py-2 font-mono text-muted-foreground">
+              $ {validationFailure.result.command}（退出码 {validationFailure.result.exitCode}）
+            </div>
+            <pre className="max-h-72 overflow-auto rounded-lg border border-line-subtle bg-terminal p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-danger">
+              {validationFailure.result.stderr || validationFailure.result.stdout || '校验返回非零退出码'}
+            </pre>
+          </div>
+        )}
+      </AppModal>
+
+      <AppModal
         open={diffModal !== null}
         onOpenChange={(open) => {
           if (!open) setDiffModal(null)
@@ -700,20 +1218,25 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
         title={diffModal ? `改动对比 · ${diffModal.fileName}` : '改动对比'}
         description={
           diffModal ? (
-            <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
-              <span className="truncate text-muted-foreground">{diffModal.remotePath}</span>
+            <div className="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
+              <span
+                title={diffModal.remotePath}
+                className="min-w-0 flex-1 truncate text-muted-foreground"
+              >
+                {diffModal.remotePath}
+              </span>
               {computedUnsavedDiff && (
                 <>
-                  <span className="rounded-sm bg-[var(--status-success-bg)] px-1.5 py-0.5 font-medium text-success">
+                  <span className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-success-bg)] px-1.5 py-0.5 font-medium text-success">
                     +{computedUnsavedDiff.added}
                   </span>
-                  <span className="rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 font-medium text-danger">
+                  <span className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-danger-bg)] px-1.5 py-0.5 font-medium text-danger">
                     -{computedUnsavedDiff.removed}
                   </span>
                 </>
               )}
               {diffModal.snapshot.savedLineEnding !== diffModal.snapshot.currentLineEnding && (
-                <span className="rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 font-medium text-warning">
+                <span className="shrink-0 whitespace-nowrap rounded-sm bg-[var(--status-warning-bg)] px-1.5 py-0.5 font-medium text-warning">
                   {diffModal.snapshot.savedLineEnding} → {diffModal.snapshot.currentLineEnding}
                 </span>
               )}
@@ -750,7 +1273,7 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
           </>
         }
       >
-        <div className="min-h-0 flex-1 overflow-auto rounded-lg bg-terminal font-mono text-xs leading-5 tabular-nums">
+        <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-line-subtle bg-terminal font-mono text-xs leading-5 tabular-nums">
           {computedUnsavedDiff &&
           computedUnsavedDiff.added === 0 &&
           computedUnsavedDiff.removed === 0 ? (
@@ -770,15 +1293,15 @@ export const InlineFileEditorPane = memo(function InlineFileEditorPane({
         onOpenChange={(open) => !open && setConfirmCloseTab(null)}
       >
         <AlertDialogContent className="flex flex-col gap-0 overflow-hidden border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-[420px]">
-          <AlertDialogHeader className="border-b border-line-subtle px-5 py-4">
-            <AlertDialogTitle className="text-md font-semibold">
+          <AlertDialogHeader className="border-b border-line-subtle px-4 py-3">
+            <AlertDialogTitle className="w-full break-all text-md font-semibold">
               保存「{confirmCloseTab?.fileName}」的修改？
             </AlertDialogTitle>
             <AlertDialogDescription className="sr-only">
               关闭前是否保存「{confirmCloseTab?.fileName}」的改动？
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter className="px-5 py-3">
+          <AlertDialogFooter className="px-4 py-2.5">
             <Button
               variant="secondary"
               size="lg"

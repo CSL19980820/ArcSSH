@@ -1,13 +1,20 @@
 import type { SftpEntry } from '@/types/arcssh'
 
-export const SFTP_DIR_CACHE_LIMIT = 48
+export const SFTP_DIR_CACHE_LIMIT = 256
+export const SFTP_DIR_FRESH_MS = 8000
 const MAX_CACHE_BUCKETS = 32
 const MAX_NAV_SNAPSHOTS = 32
+const MAX_HOVER_PREFETCH_CONCURRENCY = 2
+const AUTO_PREFETCH_SKIP_PREFIXES = ['/proc', '/sys', '/dev', '/run', '/snap']
 
 export const SFTP_ENTRY_UPDATED_EVENT = 'arcssh:sftp-entry-updated'
 export const SFTP_REFRESH_EVENT = 'arcssh:sftp-refresh'
 export const SFTP_CD_TERMINAL_EVENT = 'arcssh:sftp-cd-terminal'
 export const SFTP_REVEAL_EVENT = 'arcssh:sftp-reveal'
+
+export type SftpSortField = 'name' | 'size' | 'modTime' | 'perm'
+export type SftpSortOrder = 'asc' | 'desc'
+export type SftpCacheListener = (bucketKey: string, changedDirs: ReadonlySet<string>) => void
 
 export interface SftpEntryUpdatedDetail {
   sessionId: string
@@ -30,22 +37,61 @@ export interface SftpNavSnapshot {
   historyIndex: number
 }
 
+const WIN_REMOTE_PATH_RE = /^[\\/]*[A-Za-z]:(?:[\\/]|$)/
+const WIN_DRIVE_ROOT_RE = /^\/[A-Z]:\/$/
+
+export function isWindowsRemotePath(p: string): boolean {
+  const trimmed = p.trim()
+  return Boolean(trimmed) && WIN_REMOTE_PATH_RE.test(trimmed)
+}
+
 export function normalizeRemotePath(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed || trimmed === '/') return '/'
+  if (isWindowsRemotePath(trimmed)) {
+    const collapsed = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+/, '')
+    const drive = collapsed[0].toUpperCase()
+    const rest = collapsed.slice(2).replace(/^\/+|\/+$/g, '')
+    return rest ? `/${drive}:/${rest}` : `/${drive}:/`
+  }
   return trimmed.replace(/\/+$/, '') || '/'
 }
 
 export function joinRemote(dir: string, name: string): string {
+  if (isWindowsRemotePath(dir)) {
+    const base = normalizeRemotePath(dir)
+    const cleanName = name.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!cleanName) return base
+    return base.endsWith('/') ? `${base}${cleanName}` : `${base}/${cleanName}`
+  }
   if (!dir || dir === '/') return `/${name}`
   return `${dir.replace(/\/+$/, '')}/${name}`
 }
 
 export function parentDir(path: string): string {
+  if (isWindowsRemotePath(path)) {
+    const norm = normalizeRemotePath(path)
+    if (WIN_DRIVE_ROOT_RE.test(norm)) return norm
+    const idx = norm.lastIndexOf('/')
+    return idx <= 3 ? norm.slice(0, 4) : norm.slice(0, idx)
+  }
   if (!path || path === '/') return '/'
   const trimmed = path.replace(/\/+$/, '')
   const idx = trimmed.lastIndexOf('/')
   return idx <= 0 ? '/' : trimmed.slice(0, idx)
+}
+
+function isSameOrSubPath(candidate: string, parent: string): boolean {
+  if (candidate === parent) return true
+  return parent.endsWith('/') ? candidate.startsWith(parent) : candidate.startsWith(`${parent}/`)
+}
+
+export function isAutoPrefetchSkippedDir(dirPath: string): boolean {
+  const norm = normalizeRemotePath(dirPath)
+  for (const prefix of AUTO_PREFETCH_SKIP_PREFIXES) {
+    if (norm === prefix || norm.startsWith(`${prefix}/`)) return true
+  }
+  return false
 }
 
 export function formatFileSize(size: number): string {
@@ -56,14 +102,26 @@ export function formatFileSize(size: number): string {
   return `${(size / (1024 * 1024 * 1024)).toFixed(1)} G`
 }
 
+let cachedNowYear = 0
+let cachedYearCheckedAt = 0
+
+function getCurrentYearFast(): number {
+  const now = Date.now()
+  if (cachedNowYear === 0 || now - cachedYearCheckedAt > 60_000) {
+    cachedNowYear = new Date(now).getFullYear()
+    cachedYearCheckedAt = now
+  }
+  return cachedNowYear
+}
+
 export function formatModTime(tsMs: number): string {
   if (!tsMs || tsMs <= 0) return '--'
   const d = new Date(tsMs)
   if (Number.isNaN(d.getTime())) return '--'
-  const pad = (n: number) => String(n).padStart(2, '0')
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`)
   const y = d.getFullYear()
   const base = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-  return y === new Date().getFullYear() ? base : `${y}-${base}`
+  return y === getCurrentYearFast() ? base : `${y}-${base}`
 }
 
 export function formatSymbolicPermissions(permOctal: string, isDir: boolean): string {
@@ -74,19 +132,78 @@ export function formatSymbolicPermissions(permOctal: string, isDir: boolean): st
   return `${isDir ? 'd' : '-'}${rwx((bits >> 6) & 7)}${rwx((bits >> 3) & 7)}${rwx(bits & 7)}`
 }
 
+// 单例自然排序器 + WeakMap 按目录数组引用缓存有序结果，避免对未变化目录重复排序
+const NATURAL_NAME_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base'
+})
+
+export function compareSftpEntries(
+  a: SftpEntry,
+  b: SftpEntry,
+  field: SftpSortField,
+  order: SftpSortOrder
+): number {
+  if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+  let cmp = 0
+  if (field === 'name') {
+    cmp = NATURAL_NAME_COLLATOR.compare(a.name, b.name)
+  } else if (field === 'size') {
+    cmp = a.size - b.size
+  } else if (field === 'modTime') {
+    cmp = (a.modTime || 0) - (b.modTime || 0)
+  } else if (field === 'perm') {
+    const pa = a.permOctal || ''
+    const pb = b.permOctal || ''
+    cmp = pa < pb ? -1 : pa > pb ? 1 : 0
+  }
+  if (cmp === 0 && field !== 'name') {
+    cmp = NATURAL_NAME_COLLATOR.compare(a.name, b.name)
+  }
+  return order === 'asc' ? cmp : -cmp
+}
+
+const sortedEntriesCache = new WeakMap<SftpEntry[], Map<string, SftpEntry[]>>()
+
+export function getSortedSftpEntries(
+  entries: SftpEntry[],
+  field: SftpSortField,
+  order: SftpSortOrder
+): SftpEntry[] {
+  if (entries.length <= 1) return entries
+  const sortKey = `${field}:${order}`
+  let byKey = sortedEntriesCache.get(entries)
+  if (byKey) {
+    const hit = byKey.get(sortKey)
+    if (hit) return hit
+  } else {
+    byKey = new Map<string, SftpEntry[]>()
+    sortedEntriesCache.set(entries, byKey)
+  }
+  const sorted = [...entries].sort((a, b) => compareSftpEntries(a, b, field, order))
+  byKey.set(sortKey, sorted)
+  return sorted
+}
+
 export function makeSftpCacheBucketKey(sessionId: string, showHidden: boolean): string {
   return `${sessionId}|${showHidden ? '1' : '0'}`
 }
 
-// 按 sessionId + showHidden 隔离的模块级 LRU 目录缓存（每桶上限 48 条）
+// 按 sessionId + showHidden 隔离的模块级 LRU 目录缓存（每桶上限 256 条）
 const dirBuckets = new Map<string, Map<string, SftpCacheRecord>>()
 const navSnapshots = new Map<string, SftpNavSnapshot>()
-const cacheListeners = new Set<(bucketKey: string) => void>()
-const inFlightPrefetchByBucket = new Map<string, string>()
+const cacheListeners = new Set<SftpCacheListener>()
+const inFlightListMap = new Map<string, Promise<SftpEntry[]>>()
+const inFlightHoverByBucket = new Map<string, Set<string>>()
+const inFlightBatchDirs = new Set<string>()
+const batchCooldownUntil = new Map<string, number>()
+const BATCH_MISS_COOLDOWN_MS = 5000
 
-function notifyCacheBucket(bucketKey: string): void {
+function notifyCacheBucket(bucketKey: string, changedDirs: Iterable<string>): void {
+  const dirSet = changedDirs instanceof Set ? changedDirs : new Set(changedDirs)
+  if (dirSet.size === 0) return
   for (const listener of cacheListeners) {
-    listener(bucketKey)
+    listener(bucketKey, dirSet)
   }
 }
 
@@ -108,7 +225,16 @@ function getOrCreateBucket(bucketKey: string): Map<string, SftpCacheRecord> {
   return created
 }
 
-export function subscribeSftpCache(listener: (bucketKey: string) => void): () => void {
+function evictBucketOverflow(bucket: Map<string, SftpCacheRecord>, protectedSet: Set<string>): void {
+  if (bucket.size <= SFTP_DIR_CACHE_LIMIT) return
+  for (const oldestKey of bucket.keys()) {
+    if (bucket.size <= SFTP_DIR_CACHE_LIMIT) break
+    if (protectedSet.has(oldestKey)) continue
+    bucket.delete(oldestKey)
+  }
+}
+
+export function subscribeSftpCache(listener: SftpCacheListener): () => void {
   cacheListeners.add(listener)
   return () => {
     cacheListeners.delete(listener)
@@ -136,6 +262,36 @@ export function areSftpEntriesEqual(a: SftpEntry[], b: SftpEntry[]): boolean {
     }
   }
   return true
+}
+
+export function peekCachedDirRecord(
+  sessionId: string,
+  showHidden: boolean,
+  dirPath: string
+): SftpCacheRecord | undefined {
+  if (!sessionId) return undefined
+  const bucket = dirBuckets.get(makeSftpCacheBucketKey(sessionId, showHidden))
+  if (!bucket) return undefined
+  return bucket.get(normalizeRemotePath(dirPath))
+}
+
+export function peekCachedDir(
+  sessionId: string,
+  showHidden: boolean,
+  dirPath: string
+): SftpEntry[] | undefined {
+  return peekCachedDirRecord(sessionId, showHidden, dirPath)?.entries
+}
+
+export function isCachedDirFresh(
+  sessionId: string,
+  showHidden: boolean,
+  dirPath: string,
+  freshMs = SFTP_DIR_FRESH_MS
+): boolean {
+  const rec = peekCachedDirRecord(sessionId, showHidden, dirPath)
+  if (!rec) return false
+  return Date.now() - rec.updatedAt <= freshMs
 }
 
 export function getCachedDirRecord(
@@ -201,19 +357,77 @@ export function setCachedDir(
   bucket.delete(norm)
   bucket.set(norm, nextRecord)
 
-  if (bucket.size > SFTP_DIR_CACHE_LIMIT) {
-    const protectedNorm = options?.protectedDir ? normalizeRemotePath(options.protectedDir) : ''
-    for (const oldestKey of bucket.keys()) {
-      if (bucket.size <= SFTP_DIR_CACHE_LIMIT) break
-      if (oldestKey === norm || (protectedNorm && oldestKey === protectedNorm)) continue
-      bucket.delete(oldestKey)
+  const protectedSet = new Set<string>([norm])
+  if (options?.protectedDir) protectedSet.add(normalizeRemotePath(options.protectedDir))
+  evictBucketOverflow(bucket, protectedSet)
+
+  if (!unchanged || options?.notifyIfUnchanged) {
+    notifyCacheBucket(bucketKey, [norm])
+  }
+  return !unchanged
+}
+
+export function setCachedDirsBatch(
+  sessionId: string,
+  showHidden: boolean,
+  entriesByDir: Record<string, SftpEntry[]>,
+  options?: { protectedDirs?: Iterable<string>; notifyIfUnchanged?: boolean }
+): string[] {
+  if (!sessionId) return []
+  const rawKeys = Object.keys(entriesByDir)
+  if (rawKeys.length === 0) return []
+
+  const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
+  const bucket = getOrCreateBucket(bucketKey)
+  const now = Date.now()
+  const protectedSet = new Set<string>()
+  if (options?.protectedDirs) {
+    for (const d of options.protectedDirs) {
+      if (d) protectedSet.add(normalizeRemotePath(d))
     }
   }
 
-  if (!unchanged || options?.notifyIfUnchanged) {
-    notifyCacheBucket(bucketKey)
+  const changed: string[] = []
+  for (const rawDir of rawKeys) {
+    const entries = entriesByDir[rawDir]
+    if (!Array.isArray(entries)) continue
+    const norm = normalizeRemotePath(rawDir)
+    protectedSet.add(norm)
+    const prev = bucket.get(norm)
+    const unchanged = Boolean(prev && areSftpEntriesEqual(prev.entries, entries))
+    const nextRecord: SftpCacheRecord = {
+      entries: unchanged && prev ? prev.entries : entries,
+      updatedAt: now
+    }
+    bucket.delete(norm)
+    bucket.set(norm, nextRecord)
+    if (!unchanged || options?.notifyIfUnchanged) {
+      changed.push(norm)
+    }
   }
-  return !unchanged
+
+  evictBucketOverflow(bucket, protectedSet)
+
+  if (changed.length > 0) {
+    notifyCacheBucket(bucketKey, changed)
+  }
+  return changed
+}
+
+export function clearSessionSftpCache(sessionId: string): void {
+  if (!sessionId) return
+  for (const showHidden of [false, true]) {
+    const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
+    dirBuckets.delete(bucketKey)
+    inFlightHoverByBucket.delete(bucketKey)
+    const cooldownPrefix = `${bucketKey}|`
+    for (const key of Array.from(batchCooldownUntil.keys())) {
+      if (key.startsWith(cooldownPrefix)) {
+        batchCooldownUntil.delete(key)
+      }
+    }
+  }
+  navSnapshots.delete(sessionId)
 }
 
 export function saveSessionNavSnapshot(sessionId: string, snapshot: SftpNavSnapshot): void {
@@ -236,7 +450,45 @@ export function getSessionNavSnapshot(sessionId: string): SftpNavSnapshot | unde
 }
 
 /**
- * 单并发目录悬停预取：同一会话+显隐桶同时最多保持 1 个在飞预取请求。
+ * 同目录在飞请求 Promise 合并：避免悬停预取与点击展开重复向后端发起同一目录列举。
+ */
+export function dedupedListDir(
+  sessionId: string,
+  showHidden: boolean,
+  dirPath: string,
+  fetcher: (normalizedPath: string) => Promise<SftpEntry[]>,
+  options?: { force?: boolean; protectedDir?: string }
+): Promise<SftpEntry[]> {
+  const norm = normalizeRemotePath(dirPath)
+  const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
+  const flightKey = `${bucketKey}|${norm}`
+
+  if (!options?.force) {
+    const existing = inFlightListMap.get(flightKey)
+    if (existing) return existing
+  }
+
+  const promise = fetcher(norm)
+    .then((entries) => {
+      const list = entries ?? []
+      batchCooldownUntil.delete(flightKey)
+      setCachedDir(sessionId, showHidden, norm, list, {
+        protectedDir: options?.protectedDir
+      })
+      return list
+    })
+    .finally(() => {
+      if (inFlightListMap.get(flightKey) === promise) {
+        inFlightListMap.delete(flightKey)
+      }
+    })
+
+  inFlightListMap.set(flightKey, promise)
+  return promise
+}
+
+/**
+ * 悬停预取：每桶最多 2 个并发，并与点击展开共用在飞去重。
  */
 export async function prefetchDirIfNeeded(
   sessionId: string,
@@ -249,17 +501,97 @@ export async function prefetchDirIfNeeded(
   const norm = normalizeRemotePath(dirPath)
   if (hasCachedDir(sessionId, showHidden, norm)) return
   const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
-  if (inFlightPrefetchByBucket.has(bucketKey)) return
+  const flightKey = `${bucketKey}|${norm}`
+  if (inFlightListMap.has(flightKey) || inFlightBatchDirs.has(flightKey)) return
 
-  inFlightPrefetchByBucket.set(bucketKey, norm)
+  let hoverSet = inFlightHoverByBucket.get(bucketKey)
+  if (!hoverSet) {
+    hoverSet = new Set<string>()
+    inFlightHoverByBucket.set(bucketKey, hoverSet)
+  }
+  if (hoverSet.has(norm) || hoverSet.size >= MAX_HOVER_PREFETCH_CONCURRENCY) return
+
+  hoverSet.add(norm)
   try {
-    const entries = await fetcher(norm)
-    setCachedDir(sessionId, showHidden, norm, entries ?? [], { protectedDir })
+    await dedupedListDir(sessionId, showHidden, norm, fetcher, { protectedDir })
   } catch {
     // 静默忽略悬停预取异常
   } finally {
-    if (inFlightPrefetchByBucket.get(bucketKey) === norm) {
-      inFlightPrefetchByBucket.delete(bucketKey)
+    hoverSet.delete(norm)
+    if (hoverSet.size === 0) {
+      inFlightHoverByBucket.delete(bucketKey)
+    }
+  }
+}
+
+/**
+ * 单次批量波浪/视口预取：自动过滤已缓存、在飞目录与高延迟伪文件系统。
+ */
+export async function prefetchDirsBatch(
+  sessionId: string,
+  showHidden: boolean,
+  candidateDirs: string[],
+  batchFetcher: (paths: string[]) => Promise<Record<string, SftpEntry[]>>,
+  options?: { protectedDirs?: Iterable<string>; maxBatch?: number }
+): Promise<void> {
+  if (!sessionId || candidateDirs.length === 0) return
+  const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
+  const maxBatch = options?.maxBatch ?? 12
+  const batch: string[] = []
+  const flightKeys: string[] = []
+  const batchSet = new Set<string>()
+  const now = Date.now()
+
+  for (const raw of candidateDirs) {
+    if (!raw) continue
+    const norm = normalizeRemotePath(raw)
+    if (batchSet.has(norm) || isAutoPrefetchSkippedDir(norm)) continue
+    if (hasCachedDir(sessionId, showHidden, norm)) continue
+    const fk = `${bucketKey}|${norm}`
+    if (inFlightListMap.has(fk) || inFlightBatchDirs.has(fk)) continue
+    const cooldownAt = batchCooldownUntil.get(fk)
+    if (cooldownAt !== undefined) {
+      if (now < cooldownAt) continue
+      batchCooldownUntil.delete(fk)
+    }
+    batchSet.add(norm)
+    batch.push(norm)
+    flightKeys.push(fk)
+    if (batch.length >= maxBatch) break
+  }
+
+  if (batch.length === 0) return
+  for (const fk of flightKeys) inFlightBatchDirs.add(fk)
+
+  try {
+    const resp = await batchFetcher(batch)
+    if (resp && typeof resp === 'object') {
+      const normalized: Record<string, SftpEntry[]> = {}
+      const returnedSet = new Set<string>()
+      for (const [rawDir, entries] of Object.entries(resp)) {
+        if (Array.isArray(entries)) {
+          const normDir = normalizeRemotePath(rawDir)
+          normalized[normDir] = entries
+          returnedSet.add(normDir)
+          batchCooldownUntil.delete(`${bucketKey}|${normDir}`)
+        }
+      }
+      if (batchCooldownUntil.size > 512) batchCooldownUntil.clear()
+      const expireAt = Date.now() + BATCH_MISS_COOLDOWN_MS
+      for (const dir of batch) {
+        if (!returnedSet.has(dir)) {
+          batchCooldownUntil.set(`${bucketKey}|${dir}`, expireAt)
+        }
+      }
+      setCachedDirsBatch(sessionId, showHidden, normalized, {
+        protectedDirs: options?.protectedDirs
+      })
+    }
+  } catch {
+    // 静默忽略后台批量预取异常
+  } finally {
+    for (const fk of flightKeys) {
+      inFlightBatchDirs.delete(fk)
     }
   }
 }
@@ -291,7 +623,7 @@ export function updateCachedEntryMetadata(detail: SftpEntryUpdatedDetail): boole
     if (!matched) continue
 
     bucket.set(dir, { entries: nextEntries, updatedAt: Date.now() })
-    notifyCacheBucket(bucketKey)
+    notifyCacheBucket(bucketKey, [dir])
     anyChanged = true
   }
 
@@ -317,6 +649,22 @@ export function createOptimisticEntry(
   }
 }
 
+function collectBucketDiffDirs(
+  before: Map<string, SftpCacheRecord>,
+  after: Map<string, SftpCacheRecord>
+): string[] {
+  const changed = new Set<string>()
+  for (const [k, rec] of before.entries()) {
+    const next = after.get(k)
+    if (!next || next !== rec) changed.add(k)
+  }
+  for (const [k, rec] of after.entries()) {
+    const prev = before.get(k)
+    if (!prev || prev !== rec) changed.add(k)
+  }
+  return Array.from(changed)
+}
+
 /**
  * 在本地缓存执行就地乐观改动并异步确认远端结果；失败时自动无损回滚快照。
  */
@@ -335,11 +683,14 @@ export async function runOptimisticDirMutation<T>(
     const rec = bucket.get(dir)
     snapshots.set(dir, rec ? { entries: [...rec.entries], updatedAt: rec.updatedAt } : undefined)
   }
+  const beforePrimary = new Map(bucket)
 
   const siblingBucketKey = makeSftpCacheBucketKey(sessionId, !showHidden)
   const siblingBucket = dirBuckets.get(siblingBucketKey)
   const siblingSnapshots = new Map<string, SftpCacheRecord | undefined>()
+  let beforeSibling: Map<string, SftpCacheRecord> | null = null
   if (siblingBucket) {
+    beforeSibling = new Map(siblingBucket)
     for (const dir of uniqueDirs) {
       const rec = siblingBucket.get(dir)
       siblingSnapshots.set(
@@ -351,23 +702,31 @@ export async function runOptimisticDirMutation<T>(
 
   mutator(bucket)
   if (siblingBucket) mutator(siblingBucket)
-  notifyCacheBucket(bucketKey)
-  if (siblingBucket) notifyCacheBucket(siblingBucketKey)
+  const primaryChanged = collectBucketDiffDirs(beforePrimary, bucket)
+  notifyCacheBucket(bucketKey, primaryChanged.length > 0 ? primaryChanged : uniqueDirs)
+  if (siblingBucket && beforeSibling) {
+    const siblingChanged = collectBucketDiffDirs(beforeSibling, siblingBucket)
+    notifyCacheBucket(siblingBucketKey, siblingChanged.length > 0 ? siblingChanged : uniqueDirs)
+  }
 
   try {
     return await remoteAction()
   } catch (err) {
+    const rollbackPrimary: string[] = []
     for (const [dir, prev] of snapshots.entries()) {
       if (prev) bucket.set(dir, prev)
       else bucket.delete(dir)
+      rollbackPrimary.push(dir)
     }
-    notifyCacheBucket(bucketKey)
+    notifyCacheBucket(bucketKey, rollbackPrimary)
     if (siblingBucket) {
+      const rollbackSibling: string[] = []
       for (const [dir, prev] of siblingSnapshots.entries()) {
         if (prev) siblingBucket.set(dir, prev)
         else siblingBucket.delete(dir)
+        rollbackSibling.push(dir)
       }
-      notifyCacheBucket(siblingBucketKey)
+      notifyCacheBucket(siblingBucketKey, rollbackSibling)
     }
     throw err
   }
@@ -381,7 +740,8 @@ export function upsertEntryInBucket(
   const normDir = normalizeRemotePath(dirPath)
   const rec = bucket.get(normDir)
   if (!rec) return
-  const filtered = rec.entries.filter((item) => item.path !== entry.path)
+  const normEntryPath = normalizeRemotePath(entry.path)
+  const filtered = rec.entries.filter((item) => normalizeRemotePath(item.path) !== normEntryPath)
   bucket.set(normDir, { entries: [...filtered, entry], updatedAt: Date.now() })
 }
 
@@ -401,7 +761,7 @@ export function removeEntriesInBucket(
     set.add(p)
     // 移除目录自身及其子路径缓存
     for (const cachedDir of Array.from(bucket.keys())) {
-      if (cachedDir === p || cachedDir.startsWith(`${p}/`)) {
+      if (isSameOrSubPath(cachedDir, p)) {
         bucket.delete(cachedDir)
       }
     }
@@ -436,7 +796,7 @@ export function renameEntryInBucket(
     })
   }
   for (const cachedDir of Array.from(bucket.keys())) {
-    if (cachedDir === normOld || cachedDir.startsWith(`${normOld}/`)) {
+    if (isSameOrSubPath(cachedDir, normOld)) {
       bucket.delete(cachedDir)
     }
   }

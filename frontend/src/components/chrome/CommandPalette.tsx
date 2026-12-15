@@ -2,33 +2,47 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   ArrowLeft,
+  ArrowUpDown,
   Bot,
   Check,
   Code2,
   Download,
   FileCode2,
   FolderSearch,
+  FolderSync,
   History,
   Info,
   Keyboard,
+  KeyRound,
+  Network,
   Palette,
   Radar,
   Radio,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   Settings,
   Shield,
-  Terminal,
+  TerminalSquare,
   Zap
 } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
+import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { searchHistory } from '@/lib/commandHistory'
+import { useI18n } from '@/lib/i18n'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
+import { matchPinyinFields, matchPinyinQuery } from '@/lib/pinyin'
 import { formatQuickConnectTarget, parseQuickConnect } from '@/lib/quickConnect'
 import { sendInputToTerminal } from '@/lib/terminalRegistry'
-import { ARC_THEMES } from '@/lib/themes'
+import {
+  ARC_THEMES,
+  buildEyeCareTogglePatch,
+  resolveEffectiveShellTheme,
+  type ArcThemeDefinition
+} from '@/lib/themes'
 import { cn } from '@/lib/utils'
+import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import { findLeafPane, useSessionsStore } from '@/stores/sessionsStore'
@@ -55,6 +69,9 @@ interface PaletteItem {
   subtitle: string
   hint?: string
   colorDot?: string
+  hostOsName?: string
+  hostOsHint?: string
+  hostTags?: string[]
   themePreview?: [string, string]
   themeActive?: boolean
   keepOpen?: boolean
@@ -81,10 +98,18 @@ function looksLikeRemoteFilePath(raw: string): boolean {
 }
 
 function CommandPaletteInner() {
-  const { hosts, currentTheme, showExtensions, customKeybindings } = useHostsStore(
+  const { t, isZh } = useI18n()
+  const probes = useHostProbesStore((s) => s.probes)
+  const { hosts, themePrefs, showExtensions, customKeybindings } = useHostsStore(
     useShallow((s) => ({
       hosts: s.hosts,
-      currentTheme: s.prefs.theme,
+      themePrefs: {
+        theme: s.prefs.theme,
+        themeMode: s.prefs.themeMode,
+        darkTheme: s.prefs.darkTheme,
+        lightTheme: s.prefs.lightTheme,
+        eyeCareTheme: s.prefs.eyeCareTheme
+      },
       showExtensions: s.prefs.showExtensions,
       customKeybindings: s.prefs.keybindings
     }))
@@ -136,9 +161,25 @@ function CommandPaletteInner() {
   }, [activeView, activeTabId, tabs, sessionById])
 
   const currentThemeMeta = useMemo(
-    () => ARC_THEMES.find((t) => t.id === currentTheme) ?? ARC_THEMES[0],
-    [currentTheme]
+    () => resolveEffectiveShellTheme(themePrefs),
+    [themePrefs]
   )
+
+  const applyShellTheme = (theme: ArcThemeDefinition) => {
+    if (theme.eyeCare) {
+      void useHostsStore.getState().updatePrefs({
+        theme: theme.id,
+        themeMode: 'eye-care',
+        eyeCareTheme: theme.id
+      })
+      return
+    }
+    void useHostsStore.getState().updatePrefs({
+      theme: theme.id,
+      themeMode: theme.mode,
+      ...(theme.mode === 'dark' ? { darkTheme: theme.id } : { lightTheme: theme.id })
+    })
+  }
 
   const quickTarget = useMemo(() => {
     if (mode !== 'all' || !looksLikeDirectAddress(query)) return null
@@ -167,18 +208,27 @@ function CommandPaletteInner() {
     // 专属主题切换子视图
     if (mode === 'theme') {
       for (const theme of ARC_THEMES) {
-        const kw = `${theme.id} ${theme.name} ${theme.subtitle} ${theme.mode}`.toLowerCase()
-        if (q && !kw.includes(q)) continue
+        const kw = `${theme.id} ${theme.name} ${theme.subtitle} ${theme.mode}${theme.eyeCare ? ' 护眼 eye-care' : ''}`
+        if (q && !matchPinyinQuery(kw, q)) continue
+        const isCurrent = theme.id === currentThemeMeta.id
         out.push({
           id: `theme:${theme.id}`,
           category: 'theme',
           title: theme.name,
           subtitle: theme.subtitle,
-          hint: theme.id === currentTheme ? '当前使用' : theme.mode === 'light' ? '浅色' : '深色',
+          hint: isCurrent
+            ? isZh
+              ? '当前使用'
+              : 'Active'
+            : theme.eyeCare
+              ? t('settings.themeEyeCare')
+              : theme.mode === 'light'
+                ? t('settings.themeLight')
+                : t('settings.themeDark'),
           themePreview: [theme.previewColors[0], theme.previewColors[2]],
-          themeActive: theme.id === currentTheme,
-          keywords: kw,
-          run: () => void useHostsStore.getState().updatePrefs({ theme: theme.id })
+          themeActive: isCurrent,
+          keywords: kw.toLowerCase(),
+          run: () => applyShellTheme(theme)
         })
       }
       return out
@@ -189,9 +239,11 @@ function CommandPaletteInner() {
       out.push({
         id: 'remote:direct-path',
         category: 'remote-file',
-        title: `打开远端文件 ${directRemotePath}`,
-        subtitle: `在当前会话（${activeContext.hostName || 'SSH'}）中编辑`,
-        hint: 'Enter 编辑',
+        title: isZh ? `打开远端文件 ${directRemotePath}` : `Open remote file ${directRemotePath}`,
+        subtitle: isZh
+          ? `在当前会话（${activeContext.hostName || 'SSH'}）中编辑`
+          : `Edit in current session (${activeContext.hostName || 'SSH'})`,
+        hint: isZh ? 'Enter 编辑' : 'Enter Edit',
         keywords: directRemotePath.toLowerCase(),
         run: () => {
           useUiStore.getState().openFileEditor(activeContext.sessionId, directRemotePath)
@@ -205,11 +257,15 @@ function CommandPaletteInner() {
       out.push({
         id: 'quick:direct',
         category: 'quick',
-        title: `快速直连 ${targetText}`,
+        title: isZh ? `快速直连 ${targetText}` : `Quick Connect ${targetText}`,
         subtitle: quickTarget.identityFile
-          ? `私钥 ${quickTarget.identityFile}`
-          : '回车打开认证确认并立即连接',
-        hint: 'Enter 直连',
+          ? isZh
+            ? `私钥 ${quickTarget.identityFile}`
+            : `Key ${quickTarget.identityFile}`
+          : isZh
+            ? '回车打开认证确认并立即连接'
+            : 'Press Enter to confirm auth and connect',
+        hint: isZh ? 'Enter 直连' : 'Enter Connect',
         keywords: query.toLowerCase(),
         run: () => {
           useUiStore.getState().openQuickConnectModal(query.trim())
@@ -224,8 +280,10 @@ function CommandPaletteInner() {
             {
               id: 'act:quick-open-remote-file',
               category: 'remote-file' as const,
-              title: '快速打开远端文件',
-              subtitle: `搜索或输入路径打开 ${activeContext.hostName || '当前主机'} 上的远端文件`,
+              title: isZh ? '快速打开远端文件' : 'Quick Open Remote File',
+              subtitle: isZh
+                ? `搜索或输入路径打开 ${activeContext.hostName || '当前主机'} 上的远端文件`
+                : `Search or enter path on ${activeContext.hostName || 'current host'}`,
               hint: resolvedKeybindings['workspace.quickOpenFile']
                 ? formatShortcutDisplay(resolvedKeybindings['workspace.quickOpenFile'])
                 : undefined,
@@ -239,43 +297,79 @@ function CommandPaletteInner() {
       {
         id: 'act:switch-theme',
         category: 'theme',
-        title: '切换主题',
-        subtitle: `当前：${currentThemeMeta?.name ?? currentTheme}（共 ${ARC_THEMES.length} 套深浅配色）`,
-        hint: '选择主题',
-        themePreview: currentThemeMeta
-          ? [currentThemeMeta.previewColors[0], currentThemeMeta.previewColors[2]]
-          : undefined,
+        title: isZh ? '切换主题' : 'Switch Theme',
+        subtitle: isZh
+          ? `当前：${currentThemeMeta.name}（共 ${ARC_THEMES.length} 套深浅配色）`
+          : `Current: ${currentThemeMeta.name} (${ARC_THEMES.length} themes)`,
+        hint: isZh ? '选择主题' : 'Choose',
+        themePreview: [currentThemeMeta.previewColors[0], currentThemeMeta.previewColors[2]],
         keepOpen: true,
-        keywords: 'theme color dark light zhuti 切换主题 外观 配色 深色 浅色',
+        keywords: 'theme color dark light eye care zhuti 切换主题 外观 配色 深色 浅色 护眼',
         run: () => {
           setMode('theme')
           setQuery('')
           setSelectedIdx(0)
           requestAnimationFrame(() => inputRef.current?.focus())
         }
+      },
+      {
+        id: 'act:toggle-eye-care',
+        category: 'theme',
+        title:
+          themePrefs.themeMode === 'eye-care' || currentThemeMeta.eyeCare
+            ? t('nav.eyeCareOff')
+            : t('nav.eyeCareOn'),
+        subtitle: isZh
+          ? '在护眼绿/暖杏与常规外观模式间切换'
+          : 'Toggle between Eye Care and regular theme mode',
+        hint: t('settings.themeEyeCare'),
+        themePreview: ['#e3eee5', '#2a7d5f'],
+        themeActive: Boolean(themePrefs.themeMode === 'eye-care' || currentThemeMeta.eyeCare),
+        keywords: 'eye care green warm huyan 护眼模式 豆沙绿 暖杏 防蓝光',
+        run: () => {
+          void useHostsStore.getState().updatePrefs(buildEyeCareTogglePatch(themePrefs))
+        }
       }
     ]
 
     for (const cmd of pinnedCommands) {
-      if (!q || cmd.keywords.includes(q) || cmd.title.toLowerCase().includes(q)) {
+      if (!q || matchPinyinFields([cmd.title, cmd.subtitle, cmd.keywords], q)) {
         out.push(cmd)
       }
     }
 
-    // 1. SSH 主机列表
+    // 1. SSH 主机列表（支持中文全拼与首字母拼音检索）
     for (const h of hosts) {
-      const kw = `${h.name} ${h.host} ${h.username} ${h.note} ${(h.tags ?? []).join(' ')}`.toLowerCase()
-      if (q && !kw.includes(q)) continue
+      const probe = probes[h.id]
+      if (
+        q &&
+        !matchPinyinFields(
+          [h.name, h.host, String(h.port), h.username, h.note, h.osHint, probe?.osName, ...(h.tags ?? [])],
+          q
+        )
+      ) {
+        continue
+      }
       out.push({
         id: `host:${h.id}`,
         category: 'host',
         title: h.name,
         subtitle: `${h.username}@${h.host}:${h.port}${h.tags && h.tags.length > 0 ? ` [${h.tags.join(', ')}]` : ''}`,
-        hint: activeContext ? 'Enter 连接 / Shift+Enter 分屏' : 'Enter 连接',
+        hint: activeContext
+          ? isZh
+            ? 'Enter 连接 / Shift+Enter 分屏'
+            : 'Enter Connect / Shift+Enter Split'
+          : isZh
+            ? 'Enter 连接'
+            : 'Enter Connect',
         colorDot: h.color ? HOST_ENV_DOT[h.color] : undefined,
-        keywords: kw,
+        hostOsName: probe?.osName,
+        hostOsHint: h.osHint,
+        hostTags: h.tags,
+        keywords: `${h.name} ${h.host} ${h.username}`.toLowerCase(),
         run: async (opts) => {
           try {
+            useUiStore.getState().setActiveView('session')
             const sessions = useSessionsStore.getState()
             if (opts?.shiftKey && activeContext) {
               await sessions.splitPane(activeContext.tabId, activeContext.paneId, 'horizontal', {
@@ -291,13 +385,12 @@ function CommandPaletteInner() {
       })
     }
 
-    // 2. 快捷命令
+    // 2. 快捷命令（支持拼音搜索）
     const snippetCap = q ? 8 : 4
     let snippetCount = 0
     for (const sn of snippets) {
       if (snippetCount >= snippetCap) break
-      const kw = `${sn.name} ${sn.body} ${(sn.tags ?? []).join(' ')}`.toLowerCase()
-      if (q && !kw.includes(q)) continue
+      if (q && !matchPinyinFields([sn.name, sn.body, sn.folder, ...(sn.tags ?? [])], q)) continue
       snippetCount += 1
       out.push({
         id: `snippet:${sn.id}`,
@@ -306,14 +399,20 @@ function CommandPaletteInner() {
         subtitle: sn.body.replace(/\s+/g, ' ').slice(0, 80),
         hint: activeContext
           ? sn.dangerous
-            ? '高危需确认执行'
-            : 'Enter 执行 / Shift+Enter 填入'
-          : 'Enter 复制',
-        keywords: kw,
+            ? isZh
+              ? '高危需确认执行'
+              : 'Requires confirm'
+            : isZh
+              ? 'Enter 执行 / Shift+Enter 填入'
+              : 'Enter Run / Shift+Enter Insert'
+          : isZh
+            ? 'Enter 复制'
+            : 'Enter Copy',
+        keywords: `${sn.name} ${sn.body}`.toLowerCase(),
         run: async (opts) => {
           if (!activeContext?.shellId) {
             await navigator.clipboard.writeText(sn.body)
-            toast.success('已复制快捷命令')
+            toast.success(isZh ? '已复制快捷命令' : 'Snippet copied')
             return
           }
           window.dispatchEvent(
@@ -337,13 +436,19 @@ function CommandPaletteInner() {
           id: `hist:${entry.command}`,
           category: 'history',
           title: entry.command,
-          subtitle: `本地历史（使用 ${entry.count} 次）`,
-          hint: activeContext ? 'Enter 填入 / Shift+Enter 执行' : 'Enter 复制',
+          subtitle: isZh ? `本地历史（使用 ${entry.count} 次）` : `Local history (used ${entry.count}×)`,
+          hint: activeContext
+            ? isZh
+              ? 'Enter 填入 / Shift+Enter 执行'
+              : 'Enter Insert / Shift+Enter Run'
+            : isZh
+              ? 'Enter 复制'
+              : 'Enter Copy',
           keywords: entry.command.toLowerCase(),
           run: async (opts) => {
             if (!activeContext?.shellId) {
               await navigator.clipboard.writeText(entry.command)
-              toast.success('已复制历史命令')
+              toast.success(isZh ? '已复制历史命令' : 'History command copied')
               return
             }
             sendInputToTerminal(
@@ -365,10 +470,11 @@ function CommandPaletteInner() {
           category: 'service',
           title: svc.name,
           subtitle: `${svc.appType.toUpperCase()} ${svc.workDir || `:${svc.frontendPort || svc.backendPorts[0] || ''}`}`,
-          hint: '打开目录',
+          hint: isZh ? '打开目录' : 'Open Dir',
           keywords: kw,
           run: async () => {
             try {
+              useUiStore.getState().setActiveView('session')
               await useSessionsStore.getState().openSessionAtPath(svc.hostId, svc.workDir || '/')
             } catch (err) {
               toast.error(err instanceof Error ? err.message : String(err))
@@ -378,45 +484,110 @@ function CommandPaletteInner() {
       }
     }
 
-    // 5. 常用应用操作
+    // 5. 常用应用操作与全视图直达
     const actions: PaletteItem[] = [
+      {
+        id: 'act:local-terminal',
+        category: 'action',
+        title: t('nav.localTerminal'),
+        subtitle: isZh ? '打开本机 PowerShell / Bash / Zsh 终端会话' : 'Open local shell terminal',
+        keywords: 'local terminal shell powershell bash zsh 本地终端 本机',
+        run: () => window.dispatchEvent(new CustomEvent('arcssh:open-local-terminal'))
+      },
       {
         id: 'act:quick-connect',
         category: 'action',
-        title: '快速直连 SSH 主机',
-        subtitle: '免建档输入地址与凭据立即连接',
+        title: isZh ? '快速直连 SSH 主机' : 'Quick Connect SSH Host',
+        subtitle: isZh ? '免建档输入地址与凭据立即连接' : 'Connect directly without saving a host profile',
         keywords: 'quick connect ssh 直连 快速连接',
         run: () => useUiStore.getState().openQuickConnectModal(query.trim())
       },
       {
         id: 'act:hosts',
         category: 'action',
-        title: '切换到主机管理',
-        subtitle: '查看主机分组与连接列表',
-        keywords: 'hosts zhujiguanli 主机列表',
-        run: () => useSessionsStore.getState().switchToHosts()
+        title: t('nav.hosts'),
+        subtitle: isZh ? '查看主机分组与连接列表' : 'Browse host groups and connections',
+        keywords: 'hosts zhujiguanli 主机列表 主机管理',
+        run: () => {
+          useUiStore.getState().setActiveView('hosts')
+          useSessionsStore.getState().switchToHosts()
+        }
+      },
+      {
+        id: 'act:sftp-dual',
+        category: 'action',
+        title: t('nav.sftpDual'),
+        subtitle: isZh ? '打开独立本地 ↔ 远端双栏文件管理器' : 'Open standalone local-remote dual SFTP',
+        keywords: 'sftp dual file manager 双栏文件 文件传输',
+        run: () => useUiStore.getState().setActiveView('sftp-dual')
+      },
+      {
+        id: 'act:tunnels',
+        category: 'action',
+        title: t('nav.tunnels'),
+        subtitle: isZh ? '管理本地/远程端口转发与动态 SOCKS5 代理' : 'Manage -L / -R / -D SSH tunnels',
+        keywords: 'tunnel port forward socks5 端口转发 隧道',
+        run: () => useUiStore.getState().setActiveView('tunnels')
+      },
+      {
+        id: 'act:keychain',
+        category: 'action',
+        title: t('nav.keychain'),
+        subtitle: isZh ? '管理 SSH 密钥库、复用身份与代理档案' : 'Manage SSH keys, identities and proxy profiles',
+        keywords: 'keychain keys identity proxy 钥匙串 密钥 身份 代理',
+        run: () => useUiStore.getState().setActiveView('keychain')
+      },
+      {
+        id: 'act:logs',
+        category: 'action',
+        title: t('nav.logs'),
+        subtitle: isZh ? '浏览与全文检索历史终端会话日志' : 'Browse and search session logs',
+        keywords: 'logs history audit 连接日志 会话日志',
+        run: () => useUiStore.getState().setActiveView('logs')
+      },
+      {
+        id: 'act:quick-theme',
+        category: 'action',
+        title: t('nav.quickTheme'),
+        subtitle: isZh ? '在终端旁打开无遮罩实时调色与 21 色槽编辑器' : 'Open live terminal theme drawer',
+        keywords: 'theme palette color itermcolors 配色 调色 字体',
+        run: () => useUiStore.getState().setQuickThemeOpen(true)
+      },
+      {
+        id: 'act:transfers',
+        category: 'action',
+        title: t('nav.transfers'),
+        subtitle: isZh ? '查看全局跨会话上传下载与断点续传队列' : 'Open global transfer center',
+        keywords: 'transfer upload download queue 传输中心 上传 下载',
+        run: () => useUiStore.getState().setGlobalTransferOpen(true)
       },
       {
         id: 'act:refresh-hosts',
         category: 'action',
-        title: '刷新主机列表',
-        subtitle: '重新同步本地主机与分组配置',
+        title: isZh ? '刷新主机列表' : 'Refresh Host List',
+        subtitle: isZh ? '重新同步本地主机与分组配置' : 'Reload local hosts and groups',
         keywords: 'refresh reload hosts 刷新主机列表',
         run: () => void useHostsStore.getState().refreshList()
       },
       {
         id: 'act:new-host',
         category: 'action',
-        title: '新建主机配置',
-        subtitle: '保存新的 SSH 服务器连接',
+        title: t('hosts.newHost'),
+        subtitle: isZh ? '保存新的 SSH 服务器连接' : 'Save a new SSH server profile',
         keywords: 'new create host 新建主机',
         run: () => useUiStore.getState().openNewHostModal('')
       },
       {
         id: 'act:broadcast',
         category: 'action',
-        title: broadcastEnabled ? '关闭多窗格广播输入' : '开启多窗格广播输入',
-        subtitle: '同步向多个终端窗格发送命令',
+        title: broadcastEnabled
+          ? isZh
+            ? '关闭多窗格广播输入'
+            : 'Disable Multi-Pane Broadcast'
+          : isZh
+            ? '开启多窗格广播输入'
+            : 'Enable Multi-Pane Broadcast',
+        subtitle: isZh ? '同步向多个终端窗格发送命令' : 'Send keystrokes to multiple terminal panes',
         hint: resolvedKeybindings['broadcast.toggle']
           ? formatShortcutDisplay(resolvedKeybindings['broadcast.toggle'])
           : undefined,
@@ -428,8 +599,8 @@ function CommandPaletteInner() {
             {
               id: 'act:history-search',
               category: 'action' as const,
-              title: '搜索本机命令历史',
-              subtitle: '模糊检索跨主机历史命令并快速填入',
+              title: isZh ? '搜索本机命令历史' : 'Search Command History',
+              subtitle: isZh ? '模糊检索跨主机历史命令并快速填入' : 'Fuzzy-search cross-host command history',
               hint: resolvedKeybindings['terminal.historySearch']
                 ? formatShortcutDisplay(resolvedKeybindings['terminal.historySearch'])
                 : undefined,
@@ -439,8 +610,8 @@ function CommandPaletteInner() {
             {
               id: 'act:export-log',
               category: 'action' as const,
-              title: '导出当前终端日志',
-              subtitle: '保存当前终端缓冲区内容为 .log 文件',
+              title: isZh ? '导出当前终端日志' : 'Export Current Terminal Log',
+              subtitle: isZh ? '保存当前终端缓冲区内容为 .log 文件' : 'Save terminal buffer as a .log file',
               hint: resolvedKeybindings['terminal.exportLog']
                 ? formatShortcutDisplay(resolvedKeybindings['terminal.exportLog'])
                 : undefined,
@@ -461,24 +632,24 @@ function CommandPaletteInner() {
       {
         id: 'act:mcp',
         category: 'action',
-        title: '打开 MCP 设置',
-        subtitle: '接入 AI 客户端、分级权限树与调用审计',
+        title: isZh ? '打开 MCP 设置' : 'Open MCP Settings',
+        subtitle: isZh ? '接入 AI 客户端、分级权限树与调用审计' : 'Configure AI clients, permissions and audit log',
         keywords: 'mcp ai claude cursor 权限 接入 审计',
         run: () => useUiStore.getState().openSettingsModal('mcp')
       },
       {
         id: 'act:shortcuts',
         category: 'action',
-        title: '快捷键设置',
-        subtitle: '查看与自定义终端和工作区快捷键',
+        title: isZh ? '快捷键设置' : 'Keyboard Shortcuts',
+        subtitle: isZh ? '查看与自定义终端和工作区快捷键' : 'View and customize terminal and workspace shortcuts',
         keywords: 'shortcuts keybindings 快捷键',
         run: () => useUiStore.getState().openSettingsModal('shortcuts')
       },
       {
         id: 'act:settings',
         category: 'action',
-        title: '应用设置',
-        subtitle: '主题、字体、终端交互与文件配置',
+        title: t('settings.title'),
+        subtitle: isZh ? '主题、字体、终端交互与文件配置' : 'Appearance, fonts, terminal and file settings',
         hint: resolvedKeybindings['app.settings']
           ? formatShortcutDisplay(resolvedKeybindings['app.settings'])
           : undefined,
@@ -488,8 +659,8 @@ function CommandPaletteInner() {
       {
         id: 'act:about',
         category: 'action',
-        title: '打开关于与检查更新',
-        subtitle: '查看版本信息、数据目录与检测新版本',
+        title: isZh ? '打开关于与检查更新' : 'About & Check for Updates',
+        subtitle: isZh ? '查看版本信息、数据目录与检测新版本' : 'Version info, data directory and updates',
         keywords: 'about version update 关于 版本 检查更新',
         run: () => useUiStore.getState().openSettingsModal('about')
       }
@@ -500,43 +671,59 @@ function CommandPaletteInner() {
         {
           id: 'act:services',
           category: 'action',
-          title: '切换到服务监控',
-          subtitle: '查看已挂载服务端口与状态',
+          title: isZh ? '切换到服务监控' : 'Switch to Services Monitor',
+          subtitle: isZh ? '查看已挂载服务端口与状态' : 'Inspect mounted service ports and status',
           keywords: 'services fuwu 服务监控',
-          run: () => useSessionsStore.getState().switchToServices()
+          run: () => {
+            useUiStore.getState().setActiveView('services')
+            useSessionsStore.getState().switchToServices()
+          }
         },
         {
           id: 'act:pi',
           category: 'action',
-          title: piDrawerOpen ? '收起 Pi 助手' : '打开 Pi 助手',
-          subtitle: 'AI 运维排查抽屉',
-          keywords: 'pi agent 助手',
+          title: piDrawerOpen
+            ? isZh
+              ? '收起 AI 助手'
+              : 'Close AI Assistant'
+            : isZh
+              ? '打开 AI 助手'
+              : 'Open AI Assistant',
+          subtitle: isZh ? 'AI 运维排查抽屉' : 'AI operations assistant drawer',
+          keywords: 'pi ai agent 助手',
           run: () => useUiStore.getState().setPiDrawerOpen(!piDrawerOpen)
         }
       )
     }
 
     for (const act of actions) {
-      if (!q || act.keywords.includes(q) || act.title.toLowerCase().includes(q)) {
+      if (!q || matchPinyinFields([act.title, act.subtitle, act.keywords], q)) {
         out.push(act)
       }
     }
 
-    // 6. 输入搜索词时也直接匹配具体主题项
+    // 6. 输入搜索词时也直接匹配具体主题项（支持拼音搜索）
     if (q) {
       for (const theme of ARC_THEMES) {
-        const kw = `theme zhuti 主题 ${theme.id} ${theme.name} ${theme.mode}`.toLowerCase()
-        if (!kw.includes(q)) continue
+        const kw = `theme zhuti 主题 ${theme.id} ${theme.name} ${theme.mode}`
+        if (!matchPinyinQuery(kw, q)) continue
+        const isCurrent = theme.id === currentThemeMeta.id
         out.push({
           id: `theme:${theme.id}`,
           category: 'theme',
-          title: `切换主题：${theme.name}`,
+          title: isZh ? `切换主题：${theme.name}` : `Switch Theme: ${theme.name}`,
           subtitle: theme.subtitle,
-          hint: theme.id === currentTheme ? '当前使用' : theme.mode === 'light' ? '浅色' : '深色',
+          hint: isCurrent
+            ? isZh
+              ? '当前使用'
+              : 'Active'
+            : theme.mode === 'light'
+              ? t('settings.themeLight')
+              : t('settings.themeDark'),
           themePreview: [theme.previewColors[0], theme.previewColors[2]],
-          themeActive: theme.id === currentTheme,
-          keywords: kw,
-          run: () => void useHostsStore.getState().updatePrefs({ theme: theme.id })
+          themeActive: isCurrent,
+          keywords: kw.toLowerCase(),
+          run: () => applyShellTheme(theme)
         })
       }
     }
@@ -548,17 +735,19 @@ function CommandPaletteInner() {
     quickTarget,
     directRemotePath,
     hosts,
+    probes,
     snippets,
     historyMatches,
     services,
     showExtensions,
-    currentTheme,
     currentThemeMeta,
     activeContext,
     activeSessionId,
     broadcastEnabled,
     piDrawerOpen,
-    resolvedKeybindings
+    resolvedKeybindings,
+    t,
+    isZh
   ])
 
   useEffect(() => {
@@ -590,12 +779,15 @@ function CommandPaletteInner() {
       )
     }
     if (item.category === 'host') {
-      return item.colorDot ? (
-        <span className="inline-flex size-4 shrink-0 items-center justify-center">
-          <span className={cn('size-1.5 rounded-full', item.colorDot)} />
-        </span>
-      ) : (
-        <Terminal className="size-4 shrink-0 text-muted-foreground" />
+      return (
+        <DistroAvatar
+          osName={item.hostOsName}
+          osHint={item.hostOsHint}
+          hostName={item.title}
+          tags={item.hostTags}
+          size={20}
+          showTitle={false}
+        />
       )
     }
     if (item.category === 'snippet') return <Code2 className="size-4 shrink-0 text-success" />
@@ -604,7 +796,7 @@ function CommandPaletteInner() {
     if (item.category === 'theme') {
       if (item.themePreview) {
         return (
-          <span className="flex h-3.5 w-5 shrink-0 overflow-hidden rounded-sm">
+          <span className="flex h-3.5 w-5 shrink-0 overflow-hidden rounded-sm border border-line">
             <span className="flex-1" style={{ backgroundColor: item.themePreview[0] }} />
             <span className="flex-1" style={{ backgroundColor: item.themePreview[1] }} />
           </span>
@@ -612,6 +804,13 @@ function CommandPaletteInner() {
       }
       return <Palette className="size-4 shrink-0 text-warning" />
     }
+    if (item.id === 'act:local-terminal') return <TerminalSquare className="size-4 shrink-0 text-info" />
+    if (item.id === 'act:sftp-dual') return <FolderSync className="size-4 shrink-0 text-info" />
+    if (item.id === 'act:tunnels') return <Network className="size-4 shrink-0 text-info" />
+    if (item.id === 'act:keychain') return <KeyRound className="size-4 shrink-0 text-warning" />
+    if (item.id === 'act:logs') return <ScrollText className="size-4 shrink-0 text-muted-foreground" />
+    if (item.id === 'act:quick-theme') return <Palette className="size-4 shrink-0 text-brand" />
+    if (item.id === 'act:transfers') return <ArrowUpDown className="size-4 shrink-0 text-info" />
     if (item.id === 'act:broadcast') return <Radio className="size-4 shrink-0 text-warning" />
     if (item.id === 'act:history-search') return <History className="size-4 shrink-0 text-info" />
     if (item.id === 'act:export-log') return <Download className="size-4 shrink-0 text-success" />
@@ -633,10 +832,11 @@ function CommandPaletteInner() {
     <Dialog open onOpenChange={setCommandPaletteOpen}>
       <DialogContent
         instant
+        placement="top"
         showCloseButton={false}
         className="flex h-[min(540px,72vh)] flex-col gap-0 overflow-hidden rounded-xl border-0 bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-xl"
       >
-        <DialogTitle className="sr-only">命令面板</DialogTitle>
+        <DialogTitle className="sr-only">{t('nav.commandPalette')}</DialogTitle>
         <div
           data-dialog-drag-handle=""
           className="flex shrink-0 items-center gap-2.5 border-b border-line-subtle px-3.5 py-2.5 select-none"
@@ -650,9 +850,9 @@ function CommandPaletteInner() {
                 setSelectedIdx(0)
                 requestAnimationFrame(() => inputRef.current?.focus())
               }}
-              title="返回命令面板"
-              aria-label="返回命令面板"
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,transform] duration-120 active:scale-95 hover:bg-hover hover:text-foreground"
+              title={isZh ? '返回命令面板' : 'Back to command palette'}
+              aria-label={isZh ? '返回命令面板' : 'Back to command palette'}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,transform] duration-120 outline-none active:scale-95 hover:bg-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/40"
             >
               <ArrowLeft className="size-4" />
             </button>
@@ -669,10 +869,16 @@ function CommandPaletteInner() {
             }}
             placeholder={
               mode === 'theme'
-                ? '搜索配色主题'
+                ? isZh
+                  ? '搜索配色主题'
+                  : 'Search themes'
                 : activeContext
-                  ? '搜索主机、命令，或输入 /path、user@host'
-                  : '输入 user@host:port 直连，或搜索主机、命令'
+                  ? isZh
+                    ? '搜索主机、命令，或输入 /path、user@host'
+                    : 'Search hosts, commands, /path, or user@host'
+                  : isZh
+                    ? '输入 user@host:port 直连，或搜索主机、命令'
+                    : 'Type user@host:port to connect, or search hosts and commands'
             }
             autoFocus
             className="h-7 border-0 bg-transparent px-0 text-md shadow-none focus-visible:border-0 focus-visible:bg-transparent focus-visible:ring-0"
@@ -713,12 +919,21 @@ function CommandPaletteInner() {
           </span>
         </div>
 
-        <div ref={listRef} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
+        <div
+          ref={listRef}
+          role="listbox"
+          aria-label={t('nav.commandPalette')}
+          className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+        >
           {filtered.length === 0 ? (
             <div className="flex h-full items-center justify-center text-base text-muted-foreground">
               {mode === 'theme'
-                ? '没有匹配的配色主题'
-                : '无匹配项，可直接输入 root@ip:22 快速连接'}
+                ? isZh
+                  ? '没有匹配的配色主题'
+                  : 'No matching themes'
+                : isZh
+                  ? '无匹配项，可直接输入 root@ip:22 快速连接'
+                  : 'No matches. Type root@ip:22 to quick connect'}
             </div>
           ) : (
             filtered.map((item, idx) => {
@@ -735,7 +950,7 @@ function CommandPaletteInner() {
                     executeItem(item, { shiftKey: e.shiftKey, modKey: e.ctrlKey || e.metaKey })
                   }
                   className={cn(
-                    'flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left transition-[color,background-color,transform] duration-120 active:scale-[0.99]',
+                    'flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left transition-[color,background-color,transform] duration-120 outline-none active:scale-[0.99] focus-visible:ring-2 focus-visible:ring-brand/40',
                     active ? 'bg-selected text-foreground' : 'text-foreground hover:bg-hover'
                   )}
                 >
@@ -758,7 +973,14 @@ function CommandPaletteInner() {
                   <div className="flex shrink-0 items-center gap-1.5">
                     {item.themeActive && <Check className="size-3.5 text-brand" />}
                     {item.hint && (
-                      <span className="rounded-sm bg-hover px-1.5 py-0.5 text-xs text-muted-foreground">
+                      <span
+                        className={cn(
+                          'rounded-sm px-1.5 py-0.5 text-xs whitespace-nowrap text-muted-foreground',
+                          active
+                            ? 'border border-line-subtle bg-surface-2'
+                            : 'bg-hover'
+                        )}
+                      >
                         {item.hint}
                       </span>
                     )}
@@ -774,27 +996,29 @@ function CommandPaletteInner() {
           className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-2 px-3 text-xs text-subtle-foreground select-none"
         >
           <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-1">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
               <span className="font-mono text-muted-foreground">↑↓</span>
-              <span>选择</span>
+              <span>{isZh ? '选择' : 'Select'}</span>
             </span>
-            <span className="inline-flex items-center gap-1">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
               <span className="font-mono text-muted-foreground">↵</span>
-              <span>执行</span>
+              <span>{isZh ? '执行' : 'Run'}</span>
             </span>
             {mode === 'all' ? (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <span className="font-mono text-muted-foreground">⇧↵</span>
-                <span>分屏 / 填入</span>
+                <span>{isZh ? '分屏 / 填入' : 'Split / Insert'}</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <span className="font-mono text-muted-foreground">⌫</span>
-                <span>返回</span>
+                <span>{t('common.back')}</span>
               </span>
             )}
           </div>
-          <span className="font-mono tabular-nums">{filtered.length} 项</span>
+          <span className="font-mono whitespace-nowrap tabular-nums">
+            {isZh ? `${filtered.length} 项` : `${filtered.length} items`}
+          </span>
         </div>
       </DialogContent>
     </Dialog>

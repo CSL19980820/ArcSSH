@@ -11,6 +11,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	syswin "golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const swHide = 0
@@ -21,6 +22,20 @@ var (
 	procShowWindowAsync           = modUser32.NewProc("ShowWindowAsync")
 	wailsWindowClassUTF16, _      = syswin.UTF16PtrFromString("wailsWindow")
 )
+
+// isSystemLightTheme reads Windows Personalize AppsUseLightTheme so boot themeMode="system" matches OS appearance on frame 0.
+func isSystemLightTheme() (bool, bool) {
+	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
+	if err != nil {
+		return false, false
+	}
+	defer key.Close()
+	val, _, err := key.GetIntegerValue("AppsUseLightTheme")
+	if err != nil {
+		return false, false
+	}
+	return val != 0, true
+}
 
 func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, _ []byte) {
 	theme := windows.Dark

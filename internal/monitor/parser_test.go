@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"arcssh/internal/model"
 	"strings"
 	"testing"
 	"time"
@@ -139,5 +140,86 @@ Inter-| Receive | Transmit
 	}
 	if snap.NetRxBytesPerSec != 10000 || snap.NetTxBytesPerSec != 2000 {
 		t.Fatalf("expected 10000/2000 B/s over 200ms, got rx=%v tx=%v", snap.NetRxBytesPerSec, snap.NetTxBytesPerSec)
+	}
+}
+
+func TestParseDiskIOAndGpusAndSysOpsGuards(t *testing.T) {
+	// 1. Disk I/O filtering partitions & virtual devices + computing B/s
+	sample1 := procSample + `@@diskio
+   8       0 sda 100 0 1000 0 50 0 2000 0 0 0 0
+   8       1 sda1 100 0 1000 0 50 0 2000 0 0 0 0
+   7       0 loop0 10 0 500 0 0 0 0 0 0 0 0
+ 259       0 nvme0n1 10 0 400 0 10 0 600 0 0 0 0
+ 259       1 nvme0n1p1 10 0 400 0 10 0 600 0 0 0 0
+@@gpu
+NVIDIA A100-SXM4-80GB, 72, 40960, 81920, 61
+@@npu
++--------------------------------------------------------------------------------------------------------+
+| 0   910B3               | OK            | 82.5       47                0    / 0                      |
+| 0                       | 0000:C1:00.0  | 64           0    / 0          32768/ 65536                |
++--------------------------------------------------------------------------------------------------------+
+`
+	t0 := time.Unix(1000, 0)
+	first, prev, err := parse(sample1, t0, sample{})
+	if err != nil {
+		t.Fatalf("parse1: %v", err)
+	}
+	if len(first.Gpus) != 2 {
+		t.Fatalf("expected 2 accelerators (NVIDIA + Ascend), got %+v", first.Gpus)
+	}
+	if first.Gpus[0].Vendor != "nvidia" || first.Gpus[0].UtilPct != 72 || first.Gpus[0].TempC != 61 {
+		t.Fatalf("unexpected nvidia gpu: %+v", first.Gpus[0])
+	}
+	if first.Gpus[1].Vendor != "huawei-ascend" || first.Gpus[1].UtilPct != 64 || first.Gpus[1].MemUsedMB != 32768 || first.Gpus[1].TempC != 47 {
+		t.Fatalf("unexpected ascend npu: %+v", first.Gpus[1])
+	}
+
+	sample2 := strings.NewReplacer(
+		"sda 100 0 1000 0 50 0 2000", "sda 120 0 1200 0 60 0 2400",
+		"nvme0n1 10 0 400 0 10 0 600", "nvme0n1 15 0 600 0 15 0 800",
+	).Replace(sample1)
+	second, _, err := parse(sample2, t0.Add(2*time.Second), prev)
+	if err != nil {
+		t.Fatalf("parse2: %v", err)
+	}
+	// Delta read = (200+200)=400 sectors * 512 / 2s = 102400 B/s
+	// Delta write = (400+200)=600 sectors * 512 / 2s = 153600 B/s
+	if second.DiskReadBps != 102400 || second.DiskWriteBps != 153600 {
+		t.Fatalf("expected 102400/153600 B/s, got read=%v write=%v", second.DiskReadBps, second.DiskWriteBps)
+	}
+
+	// 2. Listening ports, systemd units, and containers parsers
+	ports := ParseListeningPortsOutput(`tcp LISTEN 0 128 127.0.0.1:8848 0.0.0.0:* users:(("java",pid=3456,fd=42))
+tcp LISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=998,fd=6))`)
+	if len(ports) != 2 || ports[0].Port != 8848 || ports[0].PID != 3456 || ports[1].Process != "nginx" {
+		t.Fatalf("unexpected ports: %+v", ports)
+	}
+
+	units := ParseSystemdUnitsOutput("nginx.service loaded active running A high performance web server\nmysql.service loaded inactive dead MySQL Server")
+	if len(units) != 2 || units[0].Unit != "nginx.service" || units[1].Active != "inactive" {
+		t.Fatalf("unexpected units: %+v", units)
+	}
+
+	ctrs := ParseContainersOutput("abc123|web-api|nginx:1.25|Up 3 hours|running|0.0.0.0:8080->80/tcp", "docker")
+	if len(ctrs) != 1 || ctrs[0].Name != "web-api" || ctrs[0].Runtime != "docker" {
+		t.Fatalf("unexpected containers: %+v", ctrs)
+	}
+
+	// 3. Safety guards: readOnly hard block & isProduction confirmation requirement
+	if err := GuardMutation(model.HostConfig{ReadOnly: true}, true); err != ErrReadOnlyHost {
+		t.Fatalf("expected ErrReadOnlyHost, got %v", err)
+	}
+	if err := GuardMutation(model.HostConfig{IsProduction: true}, false); err != ErrProductionConfirmReq {
+		t.Fatalf("expected ErrProductionConfirmReq, got %v", err)
+	}
+	if err := GuardMutation(model.HostConfig{IsProduction: true}, true); err != nil {
+		t.Fatalf("expected confirmed production action allowed, got %v", err)
+	}
+	// Injection guard checks
+	if err := ControlSystemdUnit(t.Context(), nil, model.HostConfig{}, "nginx.service; rm -rf /", "restart", true); err == nil {
+		t.Fatalf("expected injection unit name rejected")
+	}
+	if err := ControlContainer(t.Context(), nil, model.HostConfig{}, "docker", "$(id)", "restart", true); err == nil {
+		t.Fatalf("expected injection container id rejected")
 	}
 }

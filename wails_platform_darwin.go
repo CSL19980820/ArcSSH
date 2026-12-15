@@ -13,6 +13,10 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+func isSystemLightTheme() (bool, bool) {
+	return false, false
+}
+
 func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, icon []byte) {
 	macAppearance := mac.NSAppearanceNameDarkAqua
 	if appearance.isLight {
