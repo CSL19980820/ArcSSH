@@ -31,7 +31,7 @@ import {
 } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore, type GlobalActiveView } from '@/stores/uiStore'
-import type { QuickConnectRequest, SftpConflictItem } from '@/types/arcssh'
+import type { QuickConnectRequest, SftpConflictItem, UpdateApplyStatus } from '@/types/arcssh'
 import { TitleBar } from '@/components/chrome/TitleBar'
 import { HostManagerView } from '@/components/host/HostManagerView'
 import { VaultNavSidebar } from '@/components/vault/VaultNavSidebar'
@@ -133,6 +133,14 @@ const LazyAppLockOverlay = lazy(() =>
 )
 const LazySessionLogsPanel = lazy(() =>
   import('@/components/terminal/SessionLogsModal').then((m) => ({ default: m.SessionLogsPanel }))
+)
+const LazyVerticalTabRail = lazy(() =>
+  import('@/components/chrome/VerticalTabRail').then((m) => ({ default: m.VerticalTabRail }))
+)
+const LazyStartupNoticesBanner = lazy(() =>
+  import('@/components/chrome/StartupNoticesBanner').then((m) => ({
+    default: m.StartupNoticesBanner
+  }))
 )
 
 function isTerminalTarget(target: EventTarget | null): boolean {
@@ -833,8 +841,21 @@ export default function App() {
       hasSessions: s.sessions.length > 0
     }))
   )
-  const uiActiveView = useUiStore((s) => s.activeView)
+  const { uiActiveView, hasStartupNotice } = useUiStore(
+    useShallow((s) => ({
+      uiActiveView: s.activeView,
+      hasStartupNotice: Boolean(
+        s.crashSummary ||
+          (s.devImportStatus?.isDevBuild &&
+            s.devImportStatus.eligible &&
+            s.devImportStatus.hasReleaseData &&
+            s.devImportStatus.currentEmpty &&
+            !s.devImportStatus.alreadyImported)
+      )
+    }))
+  )
   const showExtensions = useHostsStore((s) => s.prefs.showExtensions)
+  const verticalTabs = useHostsStore((s) => s.prefs.verticalTabs)
   const isMobile = useIsMobileViewport()
 
   const activeView: GlobalActiveView =
@@ -966,20 +987,43 @@ export default function App() {
         await useSessionsStore.getState().restoreWorkspaceSnapshot().catch(() => 0)
 
         const intent = await backendApi.consumePendingLaunchIntent().catch(() => null)
-        if (!alive || !intent) return
+        if (!alive) return
         const curLock = useUiStore.getState().appLockStatus
-        if (curLock.enabled && curLock.locked) return
-        if (intent.openDir) {
-          useUiStore.getState().setActiveView('session')
-          void useSessionsStore
-            .getState()
-            .openLocalTerminal('', intent.openDir)
-            .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
-        } else if (intent.sshReq?.host) {
-          const req = intent.sshReq
-          const portSuffix = req.port && req.port !== 22 ? `:${req.port}` : ''
-          const initial = req.username ? `${req.username}@${req.host}${portSuffix}` : `${req.host}${portSuffix}`
-          useUiStore.getState().openQuickConnectModal(initial)
+        if (!(curLock.enabled && curLock.locked)) {
+          if (intent?.openDir) {
+            useUiStore.getState().setActiveView('session')
+            void useSessionsStore
+              .getState()
+              .openLocalTerminal('', intent.openDir)
+              .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+          } else if (intent?.sshReq?.host) {
+            const req = intent.sshReq
+            const portSuffix = req.port && req.port !== 22 ? `:${req.port}` : ''
+            const initial = req.username ? `${req.username}@${req.host}${portSuffix}` : `${req.host}${portSuffix}`
+            useUiStore.getState().openQuickConnectModal(initial)
+          }
+          // 启动后非阻塞检查崩溃摘要与开发版只读导入引导
+          void backendApi
+            .getLastCrashSummary()
+            .then((summary) => {
+              if (alive && summary) useUiStore.getState().setCrashSummary(summary)
+            })
+            .catch(() => {})
+          void backendApi
+            .checkDevReleaseImport()
+            .then((status) => {
+              if (
+                alive &&
+                status?.isDevBuild &&
+                status.eligible &&
+                status.hasReleaseData &&
+                status.currentEmpty &&
+                !status.alreadyImported
+              ) {
+                useUiStore.getState().setDevImportStatus(status)
+              }
+            })
+            .catch(() => {})
         }
       } catch {
         // 忽略非桌面模式初始化降级
@@ -1073,6 +1117,29 @@ export default function App() {
         .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
     })
 
+    const offOsOpenLocalShell = onEvent<{
+      profile?: string
+      directory?: string
+      reuseWindow?: boolean
+    }>('os:open-local-shell', (payload) => {
+      if (isAppLocked()) return
+      useUiStore.getState().setActiveView('session')
+      void useSessionsStore
+        .getState()
+        .openLocalTerminal(payload?.profile ?? '', payload?.directory ?? '')
+        .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+    })
+
+    const offUpdateStatus = onEvent<UpdateApplyStatus>('update:status', (status) => {
+      if (!status) return
+      useUiStore.getState().setUpdateStatus(status)
+      if (status.state === 'ready' && !useUiStore.getState().settingsModalOpen) {
+        toast.success(
+          status.message || `新版本 ${status.version || ''} 已就绪，可在「设置 → 关于」中重启应用`
+        )
+      }
+    })
+
     const offOsSshDeepLink = onEvent<QuickConnectRequest>('os:ssh-deeplink', (req) => {
       if (isAppLocked() || !req?.host) return
       const portSuffix = req.port && req.port !== 22 ? `:${req.port}` : ''
@@ -1159,6 +1226,8 @@ export default function App() {
       offAppLockStatus()
       offSftpConflict()
       offOsOpenDir()
+      offOsOpenLocalShell()
+      offUpdateStatus()
       offOsSshDeepLink()
       offQuitReq()
       offTrayAction()
@@ -1224,10 +1293,20 @@ export default function App() {
 
       <div className="flex h-full w-full flex-col bg-surface-2 text-foreground">
         <TitleBar />
+        {hasStartupNotice && (
+          <Suspense fallback={null}>
+            <LazyStartupNoticesBanner />
+          </Suspense>
+        )}
 
-        <main className="min-h-0 flex flex-1 overflow-hidden">
+        <main className="relative min-h-0 flex flex-1 overflow-hidden">
           {!isMobile && activeView !== 'session' && (
             <VaultNavSidebar activeView={activeView} />
+          )}
+          {!isMobile && verticalTabs && activeView === 'session' && tabs.length > 0 && (
+            <Suspense fallback={null}>
+              <LazyVerticalTabRail />
+            </Suspense>
           )}
           <div className="min-w-0 flex-1 overflow-hidden">
             <div

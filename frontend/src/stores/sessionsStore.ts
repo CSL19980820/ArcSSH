@@ -803,6 +803,15 @@ export interface SessionsState {
   consumePendingShellCommand: (shellId: string) => string | null
 
   openExtraShell: (sessionId: string, cols?: number, rows?: number) => Promise<ShellInfo>
+  openContainerShellTab: (
+    sessionId: string,
+    runtimeName: string,
+    containerId: string,
+    containerName?: string,
+    preferredShell?: string,
+    cols?: number,
+    rows?: number
+  ) => Promise<ShellInfo>
   closeShell: (sessionId: string, shellId: string) => Promise<void>
   setActiveShell: (sessionId: string, shellId: string) => void
   closeSession: (sessionId: string) => Promise<void>
@@ -1568,6 +1577,45 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         return {
           sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
           sessionById: { ...s.sessionById, [sessionId]: updated },
+          activeShellBySession: { ...s.activeShellBySession, [sessionId]: shell.shellId }
+        }
+      })
+      return shell
+    },
+
+    openContainerShellTab: async (
+      sessionId,
+      runtimeName,
+      containerId,
+      containerName = '',
+      preferredShell = '',
+      cols = 100,
+      rows = 30
+    ) => {
+      const shell = await backendApi.openContainerShell(
+        sessionId,
+        runtimeName,
+        containerId,
+        preferredShell,
+        cols,
+        rows
+      )
+      const label = containerName.trim()
+        ? `容器:${containerName.trim()}`
+        : shell.title || `容器:${containerId.slice(0, 12)}`
+      const tab = createSingleLeafTab(sessionId, shell.shellId, label)
+
+      set((s) => {
+        const existing = s.sessionById[sessionId]
+        if (!existing) return s
+        const updated: SessionInfo = { ...existing, shells: [...existing.shells, shell] }
+        return {
+          sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
+          sessionById: { ...s.sessionById, [sessionId]: updated },
+          tabs: [...s.tabs, tab],
+          activeTabId: tab.tabId,
+          activeSessionId: sessionId,
+          activeView: 'session',
           activeShellBySession: { ...s.activeShellBySession, [sessionId]: shell.shellId }
         }
       })

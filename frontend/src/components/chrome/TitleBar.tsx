@@ -386,10 +386,11 @@ export interface TitleBarProps {
 
 export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
   const { t, isZh } = useI18n()
-  const { hosts, customKeybindings } = useHostsStore(
+  const { hosts, customKeybindings, verticalTabs } = useHostsStore(
     useShallow((s) => ({
       hosts: s.hosts,
-      customKeybindings: s.prefs.keybindings
+      customKeybindings: s.prefs.keybindings,
+      verticalTabs: s.prefs.verticalTabs
     }))
   )
 
@@ -821,7 +822,20 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
 
           <div className="mx-1 h-3.5 w-px shrink-0 bg-line-subtle" aria-hidden="true" />
 
-          {/* 可拖拽 / 可固定 / 滚轮横滚 / 边缘渐隐融合会话标签 */}
+          {/* 可拖拽 / 可固定 / 滚轮横滚 / 边缘渐隐融合会话标签（开启垂直标签模式时仅留拖动空白） */}
+          {verticalTabs && !isMobile ? (
+            <div className="flex min-w-0 flex-1 items-center">
+              {tabs.length > 0 && activeView === 'session' && (
+                <span className="truncate px-1 text-xs font-medium text-muted-foreground">
+                  {(() => {
+                    const activeTab = tabs.find((item) => item.tabId === activeTabId)
+                    const sess = activeTab ? sessionById[activeTab.primarySessionId] : undefined
+                    return activeTab?.title || sess?.hostName || ''
+                  })()}
+                </span>
+              )}
+            </div>
+          ) : (
           <div
             ref={tabScrollRef}
             onScroll={syncTabOverflow}
@@ -1122,10 +1136,11 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
               )
             })}
           </div>
+          )}
 
           {/* 溢出标签下拉全览 + 本地终端快捷按钮 + 快速直连下拉入口 */}
           <div className="arc-window-no-drag flex shrink-0 items-center gap-0.5">
-            {tabsOverflowing && tabs.length > 0 && (
+            {!(verticalTabs && !isMobile) && tabsOverflowing && tabs.length > 0 && (
               <DropdownMenu openOnHover>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon-md" aria-label={t('nav.moreTabs')}>

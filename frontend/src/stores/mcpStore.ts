@@ -288,7 +288,11 @@ interface McpState {
   refreshClientTargets: () => Promise<void>
   previewClientConfig: (clientId: string, transport: string) => Promise<McpClientWritePreview>
   applyClientConfig: (clientId: string, transport: string) => Promise<McpClientWriteResult>
-  respondApproval: (requestId: string, decision: 'once' | 'hour' | 'deny') => Promise<void>
+  respondApproval: (
+    requestId: string,
+    decision: 'once' | 'hour' | 'deny',
+    confirmWord?: string
+  ) => Promise<void>
   setLastTemplateClient: (clientId: string) => void
 }
 
@@ -590,8 +594,8 @@ export const useMcpStore = create<McpState>((set, get) => ({
     return res
   },
 
-  respondApproval: async (requestId, decision) => {
-    await backendApi.respondMcpApproval(requestId, decision)
+  respondApproval: async (requestId, decision, confirmWord = '') => {
+    await backendApi.mcpApprove(requestId, decision, confirmWord)
     set((s) => {
       const next = s.approvalQueue.filter((a) => a.requestId !== requestId)
       return { approvalQueue: next, pendingApprovals: next }

@@ -9,7 +9,9 @@ import type {
   AutoDetectDriversResult,
   BackupEntry,
   BuildInfo,
+  CrashLogSummary,
   CredentialKey,
+  DiagReportResult,
   EditableFile,
   FileChunkRequest,
   FileChunkResponse,
@@ -19,6 +21,7 @@ import type {
   HostProbeResult,
   HostSummary,
   Identity,
+  KnownHostEntry,
   LargeFileMeta,
   LargeFileSearchRequest,
   LargeFileSearchResponse,
@@ -35,6 +38,7 @@ import type {
   McpStatus,
   MonitorSnapshot,
   MountedService,
+  OfflineBackupResult,
   PiConfigSaveRequest,
   PiConfigView,
   PiModelInfo,
@@ -64,9 +68,75 @@ import type {
   TransferRecord,
   TunnelRule,
   TunnelStatus,
+  UpdateApplyStatus,
   UpdateCheckResult,
+  UpdateInstallCapability,
   WorkspaceTemplate
 } from '@/types/arcssh'
+
+export interface DevReleaseImportStatus {
+  isDevBuild: boolean
+  eligible: boolean
+  currentEmpty: boolean
+  alreadyImported: boolean
+  releaseDataDir?: string
+  hasReleaseData: boolean
+  hostCount?: number
+  groupCount?: number
+  keyCount?: number
+  reason?: string
+}
+
+export interface DevReleaseImportResult {
+  imported: boolean
+  releaseDataDir: string
+  hostCount: number
+  groupCount: number
+  keyCount: number
+  identityCount: number
+  proxyCount: number
+  snippetCount: number
+  serviceCount: number
+  tunnelCount: number
+}
+
+export interface ThirdPartyImportCandidate {
+  name: string
+  host: string
+  port: number
+  username: string
+  authMethod: string
+  hasPassword: boolean
+  keyPath?: string
+  groupPath?: string
+  proxyJump?: string
+  note?: string
+  tags?: string[]
+  alreadyExists: boolean
+}
+
+export interface ThirdPartyImportPreview {
+  format: string
+  items: ThirdPartyImportCandidate[]
+  groups: string[]
+  warnings: string[]
+  parsed: number
+  valid: number
+  skipped: number
+  duplicates: number
+}
+
+export interface ThirdPartyImportResult {
+  format: string
+  imported: number
+  skipped: number
+  warnings: string[]
+}
+
+export interface TotpCodeResult {
+  code: string
+  remainingSec: number
+}
 
 interface WailsRuntime {
   EventsOn?: (eventName: string, callback: (...data: unknown[]) => void) => () => void
@@ -622,9 +692,18 @@ export const backendApi = {
   deleteProxyProfile: (id: string) => callBackend<void>('DeleteProxyProfile', id),
   getCSVImportTemplate: () => callBackend<string>('GetCSVImportTemplate'),
   previewThirdPartyImport: (format: string, content: string, fileName = '') =>
-    callBackend<unknown>('PreviewThirdPartyImport', format, content, fileName),
+    callBackend<ThirdPartyImportPreview>('PreviewThirdPartyImport', format, content, fileName),
   importThirdPartyHosts: (format: string, content: string, fileName = '', targetGroupId = '') =>
-    callBackend<unknown>('ImportThirdPartyHosts', format, content, fileName, targetGroupId),
+    callBackend<ThirdPartyImportResult>('ImportThirdPartyHosts', format, content, fileName, targetGroupId),
+  previewThirdPartyImportFile: (format: string, filePath: string) =>
+    callBackend<ThirdPartyImportPreview>('PreviewThirdPartyImportFile', format, filePath),
+  importThirdPartyHostsFromFile: (format: string, filePath: string, targetGroupId = '') =>
+    callBackend<ThirdPartyImportResult>(
+      'ImportThirdPartyHostsFromFile',
+      format,
+      filePath,
+      targetGroupId
+    ),
   listTunnelRules: () => callBackend<TunnelRule[]>('ListTunnelRules'),
   saveTunnelRule: (rule: TunnelRule) => callBackend<TunnelRule>('SaveTunnelRule', rule),
   deleteTunnelRule: (id: string) => callBackend<void>('DeleteTunnelRule', id),
@@ -760,5 +839,75 @@ export const backendApi = {
   renameAiSession: (id: string, title: string) =>
     callBackend<AiSessionSummary>('RenameAiSession', id, title),
   deleteAiSession: (id: string) => callBackend<void>('DeleteAiSession', id),
-  undoAiSessionLastTurn: (id: string) => callBackend<AiMessage[]>('UndoAiSessionLastTurn', id)
+  undoAiSessionLastTurn: (id: string) => callBackend<AiMessage[]>('UndoAiSessionLastTurn', id),
+
+  // Wave 2：离线加密备份、known_hosts、诊断与崩溃、自更新、开发导入、FIDO2、TOTP、流式监控与容器终端
+  exportOfflineBackup: (password: string, includeLocalKeys: boolean) =>
+    callBackend<OfflineBackupResult>('ExportOfflineBackup', password, includeLocalKeys),
+  exportOfflineBackupToPath: (outputPath: string, password: string, includeLocalKeys: boolean) =>
+    callBackend<OfflineBackupResult>(
+      'ExportOfflineBackupToPath',
+      outputPath,
+      password,
+      includeLocalKeys
+    ),
+  importOfflineBackup: (filePath: string, password: string) =>
+    callBackend<void>('ImportOfflineBackup', filePath, password),
+  listKnownHosts: () => callBackend<KnownHostEntry[]>('ListKnownHosts'),
+  deleteKnownHost: (id: string) => callBackend<void>('DeleteKnownHost', id),
+  exportDiagnosticReport: () => callBackend<DiagReportResult>('ExportDiagnosticReport'),
+  getLastCrashSummary: () => callBackend<CrashLogSummary | null>('GetLastCrashSummary'),
+  dismissCrashSummary: () => callBackend<void>('DismissCrashSummary'),
+  getUpdateCapability: () => callBackend<UpdateInstallCapability>('GetUpdateCapability'),
+  downloadAndApplyUpdate: () => callBackend<UpdateApplyStatus>('DownloadAndApplyUpdate'),
+  applyUpdateCommand: () => callBackend<void>('ApplyUpdateCommand'),
+  checkDevReleaseImport: () => callBackend<DevReleaseImportStatus>('CheckDevReleaseImport'),
+  importFromReleaseData: (releaseDir = '') =>
+    callBackend<DevReleaseImportResult>('ImportFromReleaseData', releaseDir),
+  dismissDevReleaseImport: () => callBackend<void>('DismissDevReleaseImport'),
+  respondFidoAskpass: (challengeId: string, secret: string, cancelled: boolean) =>
+    callBackend<void>('RespondFidoAskpass', challengeId, secret, cancelled),
+  mcpApprove: (id: string, decision: string, confirmWord = '') =>
+    callBackend<void>('McpApprove', id, decision, confirmWord),
+  generateTOTPCode: async (hostId: string): Promise<TotpCodeResult> => {
+    const raw = await callBackend<unknown>('GenerateTOTPCode', hostId)
+    const fallbackRemaining = 30 - (Math.floor(Date.now() / 1000) % 30)
+    if (Array.isArray(raw)) {
+      const code = String(raw[0] ?? '')
+      const rem = Number(raw[1])
+      return { code, remainingSec: Number.isFinite(rem) && rem >= 0 ? rem : fallbackRemaining }
+    }
+    if (raw && typeof raw === 'object') {
+      const obj = raw as { code?: unknown; remainingSec?: unknown }
+      const rem = Number(obj.remainingSec)
+      return {
+        code: String(obj.code ?? ''),
+        remainingSec: Number.isFinite(rem) && rem >= 0 ? rem : fallbackRemaining
+      }
+    }
+    return { code: String(raw ?? ''), remainingSec: fallbackRemaining }
+  },
+  openContainerShell: (
+    sessionId: string,
+    runtimeName: string,
+    containerId: string,
+    preferredShell = '',
+    cols = 100,
+    rows = 30
+  ) =>
+    callBackend<ShellInfo>(
+      'OpenContainerShell',
+      sessionId,
+      runtimeName,
+      containerId,
+      preferredShell,
+      cols,
+      rows
+    ),
+  startStreamMonitor: (sessionId: string) => callBackend<void>('StartStreamMonitor', sessionId),
+  stopStreamMonitor: (sessionId: string) => callBackend<void>('StopStreamMonitor', sessionId),
+  listWslDistros: () => callBackend<string[]>('ListWslDistros'),
+  startWslStreamMonitor: (distro = '') => callBackend<string>('StartWslStreamMonitor', distro),
+  stopWslStreamMonitor: (monitorId: string) =>
+    callBackend<void>('StopWslStreamMonitor', monitorId)
 }

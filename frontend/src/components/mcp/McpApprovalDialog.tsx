@@ -13,6 +13,7 @@ import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
 import { useUiStore } from '@/stores/uiStore'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { KeyValueGrid } from '@/components/ui/surface'
 
@@ -45,8 +46,10 @@ function McpApprovalDialogInner() {
   const current = queue[0] ?? null
   const [now, setNow] = useState(Date.now())
   const [submitting, setSubmitting] = useState(false)
+  const [confirmWordInput, setConfirmWordInput] = useState('')
 
   useEffect(() => {
+    setConfirmWordInput('')
     if (!current) return
     setNow(Date.now())
     const timer = window.setInterval(() => {
@@ -74,12 +77,22 @@ function McpApprovalDialogInner() {
   const isProduction = Boolean(current.isProduction || matchedHost?.isProduction)
   // 高危操作与生产主机严格禁止限时放行，仅提供拒绝与单次放行
   const canAllowTimed = Boolean(current.allowTimed && !isHighRisk && !isProduction)
+  const requiredConfirmWord = current.requireConfirmWord?.trim() || ''
+  const confirmWordReady = !requiredConfirmWord || confirmWordInput.trim() === requiredConfirmWord
 
   const handleDecision = async (decision: 'once' | 'hour' | 'deny') => {
     if (submitting) return
+    if (decision !== 'deny' && !confirmWordReady) {
+      toast.warning(`请输入精确确认词「${requiredConfirmWord}」`)
+      return
+    }
     setSubmitting(true)
     try {
-      await respondApproval(current.requestId, decision)
+      await respondApproval(
+        current.requestId,
+        decision,
+        decision === 'deny' ? '' : confirmWordInput.trim()
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -135,7 +148,7 @@ function McpApprovalDialogInner() {
               type="button"
               size="lg"
               variant="secondary"
-              disabled={submitting}
+              disabled={submitting || !confirmWordReady}
               onClick={() => void handleDecision('hour')}
             >
               <Clock className="size-4" />
@@ -145,7 +158,7 @@ function McpApprovalDialogInner() {
           <Button
             type="button"
             size="lg"
-            disabled={submitting}
+            disabled={submitting || !confirmWordReady}
             onClick={() => void handleDecision('once')}
           >
             <Check className="size-4" />
@@ -223,6 +236,34 @@ function McpApprovalDialogInner() {
                 <li key={idx}>{reason}</li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {current.saferSuggestion?.trim() && (
+          <div className="rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-3.5 py-2.5 text-sm">
+            <div className="mb-1 font-medium text-info">安全替代建议</div>
+            <div className="selectable font-mono text-xs whitespace-pre-wrap text-foreground">
+              {current.saferSuggestion}
+            </div>
+          </div>
+        )}
+
+        {requiredConfirmWord && (
+          <div className="space-y-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-sm">
+            <div className="font-medium text-danger">
+              极高危操作二次验证：请输入精确确认词{' '}
+              <code className="rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs">
+                {requiredConfirmWord}
+              </code>{' '}
+              以解锁放行
+            </div>
+            <Input
+              value={confirmWordInput}
+              onChange={(e) => setConfirmWordInput(e.target.value)}
+              placeholder={`输入 ${requiredConfirmWord}`}
+              className="font-mono text-xs"
+              autoComplete="off"
+            />
           </div>
         )}
 

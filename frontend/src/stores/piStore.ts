@@ -5,6 +5,8 @@ import type {
   AgentEnvironmentCheck,
   AgentModelListResult,
   AiMessage,
+  AiRunStatus,
+  AiRunStatusEvent,
   AiSessionSummary,
   AutoDetectDriversResult,
   PiConfigSaveRequest,
@@ -34,6 +36,13 @@ export interface PiChatMessage {
   toolCalls: PiToolCallItem[]
   inputTokens?: number
   outputTokens?: number
+  totalTokens?: number
+  usageIncomplete?: boolean
+  runStatus?: AiRunStatus
+  runDetail?: string
+  runToolName?: string
+  elapsedMs?: number
+  startedAt?: number
   error?: string
   status: 'streaming' | 'done' | 'aborted' | 'error'
   createdAt?: number
@@ -178,6 +187,31 @@ interface PiState {
 
 let unsubEvents: Array<() => void> = []
 const earlyEventBuffer = new Map<string, PiRunEvent[]>()
+const earlyStatusBuffer = new Map<string, AiRunStatusEvent[]>()
+
+function applyStatusToMessage(msg: PiChatMessage, ev: AiRunStatusEvent): PiChatMessage {
+  const usage = ev.usage
+  const hasUsage = Boolean(usage)
+  const isFinal = ev.status === 'completed' || ev.status === 'stopped' || ev.status === 'failed'
+  return {
+    ...msg,
+    runStatus: ev.status,
+    runDetail: ev.detail ?? msg.runDetail,
+    runToolName: ev.toolName ?? msg.runToolName,
+    elapsedMs:
+      typeof ev.elapsedMs === 'number' && ev.elapsedMs >= 0
+        ? ev.elapsedMs
+        : isFinal && msg.startedAt
+          ? Math.max(0, Date.now() - msg.startedAt)
+          : msg.elapsedMs,
+    inputTokens: hasUsage && usage?.inputTokens != null ? usage.inputTokens : msg.inputTokens,
+    outputTokens: hasUsage && usage?.outputTokens != null ? usage.outputTokens : msg.outputTokens,
+    totalTokens: hasUsage && usage?.totalTokens != null ? usage.totalTokens : msg.totalTokens,
+    usageIncomplete:
+      typeof ev.usageIncomplete === 'boolean' ? ev.usageIncomplete : msg.usageIncomplete,
+    error: ev.error || msg.error
+  }
+}
 
 function applyEventToMessage(msg: PiChatMessage, ev: PiRunEvent): PiChatMessage {
   switch (ev.type) {
@@ -270,9 +304,24 @@ export const usePiStore = create<PiState>((set, get) => ({
         }
         const settled = ev.type === 'agent_end' || ev.type === 'error'
         set((s) => {
-          const nextMsgs = s.messages.map((m) =>
-            m.role === 'assistant' && m.runId === ev.runId ? applyEventToMessage(m, ev) : m
-          )
+          const nextMsgs = s.messages.map((m) => {
+            if (m.role !== 'assistant' || m.runId !== ev.runId) return m
+            const updated = applyEventToMessage(m, ev)
+            if (!settled) return updated
+            const finalRunStatus: AiRunStatus =
+              updated.status === 'error'
+                ? 'failed'
+                : updated.runStatus === 'stopped'
+                  ? 'stopped'
+                  : 'completed'
+            return {
+              ...updated,
+              runStatus: finalRunStatus,
+              elapsedMs:
+                updated.elapsedMs ??
+                (updated.startedAt ? Math.max(0, Date.now() - updated.startedAt) : undefined)
+            }
+          })
           return {
             messages: nextMsgs,
             running: settled && s.activeRunId === ev.runId ? false : s.running,
@@ -282,6 +331,21 @@ export const usePiStore = create<PiState>((set, get) => ({
         if (settled) {
           void get().loadSessions(get().sessionSearch).catch(() => {})
         }
+      }),
+      onEvent<AiRunStatusEvent>('pi:status', (ev) => {
+        if (!ev?.runId) return
+        const hasMsg = get().messages.some((m) => m.role === 'assistant' && m.runId === ev.runId)
+        if (!hasMsg) {
+          const list = earlyStatusBuffer.get(ev.runId) ?? []
+          list.push(ev)
+          earlyStatusBuffer.set(ev.runId, list)
+          return
+        }
+        set((s) => ({
+          messages: s.messages.map((m) =>
+            m.role === 'assistant' && m.runId === ev.runId ? applyStatusToMessage(m, ev) : m
+          )
+        }))
       })
     )
   },
@@ -290,6 +354,7 @@ export const usePiStore = create<PiState>((set, get) => ({
     for (const off of unsubEvents) off()
     unsubEvents = []
     earlyEventBuffer.clear()
+    earlyStatusBuffer.clear()
   },
 
   setSelectedHostIds: (selectedHostIds) => set({ selectedHostIds }),
@@ -673,6 +738,8 @@ export const usePiStore = create<PiState>((set, get) => ({
           text: '',
           thinking: '',
           toolCalls: [],
+          runStatus: 'waiting_model',
+          startedAt: Date.now(),
           status: 'streaming',
           createdAt: Date.now()
         }
@@ -694,12 +761,17 @@ export const usePiStore = create<PiState>((set, get) => ({
       const runId = await backendApi.startPiRun(req)
       const buffered = earlyEventBuffer.get(runId) ?? []
       earlyEventBuffer.delete(runId)
+      const bufferedStatuses = earlyStatusBuffer.get(runId) ?? []
+      earlyStatusBuffer.delete(runId)
 
       let settled = false
       set((s) => {
         const nextMsgs = s.messages.map((m) => {
           if (m.id !== assistantMsgId) return m
           let updated: PiChatMessage = { ...m, runId }
+          for (const stEv of bufferedStatuses) {
+            updated = applyStatusToMessage(updated, stEv)
+          }
           for (const ev of buffered) {
             updated = applyEventToMessage(updated, ev)
             if (ev.type === 'agent_end' || ev.type === 'error') settled = true

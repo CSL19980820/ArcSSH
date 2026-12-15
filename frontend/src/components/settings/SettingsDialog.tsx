@@ -46,6 +46,7 @@ import type {
   AppLanguage,
   AppPrefs,
   BuildInfo,
+  DiagReportResult,
   EditorOpenMode,
   EditorSplitLayout,
   EditorTabSize,
@@ -55,7 +56,8 @@ import type {
   SftpDockMode,
   TerminalFontWeight,
   ThemeMode,
-  UpdateCheckResult
+  UpdateCheckResult,
+  UpdateInstallCapability
 } from '@/types/arcssh'
 import { TabbedModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
@@ -97,6 +99,16 @@ const LazyAppLockSettingsCard = lazy(() =>
     default: m.AppLockSettingsCard
   }))
 )
+const LazyKnownHostsManager = lazy(() =>
+  import('@/components/settings/KnownHostsManager').then((m) => ({
+    default: m.KnownHostsManager
+  }))
+)
+const LazyDiagReportModal = lazy(() =>
+  import('@/components/settings/DiagReportModal').then((m) => ({
+    default: m.DiagReportModal
+  }))
+)
 
 type NavGroupId =
   | 'general'
@@ -125,6 +137,7 @@ type NavSubId =
   | 'hosts-list'
   | 'shortcuts-all'
   | 'security-applock'
+  | 'security-known-hosts'
   | 'sync-cloud'
   | 'ext-mcp'
   | 'ext-pi'
@@ -147,7 +160,7 @@ const NAV_GROUPS: NavGroupDef[] = [
   { id: 'files', label: '文件与编辑器', labelEn: 'Files & Editor', icon: FolderOpen, children: [{ id: 'files-tree', label: '文件与传输', labelEn: 'Files & Transfers' }, { id: 'files-editor', label: '编辑器', labelEn: 'Editor' }] },
   { id: 'hosts', label: '主机列表', labelEn: 'Host List', icon: Server, children: [{ id: 'hosts-list', label: '显示与监控', labelEn: 'Display & Probe' }] },
   { id: 'shortcuts', label: '快捷键', labelEn: 'Shortcuts', icon: Keyboard, children: [{ id: 'shortcuts-all', label: '全部快捷键', labelEn: 'All Shortcuts' }] },
-  { id: 'security', label: '安全与应用锁', labelEn: 'Security & Lock', icon: Lock, children: [{ id: 'security-applock', label: '应用锁', labelEn: 'App Lock' }] },
+  { id: 'security', label: '安全与应用锁', labelEn: 'Security & Lock', icon: Lock, children: [{ id: 'security-applock', label: '应用锁', labelEn: 'App Lock' }, { id: 'security-known-hosts', label: '已知主机指纹', labelEn: 'Known Hosts' }] },
   { id: 'sync', label: '云同步与容灾', labelEn: 'Cloud Sync', icon: FolderSync, children: [{ id: 'sync-cloud', label: '云同步与快照', labelEn: 'Sync & Snapshots' }] },
   { id: 'extensions', label: '扩展', labelEn: 'Extensions', icon: Puzzle, children: [{ id: 'ext-mcp', label: 'MCP 安全网关', labelEn: 'MCP Gateway' }, { id: 'ext-pi', label: 'AI 与 ACP 驱动', labelEn: 'AI & ACP Drivers' }, { id: 'ext-services', label: '服务监控', labelEn: 'Services' }] },
   { id: 'about', label: '关于', labelEn: 'About', icon: Info, children: [{ id: 'about-version', label: '版本信息', labelEn: 'Version' }, { id: 'about-data', label: '数据目录与更新', labelEn: 'Data & Updates' }] }
@@ -181,7 +194,7 @@ function mapSubToExternalTab(sub: NavSubId): SettingsTab {
   if (sub.startsWith('terminal-')) return 'terminal'
   if (sub.startsWith('files-')) return 'files'
   if (sub === 'shortcuts-all') return 'shortcuts'
-  if (sub === 'security-applock') return 'security'
+  if (sub.startsWith('security-')) return 'security'
   if (sub === 'sync-cloud') return 'sync'
   if (sub === 'ext-mcp') return 'mcp'
   if (sub === 'ext-pi') return 'pi'
@@ -402,14 +415,24 @@ function AboutSettingsPane({
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
   const [updateError, setUpdateError] = useState('')
+  const [capability, setCapability] = useState<UpdateInstallCapability | null>(null)
+  const [applyingUpdate, setApplyingUpdate] = useState(false)
+  const [exportingDiag, setExportingDiag] = useState(false)
+  const [diagReport, setDiagReport] = useState<DiagReportResult | null>(null)
+  const updateStatus = useUiStore((s) => s.updateStatus)
 
   useEffect(() => {
     let alive = true
     setLoadingInfo(true)
-    void backendApi
-      .getAppBuildInfo()
-      .then((info) => alive && setBuildInfo(info))
-      .catch(() => {})
+    void Promise.all([
+      backendApi.getAppBuildInfo().catch(() => null),
+      backendApi.getUpdateCapability().catch(() => null)
+    ])
+      .then(([info, cap]) => {
+        if (!alive) return
+        if (info) setBuildInfo(info)
+        if (cap) setCapability(cap)
+      })
       .finally(() => alive && setLoadingInfo(false))
     return () => {
       alive = false
@@ -421,6 +444,20 @@ function AboutSettingsPane({
       await backendApi.openDataDir()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleExportDiag = async () => {
+    if (exportingDiag) return
+    setExportingDiag(true)
+    try {
+      const res = await backendApi.exportDiagnosticReport()
+      setDiagReport(res)
+      toast.success(`已导出脱敏诊断报告：${res.fileName || res.filePath}`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setExportingDiag(false)
     }
   }
 
@@ -438,6 +475,35 @@ function AboutSettingsPane({
       toast.error(msg)
     } finally {
       setCheckingUpdate(false)
+    }
+  }
+
+  const handleDownloadAndApply = async () => {
+    if (applyingUpdate) return
+    setApplyingUpdate(true)
+    setUpdateError('')
+    try {
+      const st = await backendApi.downloadAndApplyUpdate()
+      useUiStore.getState().setUpdateStatus(st)
+      if (st.state === 'ready') {
+        toast.success(st.message || '更新包已通过 Ed25519 签名校验并准备就绪')
+      } else if (st.error) {
+        setUpdateError(st.error)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setUpdateError(msg)
+      toast.error(msg)
+    } finally {
+      setApplyingUpdate(false)
+    }
+  }
+
+  const handleApplyRestart = async () => {
+    try {
+      await backendApi.applyUpdateCommand()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -470,13 +536,19 @@ function AboutSettingsPane({
   return (
     <div className="space-y-4">
       <SectionCard
-        title="本地数据目录"
+        title="本地数据目录与诊断"
         padding="none"
         action={
-          <Button size="sm" variant="secondary" onClick={() => void handleOpenDataDir()}>
-            <FolderOpen className="size-3.5" />
-            <span>打开目录</span>
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button size="sm" variant="secondary" disabled={exportingDiag} onClick={() => void handleExportDiag()}>
+              {exportingDiag ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+              <span>{exportingDiag ? '导出中' : '导出诊断报告'}</span>
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => void handleOpenDataDir()}>
+              <FolderOpen className="size-3.5" />
+              <span>打开目录</span>
+            </Button>
+          </div>
         }
       >
         <KeyValueGrid
@@ -496,7 +568,7 @@ function AboutSettingsPane({
         />
       </SectionCard>
 
-      <SectionCard title="软件更新" padding="none">
+      <SectionCard title="软件更新（签名验证自更新）" padding="none">
         <SettingRow
           label={
             query
@@ -509,7 +581,13 @@ function AboutSettingsPane({
                     ? `当前版本 v${buildInfo.version}`
                     : '软件更新'
           }
-          description={updateResult?.publishedAt ? `发布于 ${updateResult.publishedAt}` : undefined}
+          description={
+            updateResult?.publishedAt
+              ? `发布于 ${updateResult.publishedAt}`
+              : capability
+                ? `${capability.supported ? '支持应用内签名自更新' : '仅手动或包管理器更新'} · ${capability.method}`
+                : undefined
+          }
         >
           <div className="flex items-center gap-2">
             {updateResult && !updateResult.hasUpdate && <CheckCircle2 className="size-4 text-success" />}
@@ -517,8 +595,56 @@ function AboutSettingsPane({
               {checkingUpdate ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
               <span>{checkingUpdate ? '检查中' : '检查更新'}</span>
             </Button>
+            {capability?.supported && (
+              <Button
+                size="md"
+                disabled={applyingUpdate || updateStatus?.state === 'downloading' || updateStatus?.state === 'verifying' || updateStatus?.state === 'installing'}
+                onClick={() => void handleDownloadAndApply()}
+              >
+                {applyingUpdate ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+                <span>{updateStatus?.state === 'ready' ? '重新验证下载' : '签名在线更新'}</span>
+              </Button>
+            )}
           </div>
         </SettingRow>
+
+        {capability && !capability.supported && (capability.reason || capability.upgradeCommand) && (
+          <div className="space-y-1 border-t border-line-subtle px-4 py-2.5 text-xs text-muted-foreground">
+            {capability.reason && <div>{capability.reason}</div>}
+            {capability.upgradeCommand && (
+              <code className="selectable block rounded-sm bg-surface-1 px-2 py-1 font-mono text-foreground">
+                {capability.upgradeCommand}
+              </code>
+            )}
+          </div>
+        )}
+
+        {updateStatus && updateStatus.state !== 'idle' && (
+          <div className="space-y-2 border-t border-line-subtle px-4 py-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">
+                {updateStatus.message || `更新状态：${updateStatus.state}`}
+                {typeof updateStatus.percent === 'number' && updateStatus.state === 'downloading'
+                  ? ` (${Math.round(updateStatus.percent)}%)`
+                  : ''}
+              </span>
+              {updateStatus.state === 'ready' && updateStatus.restartRequired && (
+                <Button size="sm" onClick={() => void handleApplyRestart()}>
+                  <span>立即重启应用更新</span>
+                </Button>
+              )}
+            </div>
+            {updateStatus.state === 'downloading' && typeof updateStatus.percent === 'number' && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-meter-track">
+                <div
+                  className="h-full rounded-full bg-brand transition-[width] duration-150"
+                  style={{ width: `${Math.min(100, Math.max(0, updateStatus.percent))}%` }}
+                />
+              </div>
+            )}
+            {updateStatus.error && <div className="text-danger">{updateStatus.error}</div>}
+          </div>
+        )}
 
         {updateError && <div className="px-4 py-3 text-sm text-danger">{updateError}</div>}
 
@@ -542,12 +668,13 @@ function AboutSettingsPane({
                 {(updateResult.downloadUrl || updateResult.releaseUrl) && (
                   <Button
                     size="sm"
+                    variant="secondary"
                     onClick={() =>
                       window.open(updateResult.downloadUrl || updateResult.releaseUrl, '_blank', 'noopener,noreferrer')
                     }
                   >
                     <Download className="size-3.5" />
-                    <span>下载安装包</span>
+                    <span>浏览器下载</span>
                   </Button>
                 )}
               </div>
@@ -565,6 +692,12 @@ function AboutSettingsPane({
           </div>
         )}
       </SectionCard>
+
+      {diagReport && (
+        <Suspense fallback={null}>
+          <LazyDiagReportModal report={diagReport} onClose={() => setDiagReport(null)} />
+        </Suspense>
+      )}
     </div>
   )
 }
@@ -1803,7 +1936,13 @@ const SWITCH_SPECS: SwitchSpec[] = [
   sw('behavior-reconnect', 'general-behavior', 'autoReconnect', '断线自动重连', ['自动重连', '断线', '重连', 'reconnect']),
   sw('behavior-paste-confirm', 'general-behavior', 'confirmMultiLinePaste', '多行粘贴前确认', ['多行粘贴', '粘贴确认', '二次确认', '防误触', 'paste']),
   sw('behavior-snippet-bar', 'general-behavior', 'showSnippetBar', '底部快捷命令常驻栏', ['快捷命令', '命令片段', '常驻栏', 'snippet']),
+  sw('behavior-auto-check-updates', 'general-behavior', 'autoCheckUpdates', '启动时自动检查更新', ['自动更新', '检查更新', 'autoCheckUpdates', 'update']),
+  sw('layout-vertical-tabs', 'general-layout', 'verticalTabs', '启用左侧垂直标签栏', ['垂直标签', '侧边标签', '标签栏', 'verticalTabs']),
+  sw('layout-vertical-tabs-autohide', 'general-layout', 'verticalTabsAutoHide', '垂直标签栏自动隐藏（悬停浮层展开）', ['自动隐藏', '浮层', 'verticalTabsAutoHide']),
+  sw('layout-vertical-tabs-groupbyhost', 'general-layout', 'verticalTabsGroupByHost', '垂直标签按同主机聚合分组', ['同主机聚合', '分组折叠', 'verticalTabsGroupByHost']),
   sw('terminal-inline-ghost', 'terminal-interaction', 'terminalInlineGhost', '输入时显示历史联想', ['行内联想', '命令联想', '历史联想', '自动补全', '幽灵提示', 'ghost', 'autocomplete']),
+  sw('terminal-input-compat', 'terminal-interaction', 'inputCompatGuard', '中文输入全角符号防误触保护', ['输入法', '全角空格', '弯引号', '防误触', 'inputCompatGuard']),
+  sw('terminal-shell-integration', 'terminal-interaction', 'shellIntegrationEnabled', 'Shell 提示符与目录集成钩子', ['shell集成', 'cwd', 'osc133', 'shellIntegration']),
   sw('terminal-copy-on-select', 'terminal-interaction', 'copyOnSelect', '选中即复制', ['选中复制', '复制', '划词', 'copy']),
   sw('terminal-cursor-blink', 'terminal-interaction', 'terminalCursorBlink', '光标闪烁', ['光标闪烁', '闪烁', 'blink']),
   sw('terminal-session-log', 'terminal-logs', 'sessionLogEnabled', '自动记录会话终端日志', ['日志', '会话日志', '录屏', '审计', 'sessionLog']),
@@ -1848,7 +1987,28 @@ const SELECT_SPECS: SelectSpec[] = [
   { id: 'terminal-right-click', subId: 'terminal-interaction', groupId: 'terminal', key: 'rightClickAction', title: '右键行为', keywords: ['右键', '粘贴', '菜单', 'rightClick'], options: [{ value: 'menu', label: '弹出右键菜单' }, { value: 'smart', label: '有选区复制，无选区粘贴' }, { value: 'paste', label: '直接粘贴' }] },
   { id: 'terminal-cursor-style', subId: 'terminal-interaction', groupId: 'terminal', key: 'terminalCursorStyle', title: '光标样式', keywords: ['光标', '方块', '竖线', '下划线', 'cursor'], options: [{ value: 'block', label: '实心方块' }, { value: 'bar', label: '竖线' }, { value: 'underline', label: '下划线' }] },
   { id: 'ssh-term-type', subId: 'ssh-defaults', groupId: 'ssh', key: 'defaultHostTermType', title: '默认终端类型', mono: true, keywords: ['term', 'xterm', '终端类型', '环境变量'], options: ['xterm-256color', 'xterm', 'screen-256color', 'tmux-256color', 'vt100'].map((v) => ({ value: v, label: v })) },
-  { id: 'ssh-encoding', subId: 'ssh-defaults', groupId: 'ssh', key: 'defaultHostEncoding', title: '默认字符编码', keywords: ['编码', '字符集', 'utf8', 'gbk', '乱码', 'encoding'], options: [{ value: 'utf-8', label: 'UTF-8' }, { value: 'gbk', label: 'GBK' }, { value: 'gb18030', label: 'GB18030' }] },
+  {
+    id: 'ssh-encoding',
+    subId: 'ssh-defaults',
+    groupId: 'ssh',
+    key: 'defaultHostEncoding',
+    title: '默认字符编码',
+    keywords: ['编码', '字符集', 'utf8', 'gbk', 'gb18030', 'big5', 'shift_jis', '乱码', 'encoding'],
+    options: [
+      { value: 'utf-8', label: 'UTF-8' },
+      { value: 'gb18030', label: 'GB18030' },
+      { value: 'gbk', label: 'GBK' },
+      { value: 'gb2312', label: 'GB2312' },
+      { value: 'big5', label: 'Big5' },
+      { value: 'shift_jis', label: 'Shift_JIS' },
+      { value: 'euc-jp', label: 'EUC-JP' },
+      { value: 'euc-kr', label: 'EUC-KR' },
+      { value: 'iso-8859-1', label: 'ISO-8859-1' },
+      { value: 'iso-8859-15', label: 'ISO-8859-15' },
+      { value: 'windows-1252', label: 'Windows-1252' },
+      { value: 'koi8-r', label: 'KOI8-R' }
+    ]
+  },
   {
     id: 'files-default-conflict',
     subId: 'files-tree',
@@ -2654,10 +2814,10 @@ function SettingsDialogInner() {
 
     const orderMap: Record<NavSubId, string[]> = {
       'general-appearance': ['appearance-language', 'appearance-theme-mode', 'appearance-theme-dark', 'appearance-theme-light', 'appearance-theme-eye-care', 'appearance-accent', 'appearance-ui-font', 'appearance-ui-size', 'appearance-density'],
-      'general-behavior': ['behavior-close-to-tray', 'behavior-reconnect', 'behavior-paste-confirm', 'behavior-snippet-bar', 'behavior-explorer-menu', 'behavior-global-hotkey'],
-      'general-layout': ['layout-vault-width', 'layout-focus-width', 'layout-sftp-width', 'layout-sftp-bottom-height', 'layout-monitor-width', 'layout-ai-width', 'layout-editor-right-width', 'layout-editor-bottom-term-height', 'layout-terminal-min-height'],
+      'general-behavior': ['behavior-close-to-tray', 'behavior-reconnect', 'behavior-paste-confirm', 'behavior-snippet-bar', 'behavior-auto-check-updates', 'behavior-explorer-menu', 'behavior-global-hotkey'],
+      'general-layout': ['layout-vertical-tabs', 'layout-vertical-tabs-autohide', 'layout-vertical-tabs-groupbyhost', 'layout-vault-width', 'layout-focus-width', 'layout-sftp-width', 'layout-sftp-bottom-height', 'layout-monitor-width', 'layout-ai-width', 'layout-editor-right-width', 'layout-editor-bottom-term-height', 'layout-terminal-min-height'],
       'terminal-font': ['terminal-font-stack', 'terminal-font-weight', 'terminal-font-weight-bold', 'terminal-font-size', 'terminal-line-height', 'terminal-letter-spacing', 'terminal-scrollback'],
-      'terminal-interaction': ['terminal-inline-ghost', 'terminal-copy-on-select', 'terminal-cursor-blink', 'terminal-right-click', 'terminal-cursor-style'],
+      'terminal-interaction': ['terminal-inline-ghost', 'terminal-input-compat', 'terminal-shell-integration', 'terminal-copy-on-select', 'terminal-cursor-blink', 'terminal-right-click', 'terminal-cursor-style'],
       'terminal-colors': ['terminal-color-scheme'],
       'terminal-logs': ['terminal-session-log', 'terminal-log-max-mb', 'terminal-log-retention', 'terminal-logs-actions'],
       'terminal-highlight': ['terminal-highlight-enabled'],
@@ -2667,6 +2827,7 @@ function SettingsDialogInner() {
       'hosts-list': ['hosts-metrics', 'hosts-privacy', 'hosts-columns'],
       'shortcuts-all': [],
       'security-applock': [],
+      'security-known-hosts': [],
       'sync-cloud': [],
       'ext-mcp': [],
       'ext-pi': [],
@@ -2706,9 +2867,10 @@ function SettingsDialogInner() {
     const matchedMcp = 'mcp 接入 权限 审批 审计 http stdio token 桥接 规则 脱敏 假名'.includes(trimmedQuery)
     const matchedPi = 'agent cli 模型 思考深度 环境变量 ai skills 技能 隔离 acp 驱动 安装 codex claude gemini agy opencode qwen kiro'.includes(trimmedQuery)
     const matchedSecurity = '安全 应用锁 主密码 锁屏 空闲锁定 lock password'.includes(trimmedQuery)
+    const matchedKnownHosts = 'knownhosts known_hosts 已知主机 指纹 公钥 信任主机 fingerprint'.includes(trimmedQuery)
     const matchedSync = '云同步 备份 快照 webdav s3 gist gitee github 回滚 二维码 sync backup'.includes(trimmedQuery)
     const matchedAboutVersion = '关于 版本 构建 平台 提交 version build about'.includes(trimmedQuery)
-    const matchedAboutData = '数据目录 更新 检查更新 安装包 update data'.includes(trimmedQuery)
+    const matchedAboutData = '数据目录 更新 检查更新 安装包 诊断 报告 update data diag'.includes(trimmedQuery)
 
     const groupedEntries = new Map<NavSubId, SearchableSettingEntry[]>()
     for (const item of matchedEntries) {
@@ -2720,6 +2882,7 @@ function SettingsDialogInner() {
     const hitSubIds = new Set<NavSubId>(groupedEntries.keys())
     if (matchedShortcutHit) hitSubIds.add('shortcuts-all')
     if (matchedSecurity) hitSubIds.add('security-applock')
+    if (matchedKnownHosts) hitSubIds.add('security-known-hosts')
     if (matchedSync) hitSubIds.add('sync-cloud')
     if (matchedMcp) hitSubIds.add('ext-mcp')
     if (matchedPi) hitSubIds.add('ext-pi')
@@ -2729,7 +2892,7 @@ function SettingsDialogInner() {
     const hitGroupIds = new Set<NavGroupId>()
     for (const subId of hitSubIds) hitGroupIds.add(SUB_TO_GROUP[subId])
 
-    return { groupedEntries, hitSubIds, hitGroupIds, matchedShortcutHit, matchedSecurity, matchedSync, matchedMcp, matchedPi, matchedAboutVersion, matchedAboutData }
+    return { groupedEntries, hitSubIds, hitGroupIds, matchedShortcutHit, matchedSecurity, matchedKnownHosts, matchedSync, matchedMcp, matchedPi, matchedAboutVersion, matchedAboutData }
   }, [searchableEntries, trimmedQuery, prefs.keybindings])
 
   const visibleNavGroups = useMemo(() => {
@@ -2940,6 +3103,7 @@ function SettingsDialogInner() {
             )}
             {[
               { hit: searchResults.matchedSecurity, title: '安全与应用锁', label: '主密码锁屏与空闲超时锁定', sub: 'security-applock' as const },
+              { hit: searchResults.matchedKnownHosts, title: '安全与已知主机', label: '查看、搜索与移除 known_hosts 信任指纹', sub: 'security-known-hosts' as const },
               { hit: searchResults.matchedSync, title: '云同步与容灾', label: 'WebDAV / S3 / Gist 加密同步与快照回滚', sub: 'sync-cloud' as const },
               { hit: searchResults.matchedMcp, title: '扩展 / MCP', label: 'MCP 服务与权限管理', sub: 'ext-mcp' as const },
               { hit: searchResults.matchedPi, title: '扩展 / AI 与 ACP 驱动', label: 'Agent 自动探测、协助安装与 ACP 驱动配置', sub: 'ext-pi' as const }
@@ -2965,6 +3129,10 @@ function SettingsDialogInner() {
       ) : activeSub === 'security-applock' ? (
         <Suspense fallback={<div className="py-10 text-center text-sm text-muted-foreground">正在加载应用锁配置</div>}>
           <LazyAppLockSettingsCard />
+        </Suspense>
+      ) : activeSub === 'security-known-hosts' ? (
+        <Suspense fallback={<div className="py-10 text-center text-sm text-muted-foreground">正在加载已知主机指纹管理</div>}>
+          <LazyKnownHostsManager />
         </Suspense>
       ) : activeSub === 'sync-cloud' ? (
         <Suspense fallback={<div className="py-10 text-center text-sm text-muted-foreground">正在加载云同步面板</div>}>

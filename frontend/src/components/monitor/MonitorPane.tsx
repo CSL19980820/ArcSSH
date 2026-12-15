@@ -15,9 +15,11 @@ import {
   RefreshCw,
   Server,
   Terminal,
-  X
+  X,
+  Zap
 } from '@/components/icons'
 import { backendApi } from '@/api/backend'
+import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
@@ -249,17 +251,56 @@ function MonitorPaneContent({
   intervalMs,
   onClose
 }: Omit<MonitorPaneProps, 'visible'>) {
+  const { isZh } = useI18n()
   const uid = useId().replace(/:/g, '')
-  const snap = useTelemetryStore((s) => s.monitorsBySession[sessionId])
-  const history = useTelemetryStore((s) => s.historyBySession[sessionId])
+  const currentSession = useSessionsStore((s) => s.sessionById[sessionId])
+  const isLocalSession = Boolean(currentSession?.isLocal)
+
+  const [streamActive, setStreamActive] = useState(false)
+  const [streamBusy, setStreamBusy] = useState(false)
+  const [wslDistros, setWslDistros] = useState<string[]>([])
+  const [selectedDistro, setSelectedDistro] = useState('')
+  const [wslMonitorId, setWslMonitorId] = useState('')
+
+  const effectiveTelemetryKey = isLocalSession && wslMonitorId ? wslMonitorId : sessionId
+  const snap = useTelemetryStore((s) => s.monitorsBySession[effectiveTelemetryKey])
+  const history = useTelemetryStore((s) => s.historyBySession[effectiveTelemetryKey])
   const paused = useTelemetryStore((s) => Boolean(s.monitorPausedBySession[sessionId]))
   const overrideIntervalMs = useTelemetryStore((s) => s.monitorIntervalOverrideBySession[sessionId])
 
-  const sessionHost = useSessionsStore((s) => s.sessionById[sessionId]?.host ?? '')
-  const sessionHostName = useSessionsStore((s) => s.sessionById[sessionId]?.hostName ?? '')
+  const sessionHost = currentSession?.host ?? ''
+  const sessionHostName = currentSession?.hostName ?? ''
   const activeShellId = useSessionsStore((s) => s.activeShellBySession[sessionId])
-  const fallbackShellId = useSessionsStore((s) => s.sessionById[sessionId]?.shells[0]?.shellId ?? '')
+  const fallbackShellId = currentSession?.shells[0]?.shellId ?? ''
   const effectiveShellId = activeShellId || fallbackShellId
+
+  useEffect(() => {
+    if (!isLocalSession) return
+    let alive = true
+    void backendApi
+      .listWslDistros()
+      .then((list) => {
+        if (!alive || !Array.isArray(list)) return
+        setWslDistros(list)
+        if (list.length > 0 && !selectedDistro) {
+          setSelectedDistro(list[0])
+        }
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [isLocalSession])
+
+  useEffect(() => {
+    return () => {
+      if (isLocalSession) {
+        if (wslMonitorId) void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
+      } else if (streamActive) {
+        void backendApi.stopStreamMonitor(sessionId).catch(() => {})
+      }
+    }
+  }, [isLocalSession, sessionId, streamActive, wslMonitorId])
 
   const activeIntervalMs =
     overrideIntervalMs && overrideIntervalMs > 0
@@ -376,6 +417,10 @@ function MonitorPaneContent({
   }, [snap?.disks])
 
   const refreshOnce = async () => {
+    if (isLocalSession) {
+      toast.info(isZh ? '本地会话请开启 WSL 流式采集以实时查看指标' : 'Use WSL stream monitor for local sessions')
+      return
+    }
     setRefreshing(true)
     try {
       const sample = await backendApi.getMonitorSnapshot(sessionId)
@@ -390,8 +435,51 @@ function MonitorPaneContent({
     }
   }
 
+  const toggleStreamMonitor = async () => {
+    if (streamBusy) return
+    setStreamBusy(true)
+    try {
+      if (isLocalSession) {
+        if (wslMonitorId) {
+          await backendApi.stopWslStreamMonitor(wslMonitorId)
+          setWslMonitorId('')
+          toast.info(isZh ? '已停止 WSL 流式监控' : 'Stopped WSL stream monitor')
+        } else {
+          const monitorId = await backendApi.startWslStreamMonitor(selectedDistro)
+          setWslMonitorId(monitorId)
+          setMonitorError(null)
+          toast.success(isZh ? `已启动 WSL 流式监控 (${monitorId})` : `WSL stream started (${monitorId})`)
+        }
+      } else if (streamActive) {
+        await backendApi.stopStreamMonitor(sessionId)
+        setStreamActive(false)
+        toast.info(isZh ? '已切换回常规采样' : 'Switched to polling mode')
+      } else {
+        await backendApi.startStreamMonitor(sessionId)
+        setStreamActive(true)
+        setMonitorError(null)
+        toast.success(isZh ? '已启用持久单会话流式监控' : 'Persistent stream monitor started')
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setMonitorError(msg)
+      toast.error(msg)
+    } finally {
+      setStreamBusy(false)
+    }
+  }
+
   const togglePause = () => {
-    useTelemetryStore.getState().setMonitorPaused(sessionId, !paused)
+    const nextPaused = !paused
+    if (nextPaused && streamActive && !isLocalSession) {
+      void backendApi.stopStreamMonitor(sessionId).catch(() => {})
+      setStreamActive(false)
+    }
+    if (nextPaused && wslMonitorId && isLocalSession) {
+      void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
+      setWslMonitorId('')
+    }
+    useTelemetryStore.getState().setMonitorPaused(sessionId, nextPaused)
   }
 
   const handleIntervalChange = (val: string) => {
@@ -549,7 +637,44 @@ function MonitorPaneContent({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          <Select value={String(activeIntervalMs)} onValueChange={handleIntervalChange}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant={streamActive || wslMonitorId ? 'secondary' : 'ghost'}
+                size="icon-xs"
+                disabled={streamBusy}
+                aria-label={isZh ? '切换持久流式监控' : 'Toggle stream monitor'}
+                onClick={() => void toggleStreamMonitor()}
+              >
+                <Zap
+                  className={cn(
+                    'size-3.5',
+                    (streamActive || wslMonitorId) && 'text-brand'
+                  )}
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {isLocalSession
+                ? wslMonitorId
+                  ? isZh
+                    ? '停止 WSL 流式监控'
+                    : 'Stop WSL stream'
+                  : isZh
+                    ? '启动 WSL 流式监控'
+                    : 'Start WSL stream'
+                : streamActive
+                  ? isZh
+                    ? '持久流式采集中（点击切回轮询）'
+                    : 'Streaming active (click to stop)'
+                  : isZh
+                    ? '启用持久流式采集 (1s 流)'
+                    : 'Enable persistent stream'}
+            </TooltipContent>
+          </Tooltip>
+
+          {!isLocalSession && (
+            <Select value={String(activeIntervalMs)} onValueChange={handleIntervalChange}>
             <SelectTrigger
               size="xs"
               aria-label="采样频率"
@@ -565,6 +690,35 @@ function MonitorPaneContent({
               ))}
             </SelectContent>
           </Select>
+          )}
+
+          {isLocalSession && wslDistros.length > 0 && (
+            <Select
+              value={selectedDistro}
+              onValueChange={(val) => {
+                if (wslMonitorId) {
+                  void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
+                  setWslMonitorId('')
+                }
+                setSelectedDistro(val)
+              }}
+            >
+              <SelectTrigger
+                size="xs"
+                aria-label={isZh ? 'WSL 发行版' : 'WSL Distro'}
+                className="w-auto max-w-28 min-w-[68px] px-2 font-mono text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {wslDistros.map((d) => (
+                  <SelectItem key={d} value={d}>
+                    {d}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
 
           <Tooltip>
             <TooltipTrigger asChild>

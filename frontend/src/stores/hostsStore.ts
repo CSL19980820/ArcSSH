@@ -56,6 +56,12 @@ export const DEFAULT_PREFS: AppPrefs = {
   sftpDefaultConflict: 'ask',
   bridgeReadOnly: false,
   mcpPseudonymize: false,
+  verticalTabs: false,
+  verticalTabsAutoHide: true,
+  verticalTabsGroupByHost: false,
+  inputCompatGuard: true,
+  shellIntegrationEnabled: true,
+  autoCheckUpdates: true,
   theme: 'obsidian',
   accentColor: '',
   uiFontFamily: UI_FONT_PRESETS[0].value,
@@ -326,6 +332,28 @@ export function normalizeAppPrefs(raw?: Partial<AppPrefs> | null): AppPrefs {
       typeof raw.mcpPseudonymize === 'boolean'
         ? raw.mcpPseudonymize
         : DEFAULT_PREFS.mcpPseudonymize,
+    verticalTabs:
+      typeof raw.verticalTabs === 'boolean' ? raw.verticalTabs : DEFAULT_PREFS.verticalTabs,
+    verticalTabsAutoHide:
+      typeof raw.verticalTabsAutoHide === 'boolean'
+        ? raw.verticalTabsAutoHide
+        : DEFAULT_PREFS.verticalTabsAutoHide,
+    verticalTabsGroupByHost:
+      typeof raw.verticalTabsGroupByHost === 'boolean'
+        ? raw.verticalTabsGroupByHost
+        : DEFAULT_PREFS.verticalTabsGroupByHost,
+    inputCompatGuard:
+      typeof raw.inputCompatGuard === 'boolean'
+        ? raw.inputCompatGuard
+        : DEFAULT_PREFS.inputCompatGuard,
+    shellIntegrationEnabled:
+      typeof raw.shellIntegrationEnabled === 'boolean'
+        ? raw.shellIntegrationEnabled
+        : DEFAULT_PREFS.shellIntegrationEnabled,
+    autoCheckUpdates:
+      typeof raw.autoCheckUpdates === 'boolean'
+        ? raw.autoCheckUpdates
+        : DEFAULT_PREFS.autoCheckUpdates,
     theme: resolvedTheme,
     accentColor: typeof raw.accentColor === 'string' ? raw.accentColor : DEFAULT_PREFS.accentColor,
     uiFontFamily: raw.uiFontFamily?.trim() || DEFAULT_PREFS.uiFontFamily,

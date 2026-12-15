@@ -1,7 +1,13 @@
 import { create } from 'zustand'
-import { onEvent } from '@/api/backend'
+import { onEvent, type DevReleaseImportStatus } from '@/api/backend'
 import { useHostsStore } from '@/stores/hostsStore'
-import type { AppLockStatus, AuthPromptChallenge, SftpConflictItem } from '@/types/arcssh'
+import type {
+  AppLockStatus,
+  AuthPromptChallenge,
+  CrashLogSummary,
+  SftpConflictItem,
+  UpdateApplyStatus
+} from '@/types/arcssh'
 
 export type GlobalActiveView =
   | 'hosts'
@@ -24,7 +30,15 @@ export type SettingsTab =
   | 'extensions'
   | 'pi'
 
-export type ImportExportTab = 'ssh-config' | 'third-party' | 'json'
+export type ImportExportTab = 'ssh-config' | 'third-party' | 'json' | 'offline-backup'
+
+export interface FidoAskpassChallenge {
+  challengeId: string
+  host?: string
+  port?: number
+  username?: string
+  prompt: string
+}
 
 export type EditorRightPaneMode = 'editor' | 'monitor'
 
@@ -133,6 +147,13 @@ interface UiState {
   quitConfirmOpen: boolean
 
   authPromptQueue: AuthPromptChallenge[]
+  fidoPromptsById: Record<string, FidoAskpassChallenge>
+
+  updateStatus: UpdateApplyStatus | null
+  crashSummary: CrashLogSummary | null
+  devImportStatus: DevReleaseImportStatus | null
+  knownHostsModalOpen: boolean
+  diagReportModalOpen: boolean
 
   /** 弹窗模式文件编辑器目标（仅在偏好为 modal 或手动“在弹窗中打开”时置值） */
   fileEditorTarget: FileEditorTarget | null
@@ -190,7 +211,14 @@ interface UiState {
   initAuthPromptEvents: () => void
   disposeAuthPromptEvents: () => void
   enqueueAuthPrompt: (challenge: AuthPromptChallenge) => void
+  enqueueFidoAskpass: (challenge: FidoAskpassChallenge) => void
   shiftAuthPrompt: (challengeId?: string) => void
+
+  setUpdateStatus: (status: UpdateApplyStatus | null) => void
+  setCrashSummary: (summary: CrashLogSummary | null) => void
+  setDevImportStatus: (status: DevReleaseImportStatus | null) => void
+  setKnownHostsModalOpen: (open: boolean) => void
+  setDiagReportModalOpen: (open: boolean) => void
 
   openFileEditor: (
     sessionId: string,
@@ -324,6 +352,13 @@ export const useUiStore = create<UiState>((set, get) => ({
   quitConfirmOpen: false,
 
   authPromptQueue: [],
+  fidoPromptsById: {},
+
+  updateStatus: null,
+  crashSummary: null,
+  devImportStatus: null,
+  knownHostsModalOpen: false,
+  diagReportModalOpen: false,
 
   fileEditorTarget: null,
   editorBySession: {},
@@ -481,6 +516,10 @@ export const useUiStore = create<UiState>((set, get) => ({
       onEvent<AuthPromptChallenge>('auth:prompt', (challenge) => {
         if (!challenge?.challengeId) return
         get().enqueueAuthPrompt(challenge)
+      }),
+      onEvent<FidoAskpassChallenge>('fido:askpass', (challenge) => {
+        if (!challenge?.challengeId) return
+        get().enqueueFidoAskpass(challenge)
       })
     )
   },
@@ -498,16 +537,57 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
   },
 
+  enqueueFidoAskpass: (challenge) => {
+    if (!challenge?.challengeId) return
+    set((s) => {
+      const nextFido = { ...s.fidoPromptsById, [challenge.challengeId]: challenge }
+      if (s.authPromptQueue.some((item) => item.challengeId === challenge.challengeId)) {
+        return { fidoPromptsById: nextFido }
+      }
+      const promptText = challenge.prompt || '请验证硬件安全密钥（FIDO2 / U2F）'
+      const synthesized: AuthPromptChallenge = {
+        challengeId: challenge.challengeId,
+        host: challenge.host || '',
+        port: challenge.port || 22,
+        username: challenge.username || '',
+        title: 'FIDO2',
+        instruction: promptText,
+        questions: [{ prompt: promptText, echo: false }]
+      }
+      return {
+        fidoPromptsById: nextFido,
+        authPromptQueue: [...s.authPromptQueue, synthesized]
+      }
+    })
+  },
+
   shiftAuthPrompt: (challengeId) => {
     set((s) => {
       if (s.authPromptQueue.length === 0) return s
+      const removedId = challengeId || s.authPromptQueue[0]?.challengeId
+      const nextFido =
+        removedId && s.fidoPromptsById[removedId]
+          ? (() => {
+              const copy = { ...s.fidoPromptsById }
+              delete copy[removedId]
+              return copy
+            })()
+          : s.fidoPromptsById
       if (!challengeId) {
-        return { authPromptQueue: s.authPromptQueue.slice(1) }
+        return { authPromptQueue: s.authPromptQueue.slice(1), fidoPromptsById: nextFido }
       }
       const next = s.authPromptQueue.filter((item) => item.challengeId !== challengeId)
-      return next.length === s.authPromptQueue.length ? s : { authPromptQueue: next }
+      return next.length === s.authPromptQueue.length && nextFido === s.fidoPromptsById
+        ? s
+        : { authPromptQueue: next, fidoPromptsById: nextFido }
     })
   },
+
+  setUpdateStatus: (updateStatus) => set({ updateStatus }),
+  setCrashSummary: (crashSummary) => set({ crashSummary }),
+  setDevImportStatus: (devImportStatus) => set({ devImportStatus }),
+  setKnownHostsModalOpen: (knownHostsModalOpen) => set({ knownHostsModalOpen }),
+  setDiagReportModalOpen: (diagReportModalOpen) => set({ diagReportModalOpen }),
 
   openFileEditor: (sessionId, remotePath, fileName, options) => {
     if (!sessionId || !remotePath) return

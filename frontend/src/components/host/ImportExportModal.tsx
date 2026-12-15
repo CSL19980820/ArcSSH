@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
@@ -10,12 +10,14 @@ import {
   FileJson,
   GitBranch,
   KeyRound,
+  Lock,
   RefreshCw,
   Upload
 } from '@/components/icons'
+import { backendApi, type ThirdPartyImportPreview } from '@/api/backend'
 import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
-import { vaultOpsApi, type ThirdPartyImportPreview } from '@/lib/vaultOpsApi'
+import { vaultOpsApi } from '@/lib/vaultOpsApi'
 import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useUiStore, type ImportExportTab } from '@/stores/uiStore'
@@ -23,6 +25,7 @@ import type { SshConfigCandidate } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/segmented-tabs'
 import {
   Select,
@@ -35,10 +38,20 @@ import { SectionCard, SettingRow } from '@/components/ui/surface'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
+const LazyOfflineBackupPane = lazy(() =>
+  import('@/components/host/OfflineBackupModal').then((m) => ({
+    default: m.OfflineBackupPane
+  }))
+)
+
 const NONE_SENTINEL = '__none__'
 
 const THIRD_PARTY_FORMATS = [
   { value: 'auto', labelZh: '自动识别格式', labelEn: 'Auto-detect Format' },
+  { value: 'xshell', labelZh: 'Xshell (.xsh / .xts / 目录)', labelEn: 'Xshell (.xsh / .xts / Dir)' },
+  { value: 'tabby', labelZh: 'Tabby (config.yaml)', labelEn: 'Tabby (config.yaml)' },
+  { value: 'windterm', labelZh: 'WindTerm (sessions)', labelEn: 'WindTerm (sessions)' },
+  { value: 'winscp', labelZh: 'WinSCP (WinSCP.ini)', labelEn: 'WinSCP (WinSCP.ini)' },
   { value: 'mobaxterm', labelZh: 'MobaXterm (.mxtsessions / .ini)', labelEn: 'MobaXterm (.mxtsessions / .ini)' },
   { value: 'finalshell', labelZh: 'FinalShell (conn/*.json)', labelEn: 'FinalShell (conn/*.json)' },
   { value: 'putty', labelZh: 'PuTTY (.reg 注册表导出)', labelEn: 'PuTTY (.reg)' },
@@ -180,14 +193,16 @@ function ImportExportModalContent() {
     () => [
       { value: 'ssh-config', label: isZh ? 'SSH 配置' : 'SSH Config', icon: FileCode2 },
       { value: 'third-party', label: isZh ? '第三方工具' : 'Third-Party', icon: Upload },
-      { value: 'json', label: isZh ? 'JSON 备份' : 'JSON Backup', icon: FileJson }
+      { value: 'json', label: isZh ? 'JSON 备份' : 'JSON Backup', icon: FileJson },
+      { value: 'offline-backup', label: isZh ? '加密备份' : 'Encrypted', icon: Lock }
     ],
     [isZh]
   )
 
-  // 5 大老牌工具搬家导入状态
+  // 第三方搬家导入状态（支持文本/文件选择或磁盘路径直读）
   const [tpFormat, setTpFormat] = useState<string>('auto')
   const [tpFileName, setTpFileName] = useState('')
+  const [tpFilePath, setTpFilePath] = useState('')
   const [tpContent, setTpContent] = useState('')
   const [tpPreview, setTpPreview] = useState<ThirdPartyImportPreview | null>(null)
   const [tpPreviewing, setTpPreviewing] = useState(false)
@@ -405,14 +420,17 @@ function ImportExportModalContent() {
   }
 
   const handlePreviewThirdParty = useCallback(
-    async (fmt: string, content: string, fName: string) => {
-      if (!content.trim()) {
+    async (fmt: string, content: string, fName: string, diskPath = '') => {
+      const cleanPath = diskPath.trim()
+      if (!cleanPath && !content.trim()) {
         setTpPreview(null)
         return
       }
       setTpPreviewing(true)
       try {
-        const res = await vaultOpsApi.previewThirdPartyImport(fmt, content, fName)
+        const res = cleanPath
+          ? await backendApi.previewThirdPartyImportFile(fmt, cleanPath)
+          : await backendApi.previewThirdPartyImport(fmt, content, fName)
         setTpPreview(res)
       } catch (err) {
         setTpPreview(null)
@@ -432,25 +450,24 @@ function ImportExportModalContent() {
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : ''
       setTpFileName(file.name)
+      setTpFilePath('')
       setTpContent(text)
       setTpFeedback(null)
-      void handlePreviewThirdParty(tpFormat, text, file.name)
+      void handlePreviewThirdParty(tpFormat, text, file.name, '')
     }
     reader.onerror = () => toast.error(isZh ? '读取导入文件失败' : 'Failed to read import file')
     reader.readAsText(file, 'utf-8')
   }
 
   const handleImportThirdParty = async () => {
-    if (!tpContent.trim() || tpImporting) return
+    const cleanPath = tpFilePath.trim()
+    if ((!cleanPath && !tpContent.trim()) || tpImporting) return
     setTpImporting(true)
     setTpFeedback(null)
     try {
-      const res = await vaultOpsApi.importThirdPartyHosts(
-        tpFormat,
-        tpContent,
-        tpFileName,
-        targetGroupId
-      )
+      const res = cleanPath
+        ? await backendApi.importThirdPartyHostsFromFile(tpFormat, cleanPath, targetGroupId)
+        : await backendApi.importThirdPartyHosts(tpFormat, tpContent, tpFileName, targetGroupId)
       await refreshList()
       const msg =
         res.imported > 0
@@ -462,7 +479,7 @@ function ImportExportModalContent() {
             : 'No new hosts added (hosts may already exist)'
       setTpFeedback(msg)
       toast.success(msg)
-      void handlePreviewThirdParty(tpFormat, tpContent, tpFileName)
+      void handlePreviewThirdParty(tpFormat, tpContent, tpFileName, cleanPath)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -542,7 +559,7 @@ function ImportExportModalContent() {
           ) : tab === 'third-party' ? (
             <Button
               size="lg"
-              disabled={!tpContent.trim() || tpImporting || tpPreviewing}
+              disabled={(!tpFilePath.trim() && !tpContent.trim()) || tpImporting || tpPreviewing}
               onClick={() => void handleImportThirdParty()}
             >
               <Upload className="size-4" />
@@ -556,7 +573,7 @@ function ImportExportModalContent() {
                     : `Import Hosts${tpPreview ? ` (${tpPreview.valid})` : ''}`}
               </span>
             </Button>
-          ) : (
+          ) : tab === 'offline-backup' ? null : (
             <Button
               size="lg"
               disabled={
@@ -737,7 +754,9 @@ function ImportExportModalContent() {
                 value={tpFormat}
                 onValueChange={(v) => {
                   setTpFormat(v)
-                  if (tpContent.trim()) void handlePreviewThirdParty(v, tpContent, tpFileName)
+                  if (tpFilePath.trim() || tpContent.trim()) {
+                    void handlePreviewThirdParty(v, tpContent, tpFileName, tpFilePath)
+                  }
                 }}
               >
                 <SelectTrigger className="w-52">
@@ -754,7 +773,7 @@ function ImportExportModalContent() {
               <input
                 ref={tpFileRef}
                 type="file"
-                accept=".mxtsessions,.ini,.json,.reg,.xml,.csv,.txt"
+                accept=".xsh,.yaml,.yml,.mxtsessions,.ini,.json,.reg,.xml,.csv,.txt"
                 className="hidden"
                 onChange={handlePickThirdPartyFile}
               />
@@ -794,37 +813,27 @@ function ImportExportModalContent() {
           </div>
 
           <div className="space-y-2">
-            <Textarea
-              rows={6}
-              value={tpContent}
-              onChange={(e) => {
-                setTpContent(e.target.value)
-                setTpFeedback(null)
-              }}
-              placeholder={
-                isZh
-                  ? '选择 MobaXterm / FinalShell / PuTTY / SecureCRT / CSV 导出文件，或直接粘贴文本内容…'
-                  : 'Choose a MobaXterm / FinalShell / PuTTY / SecureCRT / CSV export file, or paste content…'
-              }
-              className="font-mono text-xs"
-            />
-            <div className="flex items-center justify-between gap-2">
-              <span className="min-w-0 truncate text-xs text-muted-foreground">
-                {tpFileName
-                  ? isZh
-                    ? `当前文件：${tpFileName}`
-                    : `File: ${tpFileName}`
-                  : isZh
-                    ? '支持直接粘贴内容后点击预览'
-                    : 'Paste content and click Preview'}
-              </span>
+            <div className="flex items-center gap-2">
+              <Input
+                value={tpFilePath}
+                onChange={(e) => {
+                  setTpFilePath(e.target.value)
+                  setTpFeedback(null)
+                }}
+                placeholder={
+                  isZh
+                    ? '本机文件或目录路径（支持 Xshell 目录 / .xts 压缩包 / 大文件，可留空直接粘贴文本）'
+                    : 'Local file or folder path (optional, supports Xshell dir / .xts archive)'
+                }
+                className="flex-1 font-mono text-xs"
+              />
               <Button
-                size="sm"
+                size="md"
                 variant="secondary"
-                disabled={!tpContent.trim() || tpPreviewing}
-                onClick={() => void handlePreviewThirdParty(tpFormat, tpContent, tpFileName)}
+                disabled={(!tpFilePath.trim() && !tpContent.trim()) || tpPreviewing}
+                onClick={() => void handlePreviewThirdParty(tpFormat, tpContent, tpFileName, tpFilePath)}
               >
-                <RefreshCw className={cn('size-3', tpPreviewing && 'animate-spin')} />
+                <RefreshCw className={cn('size-3.5', tpPreviewing && 'animate-spin')} />
                 <span>
                   {tpPreviewing
                     ? isZh
@@ -835,6 +844,35 @@ function ImportExportModalContent() {
                       : 'Preview'}
                 </span>
               </Button>
+            </div>
+            {!tpFilePath.trim() && (
+              <Textarea
+                rows={5}
+                value={tpContent}
+                onChange={(e) => {
+                  setTpContent(e.target.value)
+                  setTpFeedback(null)
+                }}
+                placeholder={
+                  isZh
+                    ? '选择 Xshell / Tabby / WindTerm / WinSCP / MobaXterm / FinalShell / PuTTY / SecureCRT / CSV 导出文件，或粘贴文本内容…'
+                    : 'Choose an export file or paste content…'
+                }
+                className="font-mono text-xs"
+              />
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="min-w-0 truncate text-xs text-muted-foreground">
+                {tpFilePath.trim()
+                  ? isZh
+                    ? `将直接从本机路径解析：${tpFilePath.trim()}`
+                    : `Path: ${tpFilePath.trim()}`
+                  : tpFileName
+                    ? isZh
+                      ? `当前文件：${tpFileName}`
+                      : `File: ${tpFileName}`
+                    : ''}
+              </span>
             </div>
           </div>
 
@@ -897,6 +935,16 @@ function ImportExportModalContent() {
             </div>
           )}
         </div>
+      ) : tab === 'offline-backup' ? (
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center py-12 text-sm text-muted-foreground">
+              {isZh ? '加载加密备份面板中…' : 'Loading backup panel…'}
+            </div>
+          }
+        >
+          <LazyOfflineBackupPane />
+        </Suspense>
       ) : (
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
           <SectionCard

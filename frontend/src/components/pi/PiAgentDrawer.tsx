@@ -42,10 +42,10 @@ import { fitAllTerminals, focusTerminal, hasTerminal, sendInputToTerminal } from
 import { useResizableDimension } from '@/lib/useResizableDimension'
 import { useHostsStore } from '@/stores/hostsStore'
 import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
-import { usePiStore, type AskAiPayload } from '@/stores/piStore'
+import { usePiStore, type AskAiPayload, type PiChatMessage } from '@/stores/piStore'
 import { findLeafPane, useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { AgentDetectedTool, McpApprovalRequest } from '@/types/arcssh'
+import type { AgentDetectedTool, AiRunStatus, McpApprovalRequest } from '@/types/arcssh'
 import { AgentDriverModal } from '@/components/pi/AgentDriverModal'
 import { AiMarkdownView } from '@/components/pi/AiMarkdownView'
 import { PiSkillsManagerModal } from '@/components/pi/PiSkillsManagerModal'
@@ -137,6 +137,158 @@ function adapterLabel(kind: string | undefined, isZh: boolean): string {
   return 'ACP'
 }
 
+function formatElapsedDuration(ms: number): string {
+  const safe = Math.max(0, ms)
+  if (safe < 1000) return `${Math.round(safe)}ms`
+  const sec = safe / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const m = Math.floor(sec / 60)
+  const s = (sec % 60).toFixed(0).padStart(2, '0')
+  return `${m}m ${s}s`
+}
+
+function resolveRunStatusMeta(
+  status: AiRunStatus | undefined,
+  toolName: string | undefined,
+  detail: string | undefined,
+  isZh: boolean
+): { label: string; toneClass: string; spinning: boolean } {
+  switch (status) {
+    case 'waiting_long':
+      return {
+        label: detail || (isZh ? '模型首响应已超 15 秒，请稍候…' : 'Waiting > 15s for model…'),
+        toneClass: 'text-warning',
+        spinning: true
+      }
+    case 'waiting_model':
+      return {
+        label: detail || (isZh ? '等待模型响应…' : 'Waiting for model…'),
+        toneClass: 'text-brand',
+        spinning: true
+      }
+    case 'analyzing':
+      return {
+        label: detail || (isZh ? '分析上下文与系统状态…' : 'Analyzing…'),
+        toneClass: 'text-brand',
+        spinning: true
+      }
+    case 'answering':
+      return {
+        label: detail || (isZh ? '输出回复中…' : 'Answering…'),
+        toneClass: 'text-brand',
+        spinning: true
+      }
+    case 'using_tool':
+      return {
+        label: toolName
+          ? isZh
+            ? `调用工具 ${toolName}…`
+            : `Running tool ${toolName}…`
+          : detail || (isZh ? '调用工具中…' : 'Using tool…'),
+        toneClass: 'text-info',
+        spinning: true
+      }
+    case 'needs_approval':
+      return {
+        label: detail || (isZh ? '等待人工审批操作…' : 'Needs approval…'),
+        toneClass: 'text-warning',
+        spinning: false
+      }
+    case 'stopping':
+      return {
+        label: detail || (isZh ? '正在中止执行…' : 'Stopping…'),
+        toneClass: 'text-warning',
+        spinning: true
+      }
+    case 'stopped':
+      return {
+        label: detail || (isZh ? '已中止' : 'Stopped'),
+        toneClass: 'text-warning',
+        spinning: false
+      }
+    case 'failed':
+      return {
+        label: detail || (isZh ? '执行失败' : 'Failed'),
+        toneClass: 'text-danger',
+        spinning: false
+      }
+    case 'completed':
+      return {
+        label: detail || (isZh ? '已完成' : 'Completed'),
+        toneClass: 'text-success',
+        spinning: false
+      }
+    default:
+      return {
+        label: isZh ? '执行中…' : 'Running…',
+        toneClass: 'text-brand',
+        spinning: true
+      }
+  }
+}
+
+function PiMessageRunFooter({ msg, isZh }: { msg: PiChatMessage; isZh: boolean }) {
+  const isStreaming = msg.status === 'streaming'
+  const [nowTs, setNowTs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!isStreaming) return
+    setNowTs(Date.now())
+    const timer = window.setInterval(() => setNowTs(Date.now()), 200)
+    return () => window.clearInterval(timer)
+  }, [isStreaming, msg.startedAt])
+
+  if (msg.role !== 'assistant') return null
+
+  const liveElapsed =
+    isStreaming && msg.startedAt
+      ? Math.max(0, nowTs - msg.startedAt)
+      : msg.elapsedMs ?? (msg.startedAt ? Math.max(0, (msg.createdAt ?? Date.now()) - msg.startedAt) : undefined)
+
+  const statusMeta = resolveRunStatusMeta(
+    msg.runStatus ??
+      (isStreaming
+        ? 'waiting_model'
+        : msg.status === 'aborted'
+          ? 'stopped'
+          : msg.status === 'error'
+            ? 'failed'
+            : 'completed'),
+    msg.runToolName,
+    msg.runDetail,
+    isZh
+  )
+
+  const hasAnyUsage =
+    msg.inputTokens != null || msg.outputTokens != null || msg.totalTokens != null
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line-subtle/60 pt-1.5 text-[11px] tabular-nums">
+      <span className={cn('inline-flex items-center gap-1 font-medium', statusMeta.toneClass)}>
+        {statusMeta.spinning && <Loader2 className="size-3 animate-spin" />}
+        <span>{statusMeta.label}</span>
+        {liveElapsed !== undefined && (
+          <span className="font-mono text-muted-foreground">
+            · {formatElapsedDuration(liveElapsed)}
+          </span>
+        )}
+      </span>
+
+      {!isStreaming && (
+        <span className="font-mono text-subtle-foreground">
+          {hasAnyUsage
+            ? `Token ${msg.inputTokens ?? '-'} / ${msg.outputTokens ?? '-'}${
+                msg.totalTokens != null ? ` (共 ${msg.totalTokens})` : ''
+              }${msg.usageIncomplete ? (isZh ? ' · 不完整' : ' · partial') : ''}`
+            : isZh
+              ? 'Token 未知（协议未上报）'
+              : 'Token unknown (not reported)'}
+        </span>
+      )}
+    </div>
+  )
+}
+
 /**
  * 抽屉行内紧凑审批卡片：仅承接来自内置 AI 助手、非生产主机、非高危的普通写操作。
  */
@@ -145,13 +297,19 @@ function InlineApprovalCard({
   onRespond
 }: {
   req: McpApprovalRequest
-  onRespond: (requestId: string, decision: 'once' | 'hour' | 'deny') => Promise<void>
+  onRespond: (
+    requestId: string,
+    decision: 'once' | 'hour' | 'deny',
+    confirmWord?: string
+  ) => Promise<void>
 }) {
   const { isZh, t } = useI18n()
   const [now, setNow] = useState(Date.now())
   const [busy, setBusy] = useState(false)
+  const [confirmInput, setConfirmInput] = useState('')
 
   useEffect(() => {
+    setConfirmInput('')
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 500)
     return () => window.clearInterval(timer)
@@ -160,12 +318,18 @@ function InlineApprovalCard({
   const remainSec = Math.max(0, Math.ceil((req.expiresAt - now) / 1000))
   const urgent = remainSec <= 10
   const canAllowTimed = Boolean(req.allowTimed && req.risk !== 'high_risk' && !req.isProduction)
+  const requiredWord = req.requireConfirmWord?.trim() || ''
+  const confirmReady = !requiredWord || confirmInput.trim() === requiredWord
 
   const handleAction = async (decision: 'once' | 'hour' | 'deny') => {
     if (busy) return
+    if (decision !== 'deny' && !confirmReady) {
+      toast.warning(`请输入精确确认词「${requiredWord}」`)
+      return
+    }
     setBusy(true)
     try {
-      await onRespond(req.requestId, decision)
+      await onRespond(req.requestId, decision, decision === 'deny' ? '' : confirmInput.trim())
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -200,6 +364,23 @@ function InlineApprovalCard({
         <div className="text-xs text-foreground/90">{req.reasons.join('；')}</div>
       )}
 
+      {req.saferSuggestion?.trim() && (
+        <div className="rounded-md border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-2.5 py-1.5 text-xs text-foreground">
+          <span className="font-medium text-info">{isZh ? '建议：' : 'Safer: '}</span>
+          <span className="font-mono">{req.saferSuggestion}</span>
+        </div>
+      )}
+
+      {requiredWord && (
+        <Input
+          value={confirmInput}
+          onChange={(e) => setConfirmInput(e.target.value)}
+          placeholder={isZh ? `输入确认词 ${requiredWord}` : `Type ${requiredWord}`}
+          className="h-7 font-mono text-xs"
+          autoComplete="off"
+        />
+      )}
+
       <pre className="selectable max-h-28 overflow-auto rounded-md border border-line-subtle bg-terminal p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground">
         {req.command || req.argumentsJson}
       </pre>
@@ -220,7 +401,7 @@ function InlineApprovalCard({
             type="button"
             size="sm"
             variant="secondary"
-            disabled={busy}
+            disabled={busy || !confirmReady}
             onClick={() => void handleAction('hour')}
           >
             <Clock className="size-3.5" />
@@ -230,7 +411,7 @@ function InlineApprovalCard({
         <Button
           type="button"
           size="sm"
-          disabled={busy}
+          disabled={busy || !confirmReady}
           onClick={() => void handleAction('once')}
         >
           <Check className="size-3.5" />
@@ -1633,11 +1814,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                     </div>
                   )}
 
-                  {(msg.inputTokens != null || msg.outputTokens != null) && (
-                    <div className="text-[11px] text-subtle-foreground tabular-nums">
-                      Token {msg.inputTokens ?? 0} / {msg.outputTokens ?? 0}
-                    </div>
-                  )}
+                  <PiMessageRunFooter msg={msg} isZh={isZh} />
                 </div>
               ))
             )}

@@ -9,8 +9,10 @@ import {
   Search,
   ShieldAlert,
   Square,
+  Terminal,
   X
 } from '@/components/icons'
+import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import {
   vaultOpsApi,
@@ -332,11 +334,13 @@ export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
 }
 
 export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
+  const { isZh } = useI18n()
   const { readOnly, isProduction } = useSessionHostSafety(sessionId)
   const [units, setUnits] = useState<SystemdUnit[]>([])
   const [containers, setContainers] = useState<ContainerInfo[]>([])
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
+  const [openingShellId, setOpeningShellId] = useState<string | null>(null)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
   const [logsModal, setLogsModal] = useState<{ title: string; content: string } | null>(null)
 
@@ -443,6 +447,21 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
     }
   }
 
+  const openContainerTerminal = async (c: ContainerInfo) => {
+    if (openingShellId) return
+    setOpeningShellId(c.id)
+    try {
+      await useSessionsStore
+        .getState()
+        .openContainerShellTab(sessionId, c.runtime, c.id, c.name)
+      toast.success(isZh ? `已打开容器终端 · ${c.name}` : `Opened shell for ${c.name}`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setOpeningShellId(null)
+    }
+  }
+
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-1.5 border-b border-line-subtle px-2.5 py-2">
@@ -501,7 +520,17 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
                     <div className="truncate font-mono text-[11px] text-muted-foreground" title={c.image}>
                       {c.image}
                     </div>
-                    <div className="flex items-center justify-end gap-1 pt-0.5">
+                    <div className="flex flex-wrap items-center justify-end gap-1 pt-0.5">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={!running || openingShellId === c.id}
+                        title={isZh ? '进入容器交互终端' : 'Open Container Shell'}
+                        onClick={() => void openContainerTerminal(c)}
+                      >
+                        <Terminal className="size-3" />
+                        <span>{isZh ? '进入终端' : 'Shell'}</span>
+                      </Button>
                       <Button size="xs" variant="secondary" onClick={() => void openLogs(c)}>
                         <ScrollText className="size-3" />
                         <span>日志</span>

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from '@/components/icons'
 import { backendApi } from '@/api/backend'
+import { useI18n } from '@/lib/i18n'
 import { useUiStore } from '@/stores/uiStore'
 import type { AuthPromptChallenge } from '@/types/arcssh'
 import { AppModal } from '@/components/ui/app-dialog'
@@ -9,7 +10,17 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SectionCard, SettingRow } from '@/components/ui/surface'
 
-function resolvePromptHeading(title: string): { heading: string; icon: 'password' | 'key' | 'otp' } {
+function resolvePromptHeading(
+  title: string,
+  isFido: boolean,
+  isZh: boolean
+): { heading: string; icon: 'password' | 'key' | 'otp' } {
+  if (isFido) {
+    return {
+      heading: isZh ? '硬件安全密钥确认 (FIDO2)' : 'Security Key Verification (FIDO2)',
+      icon: 'key'
+    }
+  }
   const lower = title.trim().toLowerCase()
   if (lower === 'password') {
     return { heading: '请输入登录密码', icon: 'password' }
@@ -20,12 +31,36 @@ function resolvePromptHeading(title: string): { heading: string; icon: 'password
   return { heading: '交互式二次验证', icon: 'otp' }
 }
 
+function isFidoTouchOnlyPrompt(promptText: string): boolean {
+  const lower = promptText.toLowerCase()
+  const asksSecret =
+    lower.includes('pin') ||
+    lower.includes('passphrase') ||
+    lower.includes('password') ||
+    lower.includes('口令') ||
+    lower.includes('密码')
+  const asksTouch =
+    lower.includes('touch') ||
+    lower.includes('presence') ||
+    lower.includes('tap') ||
+    lower.includes('confirm') ||
+    lower.includes('触摸') ||
+    lower.includes('轻按')
+  return asksTouch && !asksSecret
+}
+
 function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge }) {
+  const { isZh } = useI18n()
   const shiftAuthPrompt = useUiStore((s) => s.shiftAuthPrompt)
+  const fidoMeta = useUiStore((s) => s.fidoPromptsById[challenge.challengeId])
+  const isFido = Boolean(fidoMeta)
 
   const questions = challenge.questions?.length
     ? challenge.questions
-    : [{ prompt: '请输入验证凭据', echo: false }]
+    : [{ prompt: fidoMeta?.prompt || '请输入验证凭据', echo: false }]
+
+  const fidoPromptText = fidoMeta?.prompt || challenge.instruction || questions[0]?.prompt || ''
+  const touchOnly = isFido && isFidoTouchOnlyPrompt(fidoPromptText)
 
   const [answers, setAnswers] = useState<string[]>(() => questions.map(() => ''))
   const [visibleMap, setVisibleMap] = useState<Record<number, boolean>>({})
@@ -34,24 +69,35 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
   useEffect(() => {
     const qs = challenge.questions?.length
       ? challenge.questions
-      : [{ prompt: '请输入验证凭据', echo: false }]
+      : [{ prompt: fidoMeta?.prompt || '请输入验证凭据', echo: false }]
     setAnswers(qs.map(() => ''))
     setVisibleMap({})
     setSubmitting(false)
-  }, [challenge.challengeId])
+  }, [challenge.challengeId, fidoMeta?.prompt])
 
-  const { heading, icon } = resolvePromptHeading(challenge.title || '')
-  const targetLabel = `${challenge.username ? `${challenge.username}@` : ''}${challenge.host}:${challenge.port || 22}`
+  const { heading, icon } = resolvePromptHeading(challenge.title || '', isFido, isZh)
+  const targetHost = fidoMeta?.host || challenge.host
+  const targetUser = fidoMeta?.username || challenge.username
+  const targetPort = fidoMeta?.port || challenge.port || 22
+  const targetLabel = targetHost ? `${targetUser ? `${targetUser}@` : ''}${targetHost}:${targetPort}` : ''
 
   const handleRespond = async (accept: boolean) => {
     if (submitting) return
     setSubmitting(true)
     try {
-      await backendApi.respondAuthPrompt(
-        challenge.challengeId,
-        accept ? answers : [],
-        accept
-      )
+      if (isFido) {
+        await backendApi.respondFidoAskpass(
+          challenge.challengeId,
+          accept ? (answers[0] ?? '') : '',
+          !accept
+        )
+      } else {
+        await backendApi.respondAuthPrompt(
+          challenge.challengeId,
+          accept ? answers : [],
+          accept
+        )
+      }
       shiftAuthPrompt(challenge.challengeId)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -100,20 +146,37 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
             取消连接
           </Button>
           <Button type="submit" form="auth-prompt-form" size="lg" disabled={submitting}>
-            {submitting ? '验证中...' : '提交验证'}
+            {submitting
+              ? isZh
+                ? '验证中...'
+                : 'Verifying...'
+              : touchOnly
+                ? isZh
+                  ? '我已触摸确认'
+                  : 'Confirm Touch'
+                : isZh
+                  ? '提交验证'
+                  : 'Submit'}
           </Button>
         </>
       }
     >
       <form id="auth-prompt-form" onSubmit={handleSubmit} className="space-y-3">
-        {challenge.instruction && (
+        {(challenge.instruction || isFido) && (
           <div className="rounded-lg bg-group px-3 py-2 text-sm leading-relaxed text-foreground whitespace-pre-wrap">
-            {challenge.instruction}
+            {isFido
+              ? touchOnly
+                ? isZh
+                  ? `请触摸或轻按您的硬件安全密钥，然后点击确认：${fidoPromptText}`
+                  : `Touch your security key, then confirm: ${fidoPromptText}`
+                : fidoPromptText || challenge.instruction
+              : challenge.instruction}
           </div>
         )}
 
-        <SectionCard padding="none">
-          {questions.map((q, idx) => {
+        {!touchOnly && (
+          <SectionCard padding="none">
+            {questions.map((q, idx) => {
             const isHidden = !q.echo && !visibleMap[idx]
             return (
               <SettingRow
@@ -155,6 +218,7 @@ function AuthPromptModalInner({ challenge }: { challenge: AuthPromptChallenge })
             )
           })}
         </SectionCard>
+        )}
       </form>
     </AppModal>
   )

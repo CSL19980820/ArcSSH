@@ -17,6 +17,7 @@ import { useHostsStore } from '@/stores/hostsStore'
 import type { BackupEntry, SyncConfig, SyncStatus } from '@/types/arcssh'
 import { AppModal, ConfirmDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -30,6 +31,28 @@ import { SETTING_CONTROL_WIDTH, SectionCard, SettingRow } from '@/components/ui/
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
+
+interface SyncScopeSpec {
+  key: string
+  labelZh: string
+  labelEn: string
+  reserved?: boolean
+}
+
+const SYNC_SCOPE_ITEMS: SyncScopeSpec[] = [
+  { key: 'groups', labelZh: '主机分组', labelEn: 'Groups' },
+  { key: 'hosts', labelZh: '主机配置', labelEn: 'Hosts' },
+  { key: 'keys', labelZh: 'SSH 密钥', labelEn: 'SSH Keys' },
+  { key: 'identities', labelZh: '身份档案', labelEn: 'Identities' },
+  { key: 'proxyProfiles', labelZh: '代理配置', labelEn: 'Proxy Profiles' },
+  { key: 'snippets', labelZh: '快捷片段', labelEn: 'Snippets' },
+  { key: 'services', labelZh: '挂载服务', labelEn: 'Services' },
+  { key: 'tunnels', labelZh: '端口转发', labelEn: 'Tunnels' },
+  { key: 'knownHosts', labelZh: '已知主机指纹', labelEn: 'Known Hosts', reserved: true },
+  { key: 'prefs', labelZh: '外观与偏好', labelEn: 'Preferences', reserved: true },
+  { key: 'mcpRules', labelZh: 'MCP 安全规则', labelEn: 'MCP Rules', reserved: true },
+  { key: 'aiProfiles', labelZh: 'AI 驱动配置', labelEn: 'AI Drivers', reserved: true }
+]
 
 function fmtTime(ms: number | undefined, locale: string): string {
   if (!ms) return '--'
@@ -83,7 +106,10 @@ export function CloudSyncPanel() {
     tokenRef: '',
     gistId: '',
     autoSync: false,
-    intervalSec: 300
+    intervalSec: 300,
+    allowInsecureHttp: false,
+    s3VirtualHost: false,
+    syncScopes: {}
   })
   const [status, setStatus] = useState<SyncStatus>({ state: 'idle' })
   const [backups, setBackups] = useState<BackupEntry[]>([])
@@ -315,18 +341,36 @@ export function CloudSyncPanel() {
         {cfg.provider !== 'none' && (
           <>
             {(cfg.provider === 'webdav' || cfg.provider === 's3') && (
-              <SettingRow label={t('sync.endpoint')}>
-                <Input
-                  className={cn(SETTING_CONTROL_WIDTH.text, 'max-w-full font-mono text-xs')}
-                  value={cfg.endpoint ?? ''}
-                  onChange={(e) => setCfg((p) => ({ ...p, endpoint: e.target.value }))}
-                  placeholder={
-                    cfg.provider === 'webdav'
-                      ? 'https://dav.jianguoyun.com/dav/ArcSSH'
-                      : 'https://s3.amazonaws.com'
-                  }
-                />
-              </SettingRow>
+              <>
+                <SettingRow label={t('sync.endpoint')}>
+                  <Input
+                    className={cn(SETTING_CONTROL_WIDTH.text, 'max-w-full font-mono text-xs')}
+                    value={cfg.endpoint ?? ''}
+                    onChange={(e) => setCfg((p) => ({ ...p, endpoint: e.target.value }))}
+                    placeholder={
+                      cfg.provider === 'webdav'
+                        ? 'https://dav.jianguoyun.com/dav/ArcSSH'
+                        : 'https://s3.amazonaws.com'
+                    }
+                  />
+                </SettingRow>
+                <SettingRow label={isZh ? '允许局域网 HTTP 地址（仅本机生效）' : 'Allow LAN HTTP (Local Only)'}>
+                  <Switch
+                    checked={Boolean(cfg.allowInsecureHttp)}
+                    onCheckedChange={(v) => setCfg((p) => ({ ...p, allowInsecureHttp: v }))}
+                  />
+                </SettingRow>
+                {cfg.allowInsecureHttp && (
+                  <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-4 py-2 text-xs text-warning">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>
+                      {isZh
+                        ? '仅允许可信内网使用 HTTP；外网请使用 HTTPS，且此开关不会随配置导出到远端'
+                        : 'Only use HTTP on trusted LANs; local-only setting'}
+                    </span>
+                  </div>
+                )}
+              </>
             )}
 
             {cfg.provider === 's3' && (
@@ -345,6 +389,12 @@ export function CloudSyncPanel() {
                     value={cfg.region ?? ''}
                     onChange={(e) => setCfg((p) => ({ ...p, region: e.target.value }))}
                     placeholder="us-east-1"
+                  />
+                </SettingRow>
+                <SettingRow label={isZh ? 'S3 虚拟主机样式 (Virtual-Hosted)' : 'S3 Virtual-Hosted-Style'}>
+                  <Switch
+                    checked={Boolean(cfg.s3VirtualHost)}
+                    onCheckedChange={(v) => setCfg((p) => ({ ...p, s3VirtualHost: v }))}
                   />
                 </SettingRow>
               </>
@@ -379,6 +429,13 @@ export function CloudSyncPanel() {
                     ? t('sync.token')
                     : 'Personal Access Token'
               }
+              description={
+                cfg.provider === 'github-gist'
+                  ? isZh
+                    ? '留空时自动调用本机 gh auth token（不落盘）'
+                    : 'Leave blank to use local `gh auth token`'
+                  : undefined
+              }
             >
               <Input
                 type="password"
@@ -390,9 +447,13 @@ export function CloudSyncPanel() {
                     ? isZh
                       ? '已加密保存，留空不变'
                       : 'Saved; leave blank to keep'
-                    : isZh
-                      ? '输入访问密钥'
-                      : 'Enter access token'
+                    : cfg.provider === 'github-gist'
+                      ? isZh
+                        ? '留空自动使用 gh auth token'
+                        : 'Optional if gh CLI authenticated'
+                      : isZh
+                        ? '输入访问密钥'
+                        : 'Enter access token'
                 }
               />
             </SettingRow>
@@ -435,6 +496,57 @@ export function CloudSyncPanel() {
                 onChange={(e) => setCfg((p) => ({ ...p, intervalSec: Number(e.target.value) }))}
               />
             </SettingRow>
+
+            <div className="space-y-2 border-t border-line-subtle px-4 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-foreground">
+                  {isZh ? '同步内容范围 (SyncScopes · 12 项)' : 'Sync Scopes (12 categories)'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCfg((p) => ({ ...p, syncScopes: {} }))}
+                  className="text-xs text-brand hover:underline"
+                >
+                  {isZh ? '恢复全选' : 'Select All'}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                {SYNC_SCOPE_ITEMS.map((item) => {
+                  const scopes = cfg.syncScopes ?? {}
+                  const checked = scopes[item.key] !== false
+                  return (
+                    <label
+                      key={item.key}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-line-subtle bg-surface-1/60 px-2.5 py-1.5 text-xs hover:bg-hover/60"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(val) => {
+                            const enabled = Boolean(val)
+                            setCfg((p) => ({
+                              ...p,
+                              syncScopes: {
+                                ...(p.syncScopes ?? {}),
+                                [item.key]: enabled
+                              }
+                            }))
+                          }}
+                        />
+                        <span className="truncate text-foreground">
+                          {isZh ? item.labelZh : item.labelEn}
+                        </span>
+                      </span>
+                      {item.reserved && (
+                        <span className="shrink-0 rounded-sm bg-hover px-1 text-[10px] text-subtle-foreground">
+                          {isZh ? '预留' : 'Ext'}
+                        </span>
+                      )}
+                    </label>
+                  )
+                })}
+              </div>
+            </div>
           </>
         )}
       </SectionCard>

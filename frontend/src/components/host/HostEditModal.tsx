@@ -22,12 +22,17 @@ import {
   ListChecks,
   Network,
   Play,
+  Plus,
+  RefreshCw,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
   TerminalSquare,
+  Trash2,
   X
 } from '@/components/icons'
-import { backendApi, isWailsRuntime } from '@/api/backend'
+import { backendApi, isWailsRuntime, type TotpCodeResult } from '@/api/backend'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { useI18n } from '@/lib/i18n'
 import { listAllTerminalThemes } from '@/lib/terminalThemes'
@@ -35,8 +40,11 @@ import { cn } from '@/lib/utils'
 import { buildGroupTree, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useUiStore } from '@/stores/uiStore'
 import type {
+  AlgorithmPolicy,
   AppPrefs,
   AuthMethod,
+  AutoFillRule,
+  AutoFillRuleKind,
   HostColor,
   HostConfig,
   ProxyType,
@@ -112,13 +120,41 @@ function resolveIntDraft(raw: string, fallback: number, min: number, max: number
   return Math.min(max, Math.max(min, n))
 }
 
-type SectionKey = 'basic' | 'connection' | 'jump' | 'proxy' | 'other' | 'init'
+type SectionKey = 'basic' | 'connection' | 'security' | 'jump' | 'proxy' | 'other' | 'init'
 
 const NONE_SENTINEL = '__none__'
+
+const CHARSET_OPTIONS = [
+  { value: 'utf-8', label: 'UTF-8' },
+  { value: 'gb18030', label: 'GB18030' },
+  { value: 'gbk', label: 'GBK' },
+  { value: 'gb2312', label: 'GB2312' },
+  { value: 'big5', label: 'Big5' },
+  { value: 'shift_jis', label: 'Shift_JIS' },
+  { value: 'euc-jp', label: 'EUC-JP' },
+  { value: 'euc-kr', label: 'EUC-KR' },
+  { value: 'iso-8859-1', label: 'ISO-8859-1' },
+  { value: 'iso-8859-15', label: 'ISO-8859-15' },
+  { value: 'windows-1252', label: 'Windows-1252' },
+  { value: 'koi8-r', label: 'KOI8-R' }
+] as const
+
+function normalizeCharsetOption(raw?: string): string {
+  const lower = (raw || '').trim().toLowerCase()
+  return CHARSET_OPTIONS.some((item) => item.value === lower) ? lower : 'utf-8'
+}
+
+function splitSuiteList(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
 
 const HOST_TABS: TabbedModalTab<SectionKey>[] = [
   { id: 'basic', label: '基本信息', icon: Link2 },
   { id: 'connection', label: '连接设置', icon: Network },
+  { id: 'security', label: '安全与填充', icon: ShieldCheck },
   { id: 'jump', label: '跳板机', icon: GitBranch },
   { id: 'proxy', label: '代理设置', icon: Globe },
   { id: 'other', label: '工作区偏好', icon: Sliders },
@@ -215,6 +251,22 @@ function createEmptyConfig(defaultGroupId = '', appPrefs?: AppPrefs): HostConfig
     useSshAgent: false,
     forwardAgent: false,
     proxyCommand: '',
+    identitiesOnly: false,
+    certificatePath: '',
+    certificateData: '',
+    algorithmPolicy: '',
+    customKex: [],
+    customCiphers: [],
+    customMacs: [],
+    customHostKeys: [],
+    totpSecret: '',
+    interactiveOnly: false,
+    useSystemProxy: false,
+    proxyBypass: '',
+    x11Forwarding: false,
+    separateFileConn: false,
+    autoFillEnabled: false,
+    autoFillRules: [],
     auth: {
       method: 'password',
       username: 'root',
@@ -303,6 +355,14 @@ function HostEditModalContent() {
   const [tagDraft, setTagDraft] = useState('')
   const [showPwd, setShowPwd] = useState(false)
   const [showInlineKey, setShowInlineKey] = useState(false)
+  const [showCertData, setShowCertData] = useState(false)
+  const [showTotpSecret, setShowTotpSecret] = useState(false)
+  const [totpPreview, setTotpPreview] = useState<TotpCodeResult | null>(null)
+  const [totpLoading, setTotpLoading] = useState(false)
+  const [customKexText, setCustomKexText] = useState('')
+  const [customCiphersText, setCustomCiphersText] = useState('')
+  const [customMacsText, setCustomMacsText] = useState('')
+  const [customHostKeysText, setCustomHostKeysText] = useState('')
   const [loadingHost, setLoadingHost] = useState(Boolean(editingHostId))
   const [localKeys, setLocalKeys] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
@@ -326,6 +386,9 @@ function HostEditModalContent() {
     setTestResult(null)
     setShowPwd(false)
     setShowInlineKey(false)
+    setShowCertData(false)
+    setShowTotpSecret(false)
+    setTotpPreview(null)
     setTagDraft('')
 
     if (editingHostId) {
@@ -341,6 +404,8 @@ function HostEditModalContent() {
             color: cfg.color ?? '',
             tags: Array.isArray(cfg.tags) ? cfg.tags : [],
             bookmarks: Array.isArray(cfg.bookmarks) ? cfg.bookmarks : [],
+            autoFillRules: Array.isArray(cfg.autoFillRules) ? cfg.autoFillRules : [],
+            remoteFilenameEncoding: normalizeCharsetOption(cfg.remoteFilenameEncoding),
             readOnly: Boolean(cfg.readOnly),
             isProduction: Boolean(cfg.isProduction),
             auth: {
@@ -353,12 +418,18 @@ function HostEditModalContent() {
             prefs: {
               ...empty.prefs,
               ...(cfg.prefs ?? {}),
+              encoding: normalizeCharsetOption(cfg.prefs?.encoding ?? empty.prefs.encoding),
               initCommands: Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []
             }
           }
           setForm(merged)
           setNumDrafts(numericDraftsFromConfig(merged))
           setShowInlineKey(Boolean(cfg.auth?.privateKeyPem && !cfg.auth?.privateKeyPath))
+          setShowCertData(Boolean(cfg.certificateData && !cfg.certificatePath))
+          setCustomKexText((cfg.customKex ?? []).join(', '))
+          setCustomCiphersText((cfg.customCiphers ?? []).join(', '))
+          setCustomMacsText((cfg.customMacs ?? []).join(', '))
+          setCustomHostKeysText((cfg.customHostKeys ?? []).join(', '))
           setInitCmdsText(
             (Array.isArray(cfg.prefs?.initCommands) ? cfg.prefs.initCommands : []).join('\n')
           )
@@ -373,8 +444,13 @@ function HostEditModalContent() {
         })
     } else {
       const empty = createEmptyConfig(editingDefaultGroupId, useHostsStore.getState().prefs)
+      empty.prefs.encoding = normalizeCharsetOption(empty.prefs.encoding)
       setForm(empty)
       setNumDrafts(numericDraftsFromConfig(empty))
+      setCustomKexText('')
+      setCustomCiphersText('')
+      setCustomMacsText('')
+      setCustomHostKeysText('')
       setInitCmdsText('')
       setLoadingHost(false)
     }
@@ -515,6 +591,30 @@ function HostEditModalContent() {
       tags: mergedTags,
       readOnly: Boolean(form.readOnly),
       isProduction: Boolean(form.isProduction),
+      identitiesOnly: Boolean(form.identitiesOnly),
+      certificatePath: form.certificatePath?.trim() || '',
+      certificateData: form.certificateData?.trim() || '',
+      algorithmPolicy: (form.algorithmPolicy || '') as AlgorithmPolicy,
+      customKex:
+        form.algorithmPolicy === 'custom' ? splitSuiteList(customKexText) : form.customKex,
+      customCiphers:
+        form.algorithmPolicy === 'custom'
+          ? splitSuiteList(customCiphersText)
+          : form.customCiphers,
+      customMacs:
+        form.algorithmPolicy === 'custom' ? splitSuiteList(customMacsText) : form.customMacs,
+      customHostKeys:
+        form.algorithmPolicy === 'custom'
+          ? splitSuiteList(customHostKeysText)
+          : form.customHostKeys,
+      totpSecret: form.totpSecret?.trim() || '',
+      interactiveOnly: Boolean(form.interactiveOnly),
+      useSystemProxy: Boolean(form.useSystemProxy),
+      proxyBypass: form.proxyBypass?.trim() || '',
+      x11Forwarding: Boolean(form.x11Forwarding),
+      separateFileConn: Boolean(form.separateFileConn),
+      autoFillEnabled: Boolean(form.autoFillEnabled),
+      autoFillRules: (form.autoFillRules ?? []).filter((r) => r.pattern.trim().length > 0),
       auth: {
         ...form.auth,
         authOrder: normalizeAuthOrder(form.auth?.authOrder)
@@ -1132,6 +1232,47 @@ function HostEditModalContent() {
                         />
                       </SettingRow>
                     )}
+
+                    <SettingRow label={isZh ? '仅使用配置私钥 (IdentitiesOnly)' : 'IdentitiesOnly'}>
+                      <Switch
+                        checked={Boolean(form.identitiesOnly)}
+                        onCheckedChange={(v) => setForm((f) => ({ ...f, identitiesOnly: v }))}
+                      />
+                    </SettingRow>
+
+                    <SettingRow label={isZh ? 'OpenSSH 用户证书路径' : 'User Certificate Path'} controlClassName={FIELD_CONTROL_ROW}>
+                      <div className={cn('flex items-center gap-2', FIELD_TEXT_CLS)}>
+                        <Input
+                          value={form.certificatePath || ''}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, certificatePath: e.target.value }))
+                          }
+                          placeholder="留空自动探测 <key>-cert.pub"
+                          className="min-w-0 flex-1 font-mono text-xs"
+                        />
+                        <Button
+                          variant="ghost"
+                          size="md"
+                          onClick={() => setShowCertData((v) => !v)}
+                        >
+                          {showCertData ? '收起文本' : '粘贴证书'}
+                        </Button>
+                      </div>
+                    </SettingRow>
+
+                    {showCertData && (
+                      <SettingRow label={isZh ? '用户证书内容' : 'Certificate Data'} wide>
+                        <Textarea
+                          rows={3}
+                          value={form.certificateData || ''}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, certificateData: e.target.value }))
+                          }
+                          placeholder="ssh-ed25519-cert-v01@openssh.com AAA..."
+                          className="font-mono text-xs"
+                        />
+                      </SettingRow>
+                    )}
                   </>
                 )}
 
@@ -1320,7 +1461,7 @@ function HostEditModalContent() {
               </SettingRow>
               <SettingRow label="字符编码" controlClassName={FIELD_SELECT_ROW}>
                 <Select
-                  value={form.prefs.encoding}
+                  value={normalizeCharsetOption(form.prefs.encoding)}
                   onValueChange={(v) =>
                     setForm((f) => ({ ...f, prefs: { ...f.prefs, encoding: v } }))
                   }
@@ -1329,8 +1470,11 @@ function HostEditModalContent() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="utf-8">UTF-8</SelectItem>
-                    <SelectItem value="gbk">GBK</SelectItem>
+                    {CHARSET_OPTIONS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </SettingRow>
@@ -1342,7 +1486,277 @@ function HostEditModalContent() {
                   }
                 />
               </SettingRow>
+              <SettingRow label={isZh ? '单通道堡垒机模式 (InteractiveOnly)' : 'InteractiveOnly Bastion Mode'}>
+                <Switch
+                  checked={Boolean(form.interactiveOnly)}
+                  onCheckedChange={(v) => setForm((f) => ({ ...f, interactiveOnly: v }))}
+                />
+              </SettingRow>
+              <SettingRow label={isZh ? '独立文件传输连接 (SeparateFileConn)' : 'Separate SFTP Connection'}>
+                <Switch
+                  checked={Boolean(form.separateFileConn)}
+                  onCheckedChange={(v) => setForm((f) => ({ ...f, separateFileConn: v }))}
+                />
+              </SettingRow>
+              <SettingRow label={isZh ? 'X11 图形转发 (X11Forwarding)' : 'X11 Forwarding'}>
+                <Switch
+                  checked={Boolean(form.x11Forwarding)}
+                  onCheckedChange={(v) => setForm((f) => ({ ...f, x11Forwarding: v }))}
+                />
+              </SettingRow>
             </SectionCard>
+          )}
+
+          {section === 'security' && (
+            <>
+              <SectionCard title={isZh ? '加密算法策略' : 'Algorithm Policy'}>
+                <SettingRow label={isZh ? '握手套件策略' : 'Suite Policy'} controlClassName={FIELD_SELECT_ROW}>
+                  <Select
+                    value={form.algorithmPolicy || 'default'}
+                    onValueChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        algorithmPolicy: (v === 'default' ? '' : v) as AlgorithmPolicy
+                      }))
+                    }
+                  >
+                    <SelectTrigger className={FIELD_SELECT_CLS}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="default">
+                        {isZh ? '默认安全套件 (推荐)' : 'Default Secure'}
+                      </SelectItem>
+                      <SelectItem value="compatible">
+                        {isZh ? '兼容老旧设备 (含弱算法)' : 'Compatible (Weak Allowed)'}
+                      </SelectItem>
+                      <SelectItem value="custom">
+                        {isZh ? '自定义套件' : 'Custom Suites'}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingRow>
+                {form.algorithmPolicy === 'compatible' && (
+                  <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-3.5 py-2 text-xs text-warning">
+                    <ShieldAlert className="size-3.5 shrink-0" />
+                    <span>
+                      {isZh
+                        ? '注意：兼容模式包含 SHA-1 / CBC 等弱加密套件，仅用于内网可信老旧设备'
+                        : 'Warning: Compatible policy enables legacy weak algorithms'}
+                    </span>
+                  </div>
+                )}
+                {form.algorithmPolicy === 'custom' && (
+                  <>
+                    <SettingRow label="KEX 算法" controlClassName={FIELD_CONTROL_ROW}>
+                      <Input
+                        value={customKexText}
+                        onChange={(e) => setCustomKexText(e.target.value)}
+                        placeholder="curve25519-sha256, ecdh-sha2-nistp256"
+                        className={cn(FIELD_TEXT_CLS, 'font-mono text-xs')}
+                      />
+                    </SettingRow>
+                    <SettingRow label="Cipher 加密" controlClassName={FIELD_CONTROL_ROW}>
+                      <Input
+                        value={customCiphersText}
+                        onChange={(e) => setCustomCiphersText(e.target.value)}
+                        placeholder="chacha20-poly1305@openssh.com, aes256-gcm@openssh.com"
+                        className={cn(FIELD_TEXT_CLS, 'font-mono text-xs')}
+                      />
+                    </SettingRow>
+                    <SettingRow label="MAC 校验" controlClassName={FIELD_CONTROL_ROW}>
+                      <Input
+                        value={customMacsText}
+                        onChange={(e) => setCustomMacsText(e.target.value)}
+                        placeholder="hmac-sha2-256-etm@openssh.com"
+                        className={cn(FIELD_TEXT_CLS, 'font-mono text-xs')}
+                      />
+                    </SettingRow>
+                    <SettingRow label="HostKey 算法" controlClassName={FIELD_CONTROL_ROW}>
+                      <Input
+                        value={customHostKeysText}
+                        onChange={(e) => setCustomHostKeysText(e.target.value)}
+                        placeholder="ssh-ed25519, rsa-sha2-512"
+                        className={cn(FIELD_TEXT_CLS, 'font-mono text-xs')}
+                      />
+                    </SettingRow>
+                  </>
+                )}
+              </SectionCard>
+
+              <SectionCard title={isZh ? 'TOTP 双因素动态口令' : 'TOTP Authenticator'}>
+                <SettingRow label={isZh ? 'TOTP 密钥 / URI' : 'TOTP Secret / URI'} controlClassName={FIELD_CONTROL_ROW}>
+                  <div className={cn('relative flex items-center', FIELD_TEXT_CLS)}>
+                    <Input
+                      type={showTotpSecret ? 'text' : 'password'}
+                      value={form.totpSecret || ''}
+                      onChange={(e) => setForm((f) => ({ ...f, totpSecret: e.target.value }))}
+                      placeholder="Base32 密钥或 otpauth://totp/..."
+                      className="w-full pr-8 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => setShowTotpSecret((v) => !v)}
+                      className="absolute right-1 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                      aria-label={showTotpSecret ? '隐藏 TOTP' : '显示 TOTP'}
+                    >
+                      {showTotpSecret ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                    </button>
+                  </div>
+                </SettingRow>
+                {form.id && Boolean(form.totpSecret?.trim()) && (
+                  <SettingRow label={isZh ? '当前动态码预览' : 'Current TOTP Code'}>
+                    <div className="flex items-center gap-2">
+                      {totpPreview && (
+                        <span className="rounded-md bg-hover px-2 py-0.5 font-mono text-sm font-semibold tracking-wider text-brand tabular-nums">
+                          {totpPreview.code} ({totpPreview.remainingSec}s)
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={totpLoading}
+                        onClick={() => {
+                          setTotpLoading(true)
+                          void backendApi
+                            .generateTOTPCode(form.id)
+                            .then((res) => setTotpPreview(res))
+                            .catch((err) =>
+                              toast.error(err instanceof Error ? err.message : String(err))
+                            )
+                            .finally(() => setTotpLoading(false))
+                        }}
+                      >
+                        <RefreshCw className={cn('size-3.5', totpLoading && 'animate-spin')} />
+                        <span>{isZh ? '获取动态码' : 'Refresh Code'}</span>
+                      </Button>
+                    </div>
+                  </SettingRow>
+                )}
+              </SectionCard>
+
+              <SectionCard
+                title={isZh ? '终端提示自动填充' : 'Auto-Fill Prompt Rules'}
+                action={
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => {
+                      const next: AutoFillRule = {
+                        id: `af-${Date.now()}`,
+                        name: isZh ? '新规则' : 'Rule',
+                        pattern: '',
+                        kind: 'password' as AutoFillRuleKind,
+                        secretRef: ''
+                      }
+                      setForm((f) => ({
+                        ...f,
+                        autoFillRules: [...(f.autoFillRules ?? []), next]
+                      }))
+                    }}
+                  >
+                    <Plus className="size-3" />
+                    <span>{isZh ? '添加规则' : 'Add Rule'}</span>
+                  </Button>
+                }
+              >
+                <SettingRow label={isZh ? '启用提示自动填充 (AutoFillEnabled)' : 'Enable Auto-Fill'}>
+                  <Switch
+                    checked={Boolean(form.autoFillEnabled)}
+                    onCheckedChange={(v) => setForm((f) => ({ ...f, autoFillEnabled: v }))}
+                  />
+                </SettingRow>
+                {(form.autoFillRules ?? []).map((rule, idx) => (
+                  <div
+                    key={rule.id || idx}
+                    className="space-y-1.5 border-t border-line-subtle px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        value={rule.name}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            autoFillRules: (f.autoFillRules ?? []).map((r, i) =>
+                              i === idx ? { ...r, name: e.target.value } : r
+                            )
+                          }))
+                        }
+                        placeholder={isZh ? '规则名称' : 'Name'}
+                        className="w-28 text-xs"
+                      />
+                      <Select
+                        value={rule.kind || 'password'}
+                        onValueChange={(v) =>
+                          setForm((f) => ({
+                            ...f,
+                            autoFillRules: (f.autoFillRules ?? []).map((r, i) =>
+                              i === idx ? { ...r, kind: v as AutoFillRuleKind } : r
+                            )
+                          }))
+                        }
+                      >
+                        <SelectTrigger className="w-28 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="password">{isZh ? '主机密码' : 'Password'}</SelectItem>
+                          <SelectItem value="totp">{isZh ? 'TOTP 动态码' : 'TOTP'}</SelectItem>
+                          <SelectItem value="passphrase">{isZh ? '私钥口令' : 'Passphrase'}</SelectItem>
+                          <SelectItem value="text">{isZh ? '自定义文本' : 'Custom Text'}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        value={rule.pattern}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            autoFillRules: (f.autoFillRules ?? []).map((r, i) =>
+                              i === idx ? { ...r, pattern: e.target.value } : r
+                            )
+                          }))
+                        }
+                        placeholder={isZh ? '匹配正则如 sudo password' : 'Regex pattern'}
+                        className="min-w-0 flex-1 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="destructive-ghost"
+                        aria-label={isZh ? '删除规则' : 'Delete rule'}
+                        onClick={() =>
+                          setForm((f) => ({
+                            ...f,
+                            autoFillRules: (f.autoFillRules ?? []).filter((_, i) => i !== idx)
+                          }))
+                        }
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                    {rule.kind === 'text' && (
+                      <Input
+                        type="password"
+                        value={rule.secretRef || ''}
+                        onChange={(e) =>
+                          setForm((f) => ({
+                            ...f,
+                            autoFillRules: (f.autoFillRules ?? []).map((r, i) =>
+                              i === idx ? { ...r, secretRef: e.target.value } : r
+                            )
+                          }))
+                        }
+                        placeholder={isZh ? '应答文本或秘钥引用（加密存储）' : 'Secret response value'}
+                        className="w-full font-mono text-xs"
+                      />
+                    )}
+                  </div>
+                ))}
+              </SectionCard>
+            </>
           )}
 
           {section === 'jump' && (
@@ -1384,6 +1798,22 @@ function HostEditModalContent() {
 
           {section === 'proxy' && (
             <SectionCard>
+              <SettingRow label={isZh ? '继承系统代理' : 'Use System Proxy'}>
+                <Switch
+                  checked={Boolean(form.useSystemProxy)}
+                  onCheckedChange={(v) => setForm((f) => ({ ...f, useSystemProxy: v }))}
+                />
+              </SettingRow>
+              {form.useSystemProxy && (
+                <SettingRow label={isZh ? '代理绕过规则' : 'Proxy Bypass'} controlClassName={FIELD_CONTROL_ROW}>
+                  <Input
+                    value={form.proxyBypass || ''}
+                    onChange={(e) => setForm((f) => ({ ...f, proxyBypass: e.target.value }))}
+                    placeholder="<local>, 10.0.0.0/8, *.internal"
+                    className={cn(FIELD_TEXT_CLS, 'font-mono text-xs')}
+                  />
+                </SettingRow>
+              )}
               {proxyProfiles.length > 0 && (
                 <SettingRow label={t('hosts.proxyProfile')} controlClassName={FIELD_SELECT_ROW}>
                   <Select
@@ -1547,7 +1977,7 @@ function HostEditModalContent() {
               </SettingRow>
               <SettingRow label={t('hosts.remoteFilenameEncoding')} controlClassName={FIELD_SELECT_ROW}>
                 <Select
-                  value={form.remoteFilenameEncoding || 'utf-8'}
+                  value={normalizeCharsetOption(form.remoteFilenameEncoding)}
                   onValueChange={(v) =>
                     setForm((f) => ({ ...f, remoteFilenameEncoding: v }))
                   }
@@ -1556,8 +1986,11 @@ function HostEditModalContent() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="utf-8">UTF-8（默认）</SelectItem>
-                    <SelectItem value="gb18030">GB18030 / GBK</SelectItem>
+                    {CHARSET_OPTIONS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </SettingRow>

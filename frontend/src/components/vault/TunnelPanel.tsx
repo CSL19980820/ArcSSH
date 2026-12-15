@@ -9,10 +9,12 @@ import {
   Play,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Square,
   Trash2,
   Zap
 } from '@/components/icons'
+import { backendApi } from '@/api/backend'
 import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { vaultOpsApi } from '@/lib/vaultOpsApi'
@@ -126,6 +128,8 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
         localPort: 8080,
         remoteHost: '127.0.0.1',
         remotePort: 80,
+        allowNonLoopback: false,
+        maxStreams: 0,
         autoStart: false,
         enabled: true
       })
@@ -140,7 +144,7 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
     }
     setSaving(true)
     try {
-      await vaultOpsApi.saveTunnelRule({
+      await backendApi.saveTunnelRule({
         id: draft.id ?? '',
         name: draft.name?.trim() || `${draft.type}-${draft.localPort}`,
         hostId: draft.hostId,
@@ -149,6 +153,8 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
         localPort: Number(draft.localPort) || 0,
         remoteHost: draft.remoteHost?.trim() || '127.0.0.1',
         remotePort: Number(draft.remotePort) || 0,
+        allowNonLoopback: Boolean(draft.allowNonLoopback),
+        maxStreams: Math.max(0, Math.floor(Number(draft.maxStreams) || 0)),
         autoStart: Boolean(draft.autoStart),
         enabled: draft.enabled !== false
       })
@@ -321,9 +327,11 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
               const routeSummary =
                 r.type === 'dynamic'
                   ? `SOCKS5 ${r.localHost}:${r.localPort}`
-                  : r.type === 'remote'
-                    ? `${r.remoteHost}:${r.remotePort} → ${r.localHost}:${r.localPort}`
-                    : `${r.localHost}:${r.localPort} → ${r.remoteHost}:${r.remotePort}`
+                  : r.type === 'http'
+                    ? `HTTP CONNECT ${r.localHost}:${r.localPort}`
+                    : r.type === 'remote'
+                      ? `${r.remoteHost}:${r.remotePort} → ${r.localHost}:${r.localPort}`
+                      : `${r.localHost}:${r.localPort} → ${r.remoteHost}:${r.remotePort}`
               return (
                 <SectionCard
                   key={r.id}
@@ -338,8 +346,19 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
                       {r.name}
                     </span>
                     <StatusBadge tone="info" mono>
-                      {r.type === 'local' ? '-L' : r.type === 'remote' ? '-R' : '-D'}
+                      {r.type === 'local'
+                        ? '-L'
+                        : r.type === 'remote'
+                          ? '-R'
+                          : r.type === 'http'
+                            ? 'HTTP'
+                            : '-D'}
                     </StatusBadge>
+                    {r.allowNonLoopback && (
+                      <StatusBadge tone="warning">
+                        {isZh ? '非回环监听' : 'Non-loopback'}
+                      </StatusBadge>
+                    )}
                     {renderStateBadge(st)}
                     {r.autoStart && (
                       <StatusBadge tone="neutral">{t('tunnel.autoStart')}</StatusBadge>
@@ -488,6 +507,9 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
                 <SelectItem value="local">{t('tunnel.local')}</SelectItem>
                 <SelectItem value="remote">{t('tunnel.remote')}</SelectItem>
                 <SelectItem value="dynamic">{t('tunnel.dynamic')}</SelectItem>
+                <SelectItem value="http">
+                  {isZh ? 'HTTP CONNECT 代理' : 'HTTP CONNECT Proxy'}
+                </SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -506,7 +528,7 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
               />
             </div>
           </SettingRow>
-          {draft.type !== 'dynamic' && (
+          {draft.type !== 'dynamic' && draft.type !== 'http' && (
             <SettingRow label={t('tunnel.remoteAddr')}>
               <div className="flex w-64 items-center gap-1.5">
                 <Input
@@ -522,6 +544,33 @@ export function TunnelPanel({ visible = true }: { visible?: boolean } = {}) {
                 />
               </div>
             </SettingRow>
+          )}
+          <SettingRow label={isZh ? '最大并发流数' : 'Max Streams'}>
+            <Input
+              type="number"
+              min={0}
+              max={4096}
+              className="w-32 font-mono text-xs tabular-nums"
+              value={draft.maxStreams ?? 0}
+              placeholder={isZh ? '0 不限' : '0 unlimited'}
+              onChange={(e) => setDraft((p) => ({ ...p, maxStreams: Number(e.target.value) }))}
+            />
+          </SettingRow>
+          <SettingRow label={isZh ? '允许非回环地址监听' : 'Allow Non-Loopback Listen'}>
+            <Switch
+              checked={Boolean(draft.allowNonLoopback)}
+              onCheckedChange={(v) => setDraft((p) => ({ ...p, allowNonLoopback: v }))}
+            />
+          </SettingRow>
+          {draft.allowNonLoopback && (
+            <div className="flex items-center gap-1.5 bg-[var(--status-warning-bg)] px-4 py-2 text-xs text-warning">
+              <ShieldAlert className="size-3.5 shrink-0" />
+              <span>
+                {isZh
+                  ? '开放 0.0.0.0 或局域网地址会使同网段设备可直接连接该端口'
+                  : 'Listening on non-loopback exposes this forwarded port to the local network'}
+              </span>
+            </div>
           )}
           <SettingRow label={t('tunnel.autoStart')}>
             <Switch
