@@ -13,7 +13,7 @@
     <a href="CHANGELOG.md">Changelog</a>
   </p>
   <p>
-    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="Version: v0.12.0" src="https://img.shields.io/badge/Version-v0.12.0-4c8dff" /></a>
+    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="Version: v0.13.0" src="https://img.shields.io/badge/Version-v0.13.0-4c8dff" /></a>
     <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2ea44f" />
     <img alt="Stack" src="https://img.shields.io/badge/Core-Go%20%2B%20Wails%20v2%20%2B%20React-00ADD8" />
@@ -94,9 +94,9 @@ ArcSSH is built for developers and operations engineers who want a fast, native 
 
 ## Comparison
 
-An honest, source-verified comparison between **ArcSSH (`v0.12.0`)** and peer SSH tools—highlighting both strengths and remaining gaps:
+An honest, source-verified comparison between **ArcSSH (`v0.13.0`)** and peer SSH tools—highlighting both strengths and remaining gaps:
 
-| Dimension | ArcSSH (`v0.12.0`) | Netcatty | Termius | Tabby | FinalShell | WindTerm | Electerm |
+| Dimension | ArcSSH (`v0.13.0`) | Netcatty | Termius | Tabby | FinalShell | WindTerm | Electerm |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **License & Price** | ✅ Apache-2.0 open source | ✅ GPL-3.0 open source | ❌ Proprietary, paid tiers | ✅ MIT open source | ⚠️ Proprietary, pro paid | ⚠️ Partially open, free | ✅ MIT open source |
 | **Architecture & Footprint** | ✅ Go + OS WebView + WebGL (`13.86 MB` Win x64 installer in `v0.11.0`) | ❌ Electron 45 (`60–180 MB+` installer, higher RAM) | ❌ Electron (heavy desktop footprint) | ❌ Electron (`100 MB+`) | ⚠️ Java runtime (higher RAM) | ✅ C/C++ native, ultra-fast | ❌ Electron (`100 MB+`) |
@@ -142,9 +142,9 @@ Download native installers from [**GitHub Releases**](https://github.com/CSL1998
 
 ```powershell
 # Verify checksum on Windows (PowerShell)
-Get-FileHash .\ArcSSH-0.12.0-windows-amd64-setup.exe -Algorithm SHA256
+Get-FileHash .\ArcSSH-0.13.0-windows-amd64-setup.exe -Algorithm SHA256
 # Or for Windows ARM64:
-Get-FileHash .\ArcSSH-0.12.0-windows-arm64-setup.exe -Algorithm SHA256
+Get-FileHash .\ArcSSH-0.13.0-windows-arm64-setup.exe -Algorithm SHA256
 ```
 
 ```bash

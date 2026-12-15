@@ -18,7 +18,7 @@ fun resolveVersionName(): String {
             return text
         }
     }
-    return "0.12.0"
+    return "0.13.0"
 }
 
 fun computeVersionCode(versionName: String): Int {

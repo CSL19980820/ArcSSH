@@ -3,6 +3,7 @@ package piagent
 import (
 	"arcssh/internal/mcpbridge"
 	"arcssh/internal/model"
+	"arcssh/internal/version"
 	"bufio"
 	"context"
 	"encoding/json"
@@ -376,7 +377,7 @@ func openACPClient(
 		"method":  "initialize",
 		"params": map[string]any{
 			"protocolVersion":    1,
-			"clientInfo":         map[string]any{"name": "ArcSSH", "version": "0.12.0"},
+			"clientInfo":         map[string]any{"name": "ArcSSH", "version": version.Version},
 			"clientCapabilities": map[string]any{},
 		},
 	}); err != nil {

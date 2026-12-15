@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
+### SSH Protocol, Terminal & Reliability
+- **Connection Multiplexing & Forwarding**: Added SSH connection multiplexing (`ControlMaster` / mux UI), X11 forwarding, Windows/Unix FIDO2 askpass & native SSH agent forwarding hardening, and `ProxyCommand` support.
+- **Terminal & SFTP Hardening**: Improved terminal CWD tracking sync, IME input compatibility guard, shell completion popup, WSL & local PTY encoding support (UTF-8 / GB18030 / Shift-JIS / EUC-KR), in-band Zmodem/OSC transfers, SFTP sub-channel resilience & packed transfers, and streaming telemetry monitor upgrades.
+
+### Security, Encrypted Sync v2 & Desktop Stability
+- **Vault, Keystore & Sync v2**: Hardened cross-platform keystore/vault tombstones and HLC merge, added E2EE sync v2 with WebDAV / S3 / GitHub Gist / Gitee Gist backends, and offline `.arcsshbak` encrypted backups.
+- **Governed MCP & Desktop Hardening**: Added POSIX lexical command risk classification, anti-zombie MCP worker guards, UTF-8-safe output redaction, ACP permission hardening, desktop crash-log archiving, non-blocking tray/quit handling, global hotkey fixes, and extended CLI subcommands.
+
+### UI & Ergonomics Fixes
+- **Instant Theme & System Mode Switching**: Fixed `system` appearance mode so picking an opposite-polarity shell theme immediately switches theme mode instead of remaining locked, added reactive OS color-scheme subscriptions across UI components, and improved segmented control contrast in light mode.
+- **Unified Top-5% Dialog Placement & Safe Dragging**: Anchored both standard dialogs (`DialogContent`) and confirmation dialogs (`AlertDialogContent`) to `top-[5%]` by default, and fixed dialog dragging from dismissing modals by moving drag listeners to bubble-phase `onPointerDown` without blocking Radix `DismissableLayer`.
+
+### Engineering, Tooling & Documentation
+- **Test Suites & Tooling**: Added Vitest frontend unit suites (`6` test files, `32` tests), Playwright & `--demo-sshd` E2E regression suite, pure-Go release/signing/packaging CLI tools (`tools/releaseprep`, `tools/releaseverify`, `tools/updatesign`, `tools/portablezip`, `tools/packages`), Windows portable ZIP packaging, performance baseline documentation, and zero-dependency bilingual documentation site (`website/`).
+
 ## [0.12.0] - 2026-12-15
 
 ### Large-Log Engine & Editor Ergonomics

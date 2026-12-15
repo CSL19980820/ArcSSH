@@ -23,7 +23,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 VERSION="${VERSION#v}"
-VERSION="${VERSION:-0.12.0}"
+VERSION="${VERSION:-0.13.0}"
 
 COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -169,7 +169,7 @@ async function main() {
     fs.readFile(path.join(WEBSITE_DIR, "src", "scripts", "site.js"), "utf8")
   ]);
 
-  const version = rawVersion.trim().replace(/^v/, "") || "0.12.0";
+  const version = rawVersion.trim().replace(/^v/, "") || "0.13.0";
   const releases = parseChangelog(rawChangelog);
   const lastMod = releases.find((r) => /^\d{4}-\d{2}-\d{2}$/.test(r.date))?.date || new Date().toISOString().slice(0, 10);
 

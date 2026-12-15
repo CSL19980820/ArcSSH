@@ -53,7 +53,7 @@ function Resolve-VersionInfo {
         }
     }
     if (-not $ver) {
-        $ver = "0.12.0"
+        $ver = "0.13.0"
     }
     $ver = $ver.TrimStart("v")
 
