@@ -36,6 +36,7 @@ type Manager struct {
 	cancel             context.CancelFunc
 	Dialer             *Dialer
 	LogSinkFactory     func(hostID, hostName, sessionID string, knownSecrets []string) SessionLogSink
+	ShellHooks         ShellHooks
 	emit               func(string, any)
 	shellInfo          func(string, string, int64) model.ShellInfo
 	baseURL            string
@@ -152,6 +153,7 @@ type Session struct {
 	emit                func(string, any)
 	shellInfo           func(string, string, int64) model.ShellInfo
 	logSinkFactory      func(hostID, hostName, sessionID string, knownSecrets []string) SessionLogSink
+	hooks               ShellHooks
 	knownSecrets        []string
 }
 
@@ -184,6 +186,14 @@ func (m *Manager) OpenShellWithSize(sessionID string, cols, rows int) (model.She
 		return model.ShellInfo{}, err
 	}
 	return s.OpenShellWithSize(cols, rows)
+}
+
+func (m *Manager) OpenShellWithDimensions(sessionID string, dim PTYDimensions) (model.ShellInfo, error) {
+	s, err := m.Session(sessionID)
+	if err != nil {
+		return model.ShellInfo{}, err
+	}
+	return s.OpenShellWithDimensions(dim)
 }
 
 // ReconnectSession rebuilds the SSH transport and initial PTY in place while
@@ -248,6 +258,7 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 		emit:           m.emit,
 		shellInfo:      m.shellInfo,
 		logSinkFactory: m.LogSinkFactory,
+		hooks:          m.ShellHooks,
 		knownSecrets:   secrets,
 	}
 	s.info = model.SessionInfo{
@@ -259,39 +270,46 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 	defer cancelSetup()
 	stop := context.AfterFunc(setup, conn.Close)
 	identityDone := make(chan struct{})
-	s.wg.Go(func() {
-		defer close(identityDone)
-		lookup, cancel := context.WithTimeout(ctx, time.Duration(h.Prefs.TimeoutMs)*time.Millisecond)
-		defer cancel()
-		name, version, cwd, err := monitor.Identity(lookup, conn.Client)
-		s.mu.Lock()
-		s.info.OSName, s.info.OSVersion = name, version
-		if err != nil {
-			s.info.Error = err.Error()
-		}
-		s.mu.Unlock()
-		cwd = monitor.NormalizeRemotePath(cwd)
-		if strings.HasPrefix(cwd, "/") {
-			s.applyHomeDir(cwd)
-			return
-		}
-		// Fallback to SFTP Getwd() when exec identity is unavailable or omits pwd.
-		if files, sftpErr := s.SFTP(); sftpErr == nil {
-			wd, wdErr := files.Getwd()
-			if wdErr != nil && ctx.Err() == nil && isStaleSFTPChannelErr(wdErr) {
-				s.ResetSFTP(files)
-				if fresh, reopenErr := s.SFTP(); reopenErr == nil {
-					wd, wdErr = fresh.Getwd()
+	if conn.InteractiveOnlySession() {
+		close(identityDone)
+	} else {
+		s.wg.Go(func() {
+			defer close(identityDone)
+			lookup, cancel := context.WithTimeout(ctx, time.Duration(h.Prefs.TimeoutMs)*time.Millisecond)
+			defer cancel()
+			conn.beginProbeCommand()
+			name, version, cwd, err := monitor.Identity(lookup, conn.Client)
+			failure, answered := probeOutcome(lookup, conn.ctx, err)
+			conn.endProbeCommand(failure, answered)
+			s.mu.Lock()
+			s.info.OSName, s.info.OSVersion = name, version
+			if err != nil {
+				s.info.Error = err.Error()
+			}
+			s.mu.Unlock()
+			cwd = monitor.NormalizeRemotePath(cwd)
+			if strings.HasPrefix(cwd, "/") {
+				s.applyHomeDir(cwd)
+				return
+			}
+			// Fallback to SFTP Getwd() when exec identity is unavailable or omits pwd.
+			if files, sftpErr := s.SFTP(); sftpErr == nil {
+				wd, wdErr := files.Getwd()
+				if wdErr != nil && ctx.Err() == nil && isStaleSFTPChannelErr(wdErr) {
+					s.ResetSFTP(files)
+					if fresh, reopenErr := s.SFTP(); reopenErr == nil {
+						wd, wdErr = fresh.Getwd()
+					}
+				}
+				if wdErr == nil {
+					wd = monitor.NormalizeRemotePath(wd)
+					if strings.HasPrefix(wd, "/") {
+						s.applyHomeDir(wd)
+					}
 				}
 			}
-			if wdErr == nil {
-				wd = monitor.NormalizeRemotePath(wd)
-				if strings.HasPrefix(wd, "/") {
-					s.applyHomeDir(wd)
-				}
-			}
-		}
-	})
+		})
+	}
 	_, err = s.OpenShellWithSize(cols, rows)
 	if !stop() && err == nil {
 		err = setup.Err()
@@ -327,7 +345,7 @@ func (m *Manager) connect(id string, h model.HostConfig, cols, rows int) (model.
 	}
 	m.emit("session:status", model.SessionStatus{SessionID: id, Status: "connected"})
 	s.startTransportWatch()
-	if !h.SudoSftp {
+	if !h.SudoSftp && !conn.InteractiveOnlySession() {
 		s.wg.Go(func() {
 			if s.ctx.Err() != nil {
 				return
@@ -363,7 +381,14 @@ func (s *Session) startTransportWatch() {
 		defer s.wg.Done()
 		err := s.conn.Client.Wait()
 		if s.ctx.Err() == nil {
-			if err == nil {
+			if s.conn.SettleProbeRefusal(auxiliaryProbeSettle) {
+				s.conn.interactiveOnly.Store(true)
+				if err == nil {
+					err = ErrCommandRefused
+				} else {
+					err = fmt.Errorf("%w: %v", ErrCommandRefused, err)
+				}
+			} else if err == nil {
 				err = errors.New("SSH connection closed by remote host")
 			}
 			s.cancel(err)
@@ -437,6 +462,25 @@ func (m *Manager) Session(id string) (*Session, error) {
 		return nil, fmt.Errorf("session %q not found", id)
 	}
 	return s, nil
+}
+
+// Conn returns the underlying SSH Connection owned by this Session.
+func (s *Session) Conn() *Connection {
+	if s == nil {
+		return nil
+	}
+	return s.conn
+}
+
+// SetShellHooks configures Wave 2 output/input/codec wrappers for future
+// shells opened on this session.
+func (s *Session) SetShellHooks(hooks ShellHooks) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hooks = hooks
+	s.mu.Unlock()
 }
 
 // CloseSession detaches the session immediately and drains teardown on the
@@ -561,9 +605,24 @@ func (s *Session) poll(ctx context.Context, includeProcs bool) (model.MonitorSna
 		s.mu.Unlock()
 
 		sampleCtx, cancel := context.WithTimeout(ctx, time.Duration(s.prefs.TimeoutMs)*time.Millisecond)
-		sample, err := s.collector.CollectWithOptions(sampleCtx, s.conn.Client, s.info.SessionID, s.info.Host, monitor.CollectOptions{
-			IncludeProcs: includeProcs,
-		})
+		var (
+			sample model.MonitorSnapshot
+			err    error
+		)
+		if s.conn != nil && s.conn.InteractiveOnlySession() {
+			err = ErrCommandRefused
+		} else {
+			if s.conn != nil {
+				s.conn.beginProbeCommand()
+			}
+			sample, err = s.collector.CollectWithOptions(sampleCtx, s.conn.Client, s.info.SessionID, s.info.Host, monitor.CollectOptions{
+				IncludeProcs: includeProcs,
+			})
+			if s.conn != nil {
+				failure, answered := probeOutcome(sampleCtx, s.conn.ctx, err)
+				s.conn.endProbeCommand(failure, answered)
+			}
+		}
 		cancel()
 
 		s.mu.Lock()

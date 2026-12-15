@@ -3,6 +3,7 @@ package sshclient
 import (
 	"arcssh/internal/model"
 	"arcssh/internal/monitor"
+	"arcssh/internal/x11fwd"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,174 @@ const (
 )
 
 var ErrInputEncoding = errors.New("terminal input cannot be represented in GBK")
+
+// PTYDimensions specifies terminal cell counts and optional device pixel sizes.
+// Zero PixelWidth/PixelHeight keeps the legacy cols*8 / rows*8 pixel fallback
+// for compatibility with ssh.Session.RequestPty/WindowChange defaults.
+type PTYDimensions struct {
+	Cols        int
+	Rows        int
+	PixelWidth  int
+	PixelHeight int
+}
+
+// ShellStreamMeta describes the active shell stream passed to Output/Input wrappers.
+type ShellStreamMeta struct {
+	SessionID string
+	ShellID   string
+	Encoding  string
+	TermType  string
+	IsWindows bool
+}
+
+// ShellOutputWrapper wraps downstream PTY output before ring buffering (e.g.
+// for Wave 2 autofill line scanning or Zmodem/trzsz protocol sniffing).
+type ShellOutputWrapper func(next io.Writer, meta ShellStreamMeta) io.WriteCloser
+
+// ShellInputWrapper wraps user input before forwarding to the remote PTY stdin
+// (e.g. for Wave 2 input taint tracking or file-transfer stream interception).
+type ShellInputWrapper func(next io.Writer, meta ShellStreamMeta) io.WriteCloser
+
+// EncodingCodecFactory provides Wave 2 charset codecs without coupling sshclient
+// directly to internal/charset before it lands on main.
+type EncodingCodecFactory func(encoding string) (decodeOutput transform.Transformer, encodeInput transform.Transformer, ok bool)
+
+// ShellHooks reserves clean extension points for Wave 2 integrations
+// (charset, trzsz/Zmodem, autofill) without introducing build-time dependencies.
+type ShellHooks struct {
+	WrapOutput   []ShellOutputWrapper
+	WrapInput    []ShellInputWrapper
+	CodecFactory EncodingCodecFactory
+}
+
+type ptyRequestMsg struct {
+	Term     string
+	Columns  uint32
+	Rows     uint32
+	Width    uint32
+	Height   uint32
+	Modelist string
+}
+
+type ptyWindowChangeMsg struct {
+	Columns uint32
+	Rows    uint32
+	Width   uint32
+	Height  uint32
+}
+
+func encodeTerminalModes(modes ssh.TerminalModes) []byte {
+	keys := make([]int, 0, len(modes))
+	for k := range modes {
+		keys = append(keys, int(k))
+	}
+	// Deterministic ordering keeps tests and packet inspection reproducible.
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	encoded := make([]byte, 0, len(keys)*5+1)
+	for _, k := range keys {
+		encoded = append(encoded, ssh.Marshal(&struct {
+			Key byte
+			Val uint32
+		}{byte(k), modes[byte(k)]})...)
+	}
+	return append(encoded, 0) // TTY_OP_END
+}
+
+func effectivePixelSize(dim PTYDimensions) (uint32, uint32) {
+	cols, rows := normalizePTYSize(dim.Cols, dim.Rows)
+	pw, ph := dim.PixelWidth, dim.PixelHeight
+	if pw <= 0 {
+		pw = cols * 8
+	}
+	if ph <= 0 {
+		ph = rows * 8
+	}
+	return uint32(pw), uint32(ph)
+}
+
+func requestPty(session *ssh.Session, term string, dim PTYDimensions, modes ssh.TerminalModes) error {
+	cols, rows := normalizePTYSize(dim.Cols, dim.Rows)
+	pw, ph := effectivePixelSize(dim)
+	ok, err := session.SendRequest("pty-req", true, ssh.Marshal(&ptyRequestMsg{
+		Term:     term,
+		Columns:  uint32(cols),
+		Rows:     uint32(rows),
+		Width:    pw,
+		Height:   ph,
+		Modelist: string(encodeTerminalModes(modes)),
+	}))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("ssh: pty-req failed")
+	}
+	return nil
+}
+
+func windowChange(session *ssh.Session, dim PTYDimensions) error {
+	cols, rows := normalizePTYSize(dim.Cols, dim.Rows)
+	pw, ph := effectivePixelSize(dim)
+	_, err := session.SendRequest("window-change", false, ssh.Marshal(&ptyWindowChangeMsg{
+		Columns: uint32(cols),
+		Rows:    uint32(rows),
+		Width:   pw,
+		Height:  ph,
+	}))
+	return err
+}
+
+type encodedInput struct {
+	mu     sync.Mutex
+	writer io.Writer
+	enc    transform.Transformer
+	buf    []byte
+}
+
+func newEncodedInput(w io.Writer, enc transform.Transformer) *encodedInput {
+	return &encodedInput{
+		writer: w,
+		enc:    enc,
+		buf:    make([]byte, 256),
+	}
+}
+
+func (w *encodedInput) Write(input []byte) (int, error) {
+	if len(input) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cap(w.buf) < len(input) {
+		w.buf = make([]byte, len(input))
+	} else {
+		w.buf = w.buf[:cap(w.buf)]
+	}
+	var nDst int
+	for {
+		w.enc.Reset()
+		var err error
+		nDst, _, err = w.enc.Transform(w.buf, input, true)
+		if errors.Is(err, transform.ErrShortDst) {
+			w.buf = make([]byte, len(w.buf)*2)
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInputEncoding, err)
+		}
+		break
+	}
+	if n, err := w.writer.Write(w.buf[:nDst]); err != nil {
+		return 0, err
+	} else if n != nDst {
+		return 0, io.ErrShortWrite
+	}
+	return len(input), nil
+}
 
 type gbkInput struct {
 	mu     sync.Mutex
@@ -394,25 +563,28 @@ func (b *OutputBuffer) Close() error {
 }
 
 type Shell struct {
-	Info       model.ShellInfo
-	remote     *ssh.Session
-	Input      io.Writer
-	Output     *OutputBuffer
-	outPipe    *ptyOutput
-	ctx        context.Context
-	cancel     context.CancelFunc
-	once       sync.Once
-	done       chan struct{}
-	ready      chan struct{}
-	readyDone  atomic.Bool
-	exitCode   int
-	exitReason string
-	mu         sync.Mutex
-	attached   bool
-	isWindows  bool
-	cwd        string
-	prevCwd    string
-	homeDir    string
+	Info         model.ShellInfo
+	remote       *ssh.Session
+	Input        io.Writer
+	Output       *OutputBuffer
+	outPipe      *ptyOutput
+	ctx          context.Context
+	cancel       context.CancelFunc
+	once         sync.Once
+	done         chan struct{}
+	ready        chan struct{}
+	readyDone    atomic.Bool
+	exitCode     int
+	exitReason   string
+	mu           sync.Mutex
+	attached     bool
+	isWindows    bool
+	cwd          string
+	prevCwd      string
+	homeDir      string
+	x11          *x11fwd.Grant
+	x11Err       error
+	extraClosers []io.Closer
 }
 
 func (s *Shell) setCwd(next string) bool {
@@ -487,7 +659,12 @@ func (s *Session) OpenShell() (model.ShellInfo, error) {
 }
 
 func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
-	cols, rows = normalizePTYSize(cols, rows)
+	return s.OpenShellWithDimensions(PTYDimensions{Cols: cols, Rows: rows})
+}
+
+func (s *Session) OpenShellWithDimensions(dim PTYDimensions) (model.ShellInfo, error) {
+	cols, rows := normalizePTYSize(dim.Cols, dim.Rows)
+	dim.Cols, dim.Rows = cols, rows
 	ctx, done, err := s.Work()
 	if err != nil {
 		return model.ShellInfo{}, err
@@ -509,8 +686,9 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 	shellID := uuid.NewString()
 	shellInfo := s.shellInfo(s.info.SessionID, shellID, time.Now().UnixMilli())
 	s.mu.Lock()
-	isWin := (s.conn != nil && monitor.IsWindowsServer(s.conn.Client)) ||
+	isWin := (s.conn != nil && !s.conn.InteractiveOnlySession() && monitor.IsWindowsServer(s.conn.Client)) ||
 		strings.Contains(strings.ToLower(s.info.OSName), "windows")
+	hooks := s.hooks
 	s.mu.Unlock()
 
 	shell := &Shell{
@@ -541,33 +719,96 @@ func (s *Session) OpenShellWithSize(cols, rows int) (model.ShellInfo, error) {
 	out.tracker.shell = shell
 	out.tracker.verifyDir = s.verifyRemoteDir
 	shell.outPipe = out
-	remote.Stdout, remote.Stderr = out, out
+
+	meta := ShellStreamMeta{
+		SessionID: s.info.SessionID,
+		ShellID:   shellID,
+		Encoding:  s.prefs.Encoding,
+		TermType:  s.prefs.TermType,
+		IsWindows: isWin,
+	}
+
+	var decodeOut, encodeIn transform.Transformer
+	if hooks.CodecFactory != nil {
+		if dec, enc, ok := hooks.CodecFactory(s.prefs.Encoding); ok {
+			decodeOut, encodeIn = dec, enc
+		}
+	}
+
+	var termOutput io.Writer = out
+	for _, wrap := range hooks.WrapOutput {
+		if wrap == nil {
+			continue
+		}
+		if wrapped := wrap(termOutput, meta); wrapped != nil {
+			shell.extraClosers = append(shell.extraClosers, wrapped)
+			termOutput = wrapped
+		}
+	}
+
 	var textOutputs []*transform.Writer
-	var baseInput io.Writer = stdin
-	if s.prefs.Encoding == "gbk" {
-		baseInput = newGBKInput(stdin)
-		stdOut := transform.NewWriter(out, simplifiedchinese.GBK.NewDecoder())
-		stdErr := transform.NewWriter(out, simplifiedchinese.GBK.NewDecoder())
+	if decodeOut != nil {
+		stdOut := transform.NewWriter(termOutput, decodeOut)
+		stdErr := transform.NewWriter(termOutput, decodeOut)
 		remote.Stdout, remote.Stderr = stdOut, stdErr
 		textOutputs = []*transform.Writer{stdOut, stdErr}
+	} else if s.prefs.Encoding == "gbk" {
+		stdOut := transform.NewWriter(termOutput, simplifiedchinese.GBK.NewDecoder())
+		stdErr := transform.NewWriter(termOutput, simplifiedchinese.GBK.NewDecoder())
+		remote.Stdout, remote.Stderr = stdOut, stdErr
+		textOutputs = []*transform.Writer{stdOut, stdErr}
+	} else {
+		remote.Stdout, remote.Stderr = termOutput, termOutput
 	}
-	shell.Input = newTrackedInput(baseInput, &out.tracker)
+
+	var baseInput io.Writer = stdin
+	if encodeIn != nil {
+		baseInput = newEncodedInput(stdin, encodeIn)
+	} else if s.prefs.Encoding == "gbk" {
+		baseInput = newGBKInput(stdin)
+	}
+	var shellInput io.Writer = newTrackedInput(baseInput, &out.tracker)
+	for _, wrap := range hooks.WrapInput {
+		if wrap == nil {
+			continue
+		}
+		if wrapped := wrap(shellInput, meta); wrapped != nil {
+			shell.extraClosers = append(shell.extraClosers, wrapped)
+			shellInput = wrapped
+		}
+	}
+	shell.Input = shellInput
+
+	interactiveOnly := s.conn != nil && s.conn.InteractiveOnlySession()
 	// Forward system SSH Agent when enabled on the host connection (best-effort).
-	if s.conn != nil && s.conn.forwardAgent && s.conn.agentClient != nil {
+	if s.conn != nil && s.conn.forwardAgent && s.conn.agentClient != nil && !interactiveOnly {
 		s.conn.forwardAgentOnce.Do(func() {
 			_ = agent.ForwardToAgent(s.conn.Client, s.conn.agentClient)
 		})
 		_ = agent.RequestAgentForwarding(remote)
 	}
-	// Servers may decline environment requests while allowing PTY allocation.
-	_ = remote.Setenv("COLORTERM", "truecolor")
-	if err := remote.RequestPty(s.prefs.TermType, rows, cols, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
+	if s.conn != nil && s.conn.hostCfg.X11Forwarding && !interactiveOnly {
+		grant, x11Err := s.conn.requestX11(remote, x11fwd.CurrentEnviron())
+		if x11Err != nil {
+			shell.x11Err = x11Err
+		} else {
+			shell.x11 = grant
+		}
+	}
+	// Single-channel bastions and network appliances may drop the session on Setenv.
+	if !interactiveOnly && (s.conn == nil || (!DeviceBanner(s.conn.ServerVersion()) && !singleChannelBanner(s.conn.ServerVersion()))) {
+		_ = remote.Setenv("COLORTERM", "truecolor")
+	}
+	if err := requestPty(remote, s.prefs.TermType, dim, ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 38400, ssh.TTY_OP_OSPEED: 38400}); err != nil {
 		shell.Close()
 		return model.ShellInfo{}, fmt.Errorf("request PTY: %w", err)
 	}
 	if err := remote.Shell(); err != nil {
 		shell.Close()
 		return model.ShellInfo{}, fmt.Errorf("start shell: %w", err)
+	}
+	if s.conn != nil {
+		s.conn.hasShell.Store(true)
 	}
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -671,6 +912,12 @@ func (s *Shell) wait(textOutputs []*transform.Writer) {
 func (s *Shell) Close() {
 	s.once.Do(func() {
 		s.cancel()
+		s.releaseX11()
+		for i := len(s.extraClosers) - 1; i >= 0; i-- {
+			if c := s.extraClosers[i]; c != nil {
+				_ = c.Close()
+			}
+		}
 		if s.outPipe != nil {
 			s.outPipe.close()
 		}
@@ -693,7 +940,18 @@ func (s *Shell) AwaitReady() error {
 
 func (s *Shell) Context() context.Context { return s.ctx }
 
-func (s *Shell) Resize(cols, rows int) error { return s.remote.WindowChange(rows, cols) }
+func (s *Shell) Resize(cols, rows int) error {
+	return s.ResizeWithPixels(cols, rows, 0, 0)
+}
+
+func (s *Shell) ResizeWithPixels(cols, rows, pixelW, pixelH int) error {
+	return windowChange(s.remote, PTYDimensions{
+		Cols:        cols,
+		Rows:        rows,
+		PixelWidth:  pixelW,
+		PixelHeight: pixelH,
+	})
+}
 
 func (s *Shell) Exit() (int, string) {
 	<-s.done
@@ -806,6 +1064,9 @@ func isStaleSFTPChannelErr(err error) bool {
 }
 
 func (s *Session) verifyRemoteDir(ctx context.Context, candidate string) bool {
+	if s.conn != nil && s.conn.InteractiveOnlySession() {
+		return false
+	}
 	candidate = monitor.NormalizeRemotePath(candidate)
 	if candidate == "" || !strings.HasPrefix(candidate, "/") {
 		return false

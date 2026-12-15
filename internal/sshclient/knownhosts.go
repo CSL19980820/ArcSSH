@@ -1,9 +1,13 @@
 package sshclient
 
 import (
+	khpkg "arcssh/internal/knownhosts"
 	"arcssh/internal/model"
 	"arcssh/internal/store"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -41,6 +45,7 @@ func (e *UntrustedKeyError) Error() string {
 type KnownHosts struct {
 	mu            sync.RWMutex
 	file          string
+	mgr           *khpkg.File
 	pending       map[string]*pendingKey
 	emit          func(string, any)
 	cachedCheck   ssh.HostKeyCallback
@@ -50,7 +55,50 @@ type KnownHosts struct {
 }
 
 func NewKnownHosts(dir string, emit func(string, any)) *KnownHosts {
-	return &KnownHosts{file: filepath.Join(dir, "known_hosts"), pending: make(map[string]*pendingKey), emit: emit}
+	p := filepath.Join(dir, "known_hosts")
+	return &KnownHosts{
+		file:    p,
+		mgr:     khpkg.New(p),
+		pending: make(map[string]*pendingKey),
+		emit:    emit,
+	}
+}
+
+// Manager returns the underlying CAS-protected known_hosts file manager.
+func (k *KnownHosts) Manager() *khpkg.File {
+	if k == nil {
+		return nil
+	}
+	return k.mgr
+}
+
+// ListEntries returns all parseable entries from known_hosts as DTO models.
+func (k *KnownHosts) ListEntries() ([]model.KnownHostEntry, error) {
+	if k == nil || k.mgr == nil {
+		return nil, nil
+	}
+	return k.mgr.ListModels()
+}
+
+// DeleteEntries atomically deletes entries by stable ID using CAS validation and
+// refreshes the verification cache.
+func (k *KnownHosts) DeleteEntries(ids ...string) error {
+	if k == nil || k.mgr == nil || len(ids) == 0 {
+		return nil
+	}
+	khIDs := make([]khpkg.ID, len(ids))
+	for i, id := range ids {
+		khIDs[i] = khpkg.ID(id)
+	}
+	if err := k.mgr.DeleteIDs(khIDs...); err != nil {
+		return err
+	}
+	k.mu.Lock()
+	k.cachedCheck = nil
+	k.cachedValid = false
+	_, _ = k.loadCacheLocked(true)
+	k.mu.Unlock()
+	return nil
 }
 
 type trustMode int
@@ -62,12 +110,105 @@ const (
 )
 
 func verifyWithCheck(check ssh.HostKeyCallback, address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, error) {
-	err := check(address, remote, key)
+	err := check(address, knownHostsRemote(remote), key)
 	var rejected *knownhosts.KeyError
 	if errors.As(err, &rejected) {
 		return rejected.Want, err
 	}
 	return nil, err
+}
+
+// knownHostsRemote strips IPv6 link-local zone names when they prevent
+// net.SplitHostPort from parsing remote.String() (e.g. Windows adapter names
+// containing square brackets like "%Example VPN Adapter [0123]").
+func knownHostsRemote(remote net.Addr) net.Addr {
+	if remote == nil {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(remote.String()); err == nil {
+		return remote
+	}
+	tcp, ok := remote.(*net.TCPAddr)
+	if !ok || tcp.Zone == "" {
+		return remote
+	}
+	withoutZone := *tcp
+	withoutZone.Zone = ""
+	return &withoutZone
+}
+
+func isCertificatePublicKey(key ssh.PublicKey) bool {
+	if key == nil {
+		return false
+	}
+	if _, ok := key.(*ssh.Certificate); ok {
+		return true
+	}
+	return strings.HasSuffix(key.Type(), "-cert-v01@openssh.com")
+}
+
+// PreferredHostKeyAlgorithms returns host key signature algorithms already
+// trusted for address in known_hosts (with RSA keys expanded to SHA-2 variants).
+func (k *KnownHosts) PreferredHostKeyAlgorithms(address string) []string {
+	if k == nil || k.file == "" {
+		return nil
+	}
+	data, err := os.ReadFile(k.file)
+	if err != nil {
+		return nil
+	}
+	want := knownhosts.Normalize(address)
+	var algs []string
+	for len(data) > 0 {
+		marker, hosts, key, _, rest, err := ssh.ParseKnownHosts(data)
+		if err != nil {
+			// Skip unparseable lines cleanly rather than aborting the whole file.
+			nl := slices.Index(data, '\n')
+			if nl < 0 {
+				break
+			}
+			data = data[nl+1:]
+			continue
+		}
+		data = rest
+		if marker != "" {
+			continue
+		}
+		matched := false
+		for _, pattern := range hosts {
+			if pattern == want || hashedKnownHostMatches(pattern, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, alg := range algorithmsForHostKeyType(key.Type()) {
+			if !slices.Contains(algs, alg) {
+				algs = append(algs, alg)
+			}
+		}
+	}
+	return algs
+}
+
+func hashedKnownHostMatches(pattern, host string) bool {
+	parts := strings.Split(pattern, "|")
+	if len(parts) != 4 || parts[0] != "" || parts[1] != "1" {
+		return false
+	}
+	salt, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil {
+		return false
+	}
+	want, err := base64.StdEncoding.DecodeString(parts[3])
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha1.New, salt)
+	mac.Write([]byte(host))
+	return hmac.Equal(mac.Sum(nil), want)
 }
 
 func (k *KnownHosts) cachedCheckerRLocked() (ssh.HostKeyCallback, bool, error) {
@@ -110,19 +251,50 @@ func (k *KnownHosts) loadCacheLocked(force bool) (ssh.HostKeyCallback, error) {
 	return check, nil
 }
 
-func (k *KnownHosts) verifyLocked(address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, error) {
+func downgradeHostCert(key ssh.PublicKey) ssh.PublicKey {
+	if cert, ok := key.(*ssh.Certificate); ok && cert.Key != nil {
+		return cert.Key
+	}
+	return key
+}
+
+func isRevokedKeyErr(err error) bool {
+	var revoked *knownhosts.RevokedError
+	return errors.As(err, &revoked)
+}
+
+func (k *KnownHosts) verifyWithCertFallback(check ssh.HostKeyCallback, address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, ssh.PublicKey, error) {
+	prev, err := verifyWithCheck(check, address, remote, key)
+	if err == nil {
+		return prev, key, nil
+	}
+	if !isCertificatePublicKey(key) || isRevokedKeyErr(err) {
+		return prev, key, err
+	}
+	// Unknown or uncertified host certificate: downgrade to the embedded host key
+	// so users can trust/verify the underlying host public key and fingerprint.
+	plain := downgradeHostCert(key)
+	prevPlain, plainErr := verifyWithCheck(check, address, remote, plain)
+	if plainErr == nil {
+		return prevPlain, plain, nil
+	}
+	return prevPlain, plain, plainErr
+}
+
+func (k *KnownHosts) verifyLocked(address string, remote net.Addr, key ssh.PublicKey) ([]knownhosts.KnownKey, ssh.PublicKey, error) {
 	check, err := k.loadCacheLocked(false)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, &knownhosts.KeyError{}
+		return nil, downgradeHostCert(key), &knownhosts.KeyError{}
 	}
 	if err != nil {
-		return nil, err
+		return nil, downgradeHostCert(key), err
 	}
-	return verifyWithCheck(check, address, remote, key)
+	return k.verifyWithCertFallback(check, address, remote, key)
 }
 
 func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trustMode) ssh.HostKeyCallback {
 	return func(address string, remote net.Addr, key ssh.PublicKey) error {
+		normalizedRemote := knownHostsRemote(remote)
 		k.mu.RLock()
 		check, hit, statErr := k.cachedCheckerRLocked()
 		k.mu.RUnlock()
@@ -130,7 +302,10 @@ func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trus
 			return statErr
 		}
 		if hit {
-			_, err := verifyWithCheck(check, address, remote, key)
+			_, _, err := k.verifyWithCertFallback(check, address, normalizedRemote, key)
+			if err == nil {
+				return nil
+			}
 			var rejected *knownhosts.KeyError
 			if !errors.As(err, &rejected) {
 				return err
@@ -138,23 +313,31 @@ func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trus
 		}
 
 		k.mu.Lock()
-		previous, err := k.verifyLocked(address, remote, key)
+		previous, effectiveKey, err := k.verifyLocked(address, normalizedRemote, key)
 		var rejected *knownhosts.KeyError
+		if err == nil {
+			k.mu.Unlock()
+			return nil
+		}
 		if !errors.As(err, &rejected) {
 			k.mu.Unlock()
 			return err
 		}
 		challenge := model.HostKeyChallenge{
-			Host: h.Host, Port: h.Port, KeyType: key.Type(), Fingerprint: ssh.FingerprintSHA256(key), Status: "unknown",
+			Host: h.Host, Port: h.Port, KeyType: effectiveKey.Type(), Fingerprint: ssh.FingerprintSHA256(effectiveKey), Status: "unknown",
 		}
 		if len(previous) > 0 {
-			challenge.Status = "mismatch"
-			challenge.PreviousFingerprint = ssh.FingerprintSHA256(previous[0].Key)
 			for _, former := range previous {
-				if former.Key.Type() == key.Type() {
+				if former.Key.Type() == effectiveKey.Type() {
+					challenge.Status = "mismatch"
 					challenge.PreviousFingerprint = ssh.FingerprintSHA256(former.Key)
 					break
 				}
+			}
+			// Also report mismatch if existing trusted keys exist even when only type changed
+			if challenge.Status != "mismatch" {
+				challenge.Status = "mismatch"
+				challenge.PreviousFingerprint = ssh.FingerprintSHA256(previous[0].Key)
 			}
 		}
 		if mode == trustExisting {
@@ -162,7 +345,7 @@ func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trus
 			return &UntrustedKeyError{Challenge: challenge}
 		}
 		challenge.ChallengeID = uuid.NewString()
-		p := &pendingKey{challenge: challenge, address: address, remote: remote, key: key, expires: time.Now().Add(2 * time.Minute), reply: make(chan bool, 1)}
+		p := &pendingKey{challenge: challenge, address: address, remote: normalizedRemote, key: effectiveKey, expires: time.Now().Add(2 * time.Minute), reply: make(chan bool, 1)}
 		for _, entry := range previous {
 			p.previous = append(p.previous, ssh.FingerprintSHA256(entry.Key))
 		}
@@ -170,7 +353,9 @@ func (k *KnownHosts) callback(ctx context.Context, h model.HostConfig, mode trus
 		k.prune()
 		k.pending[challenge.ChallengeID] = p
 		k.mu.Unlock()
-		k.emit("hostkey:challenge", challenge)
+		if k.emit != nil {
+			k.emit("hostkey:challenge", challenge)
+		}
 		if mode == trustReturn {
 			return &UntrustedKeyError{Challenge: challenge}
 		}
@@ -219,7 +404,7 @@ func (k *KnownHosts) Respond(id string, accept bool) error {
 }
 
 func (k *KnownHosts) persist(p *pendingKey) error {
-	previous, err := k.verifyLocked(p.address, p.remote, p.key)
+	previous, effectiveKey, err := k.verifyLocked(p.address, p.remote, p.key)
 	if err == nil {
 		return nil
 	}
@@ -227,6 +412,7 @@ func (k *KnownHosts) persist(p *pendingKey) error {
 	if !errors.As(err, &rejected) {
 		return err
 	}
+	p.key = effectiveKey
 	fingerprints := make([]string, 0, len(previous))
 	for _, entry := range previous {
 		fingerprints = append(fingerprints, ssh.FingerprintSHA256(entry.Key))
@@ -239,7 +425,10 @@ func (k *KnownHosts) persist(p *pendingKey) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+	var lines []string
+	if len(data) > 0 {
+		lines = strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+	}
 	normalize := knownhosts.Normalize(p.address)
 	for _, prior := range previous {
 		if prior.Key.Type() != p.key.Type() {

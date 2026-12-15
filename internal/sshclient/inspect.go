@@ -85,16 +85,25 @@ func (m *Manager) WithBoundHost(ctx context.Context, h model.HostConfig, prompt 
 	return fn(ctx, conn)
 }
 func (c *Connection) Output(ctx context.Context, command string) ([]byte, error) {
+	if c.InteractiveOnlySession() {
+		return nil, ErrCommandRefused
+	}
 	stop := c.InterruptStalled(ctx)
 	defer stop()
+	c.beginProbeCommand()
 	s, err := c.Client.NewSession()
 	if err != nil {
+		failure, answered := probeOutcome(ctx, c.ctx, err)
+		c.endProbeCommand(failure, answered)
 		return nil, err
 	}
 	defer s.Close()
 	closeOnCancel := context.AfterFunc(ctx, func() { s.Close() })
 	defer closeOnCancel()
-	return s.Output(command)
+	out, err := s.Output(command)
+	failure, answered := probeOutcome(ctx, c.ctx, err)
+	c.endProbeCommand(failure, answered)
+	return out, err
 }
 
 type cappedOutput struct {
@@ -122,11 +131,17 @@ type ExecResult struct {
 
 // Exec runs a command on an isolated SSH session channel with 256 KiB output caps per stream.
 func (c *Connection) Exec(ctx context.Context, command string) (ExecResult, error) {
+	if c.InteractiveOnlySession() {
+		return ExecResult{}, ErrCommandRefused
+	}
 	start := time.Now()
 	stop := c.InterruptStalled(ctx)
 	defer stop()
+	c.beginProbeCommand()
 	s, err := c.Client.NewSession()
 	if err != nil {
+		failure, answered := probeOutcome(ctx, c.ctx, err)
+		c.endProbeCommand(failure, answered)
 		return ExecResult{}, err
 	}
 	defer s.Close()
@@ -136,6 +151,8 @@ func (c *Connection) Exec(ctx context.Context, command string) (ExecResult, erro
 	s.Stdout = &stdout
 	s.Stderr = &stderr
 	runErr := s.Run(command)
+	failure, answered := probeOutcome(ctx, c.ctx, runErr)
+	c.endProbeCommand(failure, answered)
 	res := ExecResult{
 		Stdout:     stdout.buf.String(),
 		Stderr:     stderr.buf.String(),
@@ -154,10 +171,16 @@ func (c *Connection) Exec(ctx context.Context, command string) (ExecResult, erro
 }
 
 func (c *Connection) Diagnostic(ctx context.Context, command string) (string, error) {
+	if c.InteractiveOnlySession() {
+		return "", ErrCommandRefused
+	}
 	stop := c.InterruptStalled(ctx)
 	defer stop()
+	c.beginProbeCommand()
 	s, err := c.Client.NewSession()
 	if err != nil {
+		failure, answered := probeOutcome(ctx, c.ctx, err)
+		c.endProbeCommand(failure, answered)
 		return "", err
 	}
 	defer s.Close()
@@ -167,8 +190,11 @@ func (c *Connection) Diagnostic(ctx context.Context, command string) (string, er
 	s.Stdout = &output
 	s.Stderr = io.Discard
 	if err := s.Run(command); err != nil {
+		failure, answered := probeOutcome(ctx, c.ctx, err)
+		c.endProbeCommand(failure, answered)
 		return "", err
 	}
+	c.endProbeCommand(nil, true)
 	if output.overflow {
 		return "", fmt.Errorf("diagnostic exceeds 256 KiB")
 	}

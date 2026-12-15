@@ -16,19 +16,21 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Rule defines a port forwarding tunnel (-L local, -R remote, -D dynamic SOCKS5).
+// Rule defines a port forwarding tunnel (-L local, -R remote, -D dynamic SOCKS5, HTTP CONNECT).
 type Rule struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	HostID     string `json:"hostId"`
-	Type       string `json:"type"` // "local" | "remote" | "dynamic"
-	LocalHost  string `json:"localHost"`
-	LocalPort  int    `json:"localPort"`
-	RemoteHost string `json:"remoteHost"`
-	RemotePort int    `json:"remotePort"`
-	AutoStart  bool   `json:"autoStart"`
-	Enabled    bool   `json:"enabled"`
-	Temporary  bool   `json:"temporary,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	HostID           string `json:"hostId"`
+	Type             string `json:"type"` // "local" | "remote" | "dynamic" | "http"
+	LocalHost        string `json:"localHost"`
+	LocalPort        int    `json:"localPort"`
+	RemoteHost       string `json:"remoteHost"`
+	RemotePort       int    `json:"remotePort"`
+	AllowNonLoopback bool   `json:"allowNonLoopback,omitempty"`
+	MaxStreams       int    `json:"maxStreams,omitempty"`
+	AutoStart        bool   `json:"autoStart"`
+	Enabled          bool   `json:"enabled"`
+	Temporary        bool   `json:"temporary,omitempty"`
 }
 
 // Status reports live tunnel runtime metrics and error states.
@@ -91,15 +93,15 @@ func (rt *runningTunnel) snapshot() Status {
 
 // Manager runs and supervises local, remote, and dynamic SOCKS5 SSH tunnels.
 type Manager struct {
-	mu           sync.Mutex
-	provider     SSHClientProvider
-	emit         func(Status)
-	backoffFn    func(int) time.Duration
-	active       map[string]*runningTunnel
-	tempRules    map[string]Rule
-	closed       bool
-	rootCtx      context.Context
-	rootCancel   context.CancelFunc
+	mu         sync.Mutex
+	provider   SSHClientProvider
+	emit       func(Status)
+	backoffFn  func(int) time.Duration
+	active     map[string]*runningTunnel
+	tempRules  map[string]Rule
+	closed     bool
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 }
 
 // NewManager creates a tunnel manager backed by an SSHClientProvider.
@@ -129,11 +131,17 @@ func ValidateRule(r *Rule) error {
 	if r.HostID == "" {
 		return &ErrFatal{Cause: errors.New("invalid tunnel: hostId is required")}
 	}
+	if r.MaxStreams < 0 {
+		return &ErrFatal{Cause: errors.New("invalid tunnel: maxStreams cannot be negative")}
+	}
 	if r.LocalHost == "" {
 		r.LocalHost = "127.0.0.1"
 	}
 	switch r.Type {
 	case "local":
+		if err := validateLocalListenHost(r.LocalHost, r.AllowNonLoopback); err != nil {
+			return &ErrFatal{Cause: err}
+		}
 		if r.LocalPort < 0 || r.LocalPort > 65535 {
 			return &ErrFatal{Cause: errors.New("invalid port: localPort out of range")}
 		}
@@ -153,12 +161,27 @@ func ValidateRule(r *Rule) error {
 		if r.LocalPort < 1 || r.LocalPort > 65535 {
 			return &ErrFatal{Cause: errors.New("invalid port: localPort must be 1-65535")}
 		}
-	case "dynamic":
+	case "dynamic", "http":
+		if err := validateLocalListenHost(r.LocalHost, r.AllowNonLoopback); err != nil {
+			return &ErrFatal{Cause: err}
+		}
 		if r.LocalPort < 0 || r.LocalPort > 65535 {
 			return &ErrFatal{Cause: errors.New("invalid port: localPort out of range")}
 		}
 	default:
 		return &ErrFatal{Cause: fmt.Errorf("unsupported tunnel type %q", r.Type)}
+	}
+	return nil
+}
+
+func validateLocalListenHost(host string, allowNonLoopback bool) error {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	ip := net.ParseIP(trimmed)
+	if ip == nil {
+		return errors.New("invalid tunnel: local listen host must be a literal IP address")
+	}
+	if !allowNonLoopback && (ip.IsUnspecified() || !ip.IsLoopback()) {
+		return errors.New("invalid tunnel: local listen address must be a literal loopback IP (127.0.0.1 or ::1) unless allowNonLoopback is enabled")
 	}
 	return nil
 }
@@ -443,6 +466,8 @@ func (m *Manager) runOnce(ctx context.Context, rt *runningTunnel) error {
 		runErr = m.runRemote(runCtx, rt, client)
 	case "dynamic":
 		runErr = m.runDynamic(runCtx, rt, client)
+	case "http":
+		runErr = m.runHTTP(runCtx, rt, client)
 	default:
 		return &ErrFatal{Cause: fmt.Errorf("unsupported tunnel type %q", rt.rule.Type)}
 	}
@@ -457,28 +482,35 @@ func (m *Manager) runOnce(ctx context.Context, rt *runningTunnel) error {
 	return runErr
 }
 
-func (m *Manager) runLocal(ctx context.Context, rt *runningTunnel, client *ssh.Client) error {
+func (m *Manager) openLocalListener(ctx context.Context, rt *runningTunnel) (net.Listener, error) {
 	listenAddr := net.JoinHostPort(rt.rule.LocalHost, strconv.Itoa(rt.rule.LocalPort))
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return &ErrFatal{Cause: err}
+		return nil, &ErrFatal{Cause: err}
 	}
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
 		rt.mu.Lock()
 		rt.boundPort = tcpAddr.Port
 		rt.mu.Unlock()
 	}
-	defer ln.Close()
-
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
-
 	m.setState(rt, "running", "")
 	rt.signalReady(nil)
+	return ln, nil
+}
+
+func (m *Manager) runLocal(ctx context.Context, rt *runningTunnel, client *ssh.Client) error {
+	ln, err := m.openLocalListener(ctx, rt)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
 
 	remoteAddr := net.JoinHostPort(rt.rule.RemoteHost, strconv.Itoa(rt.rule.RemotePort))
+	streams := newStreamLimiter(rt.rule.MaxStreams)
 	var connWg sync.WaitGroup
 	defer connWg.Wait()
 
@@ -490,9 +522,14 @@ func (m *Manager) runLocal(ctx context.Context, rt *runningTunnel, client *ssh.C
 			}
 			return err
 		}
+		if !streams.tryAcquire() {
+			_ = localConn.Close()
+			continue
+		}
 		connWg.Add(1)
 		go func(c net.Conn) {
 			defer connWg.Done()
+			defer streams.release()
 			defer c.Close()
 			remoteConn, err := client.Dial("tcp", remoteAddr)
 			if err != nil {
@@ -522,6 +559,7 @@ func (m *Manager) runRemote(ctx context.Context, rt *runningTunnel, client *ssh.
 	rt.signalReady(nil)
 
 	localTarget := net.JoinHostPort(rt.rule.LocalHost, strconv.Itoa(rt.rule.LocalPort))
+	streams := newStreamLimiter(rt.rule.MaxStreams)
 	var connWg sync.WaitGroup
 	defer connWg.Wait()
 
@@ -533,9 +571,14 @@ func (m *Manager) runRemote(ctx context.Context, rt *runningTunnel, client *ssh.
 			}
 			return err
 		}
+		if !streams.tryAcquire() {
+			_ = remoteConn.Close()
+			continue
+		}
 		connWg.Add(1)
 		go func(rc net.Conn) {
 			defer connWg.Done()
+			defer streams.release()
 			defer rc.Close()
 			dialer := &net.Dialer{Timeout: 10 * time.Second}
 			localConn, err := dialer.DialContext(ctx, "tcp", localTarget)
@@ -549,26 +592,13 @@ func (m *Manager) runRemote(ctx context.Context, rt *runningTunnel, client *ssh.
 }
 
 func (m *Manager) runDynamic(ctx context.Context, rt *runningTunnel, client *ssh.Client) error {
-	listenAddr := net.JoinHostPort(rt.rule.LocalHost, strconv.Itoa(rt.rule.LocalPort))
-	ln, err := net.Listen("tcp", listenAddr)
+	ln, err := m.openLocalListener(ctx, rt)
 	if err != nil {
-		return &ErrFatal{Cause: err}
-	}
-	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
-		rt.mu.Lock()
-		rt.boundPort = tcpAddr.Port
-		rt.mu.Unlock()
+		return err
 	}
 	defer ln.Close()
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-
-	m.setState(rt, "running", "")
-	rt.signalReady(nil)
-
+	streams := newStreamLimiter(rt.rule.MaxStreams)
 	var connWg sync.WaitGroup
 	defer connWg.Wait()
 
@@ -580,9 +610,14 @@ func (m *Manager) runDynamic(ctx context.Context, rt *runningTunnel, client *ssh
 			}
 			return err
 		}
+		if !streams.tryAcquire() {
+			_ = localConn.Close()
+			continue
+		}
 		connWg.Add(1)
 		go func(c net.Conn) {
 			defer connWg.Done()
+			defer streams.release()
 			defer c.Close()
 			_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 			remoteConn, _, err := handleSocks5Conn(c, client.Dial)
@@ -593,6 +628,73 @@ func (m *Manager) runDynamic(ctx context.Context, rt *runningTunnel, client *ssh
 			defer remoteConn.Close()
 			m.pipe(ctx, rt, c, remoteConn)
 		}(localConn)
+	}
+}
+
+func (m *Manager) runHTTP(ctx context.Context, rt *runningTunnel, client *ssh.Client) error {
+	ln, err := m.openLocalListener(ctx, rt)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	streams := newStreamLimiter(rt.rule.MaxStreams)
+	var connWg sync.WaitGroup
+	defer connWg.Wait()
+
+	for {
+		localConn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if !streams.tryAcquire() {
+			_ = localConn.Close()
+			continue
+		}
+		connWg.Add(1)
+		go func(c net.Conn) {
+			defer connWg.Done()
+			defer streams.release()
+			defer c.Close()
+			stream, remoteConn, _, err := handleHTTPConnectConn(ctx, c, client.DialContext)
+			if err != nil {
+				return
+			}
+			defer remoteConn.Close()
+			m.pipe(ctx, rt, stream, remoteConn)
+		}(localConn)
+	}
+}
+
+type streamLimiter struct {
+	sem chan struct{}
+}
+
+func newStreamLimiter(max int) streamLimiter {
+	if max <= 0 {
+		return streamLimiter{}
+	}
+	return streamLimiter{sem: make(chan struct{}, max)}
+}
+
+func (l streamLimiter) tryAcquire() bool {
+	if l.sem == nil {
+		return true
+	}
+	select {
+	case l.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l streamLimiter) release() {
+	if l.sem != nil {
+		<-l.sem
 	}
 }
 

@@ -72,7 +72,14 @@ func (s *Session) openFiles(ctx context.Context) (*fileChannel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	channel, requests, err := s.conn.Client.OpenChannel("session", nil)
+	client, err := s.conn.FileClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	channel, requests, err := client.OpenChannel("session", nil)
+	if err != nil && s.conn.InvalidateFileClient(client) && ctx.Err() == nil && s.conn.Client != nil {
+		channel, requests, err = s.conn.Client.OpenChannel("session", nil)
+	}
 	if err != nil {
 		return nil, err
 	}
