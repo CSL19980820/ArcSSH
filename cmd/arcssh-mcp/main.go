@@ -23,17 +23,128 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 type clientIdentity struct {
 	name    string
 	version string
+}
+
+type bridgeSession struct {
+	mu          sync.Mutex
+	endpointKey string
+	id          string
+	initParams  json.RawMessage
+	renewing    chan struct{}
+}
+
+func newBridgeSession() *bridgeSession {
+	return &bridgeSession{renewing: make(chan struct{}, 1)}
+}
+
+func (s *bridgeSession) sessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.id
+}
+
+func (s *bridgeSession) setID(endpointKey, id string) {
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.endpointKey == "" || s.endpointKey == endpointKey {
+		s.endpointKey = endpointKey
+		s.id = id
+	}
+	s.mu.Unlock()
+}
+
+func (s *bridgeSession) ensureEndpoint(endpointKey string) {
+	s.mu.Lock()
+	if s.endpointKey != "" && s.endpointKey != endpointKey {
+		s.id = ""
+	}
+	s.endpointKey = endpointKey
+	s.mu.Unlock()
+}
+
+func (s *bridgeSession) rememberInitialize(params json.RawMessage) {
+	s.mu.Lock()
+	s.initParams = append(json.RawMessage(nil), params...)
+	s.mu.Unlock()
+}
+
+func (s *bridgeSession) renew(ctx context.Context, client *http.Client, ep mcpbridge.Endpoint, id clientIdentity, staleID string) error {
+	select {
+	case s.renewing <- struct{}{}:
+		defer func() { <-s.renewing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	epKey := ep.URL + "|" + ep.Token
+	s.mu.Lock()
+	if s.endpointKey != "" && s.endpointKey != epKey {
+		s.id = ""
+	}
+	s.endpointKey = epKey
+	current := s.id
+	params := append(json.RawMessage(nil), s.initParams...)
+	s.mu.Unlock()
+
+	if current != "" && current != staleID {
+		return nil
+	}
+	if len(params) == 0 || string(params) == "null" {
+		params = json.RawMessage(`{"protocolVersion":"2025-03-26"}`)
+	}
+
+	initBody, err := json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      string          `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}{"2.0", "arcssh-bridge-renew", "initialize", params})
+	if err != nil {
+		return err
+	}
+
+	status, _, newID, err := sendBridgeHTTP(ctx, client, ep, initBody, id, "")
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("bridge initialize returned HTTP %d", status)
+	}
+	if newID == "" {
+		return errors.New("bridge initialize response missing Mcp-Session-Id")
+	}
+
+	notice := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	nStatus, _, _, nErr := sendBridgeHTTP(ctx, client, ep, notice, id, newID)
+	if nErr != nil {
+		return nErr
+	}
+	if nStatus >= http.StatusBadRequest {
+		return fmt.Errorf("bridge notifications/initialized returned HTTP %d", nStatus)
+	}
+
+	s.mu.Lock()
+	s.endpointKey = epKey
+	s.id = newID
+	s.mu.Unlock()
+	return nil
 }
 
 func validateEndpoint(e mcpbridge.Endpoint) error {
@@ -72,19 +183,26 @@ func readBridgeFile(dir string) (mcpbridge.Endpoint, bool) {
 	return ep, true
 }
 
-func peekClientIdentity(raw []byte, cur *clientIdentity) {
+func peekClientRequest(raw []byte, cur *clientIdentity, sess *bridgeSession) {
 	var envelope struct {
-		Method string `json:"method"`
-		Params struct {
-			ClientInfo struct {
-				Name    string `json:"name"`
-				Version string `json:"version"`
-			} `json:"clientInfo"`
-		} `json:"params"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
 	}
-	if json.Unmarshal(raw, &envelope) == nil && envelope.Method == "initialize" && strings.TrimSpace(envelope.Params.ClientInfo.Name) != "" {
-		cur.name = strings.TrimSpace(envelope.Params.ClientInfo.Name)
-		cur.version = strings.TrimSpace(envelope.Params.ClientInfo.Version)
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Method != "initialize" {
+		return
+	}
+	if sess != nil {
+		sess.rememberInitialize(envelope.Params)
+	}
+	var initP struct {
+		ClientInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"clientInfo"`
+	}
+	if json.Unmarshal(envelope.Params, &initP) == nil && strings.TrimSpace(initP.ClientInfo.Name) != "" {
+		cur.name = strings.TrimSpace(initP.ClientInfo.Name)
+		cur.version = strings.TrimSpace(initP.ClientInfo.Version)
 	}
 }
 
@@ -109,14 +227,17 @@ func writeResponseValue(out io.Writer, v any) error {
 	return writeJSONLine(out, data)
 }
 
-func forwardHTTP(client *http.Client, ep mcpbridge.Endpoint, raw []byte, id clientIdentity) (statusCode int, body []byte, transportErr error) {
-	req, err := http.NewRequest("POST", ep.URL, bytes.NewReader(raw))
+func sendBridgeHTTP(ctx context.Context, client *http.Client, ep mcpbridge.Endpoint, raw []byte, id clientIdentity, sessionID string) (statusCode int, body []byte, respSessionID string, transportErr error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.URL, bytes.NewReader(raw))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+ep.Token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
 	if v, ok := os.LookupEnv("ARCSSH_MCP_ALLOW_WRITES"); ok {
 		req.Header.Set("X-Arcssh-Allow-Writes", v)
 	}
@@ -128,13 +249,54 @@ func forwardHTTP(client *http.Client, ep mcpbridge.Endpoint, raw []byte, id clie
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
+	respSessionID = strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
 	data, readErr := io.ReadAll(resp.Body)
 	if err := errors.Join(readErr, resp.Body.Close()); err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, nil, respSessionID, err
 	}
-	return resp.StatusCode, data, nil
+	return resp.StatusCode, data, respSessionID, nil
+}
+
+// forwardHTTP forwards a single JSON-RPC line to the desktop MCP bridge and
+// transparently renews expired Mcp-Session-Id sessions on HTTP 404.
+func forwardHTTP(ctx context.Context, client *http.Client, ep mcpbridge.Endpoint, raw []byte, id clientIdentity, sess *bridgeSession) (statusCode int, body []byte, transportErr error) {
+	epKey := ep.URL + "|" + ep.Token
+	var usedID string
+	if sess != nil {
+		sess.ensureEndpoint(epKey)
+		usedID = sess.sessionID()
+	}
+
+	status, data, respSID, err := sendBridgeHTTP(ctx, client, ep, raw, id, usedID)
+	if err != nil {
+		return status, data, err
+	}
+	if status == http.StatusNotFound && sess != nil && usedID != "" {
+		if rErr := sess.renew(ctx, client, ep, id, usedID); rErr != nil {
+			return status, nil, fmt.Errorf("desktop MCP session expired and renewal failed: %w", rErr)
+		}
+		status, data, respSID, err = sendBridgeHTTP(ctx, client, ep, raw, id, sess.sessionID())
+		if err != nil {
+			return status, data, err
+		}
+	}
+	if sess != nil && respSID != "" {
+		sess.setID(epKey, respSID)
+	}
+	return status, data, nil
+}
+
+type chunkWriter struct {
+	emit func(string)
+}
+
+func (w chunkWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && w.emit != nil {
+		w.emit(string(p))
+	}
+	return len(p), nil
 }
 
 // standaloneEngine runs MCP tools directly against the local ArcSSH data directory
@@ -175,7 +337,44 @@ func newStandaloneEngine(dir string) (*standaloneEngine, error) {
 		return "", errors.New("APPROVAL_DESKTOP_REQUIRED: 该操作需要人工确认，请先启动 ArcSSH 桌面端后重试")
 	}
 	eng.Run = se.runTool
+	eng.StartExec = se.startExec
 	return se, nil
+}
+
+func (s *standaloneEngine) startExec(ctx context.Context, v mcpcore.Args, onChunk func(chunk string)) (int, error) {
+	conn, _, err := s.connectVerified(ctx, v.HostID, v.Binding)
+	if err != nil {
+		return 1, err
+	}
+	defer conn.Close()
+
+	stop := conn.InterruptStalled(ctx)
+	defer stop()
+
+	sess, err := conn.Client.NewSession()
+	if err != nil {
+		return 1, err
+	}
+	defer sess.Close()
+
+	abort := context.AfterFunc(ctx, func() {
+		_ = sess.Signal(ssh.SIGTERM)
+		_ = sess.Close()
+	})
+	defer abort()
+
+	w := chunkWriter{emit: onChunk}
+	sess.Stdout = w
+	sess.Stderr = w
+	runErr := sess.Run(v.Command)
+	if runErr != nil {
+		var ee *ssh.ExitError
+		if errors.As(runErr, &ee) {
+			return ee.ExitStatus(), nil
+		}
+		return 1, runErr
+	}
+	return 0, nil
 }
 
 func (s *standaloneEngine) handle(ctx context.Context, raw []byte, id clientIdentity) any {
@@ -493,7 +692,33 @@ func (u unavailableBackend) one(raw []byte) any {
 	}
 }
 
-func runExplicitBridge(ep mcpbridge.Endpoint, in io.Reader, out io.Writer) error {
+// scanLinesCtx reads non-empty JSON-RPC lines from in while allowing immediate
+// cancellation via ctx even if stdin is held open by Windows grandchild inheritance.
+func scanLinesCtx(ctx context.Context, in io.Reader) (<-chan []byte, <-chan error) {
+	lines := make(chan []byte, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(lines)
+		scan := bufio.NewScanner(in)
+		scan.Buffer(make([]byte, 8192), model.EditRequestBytes(model.MaxEditFileSizeMB))
+		for scan.Scan() {
+			trimmed := bytes.TrimSpace(scan.Bytes())
+			if len(trimmed) == 0 {
+				continue
+			}
+			cp := append([]byte(nil), trimmed...)
+			select {
+			case lines <- cp:
+			case <-ctx.Done():
+				return
+			}
+		}
+		errCh <- scan.Err()
+	}()
+	return lines, errCh
+}
+
+func runExplicitBridge(ctx context.Context, ep mcpbridge.Endpoint, in io.Reader, out io.Writer) error {
 	tr := &http.Transport{
 		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 	}
@@ -503,34 +728,42 @@ func runExplicitBridge(ep mcpbridge.Endpoint, in io.Reader, out io.Writer) error
 		Timeout:       12 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	scan := bufio.NewScanner(in)
-	scan.Buffer(make([]byte, 8192), model.EditRequestBytes(model.MaxEditFileSizeMB))
 	var id clientIdentity
-	for scan.Scan() {
-		line := bytes.TrimSpace(scan.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		peekClientIdentity(line, &id)
-		status, data, err := forwardHTTP(client, ep, line, id)
-		if err != nil {
-			return err
-		}
-		switch status {
-		case 202:
-			continue
-		case 200:
-			if err := writeJSONLine(out, data); err != nil {
+	sess := newBridgeSession()
+	lines, readErrCh := scanLinesCtx(ctx, in)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case line, ok := <-lines:
+			if !ok {
+				select {
+				case err := <-readErrCh:
+					return err
+				default:
+					return nil
+				}
+			}
+			peekClientRequest(line, &id, sess)
+			status, data, err := forwardHTTP(ctx, client, ep, line, id, sess)
+			if err != nil {
 				return err
 			}
-		default:
-			return fmt.Errorf("desktop MCP bridge returned HTTP %d", status)
+			switch status {
+			case http.StatusAccepted:
+				continue
+			case http.StatusOK:
+				if err := writeJSONLine(out, data); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("desktop MCP bridge returned HTTP %d", status)
+			}
 		}
 	}
-	return scan.Err()
 }
 
-func runDualMode(in io.Reader, out io.Writer) error {
+func runDualMode(ctx context.Context, in io.Reader, out io.Writer) error {
 	var (
 		dataDir   string
 		initErr   error
@@ -566,69 +799,84 @@ func runDualMode(in io.Reader, out io.Writer) error {
 		return stand, initErr
 	}
 
-	scan := bufio.NewScanner(in)
-	scan.Buffer(make([]byte, 8192), model.EditRequestBytes(model.MaxEditFileSizeMB))
 	var id clientIdentity
-	for scan.Scan() {
-		line := bytes.TrimSpace(scan.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		peekClientIdentity(line, &id)
-
-		// Online-first: if the desktop app bridge is running, forward to share live
-		// session pools, interactive approval popups, and desktop UI tools.
-		if dataDir != "" {
-			if ep, ok := readBridgeFile(dataDir); ok {
-				status, data, err := forwardHTTP(client, ep, line, id)
-				if err == nil {
-					switch status {
-					case 202:
-						continue
-					case 200:
-						if err := writeJSONLine(out, data); err != nil {
-							return err
-						}
-						continue
-					default:
-						// Non-connection HTTP status from a live bridge: surface as JSON-RPC error instead of crashing.
-						resp := unavailableBackend{
-							dir:    dataDir,
-							reason: fmt.Sprintf("桌面端 MCP 桥返回异常状态 HTTP %d", status),
-						}.handle(line)
-						if err := writeResponseValue(out, resp); err != nil {
-							return err
-						}
-						continue
-					}
+	sess := newBridgeSession()
+	lines, readErrCh := scanLinesCtx(ctx, in)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case line, ok := <-lines:
+			if !ok {
+				select {
+				case err := <-readErrCh:
+					return err
+				default:
+					return nil
 				}
-				// Connection failed (e.g. desktop exited leaving stale bridge file): fall through to offline standalone engine.
+			}
+			peekClientRequest(line, &id, sess)
+
+			// Online-first: if the desktop app bridge is running, forward to share live
+			// session pools, interactive approval popups, and desktop UI tools.
+			if dataDir != "" {
+				if ep, ok := readBridgeFile(dataDir); ok {
+					status, data, err := forwardHTTP(ctx, client, ep, line, id, sess)
+					if err == nil {
+						switch status {
+						case http.StatusAccepted:
+							continue
+						case http.StatusOK:
+							if err := writeJSONLine(out, data); err != nil {
+								return err
+							}
+							continue
+						default:
+							// Non-connection HTTP status from a live bridge: surface as JSON-RPC error instead of crashing.
+							resp := unavailableBackend{
+								dir:    dataDir,
+								reason: fmt.Sprintf("桌面端 MCP 桥返回异常状态 HTTP %d", status),
+							}.handle(line)
+							if err := writeResponseValue(out, resp); err != nil {
+								return err
+							}
+							continue
+						}
+					}
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					// Connection failed (e.g. desktop exited leaving stale bridge file): fall through to offline standalone engine.
+				}
+			}
+
+			// Offline standalone mode: read vault/policy directly without desktop app running.
+			eng, err := ensureStandalone()
+			var resp any
+			if err != nil {
+				resp = unavailableBackend{dir: dataDir, reason: err.Error()}.handle(line)
+			} else {
+				resp = eng.handle(ctx, line, id)
+			}
+			if err := writeResponseValue(out, resp); err != nil {
+				return err
 			}
 		}
-
-		// Offline standalone mode: read vault/policy directly without desktop app running.
-		eng, err := ensureStandalone()
-		var resp any
-		if err != nil {
-			resp = unavailableBackend{dir: dataDir, reason: err.Error()}.handle(line)
-		} else {
-			resp = eng.handle(context.Background(), line, id)
-		}
-		if err := writeResponseValue(out, resp); err != nil {
-			return err
-		}
 	}
-	return scan.Err()
 }
 
 func run(in io.Reader, out io.Writer) error {
+	return runWithContext(context.Background(), in, out)
+}
+
+func runWithContext(ctx context.Context, in io.Reader, out io.Writer) error {
 	if ep, explicit, err := explicitBridgeEndpoint(); explicit {
 		if err != nil {
 			return err
 		}
-		return runExplicitBridge(ep, in, out)
+		return runExplicitBridge(ctx, ep, in, out)
 	}
-	return runDualMode(in, out)
+	return runDualMode(ctx, in, out)
 }
 
 func runProxySubcommand(args []string, in io.Reader, out io.Writer) error {
@@ -651,7 +899,12 @@ func main() {
 		}
 		return
 	}
-	if err := run(os.Stdin, os.Stdout); err != nil {
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
+	defer watchParent(cancel)()
+	if err := runWithContext(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

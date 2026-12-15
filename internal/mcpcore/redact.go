@@ -13,13 +13,49 @@ const MaxToolOutputBytes = 256 * 1024
 var (
 	privateKeyBlockRe  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	privateKeyHeaderRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
-	bearerHeaderRe     = regexp.MustCompile(`(?i)(Authorization\s*:\s*Bearer\s+)([^\s'"` + "`" + `]+)`)
-	bearerTokenRe      = regexp.MustCompile(`(?i)(\bBearer\s+)([A-Za-z0-9._\-+/=]{16,})`)
-	secretAssignRe     = regexp.MustCompile(`(?i)((?:--?password|--?passwd|--?passphrase|--?token|--?secret|--?api[-_]?key|-D[^\s=]*password|-D[^\s=]*secret|\bpassword|\bpasswd|\bapi_key|\baccess_token|\bsecret_key)\s*[=:]\s*)([^\s'"` + "`" + `&;|,]+)`)
+	flatPEMRe          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+
+	bearerHeaderRe = regexp.MustCompile(`(?i)(Authorization\s*:\s*Bearer\s+)([^\s'"` + "`" + `]+)`)
+	bearerTokenRe  = regexp.MustCompile(`(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	basicAuthRe    = regexp.MustCompile(`(?i)(Authorization\s*:\s*Basic\s+)\S+`)
+
+	secretAssignRe = regexp.MustCompile(`(?i)(--?(?:password|passwd|passphrase|token|secret|api[-_]?key)|-D[^\s=]*password|-D[^\s=]*secret|\b(?:password|passwd|passphrase|pwd|secret|token|api[-_]?key|apikey|access[-_]?key|access_token|secret_key|private[-_]?key))(["']?[^\S\n]*[=:][^\S\n]*|\s+)("[^"\n]*"|'[^'\n]*'|[^\s'"` + "`" + `&;|,]+)`)
+
+	awsKeyRe      = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	jwtTokenRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
+	urlPasswordRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]+):[^\s/@]+@`)
+	urlUserRe     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@:]+@`)
+	vendorTokenRe = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|sk_(?:live|test|proj)_[A-Za-z0-9]{16,}|pk_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,})`)
 )
 
-// RedactText masks private keys, Bearer tokens, password/secret assignments,
-// and any known literal host secrets before returning output or writing audit logs.
+var vendorTokenPrefixes = []string{
+	"ghp_", "github_pat_", "xox", "AIza", "sk_live_", "sk_test_", "sk_proj_",
+	"pk_live_", "pk_test_", "glpat-",
+}
+
+// hasFold reports whether s contains the lowercase ASCII word sub, ignoring ASCII case without allocations.
+func hasFold(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	c0, c1 := sub[0], sub[0]
+	if c0 >= 'a' && c0 <= 'z' {
+		c1 = c0 - 'a' + 'A'
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i] != c0 && s[i] != c1 {
+			continue
+		}
+		if strings.EqualFold(s[i:i+len(sub)], sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactText masks private keys, flattened PEM blocks, AWS/JWT/URL/vendor tokens,
+// Bearer/Basic credentials, password/secret assignments, and any known literal host
+// secrets before returning output or writing audit logs.
 func RedactText(input string, knownSecrets []string) string {
 	if input == "" {
 		return ""
@@ -31,13 +67,85 @@ func RedactText(input string, knownSecrets []string) string {
 		}
 	}
 	if strings.Contains(out, "PRIVATE KEY-----") {
-		out = privateKeyBlockRe.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
-		out = privateKeyHeaderRe.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
+		if strings.Contains(out, "\\n") && !strings.Contains(out, "\n") {
+			out = flatPEMRe.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
+		} else {
+			out = privateKeyBlockRe.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
+			out = privateKeyHeaderRe.ReplaceAllString(out, "[REDACTED PRIVATE KEY]")
+		}
 	}
-	out = bearerHeaderRe.ReplaceAllString(out, "${1}[REDACTED]")
-	out = bearerTokenRe.ReplaceAllString(out, "${1}[REDACTED]")
-	out = secretAssignRe.ReplaceAllString(out, "${1}[REDACTED]")
+
+	var b strings.Builder
+	changed := false
+	for rest := out; rest != ""; {
+		line := rest
+		if i := strings.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i+1], rest[i+1:]
+		} else {
+			rest = ""
+		}
+		red := redactLine(line)
+		if red != line && !changed {
+			changed = true
+			b.Grow(len(out))
+			b.WriteString(out[:len(out)-len(rest)-len(line)])
+		}
+		if changed {
+			b.WriteString(red)
+		}
+	}
+	if changed {
+		return b.String()
+	}
 	return out
+}
+
+func redactLine(l string) string {
+	if strings.Contains(l, "PRIVATE KEY-----") && strings.Contains(l, "\\n") {
+		l = flatPEMRe.ReplaceAllString(l, "[REDACTED PRIVATE KEY]")
+	}
+	if hasFold(l, "pass") || hasFold(l, "pwd") || hasFold(l, "secret") || hasFold(l, "token") || hasFold(l, "key") {
+		l = secretAssignRe.ReplaceAllStringFunc(l, func(match string) string {
+			sub := secretAssignRe.FindStringSubmatchIndex(match)
+			if len(sub) < 8 {
+				return match
+			}
+			// Keep keyword and delimiter (groups 1 & 2) intact when delimiter is '=' or ':';
+			// only treat whitespace separator as secret flag if the keyword starts with '-' or '-D'.
+			kw := match[sub[2]:sub[3]]
+			sep := match[sub[4]:sub[5]]
+			if !strings.ContainsAny(sep, "=:") && !strings.HasPrefix(kw, "-") {
+				return match
+			}
+			return match[:sub[5]] + "[REDACTED]"
+		})
+	}
+	if hasFold(l, "bearer") {
+		l = bearerHeaderRe.ReplaceAllString(l, "${1}[REDACTED]")
+		l = bearerTokenRe.ReplaceAllString(l, "${1}[REDACTED]")
+	}
+	if hasFold(l, "basic") {
+		l = basicAuthRe.ReplaceAllString(l, "${1}[REDACTED]")
+	}
+	if strings.Contains(l, "AKIA") || strings.Contains(l, "ASIA") {
+		l = awsKeyRe.ReplaceAllStringFunc(l, func(m string) string {
+			return m[:4] + "[REDACTED]"
+		})
+	}
+	if strings.Contains(l, "eyJ") {
+		l = jwtTokenRe.ReplaceAllString(l, "[REDACTED]")
+	}
+	if strings.Contains(l, "://") && strings.ContainsRune(l, '@') {
+		l = urlPasswordRe.ReplaceAllString(l, "${1}:[REDACTED]@")
+		l = urlUserRe.ReplaceAllString(l, "${1}[REDACTED]@")
+	}
+	for _, prefix := range vendorTokenPrefixes {
+		if strings.Contains(l, prefix) {
+			l = vendorTokenRe.ReplaceAllString(l, "[REDACTED]")
+			break
+		}
+	}
+	return l
 }
 
 // TruncateUTF8 caps text to at most maxBytes on a valid UTF-8 rune boundary.

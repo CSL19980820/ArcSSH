@@ -43,20 +43,20 @@ func (c Caller) resolvedTransport() string {
 }
 
 type Args struct {
-	Binding     string `json:"-"`
-	DstBinding  string `json:"-"`
-	HostID      string `json:"hostId"`
-	HostName    string `json:"hostName"`
-	Command     string `json:"command"`
-	Path        string `json:"path"`
-	RemoteDir   string `json:"remoteDir"`
-	Content     string `json:"content"`
-	ShowHidden  bool   `json:"showHidden"`
-	Lines       int    `json:"lines"`
-	OffsetBytes int64  `json:"offsetBytes"`
-	MaxBytes    int    `json:"maxBytes"`
-	TimeoutSec  int    `json:"timeoutSec"`
-	SrcHostID   string `json:"srcHostId"`
+	Binding        string   `json:"-"`
+	DstBinding     string   `json:"-"`
+	HostID         string   `json:"hostId"`
+	HostName       string   `json:"hostName"`
+	Command        string   `json:"command"`
+	Path           string   `json:"path"`
+	RemoteDir      string   `json:"remoteDir"`
+	Content        string   `json:"content"`
+	ShowHidden     bool     `json:"showHidden"`
+	Lines          int      `json:"lines"`
+	OffsetBytes    int64    `json:"offsetBytes"`
+	MaxBytes       int      `json:"maxBytes"`
+	TimeoutSec     int      `json:"timeoutSec"`
+	SrcHostID      string   `json:"srcHostId"`
 	SrcHostName    string   `json:"srcHostName"`
 	SrcPath        string   `json:"srcPath"`
 	DstHostID      string   `json:"dstHostId"`
@@ -636,18 +636,21 @@ func (e *Engine) confirmSingleHost(ctx context.Context, c Caller, p model.McpPol
 		cmdText = summarizeCall(tool, args)
 	}
 	req := model.McpApprovalRequest{
-		RequestID:     uuid.NewString(),
-		HostID:        h.ID,
-		HostName:      h.Name,
-		IsProduction:  h.IsProduction,
-		ClientName:    c.ClientName,
-		Tool:          tool,
-		Command:       cmdText,
-		ArgumentsJSON: string(raw),
-		Risk:          class.Risk,
-		Reasons:       class.Reasons,
-		CallerSource:  c.Source,
-		AllowTimed:    allowTimed,
+		RequestID:          uuid.NewString(),
+		HostID:             h.ID,
+		HostName:           h.Name,
+		IsProduction:       h.IsProduction,
+		ClientName:         c.ClientName,
+		Tool:               tool,
+		Command:            cmdText,
+		ArgumentsJSON:      string(raw),
+		Risk:               class.Risk,
+		RiskLevel:          class.RiskLevel,
+		Reasons:            class.Reasons,
+		SaferSuggestion:    class.SaferSuggestion,
+		RequireConfirmWord: class.RequireConfirmWord,
+		CallerSource:       c.Source,
+		AllowTimed:         allowTimed,
 	}
 	decision := "cached_grant"
 	if !allowTimed || !e.hasTimedGrant(key) {
@@ -738,12 +741,19 @@ func (e *Engine) callRelay(ctx context.Context, c Caller, p model.McpPolicy, arg
 
 	srcEff := EvaluateHostAccess(p, srcHost, groups, c.ReadOnly)
 	dstEff := EvaluateHostAccess(p, dstHost, groups, c.ReadOnly)
-	srcClass := Classification{Required: "read", Risk: "read"}
+	srcClass := Classification{Required: "read", Risk: "read", RiskLevel: "low"}
 	if sensitiveCredentialArg(args.SrcPath) {
 		srcClass.Required = "full"
 		srcClass.Risk = "high_risk"
+		srcClass.RiskLevel = "high"
 		srcClass.Reasons = append(srcClass.Reasons, "源路径为系统敏感凭据路径")
 		class.Risk = "high_risk"
+		if class.RiskLevel == "" || class.RiskLevel == "low" || class.RiskLevel == "medium" {
+			class.RiskLevel = "high"
+		}
+		if class.SaferSuggestion == "" {
+			class.SaferSuggestion = "跨主机传输系统凭据风险极高，请确认源路径与目标目录的必要性"
+		}
 		class.Force = true
 		class.Reasons = append(class.Reasons, "源路径为系统敏感凭据路径")
 		log.Risk = "high_risk"
@@ -790,18 +800,21 @@ func (e *Engine) callRelay(ctx context.Context, c Caller, p model.McpPolicy, arg
 			generation: p.Generation,
 		}
 		req := model.McpApprovalRequest{
-			RequestID:     uuid.NewString(),
-			HostID:        dstHost.ID,
-			HostName:      log.HostName,
-			IsProduction:  isProd,
-			ClientName:    c.ClientName,
-			Tool:          "arcssh_sftp_relay",
-			Command:       fmt.Sprintf("relay %s:%s -> %s:%s", srcHost.Name, args.SrcPath, dstHost.Name, args.DstPath),
-			ArgumentsJSON: string(raw),
-			Risk:          class.Risk,
-			Reasons:       class.Reasons,
-			CallerSource:  c.Source,
-			AllowTimed:    allowTimed,
+			RequestID:          uuid.NewString(),
+			HostID:             dstHost.ID,
+			HostName:           log.HostName,
+			IsProduction:       isProd,
+			ClientName:         c.ClientName,
+			Tool:               "arcssh_sftp_relay",
+			Command:            fmt.Sprintf("relay %s:%s -> %s:%s", srcHost.Name, args.SrcPath, dstHost.Name, args.DstPath),
+			ArgumentsJSON:      string(raw),
+			Risk:               class.Risk,
+			RiskLevel:          class.RiskLevel,
+			Reasons:            class.Reasons,
+			SaferSuggestion:    class.SaferSuggestion,
+			RequireConfirmWord: class.RequireConfirmWord,
+			CallerSource:       c.Source,
+			AllowTimed:         allowTimed,
 		}
 		decision := "cached_grant"
 		if !allowTimed || !e.hasTimedGrant(key) {

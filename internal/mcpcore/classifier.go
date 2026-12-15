@@ -10,9 +10,27 @@ import (
 type Classification struct {
 	Required            model.McpAccessLevel
 	Risk                string
+	RiskLevel           string
 	Reasons             []string
 	Force, Irreversible bool
 	Deny                string
+	SaferSuggestion     string
+	RequireConfirmWord  string
+}
+
+// ToModel converts an internal Classification into the shared model.McpClassification DTO.
+func (c Classification) ToModel() model.McpClassification {
+	return model.McpClassification{
+		Required:           c.Required,
+		Risk:               c.Risk,
+		RiskLevel:          c.RiskLevel,
+		Reasons:            append([]string(nil), c.Reasons...),
+		Force:              c.Force,
+		Irreversible:       c.Irreversible,
+		Deny:               c.Deny,
+		SaferSuggestion:    c.SaferSuggestion,
+		RequireConfirmWord: c.RequireConfirmWord,
+	}
 }
 
 var Diagnostics = map[string]string{
@@ -24,16 +42,7 @@ var Diagnostics = map[string]string{
 	"redis-cli info": "redis-cli info", "redis-cli dbsize": "redis-cli dbsize",
 }
 
-var readOnlyBinaries = map[string]bool{
-	"ls": true, "ll": true, "cat": true, "head": true, "tail": true, "stat": true,
-	"ps": true, "jps": true, "df": true, "free": true, "uptime": true, "uname": true,
-	"whoami": true, "id": true, "pwd": true, "hostname": true, "date": true, "ss": true,
-	"netstat": true, "wc": true, "du": true, "which": true, "grep": true, "find": true,
-}
-
-var destructive = regexp.MustCompile(`(?i)\b(rm|rmdir|mkfs(?:\.\w+)?|dd|fdisk|parted|wipefs|reboot|shutdown|poweroff|halt|kill|pkill|killall|chmod|chown|chgrp|iptables|nft|ufw|firewall-cmd|curl|wget|sudo|su|passwd|useradd|userdel|usermod|flushall|flushdb|drop|truncate|alter|grant|slaveof|replicaof)\b|\bsystemctl\s+(stop|restart|disable|mask|enable)\b|\bdocker\s+(system\s+)?(rm|rmi|stop|kill|prune)\b|\bcrontab\s+-[re]|\bconfig\s+set\b|\bredis-cli\b.*\bkeys\b`)
-var codeExecBypass = regexp.MustCompile(`(?i)\b(eval|exec|source|xargs|nc|ncat|netcat|socat|mkfifo)\b|\b(?:ba|z|da|a|k)?sh\s+-[a-z]*c\b|\|\s*(?:env\s+)?(?:ba|z|da|a|k)?sh\b|\bpython[23]?\s+-[a-z]*c\b|\b(?:perl|ruby|node)\s+-[a-z]*e\b|\bphp\s+-[a-z]*r\b|\bawk\b[^;\n]*\bsystem\s*\(|/dev/(?:tcp|udp)/|\$\(|` + "`")
-var irreversible = regexp.MustCompile(`(?i)\b(rm|mkfs|dd|reboot|shutdown|poweroff|halt|kill|flushall|flushdb|drop|truncate)\b`)
+var irreversible = regexp.MustCompile(`(?i)\b(rm|rmdir|shred|mkfs(?:\.\w+)?|dd|wipefs|fdisk|parted|reboot|shutdown|poweroff|halt|kill|killall|pkill|flushall|flushdb|drop|truncate)\b`)
 
 func sensitive(p string) bool {
 	p = path.Clean(p)
@@ -46,129 +55,82 @@ func sensitive(p string) bool {
 }
 
 func sensitiveCredentialArg(p string) bool {
-	unquoted := strings.NewReplacer("'", "", "\"", "").Replace(strings.TrimSpace(p))
+	unquoted := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(strings.TrimSpace(p))
 	if unquoted == "" {
 		return false
 	}
-	cleaned := path.Clean(unquoted)
-	base := path.Base(cleaned)
-	if strings.Contains("/"+cleaned+"/", "/.ssh/") ||
-		base == "shadow" || base == "gshadow" || base == "sudoers" || base == "authorized_keys" {
-		return true
-	}
-	// Block wildcard/glob attempts targeting credential files (e.g. /etc/shad*, /root/.ssh/*).
-	if strings.ContainsAny(cleaned, "*?[") {
-		lower := strings.ToLower(cleaned)
-		if strings.Contains(lower, "/.ssh") ||
-			strings.HasPrefix(lower, "/etc/shad") ||
-			strings.HasPrefix(lower, "/etc/gshad") ||
-			strings.HasPrefix(lower, "/etc/sudoer") ||
-			strings.Contains(lower, "authorized_key") {
-			return true
-		}
-	}
-	return false
+	norm, _ := riskNormPath(unquoted)
+	return riskIsCredWord(unquoted) || riskIsCredWord(norm)
 }
 
 func isSafeReadCommand(command string) bool {
 	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return false
+	}
 	if _, ok := Diagnostics[trimmed]; ok {
 		return true
 	}
-	if trimmed == "" || strings.ContainsAny(trimmed, ";|&><`\n\r\"'$*?[{}\\~") {
-		return false
-	}
-	if destructive.MatchString(trimmed) || irreversible.MatchString(trimmed) {
-		return false
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 || !readOnlyBinaries[fields[0]] {
-		return false
-	}
-	switch fields[0] {
-	case "find":
-		for _, arg := range fields[1:] {
-			if arg == "-delete" ||
-				strings.HasPrefix(arg, "-exec") ||
-				strings.HasPrefix(arg, "-ok") ||
-				strings.HasPrefix(arg, "-fprint") ||
-				strings.HasPrefix(arg, "-fls") {
-				return false
-			}
-		}
-	case "date":
-		for _, arg := range fields[1:] {
-			if arg == "-s" || strings.HasPrefix(arg, "--set") {
-				return false
-			}
-		}
-	case "cat", "head", "tail", "grep":
-		for _, arg := range fields[1:] {
-			if sensitiveCredentialArg(arg) {
-				return false
-			}
-		}
-	}
-	return true
+	acc, hasErr := classifyShellCommand(trimmed)
+	return !hasErr && acc.level == riskLow
 }
 
 func sensitiveWriteTarget(command string) bool {
-	if !strings.Contains(command, ">") && !strings.Contains(command, "tee") {
-		return false
-	}
-	for _, tok := range strings.FieldsFunc(command, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '>' || r == ';' || r == '|'
-	}) {
-		unquoted := strings.NewReplacer("'", "", "\"", "").Replace(tok)
-		if strings.HasPrefix(unquoted, "/") && sensitive(unquoted) {
-			return true
-		}
-	}
-	return false
+	acc, _ := classifyShellCommand(command)
+	return acc.level >= riskHigh
 }
 
-// Classify assigns required capability level, risk tier, and custom rule overrides for an MCP tool call.
+// Classify assigns required capability level, 4-tier risk level, safer suggestions,
+// confirm words, and custom rule overrides for an MCP tool call.
 func Classify(tool, command, target, arguments string, rules []model.McpCustomRule) Classification {
-	c := Classification{Required: "read", Risk: "read", Reasons: []string{}}
+	c := Classification{
+		Required:  "read",
+		Risk:      "read",
+		RiskLevel: "low",
+		Reasons:   []string{},
+	}
 	switch tool {
 	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal", "arcssh_exec_poll", "arcssh_exec_stop":
 		if (tool == "arcssh_sftp_read" || tool == "arcssh_sftp_tail") && sensitiveCredentialArg(target) {
-			c.Required, c.Risk = "full", "high_risk"
+			c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "high"
 			c.Reasons = append(c.Reasons, "目标为系统敏感凭据路径")
+			c.SaferSuggestion = "请避免将私钥或系统凭据直接输出到 AI 对话上下文中"
 		}
 	case "arcssh_exec_readonly", "arcssh_exec_batch_readonly":
-		if !isSafeReadCommand(command) {
+		trimmed := strings.TrimSpace(command)
+		if trimmed == "" {
 			c.Deny = tool + " 仅允许安全的只读诊断命令"
 			return c
 		}
+		if _, ok := Diagnostics[trimmed]; !ok {
+			acc, hasErr := classifyShellCommand(trimmed)
+			if hasErr || acc.level != riskLow {
+				applyRiskAcc(&c, acc, hasErr)
+				c.Deny = tool + " 仅允许安全的只读诊断命令"
+				return c
+			}
+		}
 	case "arcssh_sftp_write", "arcssh_sftp_relay":
-		c.Required, c.Risk = "write", "write"
-		if sensitive(target) {
-			c.Required, c.Risk = "full", "high_risk"
+		c.Required, c.Risk, c.RiskLevel = "write", "write", "medium"
+		cleaned := path.Clean(strings.TrimSpace(target))
+		if riskIsCriticalWritePath(cleaned) {
+			c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "critical"
+			c.Reasons = append(c.Reasons, "目标为防锁死核心配置、凭据或原始块设备路径")
+			c.SaferSuggestion = "写入此路径可能造成连接锁死或不可逆损毁，请先备份并保持第二条活跃会话"
+			c.RequireConfirmWord = "CONFIRM"
+		} else if sensitive(target) {
+			c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "high"
 			c.Reasons = append(c.Reasons, "目标为系统敏感路径")
 		}
 	case "arcssh_exec", "arcssh_exec_start":
-		if !isSafeReadCommand(command) {
-			c.Required, c.Risk = "write", "write"
-			c.Reasons = append(c.Reasons, "命令包含变更、管道或非常规只读操作")
-		}
-		for _, tok := range strings.Fields(command) {
-			if sensitiveCredentialArg(tok) {
-				c.Required, c.Risk = "full", "high_risk"
-				c.Reasons = append(c.Reasons, "命令访问系统敏感凭据路径")
-				break
-			}
-		}
-		if destructive.MatchString(command) || codeExecBypass.MatchString(command) || sensitiveWriteTarget(command) ||
-			(strings.Contains(strings.ToUpper(command), "DELETE ") && !strings.Contains(strings.ToUpper(command), " WHERE ")) {
-			c.Required, c.Risk = "full", "high_risk"
-			c.Reasons = append(c.Reasons, "命令包含破坏性、间接执行或特权操作")
-		}
-		c.Irreversible = irreversible.MatchString(command)
+		acc, hasErr := classifyShellCommand(command)
+		applyRiskAcc(&c, acc, hasErr)
+		c.Irreversible = acc.level >= riskCritical || irreversible.MatchString(command)
 	default:
 		c.Deny = "unknown tool"
 		return c
 	}
+
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
@@ -192,7 +154,39 @@ func Classify(tool, command, target, arguments string, rules []model.McpCustomRu
 			return c
 		}
 		c.Risk = "high_risk"
+		if c.RiskLevel == "" || c.RiskLevel == "low" || c.RiskLevel == "medium" {
+			c.RiskLevel = "high"
+		}
 		c.Force = true
 	}
 	return c
+}
+
+func applyRiskAcc(c *Classification, acc riskAcc, hasErr bool) {
+	lvl := acc.level
+	if hasErr && lvl < riskHigh {
+		lvl = riskHigh
+	}
+	switch lvl {
+	case riskLow:
+		c.Required, c.Risk, c.RiskLevel = "read", "read", "low"
+	case riskMedium:
+		c.Required, c.Risk, c.RiskLevel = "write", "write", "medium"
+	case riskHigh:
+		c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "high"
+	case riskCritical:
+		c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "critical"
+		c.RequireConfirmWord = "CONFIRM"
+	}
+	for _, e := range acc.es {
+		c.Reasons = append(c.Reasons, e.why)
+	}
+	if len(c.Reasons) == 0 && lvl >= riskMedium {
+		c.Reasons = append(c.Reasons, "命令包含变更、写入、提权或不可审阅操作")
+	}
+	if hint := acc.saferHint(); hint != "" {
+		c.SaferSuggestion = hint
+	} else if lvl == riskCritical {
+		c.SaferSuggestion = "极高危操作不可逆或可能中断连接，请先核实命令参数并做好备份再输入 CONFIRM 确认"
+	}
 }

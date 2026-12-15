@@ -24,24 +24,27 @@ type run struct {
 	sessionID string
 	driverID  string
 	view      model.PiRunView
+	tracker   *runStatusTracker
 	cancel    context.CancelFunc
 	done      chan struct{}
 }
 
 type Runtime struct {
-	Config           *Config
-	dir              string
-	bridge           *mcpbridge.Server
-	root             context.Context
-	emit             func(string, any)
-	mu               sync.Mutex
-	sessionMu        sync.Mutex
-	modelCacheMu     sync.Mutex
-	modelCache       map[string]model.AgentModelListResult
-	runs             map[string]*run
-	history          []string
-	binary           string
-	systemSkillRoots []skillRoot
+	Config                    *Config
+	dir                       string
+	bridge                    *mcpbridge.Server
+	root                      context.Context
+	emit                      func(string, any)
+	longWaitThreshold         time.Duration
+	ExternalPermissionHandler ExternalPermissionHandler
+	mu                        sync.Mutex
+	sessionMu                 sync.Mutex
+	modelCacheMu              sync.Mutex
+	modelCache                map[string]model.AgentModelListResult
+	runs                      map[string]*run
+	history                   []string
+	binary                    string
+	systemSkillRoots          []skillRoot
 }
 
 func New(root context.Context, dir string, b *mcpbridge.Server, emit func(string, any)) *Runtime {
@@ -67,15 +70,36 @@ func (r *Runtime) Get(id string) (model.PiRunView, error) {
 	return v.view, nil
 }
 
+func (r *Runtime) longWaitDuration() time.Duration {
+	if r != nil && r.longWaitThreshold > 0 {
+		return r.longWaitThreshold
+	}
+	return DefaultLongWaitThreshold
+}
+
+func (r *Runtime) trackerForRun(id string) *runStatusTracker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if v := r.runs[id]; v != nil {
+		return v.tracker
+	}
+	return nil
+}
+
 func (r *Runtime) Abort(id string) error {
 	r.mu.Lock()
 	v, ok := r.runs[id]
+	var tracker *runStatusTracker
 	if ok && v.view.Status == "running" {
+		tracker = v.tracker
 		v.cancel()
 	}
 	r.mu.Unlock()
 	if !ok {
 		return errors.New("unknown agent run")
+	}
+	if tracker != nil {
+		tracker.onStopping()
 	}
 	<-v.done
 	return nil
@@ -276,10 +300,12 @@ func (r *Runtime) Start(req model.PiRunRequest, hosts []model.HostSummary) (stri
 
 	id := uuid.NewString()
 	ctx, cancel := context.WithCancel(r.root)
+	tracker := newRunStatusTracker(id, sessionRec.ID, r.longWaitDuration(), r.emit)
 	v := &run{
 		sessionID: sessionRec.ID,
 		driverID:  driver.ID,
 		view:      model.PiRunView{RunID: id, Status: "running", StartedAt: time.Now().UnixMilli()},
+		tracker:   tracker,
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
@@ -292,6 +318,7 @@ func (r *Runtime) Start(req model.PiRunRequest, hosts []model.HostSummary) (stri
 	}
 	r.runs[id] = v
 	r.mu.Unlock()
+	tracker.start()
 
 	go func() {
 		defer close(v.done)
@@ -373,11 +400,27 @@ func (r *Runtime) Start(req model.PiRunRequest, hosts []model.HostSummary) (stri
 		}
 
 		cancel()
+		finalStatus := RunStatusCompleted
+		switch status {
+		case "aborted":
+			finalStatus = RunStatusStopped
+		case "error":
+			finalStatus = RunStatusFailed
+		}
+		tracker.finish(finalStatus, msgErr)
+		inTok, outTok, _, _ := tracker.snapshotUsage()
 		kind := "agent_end"
 		if status == "error" {
 			kind = "error"
 		}
-		r.emit("pi:event", model.PiRunEvent{RunID: id, Type: kind, Error: msgErr, IsError: status == "error"})
+		r.emit("pi:event", model.PiRunEvent{
+			RunID:        id,
+			Type:         kind,
+			Error:        msgErr,
+			IsError:      status == "error",
+			InputTokens:  inTok,
+			OutputTokens: outTok,
+		})
 	}()
 	return id, nil
 }

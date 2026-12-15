@@ -3,6 +3,7 @@ package mcpbridge
 import (
 	"arcssh/internal/mcpcore"
 	"arcssh/internal/model"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -24,11 +25,12 @@ import (
 )
 
 const (
-	maxDiagLogs        = 100
-	authFailWindow     = 60 * time.Second
-	authFailThreshold  = 10
-	authLockoutPeriod  = 60 * time.Second
-	maxTrackedAuthIPs  = 256
+	maxDiagLogs       = 100
+	authFailWindow    = 60 * time.Second
+	authFailThreshold = 10
+	authLockoutPeriod = 60 * time.Second
+	maxTrackedAuthIPs = 256
+	maxBridgeSessions = 1024
 )
 
 type authFailRecord struct {
@@ -84,6 +86,7 @@ type Server struct {
 	httpCfg                  model.McpHTTPConfig
 	external, token, httpErr string
 	runs                     map[string]scoped
+	sessions                 map[string]time.Time
 	diag                     []string
 	authFails                map[string]authFailRecord
 	configMu                 sync.Mutex
@@ -101,6 +104,7 @@ func New(ctx context.Context, dir string, e *mcpcore.Engine, maxEditMB func() in
 		maxEditMB: maxEditMB,
 		external:  token(),
 		runs:      map[string]scoped{},
+		sessions:  map[string]time.Time{},
 		diag:      make([]string, 0, maxDiagLogs),
 		authFails: map[string]authFailRecord{},
 	}
@@ -382,6 +386,16 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 				http.Error(w, "Invalid request body", 400)
 				return
 			}
+			reqSessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+			isInit := isInitializeRPC(raw)
+			if reqSessionID != "" && !isInit {
+				if !b.touchSession(reqSessionID) {
+					b.addDiag("rejected stale Mcp-Session-Id (404)")
+					http.Error(w, "Session not found", http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Mcp-Session-Id", reqSessionID)
+			}
 			requestCtx := r.Context()
 			if runCtx != nil {
 				var stop context.CancelFunc
@@ -395,6 +409,10 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 				}
 			}
 			result := b.engine.Handle(requestCtx, caller, raw)
+			if isInit && result != nil {
+				sid := b.createSession()
+				w.Header().Set("Mcp-Session-Id", sid)
+			}
 			if result == nil {
 				w.WriteHeader(202)
 				return
@@ -567,6 +585,50 @@ func (b *Server) Status(binary, stableBinary string, stableInstalled bool) model
 		s.HTTPEndpoint = "http://" + b.http.addr + httpPath
 	}
 	return s
+}
+
+func isInitializeRPC(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var head struct {
+		Method string `json:"method"`
+	}
+	return json.Unmarshal(trimmed, &head) == nil && head.Method == "initialize"
+}
+
+func (b *Server) createSession() string {
+	sid := token()
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.sessions) >= maxBridgeSessions {
+		// Evict oldest session when reaching capacity.
+		var oldestID string
+		var oldestTime time.Time
+		for k, ts := range b.sessions {
+			if oldestID == "" || ts.Before(oldestTime) {
+				oldestID = k
+				oldestTime = ts
+			}
+		}
+		if oldestID != "" {
+			delete(b.sessions, oldestID)
+		}
+	}
+	b.sessions[sid] = now
+	return sid
+}
+
+func (b *Server) touchSession(sid string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.sessions[sid]; !ok {
+		return false
+	}
+	b.sessions[sid] = time.Now()
+	return true
 }
 
 func (b *Server) Close() error {

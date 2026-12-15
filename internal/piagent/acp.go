@@ -694,6 +694,7 @@ func (r *Runtime) runACPSession(
 	}
 
 	// Step 4: Stream session/update notifications & handle reverse requests until promptID settles.
+	tracker := r.trackerForRun(runID)
 	for {
 		msg, rErr := client.readNext(ctx)
 		if rErr != nil {
@@ -702,6 +703,9 @@ func (r *Runtime) runACPSession(
 		if jsonIDEquals(msg.ID, promptID) {
 			if msg.Error != nil {
 				return externalSessionID, fmt.Errorf("ACP prompt 错误: %s", msg.Error.Message)
+			}
+			if u, inc := extractACPUsage(msg.Result); u != nil && tracker != nil {
+				tracker.recordUsage(u, inc)
 			}
 			// Some agents return final text in result.text when not streamed via chunks.
 			var res struct {
@@ -712,6 +716,9 @@ func (r *Runtime) runACPSession(
 				hasText := r.runs[runID] != nil && r.runs[runID].text.Len() > 0
 				r.mu.Unlock()
 				if !hasText {
+					if tracker != nil {
+						tracker.onText()
+					}
 					r.recordRunText(runID, res.Text)
 					r.emit("pi:event", model.PiRunEvent{RunID: runID, Type: "text_delta", Text: res.Text})
 				}
@@ -719,35 +726,10 @@ func (r *Runtime) runACPSession(
 			return externalSessionID, nil
 		}
 
-		// Handle ACP reverse permission requests safely (fail-closed in read-only mode).
+		// Handle ACP reverse permission requests strictly: never bypass the 7-layer SSH MCP gateway
+		// for external non-arcssh_* tools even when AllowWrites=true.
 		if msg.Method == "session/request_permission" && len(msg.ID) > 0 {
-			var req struct {
-				Options []struct {
-					OptionID string `json:"optionId"`
-					Kind     string `json:"kind"`
-				} `json:"options"`
-			}
-			_ = json.Unmarshal(msg.Params, &req)
-			chosen := ""
-			if writes {
-				for _, opt := range req.Options {
-					if opt.Kind == "allow_once" || strings.HasPrefix(opt.Kind, "allow") {
-						chosen = opt.OptionID
-						break
-					}
-				}
-			}
-			var outcome map[string]any
-			if chosen != "" {
-				outcome = map[string]any{"outcome": "selected", "optionId": chosen}
-			} else {
-				outcome = map[string]any{"outcome": "cancelled"}
-			}
-			_ = client.sendJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      msg.ID,
-				"result":  map[string]any{"outcome": outcome},
-			})
+			r.handleACPPermissionRequest(ctx, client, runID, tracker, writes, msg.ID, msg.Params)
 			continue
 		}
 
@@ -755,6 +737,150 @@ func (r *Runtime) runACPSession(
 			r.handleACPUpdate(runID, msg.Params)
 		}
 	}
+}
+
+func isControlledArcSSHTool(rawName string) bool {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if name == "" {
+		return false
+	}
+	for _, prefix := range []string{"mcp__arcssh__", "arcssh/", "arcssh:"} {
+		if trimmed, ok := strings.CutPrefix(name, prefix); ok {
+			name = trimmed
+			break
+		}
+	}
+	if !strings.HasPrefix(name, "arcssh_") || len(name) <= len("arcssh_") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runtime) handleACPPermissionRequest(
+	ctx context.Context,
+	client *acpSessionClient,
+	runID string,
+	tracker *runStatusTracker,
+	writes bool,
+	msgID json.RawMessage,
+	params json.RawMessage,
+) {
+	var req struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			ToolCallID string          `json:"toolCallId"`
+			Title      string          `json:"title"`
+			Name       string          `json:"name"`
+			Kind       string          `json:"kind"`
+			RawInput   json.RawMessage `json:"rawInput"`
+		} `json:"toolCall"`
+		ToolName string          `json:"toolName"`
+		Name     string          `json:"name"`
+		Title    string          `json:"title"`
+		Kind     string          `json:"kind"`
+		RawInput json.RawMessage `json:"rawInput"`
+		Options  []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+			Name     string `json:"name"`
+		} `json:"options"`
+	}
+	_ = json.Unmarshal(params, &req)
+
+	toolName := strings.TrimSpace(req.ToolCall.Name)
+	if toolName == "" {
+		toolName = strings.TrimSpace(req.ToolName)
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(req.Name)
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(req.ToolCall.Title)
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(req.Title)
+	}
+	opKind := strings.TrimSpace(req.ToolCall.Kind)
+	if opKind == "" {
+		opKind = strings.TrimSpace(req.Kind)
+	}
+	rawInput := req.ToolCall.RawInput
+	if len(rawInput) == 0 {
+		rawInput = req.RawInput
+	}
+
+	if tracker != nil {
+		tracker.onNeedsApproval(toolName, opKind)
+	}
+
+	controlled := isControlledArcSSHTool(toolName)
+	allowed := false
+	if controlled {
+		// Controlled arcssh_* tools are still gated by mcpbridge & mcpcore's 7-layer ACLs and desktop approvals.
+		allowed = writes
+	} else if r.ExternalPermissionHandler != nil {
+		ok, err := r.ExternalPermissionHandler(ctx, ExternalPermissionRequest{
+			RunID:      runID,
+			SessionID:  req.SessionID,
+			ToolCallID: req.ToolCall.ToolCallID,
+			ToolName:   toolName,
+			Kind:       opKind,
+			RawInput:   rawInput,
+		})
+		allowed = err == nil && ok
+	}
+
+	chosen := ""
+	if allowed {
+		for _, opt := range req.Options {
+			if opt.Kind == "allow_once" {
+				chosen = opt.OptionID
+				break
+			}
+		}
+		if chosen == "" {
+			for _, opt := range req.Options {
+				if strings.HasPrefix(opt.Kind, "allow") && opt.Kind != "allow_always" {
+					chosen = opt.OptionID
+					break
+				}
+			}
+		}
+	}
+
+	var outcome map[string]any
+	if chosen != "" {
+		outcome = map[string]any{"outcome": "selected", "optionId": chosen}
+	} else {
+		rejectOpt := ""
+		for _, opt := range req.Options {
+			if opt.Kind == "reject_once" || opt.Kind == "reject" || opt.Kind == "deny" {
+				rejectOpt = opt.OptionID
+				break
+			}
+		}
+		if rejectOpt != "" {
+			outcome = map[string]any{"outcome": "selected", "optionId": rejectOpt}
+		} else {
+			outcome = map[string]any{"outcome": "cancelled"}
+		}
+		allowed = false
+	}
+
+	if tracker != nil {
+		tracker.onApprovalSettled(allowed, toolName)
+	}
+	_ = client.sendJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      msgID,
+		"result":  map[string]any{"outcome": outcome},
+	})
 }
 
 func (r *Runtime) handleACPUpdate(runID string, params json.RawMessage) {
@@ -810,16 +936,27 @@ func (r *Runtime) handleACPUpdate(runID string, params json.RawMessage) {
 		text = extractACPText(envelope.Content)
 	}
 
+	tracker := r.trackerForRun(runID)
+	if uUsage, inc := extractACPUsage(params); uUsage != nil && tracker != nil {
+		tracker.recordUsage(uUsage, inc)
+	}
+
 	switch kind {
 	case "agent_message_chunk", "text_delta", "message":
 		if text == "" {
 			return
+		}
+		if tracker != nil {
+			tracker.onText()
 		}
 		r.recordRunText(runID, text)
 		r.emit("pi:event", model.PiRunEvent{RunID: runID, Type: "text_delta", Text: text})
 	case "agent_thought_chunk", "thinking_delta", "thought":
 		if text == "" {
 			return
+		}
+		if tracker != nil {
+			tracker.onThinking()
 		}
 		r.recordRunThinking(runID, text)
 		r.emit("pi:event", model.PiRunEvent{RunID: runID, Type: "thinking_delta", Text: text})
@@ -834,6 +971,9 @@ func (r *Runtime) handleACPUpdate(runID string, params json.RawMessage) {
 		argsJSON := "{}"
 		if len(u.RawInput) > 0 {
 			argsJSON = string(u.RawInput)
+		}
+		if tracker != nil {
+			tracker.onToolStart(toolName)
 		}
 		r.recordRunToolStart(runID, u.ToolCallID, toolName, argsJSON)
 		r.emit("pi:event", model.PiRunEvent{
@@ -856,6 +996,9 @@ func (r *Runtime) handleACPUpdate(runID string, params json.RawMessage) {
 				toolName = u.Title
 			}
 			r.recordRunToolEnd(runID, u.ToolCallID, toolName, resText, isErr)
+			if tracker != nil {
+				tracker.onToolEnd()
+			}
 			r.emit("pi:event", model.PiRunEvent{
 				RunID:      runID,
 				Type:       "tool_call_end",

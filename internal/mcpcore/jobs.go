@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -47,8 +48,12 @@ func (j *execJob) appendOutput(chunk string) {
 	j.totalBytes += int64(len(chunk))
 	if len(j.buf) > maxJobBufferBytes {
 		excess := len(j.buf) - maxJobBufferBytes
-		// Copy tail into fresh slice to release old backing array if oversized.
-		next := make([]byte, maxJobBufferBytes)
+		// Advance excess to the next valid UTF-8 rune start so retained tail never begins mid-rune.
+		for excess < len(j.buf) && !utf8.RuneStart(j.buf[excess]) {
+			excess++
+		}
+		remain := len(j.buf) - excess
+		next := make([]byte, remain)
 		copy(next, j.buf[excess:])
 		j.buf = next
 		j.baseOffset += int64(excess)
@@ -202,28 +207,54 @@ func (m *ExecJobManager) Poll(callerSource, jobID string, offsetBytes int64, max
 	if startIdx > len(job.buf) {
 		startIdx = len(job.buf)
 	}
+	for startIdx > 0 && startIdx < len(job.buf) && !utf8.RuneStart(job.buf[startIdx]) {
+		startIdx++
+	}
 	endIdx := startIdx + maxBytes
 	if endIdx > len(job.buf) {
 		endIdx = len(job.buf)
+	}
+	if endIdx < len(job.buf) {
+		for endIdx > startIdx && !utf8.RuneStart(job.buf[endIdx]) {
+			endIdx--
+		}
+		// Prevent stalling if maxBytes is smaller than a single multi-byte rune.
+		if endIdx == startIdx && startIdx < len(job.buf) {
+			_, runeSize := utf8.DecodeRune(job.buf[startIdx:])
+			if runeSize > 0 && startIdx+runeSize <= len(job.buf) {
+				endIdx = startIdx + runeSize
+			} else {
+				endIdx = startIdx + 1
+			}
+		}
+	} else if job.status == "running" && endIdx > startIdx {
+		// Hold back incomplete trailing multi-byte UTF-8 rune prefix until remaining bytes arrive.
+		tailStart := endIdx - 1
+		for tailStart > startIdx && endIdx-tailStart < utf8.UTFMax && !utf8.RuneStart(job.buf[tailStart]) {
+			tailStart--
+		}
+		if utf8.RuneStart(job.buf[tailStart]) && !utf8.FullRune(job.buf[tailStart:endIdx]) {
+			endIdx = tailStart
+		}
 	}
 	chunk := string(job.buf[startIdx:endIdx])
 	nextOffset := job.baseOffset + int64(endIdx)
 	completed := job.status != "running"
 
 	res := map[string]any{
-		"jobId":           job.id,
-		"hostId":          job.hostID,
-		"hostName":        job.hostName,
-		"status":          job.status,
-		"completed":       completed,
-		"exitCode":        job.exitCode,
-		"output":          chunk,
-		"nextOffset":      nextOffset,
+		"jobId":            job.id,
+		"hostId":           job.hostID,
+		"hostName":         job.hostName,
+		"status":           job.status,
+		"completed":        completed,
+		"exitCode":         job.exitCode,
+		"output":           chunk,
+		"nextOffset":       nextOffset,
 		"outputBaseOffset": job.baseOffset,
-		"totalBytes":      job.totalBytes,
-		"outputTruncated": outputTruncated,
-		"hasMore":         endIdx < len(job.buf),
-		"startedAt":       job.startedAt,
+		"totalBytes":       job.totalBytes,
+		"outputTruncated":  outputTruncated,
+		"hasMore":          endIdx < len(job.buf),
+		"startedAt":        job.startedAt,
 	}
 	if job.endedAt > 0 {
 		res["endedAt"] = job.endedAt
