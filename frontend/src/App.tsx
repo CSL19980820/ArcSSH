@@ -32,6 +32,7 @@ import {
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore, type GlobalActiveView } from '@/stores/uiStore'
 import type { QuickConnectRequest, SftpConflictItem, UpdateApplyStatus } from '@/types/arcssh'
+import { preloadPiAgentDrawer } from '@/components/pi/preloadDrawer'
 import { TitleBar } from '@/components/chrome/TitleBar'
 import { HostManagerView } from '@/components/host/HostManagerView'
 import { VaultNavSidebar } from '@/components/vault/VaultNavSidebar'
@@ -103,7 +104,7 @@ const LazyServiceMonitorView = lazy(() =>
   }))
 )
 const LazyPiAgentDrawer = lazy(() =>
-  import('@/components/pi/PiAgentDrawer').then((m) => ({ default: m.PiAgentDrawer }))
+  preloadPiAgentDrawer().then((m) => ({ default: m.PiAgentDrawer }))
 )
 const LazyMcpApprovalDialog = lazy(() =>
   import('@/components/mcp/McpApprovalDialog').then((m) => ({ default: m.McpApprovalDialog }))
@@ -732,20 +733,72 @@ const LazyModalsLayer = memo(function LazyModalsLayer() {
   )
 })
 
-/** AI 抽屉停泊保活槽：首次打开前零 chunk 加载；打开后持续保活以保留多轮上下文与流式输出 */
+function PiDrawerSkeleton() {
+  const width = useHostsStore((s) => s.prefs.aiDrawerWidth) || 420
+  return (
+    <aside
+      style={{ width: `${width}px` }}
+      className="flex h-full shrink-0 flex-col border-l border-line-subtle bg-surface-1"
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-line-subtle px-3">
+        <div className="h-4 w-28 animate-pulse rounded bg-hover" />
+        <div className="flex items-center gap-1.5">
+          <div className="size-5 animate-pulse rounded bg-hover" />
+          <div className="size-5 animate-pulse rounded bg-hover" />
+        </div>
+      </div>
+      <div className="flex-1 p-3">
+        <div className="h-20 animate-pulse rounded-md bg-surface-2" />
+      </div>
+    </aside>
+  )
+}
+
+/** AI 抽屉停泊保活槽：首屏稳定后静默预挂载隐藏态组件树，首次点击零挂载卡顿；打开后持续保活 */
 const LazyPiDrawerSlot = memo(function LazyPiDrawerSlot() {
   const open = useUiStore((s) => s.piDrawerOpen)
-  const [everOpened, setEverOpened] = useState(open)
+  const [premounted, setPremounted] = useState(open)
 
   useEffect(() => {
-    if (open && !everOpened) {
-      setEverOpened(true)
+    if (open && !premounted) {
+      setPremounted(true)
     }
-  }, [open, everOpened])
+  }, [open, premounted])
 
-  if (!everOpened) return null
+  useEffect(() => {
+    if (premounted) return
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    let cancelled = false
+    let idleId = 0
+    const mountSilently = () => {
+      void preloadPiAgentDrawer()
+        .then(() => {
+          if (!cancelled) setPremounted(true)
+        })
+        .catch(() => {})
+    }
+    const timerId = window.setTimeout(() => {
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(mountSilently, { timeout: 1200 })
+      } else {
+        mountSilently()
+      }
+    }, 450)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timerId)
+      if (idleId && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId)
+      }
+    }
+  }, [premounted])
+
+  if (!open && !premounted) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={open ? <PiDrawerSkeleton /> : null}>
       <LazyPiAgentDrawer />
     </Suspense>
   )
@@ -954,6 +1007,63 @@ export default function App() {
     useUiStore.getState().initAuthPromptEvents()
     useMcpStore.getState().initEvents()
     usePiStore.getState().initEvents()
+
+    // 分级空闲预热 AI 抽屉：
+    // 1) 首帧后 500ms 先完成纯本地轻量数据（代码分块、配置、磁盘模型缓存、历史会话与技能）；
+    // 2) 1800ms 空闲后再启动较重的后台 ACP 常驻进程，避免刚启动就点助手按钮时抢占 CPU。
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    let lightTimer: number | null = null
+    let lightIdleId: number | null = null
+    let procTimer: number | null = null
+    let procIdleId: number | null = null
+
+    const warmupAiLight = () => {
+      void preloadPiAgentDrawer()
+      const pi = usePiStore.getState()
+      void pi
+        .loadStatusAndConfig()
+        .then(() => {
+          if (!alive) return
+          const st = usePiStore.getState()
+          if (st.activeDriverId && st.status?.available && st.models.length === 0 && !st.modelsLoading) {
+            void st.loadModels(st.activeDriverId, false).catch(() => {})
+          }
+        })
+        .catch(() => {})
+      if (pi.sessions.length === 0 && !pi.sessionsLoading) {
+        void pi.loadSessions('').catch(() => {})
+      }
+      if (pi.skills.length === 0 && !pi.skillsLoading) {
+        void pi.loadSkills().catch(() => {})
+      }
+    }
+
+    const warmupAiProcess = () => {
+      if (!alive) return
+      const st = usePiStore.getState()
+      if (st.activeDriverId && st.status?.available) {
+        void st.warmupDriver(st.activeDriverId)
+      }
+    }
+
+    lightTimer = window.setTimeout(() => {
+      if (typeof w.requestIdleCallback === 'function') {
+        lightIdleId = w.requestIdleCallback(warmupAiLight, { timeout: 1200 })
+      } else {
+        warmupAiLight()
+      }
+    }, 500)
+
+    procTimer = window.setTimeout(() => {
+      if (typeof w.requestIdleCallback === 'function') {
+        procIdleId = w.requestIdleCallback(warmupAiProcess, { timeout: 3000 })
+      } else {
+        warmupAiProcess()
+      }
+    }, 1800)
 
     // 初始化应用锁状态与订阅后端推送
     void vaultOpsApi
@@ -1223,6 +1333,14 @@ export default function App() {
 
     return () => {
       alive = false
+      if (lightTimer !== null) window.clearTimeout(lightTimer)
+      if (lightIdleId !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(lightIdleId)
+      }
+      if (procTimer !== null) window.clearTimeout(procTimer)
+      if (procIdleId !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(procIdleId)
+      }
       offAppLockStatus()
       offSftpConflict()
       offOsOpenDir()
@@ -1308,7 +1426,7 @@ export default function App() {
               <LazyVerticalTabRail />
             </Suspense>
           )}
-          <div className="min-w-0 flex-1 overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-hidden arc-pane-contain">
             <div
               className={
                 activeView === 'hosts'

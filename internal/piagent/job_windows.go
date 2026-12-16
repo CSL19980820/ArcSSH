@@ -96,6 +96,18 @@ func (p *process) waitExitError() error {
 	}
 }
 
+func (p *process) exited() bool {
+	if p == nil {
+		return true
+	}
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *process) close() error {
 	p.kill()
 	_ = p.in.Close()

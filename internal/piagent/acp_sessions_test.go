@@ -60,6 +60,50 @@ func TestMockACPHelper(t *testing.T) {
 				})
 				os.Exit(0)
 			}
+			if behavior == "empty_models" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"sessionId": "acp-empty-1"},
+				})
+				continue
+			}
+			if behavior == "filtered_and_dual_models" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId": "acp-dual-1",
+						"configOptions": []map[string]any{
+							{
+								"id":           "model",
+								"category":     "model",
+								"currentValue": "real-model-a",
+								"options": []map[string]any{
+									{
+										"group": "Google",
+										"options": []map[string]any{
+											{"value": "real-model-a", "name": "Real Model A", "description": "Primary"},
+											{"value": "hidden-model", "name": "Hidden", "hidden": true},
+											{"value": "disabled-model", "name": "Disabled", "disabled": true},
+											{"value": "deprecated-model", "name": "Deprecated", "deprecated": true},
+											{"value": "unavail-model", "name": "Unavailable", "available": false},
+											{"value": "upgrade-model", "name": "Upgrade", "requiresUpgrade": true},
+										},
+									},
+								},
+							},
+						},
+						"models": map[string]any{
+							"currentModelId": "legacy-should-be-ignored",
+							"availableModels": []map[string]any{
+								{"modelId": "legacy-should-be-ignored", "name": "Legacy Ignored"},
+							},
+						},
+					},
+				})
+				continue
+			}
 			if behavior == "legacy_models" {
 				write(map[string]any{
 					"jsonrpc": "2.0",
@@ -138,6 +182,98 @@ func TestMockACPHelper(t *testing.T) {
 			appliedModel = p.ModelID
 			write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
 		case "session/prompt":
+			if behavior == "rich_timeline" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"text":          "先查看计划并检查目标主机",
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "plan",
+							"entries": []map[string]any{
+								{"content": "检查端口监听", "priority": "high", "status": "completed"},
+								{"content": "生成诊断总结", "priority": "medium", "status": "in_progress"},
+							},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-rich-1",
+							"title":         "Inspect Nginx Config",
+							"kind":          "read",
+							"name":          "arcssh_sftp_read",
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "tc-rich-1",
+							"status":        "in_progress",
+							"rawInput":      map[string]any{"hostId": "h1", "remotePath": "/etc/nginx/nginx.conf"},
+							"content": []map[string]any{
+								{"type": "content", "content": map[string]any{"type": "text", "text": "reading..."}},
+							},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "tc-rich-1",
+							"status":        "completed",
+							"content": []map[string]any{
+								{"type": "diff", "path": "/etc/nginx/nginx.conf", "oldText": "port 80", "newText": "port 8080"},
+							},
+						},
+					},
+				})
+				// Deliberately leave tc-rich-2 without tool_call_end to verify auto-finalization at prompt completion.
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-rich-2",
+							"name":          "arcssh_host_status",
+							"rawInput":      map[string]any{"hostId": "h1"},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"text":          "排查完成",
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+			}
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -445,6 +581,7 @@ func TestACPStdioDriverModelsSwitchingAuthAndStderr(t *testing.T) {
 			doneCh <- ev
 		}
 	})
+	t.Cleanup(rt.Wait)
 
 	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
 		ID:       "mock-acp",
@@ -556,11 +693,12 @@ func TestACPStdioDriverModelsSwitchingAuthAndStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	authProbe, err := rt.ListDriverModels(context.Background(), "agy-auth-err", true)
-	if err != nil || !authProbe.AuthRequired || authProbe.LoginCmd != "agy acp --login" || !strings.Contains(authProbe.Warning, "agy acp --login") {
-		t.Fatalf("expected AuthRequired + LoginCmd + login hint on -32000 error, got %+v err=%v", authProbe, err)
+	if err != nil || !authProbe.AuthRequired || authProbe.Source != "auth-required" || len(authProbe.Models) != 0 ||
+		authProbe.LoginCmd != "agy acp --login" || !strings.Contains(authProbe.Warning, "agy acp --login") {
+		t.Fatalf("expected AuthRequired + Source=auth-required + zero fake models + login hint, got %+v err=%v", authProbe, err)
 	}
 
-	// 5. Unexpected process exit captures stderr tail instead of bare EOF.
+	// 5. Unexpected process exit captures stderr tail and returns zero fake models.
 	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
 		ID:       "stderr-acp",
 		Name:     "Broken ACP",
@@ -573,8 +711,95 @@ func TestACPStdioDriverModelsSwitchingAuthAndStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	brokenProbe, err := rt.ListDriverModels(context.Background(), "stderr-acp", true)
-	if err != nil || !strings.Contains(brokenProbe.Warning, "simulated fatal startup error: invalid token") {
-		t.Fatalf("expected stderr detail captured in warning, got %+v err=%v", brokenProbe, err)
+	if err != nil || brokenProbe.Source != "error" || len(brokenProbe.Models) != 0 ||
+		!strings.Contains(brokenProbe.Warning, "simulated fatal startup error: invalid token") {
+		t.Fatalf("expected error source + zero fake models + stderr detail, got %+v err=%v", brokenProbe, err)
+	}
+
+	// 5b. Empty model list from successful handshake returns Source="empty" and zero models.
+	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
+		ID:       "empty-acp",
+		Name:     "Empty ACP",
+		Protocol: "acp-stdio",
+		Command:  os.Args[0],
+		Args:     []string{"-test.run=^TestMockACPHelper$"},
+		Env:      map[string]string{"MOCK_ACP_TEST_MODE": "1", "MOCK_ACP_BEHAVIOR": "empty_models"},
+		Enabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emptyProbe, err := rt.ListDriverModels(context.Background(), "empty-acp", true)
+	if err != nil || emptyProbe.Source != "empty" || len(emptyProbe.Models) != 0 {
+		t.Fatalf("expected empty source and zero models, got %+v err=%v", emptyProbe, err)
+	}
+
+	// 5c. configOptions takes strict precedence over legacy models and filters hidden/disabled/deprecated entries.
+	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
+		ID:       "dual-acp",
+		Name:     "Dual ACP",
+		Protocol: "acp-stdio",
+		Command:  os.Args[0],
+		Args:     []string{"-test.run=^TestMockACPHelper$"},
+		Env:      map[string]string{"MOCK_ACP_TEST_MODE": "1", "MOCK_ACP_BEHAVIOR": "filtered_and_dual_models"},
+		Enabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dualProbe, err := rt.ListDriverModels(context.Background(), "dual-acp", true)
+	if err != nil || dualProbe.Source != "acp-live" || len(dualProbe.Models) != 1 ||
+		dualProbe.Models[0].ID != "real-model-a" || dualProbe.Models[0].Group != "Google" || dualProbe.Models[0].Description != "Primary" {
+		t.Fatalf("expected only filtered real-model-a without legacy merge, got %+v err=%v", dualProbe, err)
+	}
+
+	// 5d. Rich timeline events: plan, tool_call_update with diff, timeline blocks, and auto-closing open tool calls.
+	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
+		ID:       "rich-acp",
+		Name:     "Rich ACP",
+		Protocol: "acp-stdio",
+		Command:  os.Args[0],
+		Args:     []string{"-test.run=^TestMockACPHelper$"},
+		Env:      map[string]string{"MOCK_ACP_TEST_MODE": "1", "MOCK_ACP_BEHAVIOR": "rich_timeline"},
+		Enabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	richSess, err := rt.CreateSession("Rich Timeline", "h1", "rich-acp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Start(model.PiRunRequest{
+		Prompt:       "检查配置",
+		HostIDs:      []string{"h1"},
+		ActiveHostID: "h1",
+		SessionID:    richSess.ID,
+		DriverID:     "rich-acp",
+	}, []model.HostSummary{{ID: "h1", Name: "web-01"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case endEv := <-doneCh:
+		if endEv.Type != "agent_end" || endEv.IsError {
+			t.Fatalf("unexpected rich timeline end event: %+v", endEv)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for rich timeline run")
+	}
+	_, richMsgs, err := rt.GetSessionMessages(richSess.ID)
+	if err != nil || len(richMsgs) != 2 {
+		t.Fatalf("expected 2 persisted messages, got %+v err=%v", richMsgs, err)
+	}
+	ast := richMsgs[1]
+	if len(ast.Plan) != 2 || ast.Plan[0].Status != "completed" {
+		t.Fatalf("expected persisted plan entries, got %+v", ast.Plan)
+	}
+	if len(ast.ToolCalls) != 2 || ast.ToolCalls[0].Title != "Inspect Nginx Config" || ast.ToolCalls[0].Kind != "read" ||
+		!strings.Contains(ast.ToolCalls[0].ResultText, "/etc/nginx/nginx.conf") ||
+		ast.ToolCalls[1].Status != "done" {
+		t.Fatalf("expected updated diff & auto-closed second tool call, got %+v", ast.ToolCalls)
+	}
+	if len(ast.Blocks) != 4 || ast.Blocks[0].Type != "thinking" || ast.Blocks[1].Type != "tool" ||
+		ast.Blocks[2].Type != "tool" || ast.Blocks[3].Type != "text" {
+		t.Fatalf("unexpected persisted timeline block order: %+v", ast.Blocks)
 	}
 
 	// 6. On Windows, verify .cmd batch scripts execute cleanly via cmd.exe wrapping.

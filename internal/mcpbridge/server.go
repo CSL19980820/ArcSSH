@@ -73,6 +73,121 @@ type scoped struct {
 	caller mcpcore.Caller
 	ctx    context.Context
 	cancel context.CancelFunc
+	active bool
+}
+
+// PiTokenLease manages a reusable bearer token bound to a persistent ACP agent process.
+// Between runs the lease stays inactive with zero host access and read-only mode so an idle
+// background agent can never invoke ArcSSH MCP tools outside an explicit user run.
+type PiTokenLease struct {
+	srv      *Server
+	key      string
+	endpoint Endpoint
+	mu       sync.Mutex
+	closed   bool
+	stopLink func() bool
+}
+
+func (l *PiTokenLease) Endpoint() Endpoint {
+	if l == nil {
+		return Endpoint{}
+	}
+	return l.endpoint
+}
+
+func (l *PiTokenLease) BeginRun(runCtx context.Context, ids []string, writes bool) func() {
+	if l == nil || l.srv == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return func() {}
+	}
+	if l.stopLink != nil {
+		l.stopLink()
+		l.stopLink = nil
+	}
+	ctx, cancel := context.WithCancel(l.srv.root)
+	if runCtx != nil {
+		stop := context.AfterFunc(runCtx, cancel)
+		l.stopLink = stop
+	}
+	l.srv.mu.Lock()
+	if prev, ok := l.srv.runs[l.key]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	l.srv.runs[l.key] = scoped{
+		caller: mcpcore.Caller{
+			Source:    "pi-agent",
+			Transport: "pi",
+			HostIDs:   slices.Clone(ids),
+			ReadOnly:  !writes,
+		},
+		ctx:    ctx,
+		cancel: cancel,
+		active: true,
+	}
+	l.srv.mu.Unlock()
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(l.EndRun)
+	}
+}
+
+func (l *PiTokenLease) EndRun() {
+	if l == nil || l.srv == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.stopLink != nil {
+		l.stopLink()
+		l.stopLink = nil
+	}
+	closed := l.closed
+	l.mu.Unlock()
+
+	l.srv.mu.Lock()
+	if prev, ok := l.srv.runs[l.key]; ok {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if !closed {
+			l.srv.runs[l.key] = scoped{
+				caller: mcpcore.Caller{Source: "pi-agent", Transport: "pi", ReadOnly: true},
+				active: false,
+			}
+		} else {
+			delete(l.srv.runs, l.key)
+		}
+	}
+	l.srv.mu.Unlock()
+}
+
+func (l *PiTokenLease) Close() {
+	if l == nil || l.srv == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	if l.stopLink != nil {
+		l.stopLink()
+		l.stopLink = nil
+	}
+	l.mu.Unlock()
+
+	l.srv.mu.Lock()
+	if prev, ok := l.srv.runs[l.key]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	delete(l.srv.runs, l.key)
+	l.srv.mu.Unlock()
 }
 
 type Server struct {
@@ -343,6 +458,7 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 			b.mu.RLock()
 			var caller mcpcore.Caller
 			var runCtx context.Context
+			var idlePiLease bool
 			switch {
 			case httpMode && match(b.token, auth):
 				caller.Source = "http-mcp"
@@ -354,7 +470,11 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 				if scope, found := b.runs[auth]; found {
 					caller = scope.caller
 					caller.Transport = "pi"
-					runCtx = scope.ctx
+					if scope.active {
+						runCtx = scope.ctx
+					} else {
+						idlePiLease = true
+					}
 				}
 			}
 			b.mu.RUnlock()
@@ -384,6 +504,15 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(model.EditRequestBytes(b.maxEditMB()))))
 			if err != nil {
 				http.Error(w, "Invalid request body", 400)
+				return
+			}
+			// An idle warm ACP lease may complete static MCP handshake / tool discovery
+			// (initialize, notifications/initialized, tools/list, ping) so arcssh_* tools
+			// stay registered on warm processes, while every tool/resource execution stays
+			// strictly fail-closed (401) outside an active run.
+			if idlePiLease && !isSafeIdleMetadataRPC(raw) {
+				b.addDiag("rejected idle warm-lease tool execution (401)")
+				http.Error(w, "Unauthorized", 401)
 				return
 			}
 			reqSessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
@@ -439,8 +568,32 @@ func (b *Server) RegisterPiRunToken(ids []string, writes bool) (Endpoint, func()
 	}
 	key := token()
 	ctx, cancel := context.WithCancel(b.root)
-	b.runs[key] = scoped{mcpcore.Caller{Source: "pi-agent", Transport: "pi", HostIDs: slices.Clone(ids), ReadOnly: !writes}, ctx, cancel}
+	b.runs[key] = scoped{
+		caller: mcpcore.Caller{Source: "pi-agent", Transport: "pi", HostIDs: slices.Clone(ids), ReadOnly: !writes},
+		ctx:    ctx,
+		cancel: cancel,
+		active: true,
+	}
 	return Endpoint{"http://" + b.bridge.addr + "/mcp", key}, func() { b.mu.Lock(); delete(b.runs, key); cancel(); b.mu.Unlock() }, nil
+}
+
+// RegisterManagedPiToken allocates a long-lived, initially inactive token lease for a warm ACP agent process.
+func (b *Server) RegisterManagedPiToken() (*PiTokenLease, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, errors.New("bridge closed")
+	}
+	key := token()
+	b.runs[key] = scoped{
+		caller: mcpcore.Caller{Source: "pi-agent", Transport: "pi", ReadOnly: true},
+		active: false,
+	}
+	return &PiTokenLease{
+		srv:      b,
+		key:      key,
+		endpoint: Endpoint{URL: "http://" + b.bridge.addr + "/mcp", Token: key},
+	}, nil
 }
 
 func (b *Server) Rotate() error {
@@ -598,6 +751,36 @@ func isInitializeRPC(raw []byte) bool {
 	return json.Unmarshal(trimmed, &head) == nil && head.Method == "initialize"
 }
 
+// isSafeIdleMetadataRPC permits only single non-batch static MCP handshake/discovery requests
+// and benign notifications on an inactive warm Pi lease; any tool or resource execution
+// (tools/call, resources/read) is strictly rejected.
+func isSafeIdleMetadataRPC(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var head struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(trimmed, &head) != nil {
+		return false
+	}
+	switch head.Method {
+	case "initialize",
+		"notifications/initialized",
+		"notifications/cancelled",
+		"notifications/roots/list_changed",
+		"tools/list",
+		"resources/list",
+		"resources/templates/list",
+		"prompts/list",
+		"ping":
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Server) createSession() string {
 	sid := token()
 	now := time.Now()
@@ -637,7 +820,9 @@ func (b *Server) Close() error {
 	b.mu.Lock()
 	b.closed = true
 	for k, r := range b.runs {
-		r.cancel()
+		if r.cancel != nil {
+			r.cancel()
+		}
 		delete(b.runs, k)
 	}
 	h := b.http

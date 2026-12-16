@@ -81,6 +81,7 @@ type clientMeta struct {
 type Engine struct {
 	Policy     *Policy
 	Approvals  *Approvals
+	AskUser    *AskUserBroker
 	Audit      *Audit
 	Jobs       *ExecJobManager
 	Pseudonyms *Pseudonymizer
@@ -108,6 +109,7 @@ func NewEngine(dir string, emit func(string, any)) (*Engine, error) {
 	e := &Engine{
 		Policy:     policy,
 		Approvals:  NewApprovals(emit),
+		AskUser:    NewAskUserBroker(emit),
 		Audit:      &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
 		Jobs:       NewExecJobManager(),
 		Pseudonyms: NewPseudonymizer(),
@@ -129,6 +131,7 @@ func NewReadOnlyEngine(dir string) (*Engine, error) {
 	return &Engine{
 		Policy:     policy,
 		Approvals:  NewApprovals(nil),
+		AskUser:    NewAskUserBroker(nil),
 		Audit:      &Audit{Path: filepath.Join(dir, "mcp-audit.jsonl")},
 		Jobs:       NewExecJobManager(),
 		Pseudonyms: NewPseudonymizer(),
@@ -154,6 +157,7 @@ var Tools = []string{
 	"arcssh_exec_stop",
 	"arcssh_exec_batch_readonly",
 	"arcssh_open_terminal",
+	"arcssh_ask_user",
 }
 
 func (e *Engine) rememberClient(source, name, ver string) {
@@ -417,6 +421,29 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 	}()
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
+	}
+	if tool == "arcssh_ask_user" {
+		title, items, parseErr := parseAskUserPayload(raw)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if len(items) > 0 {
+			sum := strings.TrimSpace(items[0].Question)
+			if len([]rune(sum)) > 80 {
+				sum = string([]rune(sum)[:80]) + "…"
+			}
+			log.Summary = sum
+		}
+		p := e.Policy.Get()
+		class := Classify(tool, "", "", string(raw), p.CustomRules)
+		log.Risk = class.Risk
+		if class.Deny != "" {
+			return nil, errors.New(class.Deny)
+		}
+		if v, set := p.EnabledTools[tool]; set && !v {
+			return nil, errors.New("tool disabled by policy")
+		}
+		return e.callAskUser(ctx, c, title, items, &log)
 	}
 	var args Args
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
@@ -1120,4 +1147,194 @@ func (e *Engine) callExecBatchReadonly(ctx context.Context, c Caller, p model.Mc
 		"results":   items,
 	}
 	return e.sanitizeResult(c.Source, out, allSecrets), nil
+}
+
+func parseAskUserOptions(rawOpts []json.RawMessage) ([]model.AiQuestionOption, error) {
+	if len(rawOpts) > 12 {
+		return nil, errors.New("arcssh_ask_user supports at most 12 options per question")
+	}
+	out := make([]model.AiQuestionOption, 0, len(rawOpts))
+	for _, rawOpt := range rawOpts {
+		var strOpt string
+		if json.Unmarshal(rawOpt, &strOpt) == nil {
+			clean := strings.TrimSpace(strOpt)
+			if clean != "" {
+				out = append(out, model.AiQuestionOption{Label: clean})
+			}
+			continue
+		}
+		var objOpt struct {
+			Label       string `json:"label"`
+			Title       string `json:"title"`
+			Name        string `json:"name"`
+			Value       string `json:"value"`
+			Description string `json:"description"`
+			Desc        string `json:"desc"`
+		}
+		if err := json.Unmarshal(rawOpt, &objOpt); err != nil {
+			return nil, fmt.Errorf("invalid option in arcssh_ask_user: %w", err)
+		}
+		lbl := strings.TrimSpace(objOpt.Label)
+		if lbl == "" {
+			lbl = strings.TrimSpace(objOpt.Title)
+		}
+		if lbl == "" {
+			lbl = strings.TrimSpace(objOpt.Name)
+		}
+		if lbl == "" {
+			lbl = strings.TrimSpace(objOpt.Value)
+		}
+		if lbl == "" {
+			continue
+		}
+		desc := strings.TrimSpace(objOpt.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(objOpt.Desc)
+		}
+		out = append(out, model.AiQuestionOption{
+			Label:       lbl,
+			Description: desc,
+		})
+	}
+	return out, nil
+}
+
+func parseAskUserPayload(raw json.RawMessage) (string, []model.AiQuestionItem, error) {
+	type rawQuestion struct {
+		ID            string            `json:"id"`
+		Header        string            `json:"header"`
+		Question      string            `json:"question"`
+		Prompt        string            `json:"prompt"`
+		MultiSelect   *bool             `json:"multiSelect"`
+		MultiSnake    *bool             `json:"multi_select"`
+		IsMultiSelect *bool             `json:"is_multi_select"`
+		IsMultiCamel  *bool             `json:"isMultiSelect"`
+		AllowCustom   *bool             `json:"allowCustom"`
+		AllowSnake    *bool             `json:"allow_custom"`
+		Options       []json.RawMessage `json:"options"`
+	}
+	var envelope struct {
+		Title         string            `json:"title"`
+		Questions     []rawQuestion     `json:"questions"`
+		Header        string            `json:"header"`
+		Question      string            `json:"question"`
+		Prompt        string            `json:"prompt"`
+		MultiSelect   *bool             `json:"multiSelect"`
+		MultiSnake    *bool             `json:"multi_select"`
+		IsMultiSelect *bool             `json:"is_multi_select"`
+		IsMultiCamel  *bool             `json:"isMultiSelect"`
+		AllowCustom   *bool             `json:"allowCustom"`
+		AllowSnake    *bool             `json:"allow_custom"`
+		Options       []json.RawMessage `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return "", nil, err
+	}
+
+	pickBool := func(def bool, ptrs ...*bool) bool {
+		for _, p := range ptrs {
+			if p != nil {
+				return *p
+			}
+		}
+		return def
+	}
+
+	rawList := envelope.Questions
+	if len(rawList) == 0 && (strings.TrimSpace(envelope.Question) != "" || strings.TrimSpace(envelope.Prompt) != "") {
+		rawList = []rawQuestion{{
+			ID:            "q1",
+			Header:        envelope.Header,
+			Question:      envelope.Question,
+			Prompt:        envelope.Prompt,
+			MultiSelect:   envelope.MultiSelect,
+			MultiSnake:    envelope.MultiSnake,
+			IsMultiSelect: envelope.IsMultiSelect,
+			IsMultiCamel:  envelope.IsMultiCamel,
+			AllowCustom:   envelope.AllowCustom,
+			AllowSnake:    envelope.AllowSnake,
+			Options:       envelope.Options,
+		}}
+	}
+	if len(rawList) == 0 || len(rawList) > 6 {
+		return "", nil, errors.New("arcssh_ask_user requires between 1 and 6 questions")
+	}
+
+	items := make([]model.AiQuestionItem, 0, len(rawList))
+	seenIDs := map[string]bool{}
+	for idx, rq := range rawList {
+		qText := strings.TrimSpace(rq.Question)
+		if qText == "" {
+			qText = strings.TrimSpace(rq.Prompt)
+		}
+		if qText == "" {
+			return "", nil, fmt.Errorf("question %d requires non-empty text", idx+1)
+		}
+		opts, err := parseAskUserOptions(rq.Options)
+		if err != nil {
+			return "", nil, err
+		}
+		allowCustom := pickBool(true, rq.AllowCustom, rq.AllowSnake)
+		if len(opts) == 0 && !allowCustom {
+			return "", nil, fmt.Errorf("question %d requires at least 1 option or allowCustom=true", idx+1)
+		}
+		qID := strings.TrimSpace(rq.ID)
+		if qID == "" || seenIDs[qID] {
+			qID = fmt.Sprintf("q%d", idx+1)
+		}
+		seenIDs[qID] = true
+		items = append(items, model.AiQuestionItem{
+			ID:          qID,
+			Header:      strings.TrimSpace(rq.Header),
+			Question:    qText,
+			MultiSelect: pickBool(false, rq.MultiSelect, rq.MultiSnake, rq.IsMultiSelect, rq.IsMultiCamel),
+			AllowCustom: allowCustom,
+			Options:     opts,
+		})
+	}
+	return strings.TrimSpace(envelope.Title), items, nil
+}
+
+func (e *Engine) callAskUser(ctx context.Context, c Caller, title string, items []model.AiQuestionItem, log *model.McpAuditEntry) (any, error) {
+	if !e.AskUser.HasUI() {
+		return nil, errors.New("arcssh_ask_user requires an active ArcSSH desktop UI session")
+	}
+	req := model.AiQuestionRequest{
+		Source:    c.Source,
+		Title:     title,
+		Questions: items,
+	}
+	resp, err := e.AskUser.Wait(ctx, req, DefaultQuestionTimeout)
+	if err != nil {
+		log.Decision = "error"
+		return nil, err
+	}
+	log.Decision = "allowed"
+	log.ApprovalDecision = "auto"
+
+	if resp.Cancelled {
+		return e.sanitizeResult(c.Source, map[string]any{
+			"status":  "cancelled",
+			"answers": []any{},
+		}, nil), nil
+	}
+
+	ansByID := make(map[string]model.AiQuestionAnswer, len(resp.Answers))
+	for _, a := range resp.Answers {
+		ansByID[a.QuestionID] = a
+	}
+	formatted := make([]map[string]any, 0, len(items))
+	for _, q := range items {
+		a := ansByID[q.ID]
+		formatted = append(formatted, map[string]any{
+			"questionId": q.ID,
+			"question":   q.Question,
+			"selected":   a.Selected,
+			"customText": strings.TrimSpace(a.CustomText),
+		})
+	}
+	return e.sanitizeResult(c.Source, map[string]any{
+		"status":  "answered",
+		"answers": formatted,
+	}, nil), nil
 }

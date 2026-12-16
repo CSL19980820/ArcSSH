@@ -250,6 +250,26 @@ LangString STR_DETAIL_KEEP_SHORTCUT ${LANG_ENGLISH}     "Preserved existing Desk
 !macroend
 
 ; -----------------------------------------------------------------------------
+; Refresh Windows Explorer icon cache after fresh install / in-place update / uninstall
+; -----------------------------------------------------------------------------
+!macro REFRESH_SHELL_ICON_CACHE
+    ; SHCNE_UPDATEITEM (0x00002000) | SHCNF_PATHW (0x0005)
+    ${If} ${FileExists} "$INSTDIR\${PRODUCT_EXECUTABLE}"
+        System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, t "$INSTDIR\${PRODUCT_EXECUTABLE}", p 0)'
+    ${EndIf}
+    ${If} ${FileExists} "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
+        System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, t "$DESKTOP\${INFO_PRODUCTNAME}.lnk", p 0)'
+    ${EndIf}
+    ${If} ${FileExists} "$SMPROGRAMS\${INFO_PRODUCTNAME}\${INFO_PRODUCTNAME}.lnk"
+        System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, t "$SMPROGRAMS\${INFO_PRODUCTNAME}\${INFO_PRODUCTNAME}.lnk", p 0)'
+    ${EndIf}
+    ; SHCNE_UPDATEDIR (0x00001000) | SHCNF_PATHW (0x0005)
+    System::Call 'shell32::SHChangeNotify(i 0x00001000, i 0x0005, t "$DESKTOP", p 0)'
+    ; SHCNE_ASSOCCHANGED (0x08000000) | SHCNF_IDLIST (0x0000)
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
+!macroend
+
+; -----------------------------------------------------------------------------
 ; Helper: strip single trailing backslash from string on stack (for path compare)
 ; -----------------------------------------------------------------------------
 Function StripTrailingSlash
@@ -589,6 +609,14 @@ Section "$(STR_SEC_STARTMENU_NAME)" SecStartMenu
     CreateShortCut "$SMPROGRAMS\${INFO_PRODUCTNAME}\$(STR_UNINST_SHORTCUT).lnk" "$INSTDIR\uninstall.exe"
 SectionEnd
 
+Section -PostRefreshIcons
+    ${If} $IsUpdateMode == "0"
+    ${OrIf} $NeedUpdateMain == "1"
+        !insertmacro wails.setShellContext
+        !insertmacro REFRESH_SHELL_ICON_CACHE
+    ${EndIf}
+SectionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
     !insertmacro MUI_DESCRIPTION_TEXT ${SecCore}      "$(STR_SEC_CORE_DESC)"
     !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop}   "$(STR_SEC_DESKTOP_DESC)"
@@ -716,4 +744,7 @@ Section "Uninstall"
         DeleteRegKey HKLM "Software\${INFO_PRODUCTNAME}"
         DeleteRegKey HKCU "Software\${INFO_PRODUCTNAME}"
     !endif
+
+    !insertmacro wails.setShellContext
+    !insertmacro REFRESH_SHELL_ICON_CACHE
 SectionEnd

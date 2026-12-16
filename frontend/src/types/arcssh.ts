@@ -1103,6 +1103,8 @@ export interface PiModelInfo {
   id: string
   displayName: string
   provider: string
+  description?: string
+  group?: string
   thinkingLevels: string[]
 }
 
@@ -1115,6 +1117,7 @@ export interface PiRunRequest {
   thinkingLevel: string
   sessionId?: string
   driverId?: string
+  locale?: string
 }
 
 export interface PiRunEvent {
@@ -1125,17 +1128,33 @@ export interface PiRunEvent {
     | 'thinking_delta'
     | 'text_delta'
     | 'tool_call_start'
+    | 'tool_call_update'
     | 'tool_call_end'
+    | 'plan_update'
     | 'agent_end'
     | 'error'
   text?: string
   toolCallId?: string
   toolName?: string
+  title?: string
+  kind?: string
+  status?: string
   argsJson?: string
   resultText?: string
   isError?: boolean
+  durationMs?: number
+  plan?: AiPlanEntry[]
   inputTokens?: number
   outputTokens?: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  thoughtTokens?: number
+  contextUsed?: number
+  contextSize?: number
+  firstTokenMs?: number
+  stepCount?: number
+  usageIncomplete?: boolean
   error?: string
 }
 
@@ -1338,7 +1357,7 @@ export interface AgentModelListResult {
   models: PiModelInfo[]
   currentModel?: string
   thinkingLevels?: string[]
-  source: 'acp-live' | 'preset' | 'cached' | string
+  source: 'acp-live' | 'cached' | 'empty' | 'auth-required' | 'error' | 'preset' | string
   authRequired?: boolean
   loginCmd?: string
   warning?: string
@@ -1371,13 +1390,32 @@ export interface AiSessionSummary {
   messageCount: number
 }
 
+export interface AiPlanEntry {
+  content: string
+  priority?: string
+  status: 'pending' | 'in_progress' | 'completed' | string
+}
+
+export interface AiTimelineBlock {
+  id: string
+  type: 'thinking' | 'tool' | 'text'
+  text?: string
+  toolCallId?: string
+  startedAt?: number
+  endedAt?: number
+}
+
 export interface AiToolCall {
   id: string
   name: string
+  title?: string
+  kind?: string
   argsJson?: string
   resultText?: string
   isError?: boolean
   status?: 'running' | 'done' | 'error' | string
+  startedAt?: number
+  durationMs?: number
 }
 
 export interface AiMessage {
@@ -1387,6 +1425,20 @@ export interface AiMessage {
   thinking?: string
   createdAt: number
   toolCalls?: AiToolCall[]
+  plan?: AiPlanEntry[]
+  blocks?: AiTimelineBlock[]
+  elapsedMs?: number
+  inputTokens?: number
+  outputTokens?: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  thoughtTokens?: number
+  contextUsed?: number
+  contextSize?: number
+  firstTokenMs?: number
+  stepCount?: number
+  usageIncomplete?: boolean
   approvalId?: string
 }
 
@@ -1562,6 +1614,11 @@ export interface AiRunUsage {
   totalTokens?: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  thoughtTokens?: number
+  contextUsed?: number
+  contextSize?: number
+  firstTokenMs?: number
+  stepCount?: number
 }
 
 export type AiRunStatus =
@@ -1587,4 +1644,39 @@ export interface AiRunStatusEvent {
   usageIncomplete?: boolean
   error?: string
   updatedAt?: number
+}
+
+export interface AiQuestionOption {
+  label: string
+  description?: string
+}
+
+export interface AiQuestionItem {
+  id: string
+  header?: string
+  question: string
+  multiSelect?: boolean
+  allowCustom?: boolean
+  options: AiQuestionOption[]
+}
+
+export interface AiQuestionRequest {
+  requestId: string
+  source?: string
+  title?: string
+  questions: AiQuestionItem[]
+  createdAt: number
+  expiresAt: number
+}
+
+export interface AiQuestionAnswer {
+  questionId: string
+  selected?: string[]
+  customText?: string
+}
+
+export interface AiQuestionResponse {
+  requestId: string
+  cancelled?: boolean
+  answers?: AiQuestionAnswer[]
 }

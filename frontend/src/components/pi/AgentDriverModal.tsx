@@ -171,8 +171,7 @@ export function AgentDriverModal({
     setEnabled(Boolean(d.enabled))
     setSetAsDefault(d.id === activeDriverId)
     setEnvRows(toEnvRows(d.env))
-    const matchedTool = envCheck?.detectedTools?.find((tool) => tool.id === d.id)
-    setSuggestedModels((matchedTool?.recommendedModels ?? []).map((m) => m.id))
+    setSuggestedModels([])
   }
 
   const populateNewFromTool = (tool?: AgentDetectedTool | null) => {
@@ -188,7 +187,7 @@ export function AgentDriverModal({
       setCommand(launch.command)
       setArgsText(launch.args.join('\n'))
       setAdapterKind(launch.adapterKind || 'custom')
-      setSuggestedModels((tool.recommendedModels ?? []).map((m) => m.id))
+      setSuggestedModels([])
     } else {
       setDriverId('')
       setName('')
@@ -207,7 +206,9 @@ export function AgentDriverModal({
 
   useEffect(() => {
     if (!open) return
-    void loadStatusAndConfig().catch(() => {})
+    if (usePiStore.getState().drivers.length === 0) {
+      void loadStatusAndConfig().catch(() => {})
+    }
     if (!envCheck) {
       void detectEnvironment().catch(() => {})
     }
@@ -295,19 +296,22 @@ export function AgentDriverModal({
     setProbingModels(true)
     try {
       const result = await loadModels(selectedId, true)
-      const ids = result.models.map((m) => m.id)
+      const isLive = result.source === 'acp-live' || result.source === 'cached'
+      const ids = isLive ? result.models.map((m) => m.id) : []
+      setSuggestedModels(ids)
       if (ids.length > 0) {
-        setSuggestedModels(ids)
         if (!modelName && result.currentModel) {
           setModelName(result.currentModel)
         }
         toast.success(
-          isZh ? `已获取 ${ids.length} 个可选模型` : `Loaded ${ids.length} models`
+          isZh ? `已获取 ${ids.length} 个实时可选模型` : `Loaded ${ids.length} live models`
         )
+      } else if (result.authRequired) {
+        toast.warning(isZh ? '该 CLI 尚未登录，无法探测模型列表' : 'CLI sign-in required')
       } else if (result.warning) {
         toast.warning(result.warning)
       } else {
-        toast.info(isZh ? '该驱动未返回固定模型清单，可手动填写模型 ID' : 'No model list returned')
+        toast.info(isZh ? '该驱动未上报固定模型清单，可手动填写模型 ID' : 'No model list returned')
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))

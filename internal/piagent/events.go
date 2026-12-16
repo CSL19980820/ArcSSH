@@ -49,14 +49,18 @@ type runStatusTracker struct {
 	longWaitThreshold time.Duration
 	emit              func(string, any)
 
-	status          string
-	toolName        string
-	finished        bool
-	stopping        bool
-	waitingActive   bool
-	waitingLongSent bool
-	usage           *model.AiRunUsage
-	usageIncomplete bool
+	status             string
+	toolName           string
+	finished           bool
+	stopping           bool
+	waitingActive      bool
+	waitingLongSent    bool
+	firstTokenRecorded bool
+	firstTokenMs       int64
+	stepCount          int
+	hasCompletePair    bool
+	usage              *model.AiRunUsage
+	usageIncomplete    bool
 
 	resetCh chan struct{}
 	stopCh  chan struct{}
@@ -124,7 +128,7 @@ func (t *runStatusTracker) watchLongWait() {
 			}
 			t.waitingLongSent = true
 			t.status = RunStatusWaitingLong
-			ev := t.buildEventLocked(RunStatusWaitingLong, "模型响应耗时较长，仍在等待首包返回", "", "")
+			ev := t.buildEventLocked(RunStatusWaitingLong, "", "", "")
 			t.mu.Unlock()
 			t.emitEvent(ev)
 		}
@@ -148,6 +152,12 @@ func (t *runStatusTracker) buildEventLocked(status, detail, toolName, errText st
 	var usageCopy *model.AiRunUsage
 	if t.usage != nil {
 		u := *t.usage
+		if t.firstTokenRecorded {
+			u.FirstTokenMs = t.firstTokenMs
+		}
+		if t.stepCount > 0 {
+			u.StepCount = t.stepCount
+		}
 		usageCopy = &u
 	}
 	return model.AiRunStatusEvent{
@@ -193,15 +203,37 @@ func (t *runStatusTracker) transition(status, detail, toolName string, waitActiv
 	t.emitEvent(ev)
 }
 
+func (t *runStatusTracker) recordFirstToken(isText bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.firstTokenRecorded {
+		t.firstTokenRecorded = true
+		t.firstTokenMs = time.Since(t.startedAt).Milliseconds()
+	}
+	if isText && t.stepCount == 0 {
+		t.stepCount = 1
+	}
+	t.mu.Unlock()
+}
+
 func (t *runStatusTracker) onThinking() {
+	t.recordFirstToken(false)
 	t.transition(RunStatusAnalyzing, "", "", false)
 }
 
 func (t *runStatusTracker) onText() {
+	t.recordFirstToken(true)
 	t.transition(RunStatusAnswering, "", "", false)
 }
 
 func (t *runStatusTracker) onToolStart(toolName string) {
+	if t != nil {
+		t.mu.Lock()
+		t.stepCount++
+		t.mu.Unlock()
+	}
 	t.transition(RunStatusUsingTool, "", toolName, false)
 }
 
@@ -242,10 +274,16 @@ func (t *runStatusTracker) recordUsage(u *model.AiRunUsage, incomplete bool) {
 	if t == nil || u == nil {
 		return
 	}
+	var emitEv *model.AiRunStatusEvent
 	t.mu.Lock()
+	if !incomplete {
+		t.hasCompletePair = true
+	}
+	ctxChanged := false
 	if t.usage == nil {
 		cp := *u
 		t.usage = &cp
+		ctxChanged = u.ContextUsed > 0 && u.ContextSize > 0
 	} else {
 		// Update with highest/latest reported cumulative protocol counters.
 		if u.InputTokens > t.usage.InputTokens {
@@ -263,12 +301,35 @@ func (t *runStatusTracker) recordUsage(u *model.AiRunUsage, incomplete bool) {
 		if u.CacheWriteTokens > t.usage.CacheWriteTokens {
 			t.usage.CacheWriteTokens = u.CacheWriteTokens
 		}
+		if u.ThoughtTokens > t.usage.ThoughtTokens {
+			t.usage.ThoughtTokens = u.ThoughtTokens
+		}
+		if u.ContextUsed > 0 && u.ContextUsed != t.usage.ContextUsed {
+			t.usage.ContextUsed = u.ContextUsed
+			if u.ContextSize > 0 || t.usage.ContextSize > 0 {
+				ctxChanged = true
+			}
+		}
+		if u.ContextSize > t.usage.ContextSize {
+			t.usage.ContextSize = u.ContextSize
+			if t.usage.ContextUsed > 0 {
+				ctxChanged = true
+			}
+		}
 	}
-	if t.usage.TotalTokens == 0 && (t.usage.InputTokens > 0 || t.usage.OutputTokens > 0) && !incomplete {
+	if t.usage.TotalTokens == 0 && (t.usage.InputTokens > 0 || t.usage.OutputTokens > 0) && t.hasCompletePair {
 		t.usage.TotalTokens = t.usage.InputTokens + t.usage.OutputTokens
 	}
-	t.usageIncomplete = incomplete
+	t.usageIncomplete = !t.hasCompletePair && incomplete
+	if ctxChanged && !t.finished && t.status != "" {
+		ev := t.buildEventLocked(t.status, "", t.toolName, "")
+		emitEv = &ev
+	}
 	t.mu.Unlock()
+
+	if emitEv != nil {
+		t.emitEvent(*emitEv)
+	}
 }
 
 func (t *runStatusTracker) snapshotUsage() (input, output int, usage *model.AiRunUsage, incomplete bool) {
@@ -279,6 +340,12 @@ func (t *runStatusTracker) snapshotUsage() (input, output int, usage *model.AiRu
 	defer t.mu.Unlock()
 	if t.usage != nil {
 		cp := *t.usage
+		if t.firstTokenRecorded {
+			cp.FirstTokenMs = t.firstTokenMs
+		}
+		if t.stepCount > 0 {
+			cp.StepCount = t.stepCount
+		}
 		return cp.InputTokens, cp.OutputTokens, &cp, t.usageIncomplete
 	}
 	return 0, 0, nil, t.usageIncomplete
@@ -320,9 +387,47 @@ type acpRawUsage struct {
 	CacheReadInputTokens   *int `json:"cache_read_input_tokens"`
 	CachedInputTokens      *int `json:"cachedInputTokens"`
 	CachedInputTokensSnake *int `json:"cached_input_tokens"`
+	CachedContentTokenCnt  *int `json:"cachedContentTokenCount"`
+	CachedContentSnake     *int `json:"cached_content_token_count"`
 	CacheWriteTokens       *int `json:"cacheWriteTokens"`
 	CacheWriteTokensSnake  *int `json:"cache_write_tokens"`
 	CacheCreateInputTokens *int `json:"cache_creation_input_tokens"`
+	ThoughtTokens          *int `json:"thoughtTokens"`
+	ThoughtTokensSnake     *int `json:"thought_tokens"`
+	ThoughtsTokenCount     *int `json:"thoughtsTokenCount"`
+	ThoughtsTokenSnake     *int `json:"thoughts_token_count"`
+	ReasoningTokens        *int `json:"reasoningTokens"`
+	ReasoningTokensSnake   *int `json:"reasoning_tokens"`
+	Used                   *int `json:"used"`
+	ContextUsed            *int `json:"contextUsed"`
+	ContextUsedSnake       *int `json:"context_used"`
+	Size                   *int `json:"size"`
+	ContextSize            *int `json:"contextSize"`
+	ContextSizeSnake       *int `json:"context_size"`
+	ContextWindow          *int `json:"contextWindow"`
+	ContextWindowSnake     *int `json:"context_window"`
+	MaxContextTokens       *int `json:"maxContextTokens"`
+	MaxContextTokensSnake  *int `json:"max_context_tokens"`
+	InputTokensDetails     *struct {
+		CachedTokens      *int `json:"cachedTokens"`
+		CachedTokensSnake *int `json:"cached_tokens"`
+	} `json:"inputTokensDetails"`
+	InputDetailsSnake *struct {
+		CachedTokens      *int `json:"cachedTokens"`
+		CachedTokensSnake *int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens      *int `json:"reasoningTokens"`
+		ReasoningTokensSnake *int `json:"reasoning_tokens"`
+		ThoughtTokens        *int `json:"thoughtTokens"`
+		ThoughtTokensSnake   *int `json:"thought_tokens"`
+	} `json:"outputTokensDetails"`
+	OutputDetailsSnake *struct {
+		ReasoningTokens      *int `json:"reasoningTokens"`
+		ReasoningTokensSnake *int `json:"reasoning_tokens"`
+		ThoughtTokens        *int `json:"thoughtTokens"`
+		ThoughtTokensSnake   *int `json:"thought_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 func firstNonNilNonNeg(ptrs ...*int) (int, bool) {
@@ -345,10 +450,67 @@ func parseUsageNode(raw json.RawMessage) (*model.AiRunUsage, bool) {
 	inVal, hasIn := firstNonNilNonNeg(u.InputTokens, u.InputTokensSnake, u.PromptTokens, u.PromptTokensSnake)
 	outVal, hasOut := firstNonNilNonNeg(u.OutputTokens, u.OutputTokensSnake, u.CompletionTokens, u.CompletionTokensSnake)
 	totVal, hasTot := firstNonNilNonNeg(u.TotalTokens, u.TotalTokensSnake)
-	crVal, hasCR := firstNonNilNonNeg(u.CacheReadTokens, u.CacheReadTokensSnake, u.CacheReadInputTokens, u.CachedInputTokens, u.CachedInputTokensSnake)
+
+	var detailCachedCamel, detailCachedSnake *int
+	if u.InputTokensDetails != nil {
+		detailCachedCamel = u.InputTokensDetails.CachedTokens
+		detailCachedSnake = u.InputTokensDetails.CachedTokensSnake
+	}
+	var snakeDetailCachedCamel, snakeDetailCachedSnake *int
+	if u.InputDetailsSnake != nil {
+		snakeDetailCachedCamel = u.InputDetailsSnake.CachedTokens
+		snakeDetailCachedSnake = u.InputDetailsSnake.CachedTokensSnake
+	}
+	crVal, hasCR := firstNonNilNonNeg(
+		u.CacheReadTokens,
+		u.CacheReadTokensSnake,
+		u.CacheReadInputTokens,
+		u.CachedInputTokens,
+		u.CachedInputTokensSnake,
+		u.CachedContentTokenCnt,
+		u.CachedContentSnake,
+		detailCachedCamel,
+		detailCachedSnake,
+		snakeDetailCachedCamel,
+		snakeDetailCachedSnake,
+	)
 	cwVal, hasCW := firstNonNilNonNeg(u.CacheWriteTokens, u.CacheWriteTokensSnake, u.CacheCreateInputTokens)
 
-	if !hasIn && !hasOut && !hasTot && !hasCR && !hasCW {
+	var outDetailR1, outDetailR2, outDetailT1, outDetailT2 *int
+	if u.OutputTokensDetails != nil {
+		outDetailR1 = u.OutputTokensDetails.ReasoningTokens
+		outDetailR2 = u.OutputTokensDetails.ReasoningTokensSnake
+		outDetailT1 = u.OutputTokensDetails.ThoughtTokens
+		outDetailT2 = u.OutputTokensDetails.ThoughtTokensSnake
+	}
+	var snakeOutDetailR1, snakeOutDetailR2, snakeOutDetailT1, snakeOutDetailT2 *int
+	if u.OutputDetailsSnake != nil {
+		snakeOutDetailR1 = u.OutputDetailsSnake.ReasoningTokens
+		snakeOutDetailR2 = u.OutputDetailsSnake.ReasoningTokensSnake
+		snakeOutDetailT1 = u.OutputDetailsSnake.ThoughtTokens
+		snakeOutDetailT2 = u.OutputDetailsSnake.ThoughtTokensSnake
+	}
+	thVal, hasTH := firstNonNilNonNeg(
+		u.ThoughtTokens,
+		u.ThoughtTokensSnake,
+		u.ThoughtsTokenCount,
+		u.ThoughtsTokenSnake,
+		u.ReasoningTokens,
+		u.ReasoningTokensSnake,
+		outDetailR1,
+		outDetailR2,
+		outDetailT1,
+		outDetailT2,
+		snakeOutDetailR1,
+		snakeOutDetailR2,
+		snakeOutDetailT1,
+		snakeOutDetailT2,
+	)
+
+	usedVal, hasUsed := firstNonNilNonNeg(u.Used, u.ContextUsed, u.ContextUsedSnake)
+	sizeVal, hasSize := firstNonNilNonNeg(u.Size, u.ContextSize, u.ContextSizeSnake, u.ContextWindow, u.ContextWindowSnake, u.MaxContextTokens, u.MaxContextTokensSnake)
+
+	if !hasIn && !hasOut && !hasTot && !hasCR && !hasCW && !hasTH && !hasUsed && !hasSize {
 		return nil, true
 	}
 	res := &model.AiRunUsage{
@@ -357,6 +519,9 @@ func parseUsageNode(raw json.RawMessage) (*model.AiRunUsage, bool) {
 		TotalTokens:      totVal,
 		CacheReadTokens:  crVal,
 		CacheWriteTokens: cwVal,
+		ThoughtTokens:    thVal,
+		ContextUsed:      usedVal,
+		ContextSize:      sizeVal,
 	}
 	incomplete := !hasIn || !hasOut
 	if res.TotalTokens == 0 && hasIn && hasOut {

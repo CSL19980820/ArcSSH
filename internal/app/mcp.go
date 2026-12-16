@@ -386,7 +386,20 @@ func (a *App) SavePiConfig(req model.PiConfigSaveRequest) (model.PiConfigView, e
 		return model.PiConfigView{}, err
 	}
 	defer done()
-	return a.pi.Config.Save(req)
+	view, err := a.pi.Config.Save(req)
+	if err == nil {
+		envChanged := false
+		for _, m := range req.Env {
+			if m.Action == "set" || m.Action == "clear" {
+				envChanged = true
+				break
+			}
+		}
+		if envChanged || req.Drivers != nil {
+			a.pi.InvalidateModelCache("")
+		}
+	}
+	return view, err
 }
 func (a *App) CheckPiStatus() (model.PiStatus, error) {
 	return a.pi.ActiveDriverStatus(), nil
@@ -403,7 +416,25 @@ func (a *App) StartPiRun(req model.PiRunRequest) (string, error) {
 	if err := a.AppLockGuard(); err != nil {
 		return "", err
 	}
-	return a.pi.Start(req, a.store.ListHosts().Hosts)
+	state := a.store.ListHosts()
+	if strings.TrimSpace(req.Locale) == "" && strings.TrimSpace(state.Prefs.Language) != "" {
+		req.Locale = state.Prefs.Language
+	}
+	return a.pi.Start(req, state.Hosts)
 }
 func (a *App) AbortPiRun(id string) error                  { return a.pi.Abort(id) }
 func (a *App) GetPiRun(id string) (model.PiRunView, error) { return a.pi.Get(id) }
+
+func (a *App) ListPendingAiQuestions() ([]model.AiQuestionRequest, error) {
+	if err := a.AppLockGuard(); err != nil {
+		return nil, err
+	}
+	return a.engine.AskUser.ListPending(), nil
+}
+
+func (a *App) RespondAiQuestion(resp model.AiQuestionResponse) error {
+	if err := a.AppLockGuard(); err != nil {
+		return err
+	}
+	return a.engine.AskUser.Respond(resp)
+}

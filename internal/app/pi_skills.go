@@ -158,7 +158,27 @@ func (a *App) SetActiveAgentDriver(id string) (model.PiConfigView, error) {
 		return model.PiConfigView{}, err
 	}
 	defer done()
-	return a.pi.Config.SetActiveDriver(id)
+	view, err := a.pi.Config.SetActiveDriver(id)
+	if err == nil {
+		locale := strings.TrimSpace(a.store.AppPrefs().Language)
+		if locale != "" && !strings.EqualFold(locale, "auto") {
+			go a.pi.WarmupDriver(a.ctx, id, locale)
+		}
+	}
+	return view, err
+}
+
+// WarmupAgentDriver triggers non-blocking background pre-warming of the active ACP process.
+func (a *App) WarmupAgentDriver(driverID, locale string) error {
+	if err := a.AppLockGuard(); err != nil {
+		return nil
+	}
+	effLocale := strings.TrimSpace(locale)
+	if effLocale == "" {
+		effLocale = strings.TrimSpace(a.store.AppPrefs().Language)
+	}
+	go a.pi.WarmupDriver(a.ctx, strings.TrimSpace(driverID), effLocale)
+	return nil
 }
 
 func (a *App) AutoDetectAgentDrivers() (model.AutoDetectDriversResult, error) {

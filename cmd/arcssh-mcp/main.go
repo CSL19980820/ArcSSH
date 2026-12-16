@@ -757,7 +757,24 @@ func runExplicitBridge(ctx context.Context, ep mcpbridge.Endpoint, in io.Reader,
 					return err
 				}
 			default:
-				return fmt.Errorf("desktop MCP bridge returned HTTP %d", status)
+				// Never crash a persistent stdio MCP transport on a single rejected RPC (e.g. idle-lease 401);
+				// return a JSON-RPC error for requests with an id and ignore notifications so the server stays attached.
+				var envelope struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if json.Unmarshal(line, &envelope) == nil && len(envelope.ID) > 0 && string(envelope.ID) != "null" {
+					errResp := map[string]any{
+						"jsonrpc": "2.0",
+						"id":      envelope.ID,
+						"error": map[string]any{
+							"code":    -32000,
+							"message": fmt.Sprintf("desktop MCP bridge returned HTTP %d", status),
+						},
+					}
+					if err := writeResponseValue(out, errResp); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}

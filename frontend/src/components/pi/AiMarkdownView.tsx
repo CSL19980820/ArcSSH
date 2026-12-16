@@ -277,6 +277,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 }
 
 function highlightCodeLine(line: string, lang: string, lineIdx: number): ReactNode {
+  if (line.length > 1500) {
+    return <Fragment key={lineIdx}>{line}</Fragment>
+  }
   const trimmed = line.trimStart()
   // Whole-line comments
   if (
@@ -329,7 +332,7 @@ function highlightCodeLine(line: string, lang: string, lineIdx: number): ReactNo
   return <Fragment key={lineIdx}>{parts.length > 0 ? parts : line}</Fragment>
 }
 
-function CodeBlockCard({
+const CodeBlockCard = memo(function CodeBlockCard({
   lang,
   content,
   closed,
@@ -433,7 +436,208 @@ function CodeBlockCard({
       </pre>
     </div>
   )
+})
+
+function sameBlock(a: Block, b: Block): boolean {
+  if (a.kind !== b.kind) return false
+  switch (a.kind) {
+    case 'hr':
+      return true
+    case 'paragraph':
+      return a.text === (b as typeof a).text
+    case 'heading': {
+      const ob = b as typeof a
+      return a.level === ob.level && a.text === ob.text
+    }
+    case 'code': {
+      const ob = b as typeof a
+      return a.lang === ob.lang && a.closed === ob.closed && a.content === ob.content
+    }
+    case 'quote': {
+      const ob = b as typeof a
+      if (a.lines.length !== ob.lines.length) return false
+      for (let i = 0; i < a.lines.length; i++) {
+        if (a.lines[i] !== ob.lines[i]) return false
+      }
+      return true
+    }
+    case 'list': {
+      const ob = b as typeof a
+      if (a.ordered !== ob.ordered || a.items.length !== ob.items.length) return false
+      for (let i = 0; i < a.items.length; i++) {
+        const ai = a.items[i]
+        const bi = ob.items[i]
+        if (ai.text !== bi.text || ai.indent !== bi.indent || ai.task !== bi.task) return false
+      }
+      return true
+    }
+    case 'table': {
+      const ob = b as typeof a
+      if (a.headers.length !== ob.headers.length || a.rows.length !== ob.rows.length) return false
+      for (let i = 0; i < a.headers.length; i++) {
+        if (a.headers[i] !== ob.headers[i]) return false
+      }
+      for (let r = 0; r < a.rows.length; r++) {
+        const ar = a.rows[r]
+        const br = ob.rows[r]
+        if (ar.length !== br.length) return false
+        for (let c = 0; c < ar.length; c++) {
+          if (ar[c] !== br[c]) return false
+        }
+      }
+      return true
+    }
+  }
 }
+
+interface MarkdownBlockItemProps {
+  block: Block
+  idx: number
+  isDoc: boolean
+  streaming: boolean
+  onInsertToTerminal?: (code: string) => void
+}
+
+const MarkdownBlockItem = memo(
+  function MarkdownBlockItem({
+    block,
+    idx,
+    isDoc,
+    streaming,
+    onInsertToTerminal
+  }: MarkdownBlockItemProps) {
+    switch (block.kind) {
+      case 'code':
+        return (
+          <CodeBlockCard
+            lang={block.lang}
+            content={block.content}
+            closed={block.closed || !streaming}
+            onInsertToTerminal={onInsertToTerminal}
+          />
+        )
+      case 'heading': {
+        const cls = isDoc
+          ? block.level === 1
+            ? 'mt-1 mb-3 border-b border-line-subtle pb-2 text-lg font-semibold tracking-[-0.01em] text-foreground'
+            : block.level === 2
+              ? 'mt-5 mb-2 text-base font-semibold text-foreground'
+              : block.level === 3
+                ? 'mt-4 mb-1.5 text-sm font-semibold text-foreground'
+                : 'mt-3 mb-1 text-sm font-medium text-foreground/90'
+          : block.level === 1
+            ? 'mt-2 text-base font-semibold text-foreground'
+            : block.level === 2
+              ? 'mt-2 text-sm font-semibold text-foreground'
+              : 'mt-1.5 text-sm font-medium text-foreground'
+        return <div className={cls}>{renderInline(block.text, `h-${idx}`)}</div>
+      }
+      case 'hr':
+        return <hr className={cn('border-line-subtle', isDoc ? 'my-3' : 'my-2')} />
+      case 'quote':
+        return (
+          <blockquote
+            className={cn(
+              'space-y-1 rounded-r border-l-2 border-brand/60 bg-surface-1/60 pl-2.5 text-xs text-muted-foreground',
+              isDoc ? 'my-2.5 py-1.5' : 'py-1'
+            )}
+          >
+            {block.lines.map((ln, li) => (
+              <p key={li}>{renderInline(ln, `q-${idx}-${li}`)}</p>
+            ))}
+          </blockquote>
+        )
+      case 'list': {
+        const Tag = block.ordered ? 'ol' : 'ul'
+        return (
+          <Tag
+            className={cn(
+              isDoc ? 'space-y-1.5 pl-5' : 'space-y-1 pl-5',
+              block.ordered ? 'list-decimal' : 'list-disc'
+            )}
+          >
+            {block.items.map((item, ii) => {
+              const isTask = item.task !== undefined
+              return (
+                <li
+                  key={ii}
+                  style={item.indent > 0 ? { marginLeft: `${item.indent * 16}px` } : undefined}
+                  className={cn(
+                    'leading-relaxed',
+                    isTask && 'flex list-none items-start gap-2 -ml-5'
+                  )}
+                >
+                  {isTask && (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'mt-1 inline-flex size-3.5 shrink-0 items-center justify-center rounded-xs border',
+                        item.task
+                          ? 'border-success/70 bg-[var(--status-success-bg)] text-success'
+                          : 'border-line-strong bg-surface-1'
+                      )}
+                    >
+                      {item.task && <Check className="size-2.5" />}
+                    </span>
+                  )}
+                  <span className={cn(isTask && 'min-w-0 flex-1')}>
+                    {renderInline(item.text, `l-${idx}-${ii}`)}
+                  </span>
+                </li>
+              )
+            })}
+          </Tag>
+        )
+      }
+      case 'table':
+        return (
+          <div
+            className={cn(
+              'overflow-x-auto rounded-md border border-line-subtle',
+              isDoc ? 'my-2.5' : 'my-1.5'
+            )}
+          >
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-line-subtle bg-surface-1">
+                  {block.headers.map((h, hi) => (
+                    <th
+                      key={hi}
+                      className="px-2 py-1.5 text-center font-semibold text-foreground whitespace-nowrap"
+                    >
+                      {renderInline(h, `th-${idx}-${hi}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line-subtle/70">
+                {block.rows.map((row, ri) => (
+                  <tr key={ri} className="hover:bg-hover/40">
+                    {block.headers.map((_, ci) => (
+                      <td
+                        key={ci}
+                        className="min-w-16 px-2 py-1 align-top text-foreground break-words"
+                      >
+                        {renderInline(row[ci] ?? '', `td-${idx}-${ri}-${ci}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      case 'paragraph':
+        return <p className="whitespace-pre-wrap">{renderInline(block.text, `p-${idx}`)}</p>
+    }
+  },
+  (prev, next) =>
+    prev.idx === next.idx &&
+    prev.isDoc === next.isDoc &&
+    prev.streaming === next.streaming &&
+    prev.onInsertToTerminal === next.onInsertToTerminal &&
+    sameBlock(prev.block, next.block)
+)
 
 export const AiMarkdownView = memo(function AiMarkdownView({
   text,
@@ -455,138 +659,16 @@ export const AiMarkdownView = memo(function AiMarkdownView({
         className
       )}
     >
-      {blocks.map((block, idx) => {
-        switch (block.kind) {
-          case 'code':
-            return (
-              <CodeBlockCard
-                key={idx}
-                lang={block.lang}
-                content={block.content}
-                closed={block.closed || !streaming}
-                onInsertToTerminal={onInsertToTerminal}
-              />
-            )
-          case 'heading': {
-            const cls = isDoc
-              ? block.level === 1
-                ? 'mt-1 mb-3 border-b border-line-subtle pb-2 text-lg font-semibold tracking-[-0.01em] text-foreground'
-                : block.level === 2
-                  ? 'mt-5 mb-2 text-base font-semibold text-foreground'
-                  : block.level === 3
-                    ? 'mt-4 mb-1.5 text-sm font-semibold text-foreground'
-                    : 'mt-3 mb-1 text-sm font-medium text-foreground/90'
-              : block.level === 1
-                ? 'mt-2 text-base font-semibold text-foreground'
-                : block.level === 2
-                  ? 'mt-2 text-sm font-semibold text-foreground'
-                  : 'mt-1.5 text-sm font-medium text-foreground'
-            return (
-              <div key={idx} className={cls}>
-                {renderInline(block.text, `h-${idx}`)}
-              </div>
-            )
-          }
-          case 'hr':
-            return <hr key={idx} className={cn('border-line-subtle', isDoc ? 'my-3' : 'my-2')} />
-          case 'quote':
-            return (
-              <blockquote
-                key={idx}
-                className={cn(
-                  'space-y-1 rounded-r border-l-2 border-brand/60 bg-surface-1/60 pl-2.5 text-xs text-muted-foreground',
-                  isDoc ? 'my-2.5 py-1.5' : 'py-1'
-                )}
-              >
-                {block.lines.map((ln, li) => (
-                  <p key={li}>{renderInline(ln, `q-${idx}-${li}`)}</p>
-                ))}
-              </blockquote>
-            )
-          case 'list': {
-            const Tag = block.ordered ? 'ol' : 'ul'
-            return (
-              <Tag
-                key={idx}
-                className={cn(
-                  isDoc ? 'space-y-1.5 pl-5' : 'space-y-1 pl-5',
-                  block.ordered ? 'list-decimal' : 'list-disc'
-                )}
-              >
-                {block.items.map((item, ii) => {
-                  const isTask = item.task !== undefined
-                  return (
-                    <li
-                      key={ii}
-                      style={item.indent > 0 ? { marginLeft: `${item.indent * 16}px` } : undefined}
-                      className={cn(
-                        'leading-relaxed',
-                        isTask && 'flex list-none items-start gap-2 -ml-5'
-                      )}
-                    >
-                      {isTask && (
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            'mt-1 inline-flex size-3.5 shrink-0 items-center justify-center rounded-xs border',
-                            item.task
-                              ? 'border-success/70 bg-[var(--status-success-bg)] text-success'
-                              : 'border-line-strong bg-surface-1'
-                          )}
-                        >
-                          {item.task && <Check className="size-2.5" />}
-                        </span>
-                      )}
-                      <span className={cn(isTask && 'min-w-0 flex-1')}>
-                        {renderInline(item.text, `l-${idx}-${ii}`)}
-                      </span>
-                    </li>
-                  )
-                })}
-              </Tag>
-            )
-          }
-          case 'table':
-            return (
-              <div
-                key={idx}
-                className={cn(
-                  'overflow-x-auto rounded-md border border-line-subtle',
-                  isDoc ? 'my-2.5' : 'my-1.5'
-                )}
-              >
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-line-subtle bg-surface-1">
-                      {block.headers.map((h, hi) => (
-                        <th key={hi} className="px-2 py-1.5 text-center font-semibold text-foreground whitespace-nowrap">
-                          {renderInline(h, `th-${idx}-${hi}`)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line-subtle/70">
-                    {block.rows.map((row, ri) => (
-                      <tr key={ri} className="hover:bg-hover/40">
-                        {block.headers.map((_, ci) => (
-                          <td key={ci} className="min-w-16 px-2 py-1 align-top text-foreground break-words">
-                            {renderInline(row[ci] ?? '', `td-${idx}-${ri}-${ci}`)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )
-          case 'paragraph':
-            return (
-              <p key={idx} className="whitespace-pre-wrap">
-                {renderInline(block.text, `p-${idx}`)}
-              </p>
-            )
-        }
-      })}
+      {blocks.map((block, idx) => (
+        <MarkdownBlockItem
+          key={idx}
+          block={block}
+          idx={idx}
+          isDoc={isDoc}
+          streaming={streaming && idx === blocks.length - 1}
+          onInsertToTerminal={onInsertToTerminal}
+        />
+      ))}
     </div>
   )
 })

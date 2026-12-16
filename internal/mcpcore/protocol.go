@@ -145,6 +145,43 @@ func toolSchema(name string) object {
 		hostProps()
 		props["remoteDir"] = object{"type": "string", "description": "Optional absolute directory to open/cd into in desktop terminal"}
 		desc = "Open an interactive SSH terminal tab for the target host in the running ArcSSH desktop app"
+	case "arcssh_ask_user":
+		props["title"] = object{"type": "string", "description": "Optional concise dialog/card title"}
+		props["questions"] = object{
+			"type":        "array",
+			"minItems":    1,
+			"maxItems":    6,
+			"description": "1 to 6 structured clarifying questions for the user",
+			"items": object{
+				"type": "object",
+				"properties": object{
+					"id":          object{"type": "string", "description": "Stable question ID"},
+					"header":      object{"type": "string", "description": "Optional short step label"},
+					"question":    object{"type": "string", "description": "Clear question text for the user"},
+					"multiSelect": object{"type": "boolean", "description": "Allow multiple selections when true"},
+					"allowCustom": object{"type": "boolean", "description": "Allow free-text custom answer (default true)"},
+					"options": object{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": 12,
+						"items": object{
+							"type": "object",
+							"properties": object{
+								"label":       object{"type": "string"},
+								"description": object{"type": "string"},
+							},
+							"required": []string{"label"},
+						},
+					},
+				},
+				"required": []string{"question", "options"},
+			},
+		}
+		props["question"] = object{"type": "string", "description": "Shorthand single question text (when omitting questions array)"}
+		props["options"] = object{"type": "array", "description": "Shorthand options array for single question"}
+		props["multiSelect"] = object{"type": "boolean", "description": "Shorthand multiSelect flag for single question"}
+		props["allowCustom"] = object{"type": "boolean", "description": "Shorthand allowCustom flag for single question"}
+		desc = "Display an interactive multiple-choice / free-text question card in the ArcSSH desktop UI whenever asking the user questions, offering choices, or clarifying target hosts/actions (always prefer this over plain-text numbered lists or built-in ask_question)"
 	}
 	return object{
 		"name":        name,

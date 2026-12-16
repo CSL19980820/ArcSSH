@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent
+} from 'react'
 import { toast } from 'sonner'
 import {
   AlertTriangle,
   BookMarked,
   Bot,
-  Check,
-  CheckCircle2,
   ChevronDown,
-  ChevronRight,
-  Clock,
-  Cpu,
   Eraser,
   History,
   KeyRound,
@@ -18,37 +24,38 @@ import {
   Pencil,
   Plug,
   Plus,
-  RefreshCw,
   Search,
-  Send,
   Server,
   Settings,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
-  Square,
   Terminal,
   Trash2,
   Undo2,
-  Wrench,
-  X,
-  XCircle
+  X
 } from '@/components/icons'
 import { useShallow } from 'zustand/react/shallow'
-import { useI18n, type I18nKey, type I18nVars } from '@/lib/i18n'
-import { copyTextCrossPlatform, modKeyLabel } from '@/lib/platform'
+import { useI18n } from '@/lib/i18n'
+import { copyTextCrossPlatform } from '@/lib/platform'
 import { matchPinyinFields } from '@/lib/pinyin'
-import { fitAllTerminals, focusTerminal, hasTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
-import { useResizableDimension } from '@/lib/useResizableDimension'
+import {
+  fitSessionTerminals,
+  focusTerminal,
+  hasTerminal,
+  sendInputToTerminal
+} from '@/lib/terminalRegistry'
 import { useHostsStore } from '@/stores/hostsStore'
-import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
-import { usePiStore, type AskAiPayload, type PiChatMessage } from '@/stores/piStore'
-import { findLeafPane, useSessionsStore } from '@/stores/sessionsStore'
+import { computeEffectiveHostIds, usePiStore } from '@/stores/piStore'
+import {
+  findLeafPane,
+  RESTORED_PLACEHOLDER_MARKER,
+  useSessionsStore
+} from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { AgentDetectedTool, AiRunStatus, McpApprovalRequest } from '@/types/arcssh'
-import { AgentDriverModal } from '@/components/pi/AgentDriverModal'
-import { AiMarkdownView } from '@/components/pi/AiMarkdownView'
-import { PiSkillsManagerModal } from '@/components/pi/PiSkillsManagerModal'
+import type { AgentDetectedTool } from '@/types/arcssh'
+import { AskUserCard } from '@/components/ai-elements'
+import { PiComposer } from '@/components/pi/PiComposer'
+import { DrawerConversationArea } from '@/components/pi/PiMessageList'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -58,8 +65,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
+import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Separator } from '@/components/ui/separator'
 import { StatusBadge } from '@/components/ui/status-badge'
 import {
   Select,
@@ -68,52 +77,34 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
-import { Textarea } from '@/components/ui/textarea'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 
-const QUICK_PROMPTS_ZH = [
-  '扫描并分析当前关联主机的异常监听端口与进程',
-  '排查系统内存占用、高 CPU 进程与近期报错日志',
-  '检查当前主机磁盘占用与大日志文件（只读排查）',
-  '核对 Nginx、Redis 或数据库进程状态与配置文件路径'
-]
+const LazyAgentDriverModal = lazy(() =>
+  import('@/components/pi/AgentDriverModal').then((m) => ({ default: m.AgentDriverModal }))
+)
+const LazyPiSkillsManagerModal = lazy(() =>
+  import('@/components/pi/PiSkillsManagerModal').then((m) => ({ default: m.PiSkillsManagerModal }))
+)
 
-const QUICK_PROMPTS_EN = [
-  'Inspect listening ports and suspicious processes on selected hosts',
-  'Check high CPU/memory usage and recent system error logs',
-  'Audit disk usage and oversized log files (read-only)',
-  'Verify Nginx, Redis, or database service status and config paths'
-]
-
-const MAX_TERMINAL_SNIPPET_LINES = 200
 const CONFIGURE_ACP_VALUE = '__configure_acp__'
+const DRAWER_MIN_WIDTH = 320
+const DRAWER_DEFAULT_WIDTH = 420
 
-function formatAskAiPrompt(payload: AskAiPayload, isZh: boolean): string {
-  const rawLines = payload.text.replace(/\r\n/g, '\n').split('\n')
-  const clipped = rawLines.length > MAX_TERMINAL_SNIPPET_LINES
-  const snippet = clipped
-    ? rawLines.slice(-MAX_TERMINAL_SNIPPET_LINES).join('\n')
-    : payload.text.trim()
+function clampDrawerWidth(val: number): number {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const maxW = Math.max(DRAWER_MIN_WIDTH, Math.min(900, vw - 420))
+  return Math.min(maxW, Math.max(DRAWER_MIN_WIDTH, Math.round(val)))
+}
 
-  const metaParts: string[] = []
-  if (payload.hostName) metaParts.push(isZh ? `主机：${payload.hostName}` : `Host: ${payload.hostName}`)
-  if (payload.cwd) metaParts.push(isZh ? `目录：${payload.cwd}` : `Dir: ${payload.cwd}`)
-  if (clipped) {
-    metaParts.push(
-      isZh
-        ? `已截取最后 ${MAX_TERMINAL_SNIPPET_LINES} 行`
-        : `Last ${MAX_TERMINAL_SNIPPET_LINES} lines`
-    )
+/** 仅适配当前处于可见会话视图中的终端，彻底避免抽屉开关/调宽惊动后台隐藏标签页 */
+function fitVisibleSessionTerminals() {
+  const sessState = useSessionsStore.getState()
+  if (sessState.activeView !== 'session') return
+  const targetSessionId = sessState.activeSessionId
+  if (targetSessionId) {
+    fitSessionTerminals(targetSessionId)
   }
-
-  const header = isZh
-    ? metaParts.length > 0
-      ? `请分析以下终端输出（${metaParts.join(' · ')}）：`
-      : '请分析以下终端输出：'
-    : metaParts.length > 0
-      ? `Please analyze the following terminal output (${metaParts.join(' · ')}):`
-      : 'Please analyze the following terminal output:'
-  return `${header}\n\`\`\`\n${snippet}\n\`\`\``
 }
 
 function formatShortTime(ts?: number): string {
@@ -137,294 +128,7 @@ function adapterLabel(kind: string | undefined, isZh: boolean): string {
   return 'ACP'
 }
 
-function formatElapsedDuration(ms: number): string {
-  const safe = Math.max(0, ms)
-  if (safe < 1000) return `${Math.round(safe)}ms`
-  const sec = safe / 1000
-  if (sec < 60) return `${sec.toFixed(1)}s`
-  const m = Math.floor(sec / 60)
-  const s = (sec % 60).toFixed(0).padStart(2, '0')
-  return `${m}m ${s}s`
-}
-
-function resolveRunStatusMeta(
-  status: AiRunStatus | undefined,
-  toolName: string | undefined,
-  detail: string | undefined,
-  t: (key: I18nKey, vars?: I18nVars) => string
-): { label: string; toneClass: string; spinning: boolean } {
-  switch (status) {
-    case 'waiting_long':
-      return {
-        label: detail || t('ai.statusWaitingLong'),
-        toneClass: 'text-warning',
-        spinning: true
-      }
-    case 'waiting_model':
-      return {
-        label: detail || t('ai.statusWaitingModel'),
-        toneClass: 'text-brand',
-        spinning: true
-      }
-    case 'analyzing':
-      return {
-        label: detail || t('ai.statusAnalyzing'),
-        toneClass: 'text-brand',
-        spinning: true
-      }
-    case 'answering':
-      return {
-        label: detail || t('ai.statusAnswering'),
-        toneClass: 'text-brand',
-        spinning: true
-      }
-    case 'using_tool':
-      return {
-        label: toolName
-          ? t('ai.statusRunningTool', { tool: toolName })
-          : detail || t('ai.statusUsingTool'),
-        toneClass: 'text-info',
-        spinning: true
-      }
-    case 'needs_approval':
-      return {
-        label: detail || t('ai.statusNeedsApproval'),
-        toneClass: 'text-warning',
-        spinning: false
-      }
-    case 'stopping':
-      return {
-        label: detail || t('ai.statusStopping'),
-        toneClass: 'text-warning',
-        spinning: true
-      }
-    case 'stopped':
-      return {
-        label: detail || t('ai.statusStopped'),
-        toneClass: 'text-warning',
-        spinning: false
-      }
-    case 'failed':
-      return {
-        label: detail || t('ai.statusFailed'),
-        toneClass: 'text-danger',
-        spinning: false
-      }
-    case 'completed':
-      return {
-        label: detail || t('ai.statusCompleted'),
-        toneClass: 'text-success',
-        spinning: false
-      }
-    default:
-      return {
-        label: t('ai.statusRunning'),
-        toneClass: 'text-brand',
-        spinning: true
-      }
-  }
-}
-
-function PiMessageRunFooter({
-  msg,
-  t
-}: {
-  msg: PiChatMessage
-  t: (key: I18nKey, vars?: I18nVars) => string
-}) {
-  const isStreaming = msg.status === 'streaming'
-  const [nowTs, setNowTs] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (!isStreaming) return
-    setNowTs(Date.now())
-    const timer = window.setInterval(() => setNowTs(Date.now()), 200)
-    return () => window.clearInterval(timer)
-  }, [isStreaming, msg.startedAt])
-
-  if (msg.role !== 'assistant') return null
-
-  const liveElapsed =
-    isStreaming && msg.startedAt
-      ? Math.max(0, nowTs - msg.startedAt)
-      : msg.elapsedMs ?? (msg.startedAt ? Math.max(0, (msg.createdAt ?? Date.now()) - msg.startedAt) : undefined)
-
-  const statusMeta = resolveRunStatusMeta(
-    msg.runStatus ??
-      (isStreaming
-        ? 'waiting_model'
-        : msg.status === 'aborted'
-          ? 'stopped'
-          : msg.status === 'error'
-            ? 'failed'
-            : 'completed'),
-    msg.runToolName,
-    msg.runDetail,
-    t
-  )
-
-  const hasAnyUsage =
-    msg.inputTokens != null || msg.outputTokens != null || msg.totalTokens != null
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line-subtle/60 pt-1.5 text-[11px] tabular-nums">
-      <span className={cn('inline-flex items-center gap-1 font-medium', statusMeta.toneClass)}>
-        {statusMeta.spinning && <Loader2 className="size-3 animate-spin" />}
-        <span>{statusMeta.label}</span>
-        {liveElapsed !== undefined && (
-          <span className="font-mono text-muted-foreground">
-            · {formatElapsedDuration(liveElapsed)}
-          </span>
-        )}
-      </span>
-
-      {!isStreaming && (
-        <span className="font-mono text-subtle-foreground">
-          {hasAnyUsage
-            ? `Token ${msg.inputTokens ?? '-'} / ${msg.outputTokens ?? '-'}${
-                msg.totalTokens != null ? t('ai.tokenTotal', { total: msg.totalTokens }) : ''
-              }${msg.usageIncomplete ? t('ai.tokenPartial') : ''}`
-            : t('ai.tokenUnknown')}
-        </span>
-      )}
-    </div>
-  )
-}
-
-/**
- * 抽屉行内紧凑审批卡片：仅承接来自内置 AI 助手、非生产主机、非高危的普通写操作。
- */
-function InlineApprovalCard({
-  req,
-  onRespond
-}: {
-  req: McpApprovalRequest
-  onRespond: (
-    requestId: string,
-    decision: 'once' | 'hour' | 'deny',
-    confirmWord?: string
-  ) => Promise<void>
-}) {
-  const { isZh, t } = useI18n()
-  const [now, setNow] = useState(Date.now())
-  const [busy, setBusy] = useState(false)
-  const [confirmInput, setConfirmInput] = useState('')
-
-  useEffect(() => {
-    setConfirmInput('')
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 500)
-    return () => window.clearInterval(timer)
-  }, [req.requestId])
-
-  const remainSec = Math.max(0, Math.ceil((req.expiresAt - now) / 1000))
-  const urgent = remainSec <= 10
-  const canAllowTimed = Boolean(req.allowTimed && req.risk !== 'high_risk' && !req.isProduction)
-  const requiredWord = req.requireConfirmWord?.trim() || ''
-  const confirmReady = !requiredWord || confirmInput.trim() === requiredWord
-
-  const handleAction = async (decision: 'once' | 'hour' | 'deny') => {
-    if (busy) return
-    if (decision !== 'deny' && !confirmReady) {
-      toast.warning(`请输入精确确认词「${requiredWord}」`)
-      return
-    }
-    setBusy(true)
-    try {
-      await onRespond(req.requestId, decision, decision === 'deny' ? '' : confirmInput.trim())
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="space-y-2 rounded-lg border border-warning/45 bg-[var(--status-warning-bg)] p-3 text-sm">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-warning">
-          <ShieldAlert className="size-4 shrink-0" />
-          <span
-            className="truncate"
-            title={`${isZh ? '写操作确认' : 'Write Approval'} · ${req.hostName || req.hostId}`}
-          >
-            {isZh ? '写操作确认' : 'Write Approval'} · {req.hostName || req.hostId}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="max-w-28 truncate font-mono text-[11px] text-info" title={req.tool}>
-            {req.tool}
-          </span>
-          <StatusBadge tone={urgent ? 'danger' : 'warning'} mono>
-            <Clock className="size-3" />
-            <span>{remainSec}s</span>
-          </StatusBadge>
-        </div>
-      </div>
-
-      {(req.reasons ?? []).length > 0 && (
-        <div className="text-xs text-foreground/90">{req.reasons.join('；')}</div>
-      )}
-
-      {req.saferSuggestion?.trim() && (
-        <div className="rounded-md border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-2.5 py-1.5 text-xs text-foreground">
-          <span className="font-medium text-info">{t('ai.saferPrefix')}</span>
-          <span className="font-mono">{req.saferSuggestion}</span>
-        </div>
-      )}
-
-      {requiredWord && (
-        <Input
-          value={confirmInput}
-          onChange={(e) => setConfirmInput(e.target.value)}
-          placeholder={t('ai.confirmWordPlaceholder', { word: requiredWord })}
-          className="h-7 font-mono text-xs"
-          autoComplete="off"
-        />
-      )}
-
-      <pre className="selectable max-h-28 overflow-auto rounded-md border border-line-subtle bg-terminal p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground">
-        {req.command || req.argumentsJson}
-      </pre>
-
-      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-        <Button
-          type="button"
-          size="sm"
-          variant="destructive"
-          disabled={busy}
-          onClick={() => void handleAction('deny')}
-        >
-          <XCircle className="size-3.5" />
-          <span>{t('ai.deny')}</span>
-        </Button>
-        {canAllowTimed && (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={busy || !confirmReady}
-            onClick={() => void handleAction('hour')}
-          >
-            <Clock className="size-3.5" />
-            <span>{isZh ? '1 小时放行' : 'Allow 1h'}</span>
-          </Button>
-        )}
-        <Button
-          type="button"
-          size="sm"
-          disabled={busy || !confirmReady}
-          onClick={() => void handleAction('once')}
-        >
-          <Check className="size-3.5" />
-          <span>{t('ai.approveOnce')}</span>
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-function PiAgentDrawerInner({ open }: { open: boolean }) {
+const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: boolean }) {
   const { isZh, t } = useI18n()
   const setOpen = useUiStore((s) => s.setPiDrawerOpen)
   const openSettingsModal = useUiStore((s) => s.openSettingsModal)
@@ -433,33 +137,23 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
   const aiDrawerWidthPref = useHostsStore((s) => s.prefs.aiDrawerWidth)
   const updatePrefs = useHostsStore((s) => s.updatePrefs)
 
-  const {
-    sessions: sshSessions,
-    tabs,
-    activeTabId,
-    activeView,
-    activeSessionId: activeSshSessionId,
-    activeShellBySession
-  } = useSessionsStore(
-    useShallow((s) => ({
-      sessions: s.sessions,
-      tabs: s.tabs,
-      activeTabId: s.activeTabId,
-      activeView: s.activeView,
-      activeSessionId: s.activeSessionId,
-      activeShellBySession: s.activeShellBySession
-    }))
-  )
+  // 最小化字符串投影订阅：终端 cwd/标题/日志变动绝不触发 AI 抽屉重渲染
+  const openRemoteHostKey = useSessionsStore((s) => {
+    let key = ''
+    for (let i = 0; i < s.sessions.length; i++) {
+      const item = s.sessions[i]
+      if (item.isLocal || !item.hostId || item.error === RESTORED_PLACEHOLDER_MARKER) continue
+      key += (key ? ',' : '') + item.hostId
+    }
+    return key
+  })
+  const activeHostId = useSessionsStore((s) => {
+    if (s.activeView !== 'session' || !s.activeSessionId) return ''
+    return s.sessionById[s.activeSessionId]?.hostId ?? ''
+  })
 
-  const { approvalQueue, respondApproval } = useMcpStore(
-    useShallow((s) => ({
-      approvalQueue: s.approvalQueue,
-      respondApproval: s.respondApproval
-    }))
-  )
-
+  // 顶层彻底隔离 messages / models / promptInput 等高频变动字段
   const {
-    config,
     status,
     envCheck,
     autoDetecting,
@@ -469,93 +163,90 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     sessionsLoading,
     activeSessionId: activeAiSessionId,
     sessionSearch,
-    models,
-    modelResult,
-    modelsLoading,
-    skills,
-    messages,
-    selectedHostIds,
-    selectedModel,
-    selectedThinking,
+    needsAuth,
+    authLoginCmd,
+    enabledSkillsCount,
+    hasMessages,
+    manualHostIds,
+    dismissedOpenHostIds,
+    firstPendingQuestion,
     running,
-    pendingAskAi,
     initEvents,
-    setSelectedHostIds,
-    toggleHostId,
-    setSelectedModel,
-    setSelectedThinking,
+    detachHostId,
+    toggleContextHost,
+    resetHostsToOpen,
+    clearAllContextHosts,
+    selectAllContextHosts,
+    respondQuestion,
     setSessionSearch,
     loadStatusAndConfig,
     detectEnvironment,
     autoDetectDrivers,
     setActiveDriver,
     saveDriver,
-    saveDriverModel,
     loadSessions,
     createSession,
     selectSession,
     renameSession,
     deleteSession,
     undoLastTurn,
-    setAllowWrites,
     loadModels,
+    warmupDriver,
     loadSkills,
-    consumePendingAskAi,
     startRun,
-    abortRun,
     clearMessages
   } = usePiStore(
-    useShallow((s) => ({
-      config: s.config,
-      status: s.status,
-      envCheck: s.envCheck,
-      autoDetecting: s.autoDetecting,
-      drivers: s.drivers,
-      activeDriverId: s.activeDriverId,
-      sessions: s.sessions,
-      sessionsLoading: s.sessionsLoading,
-      activeSessionId: s.activeSessionId,
-      sessionSearch: s.sessionSearch,
-      models: s.models,
-      modelResult: s.modelResult,
-      modelsLoading: s.modelsLoading,
-      skills: s.skills,
-      messages: s.messages,
-      selectedHostIds: s.selectedHostIds,
-      selectedModel: s.selectedModel,
-      selectedThinking: s.selectedThinking,
-      running: s.running,
-      pendingAskAi: s.pendingAskAi,
-      initEvents: s.initEvents,
-      setSelectedHostIds: s.setSelectedHostIds,
-      toggleHostId: s.toggleHostId,
-      setSelectedModel: s.setSelectedModel,
-      setSelectedThinking: s.setSelectedThinking,
-      setSessionSearch: s.setSessionSearch,
-      loadStatusAndConfig: s.loadStatusAndConfig,
-      detectEnvironment: s.detectEnvironment,
-      autoDetectDrivers: s.autoDetectDrivers,
-      setActiveDriver: s.setActiveDriver,
-      saveDriver: s.saveDriver,
-      saveDriverModel: s.saveDriverModel,
-      loadSessions: s.loadSessions,
-      createSession: s.createSession,
-      selectSession: s.selectSession,
-      renameSession: s.renameSession,
-      deleteSession: s.deleteSession,
-      undoLastTurn: s.undoLastTurn,
-      setAllowWrites: s.setAllowWrites,
-      loadModels: s.loadModels,
-      loadSkills: s.loadSkills,
-      consumePendingAskAi: s.consumePendingAskAi,
-      startRun: s.startRun,
-      abortRun: s.abortRun,
-      clearMessages: s.clearMessages
-    }))
+    useShallow((s) => {
+      let enabledSkills = 0
+      for (let i = 0; i < s.skills.length; i++) {
+        if (s.skills[i].enabled) enabledSkills += 1
+      }
+      return {
+        status: s.status,
+        envCheck: s.envCheck,
+        autoDetecting: s.autoDetecting,
+        drivers: s.drivers,
+        activeDriverId: s.activeDriverId,
+        sessions: s.sessions,
+        sessionsLoading: s.sessionsLoading,
+        activeSessionId: s.activeSessionId,
+        sessionSearch: s.sessionSearch,
+        needsAuth: Boolean(s.modelResult?.authRequired),
+        authLoginCmd: s.modelResult?.loginCmd || '',
+        enabledSkillsCount: enabledSkills,
+        hasMessages: s.messages.length > 0,
+        manualHostIds: s.manualHostIds,
+        dismissedOpenHostIds: s.dismissedOpenHostIds,
+        firstPendingQuestion: s.pendingQuestions[0] ?? null,
+        running: s.running,
+        initEvents: s.initEvents,
+        detachHostId: s.detachHostId,
+        toggleContextHost: s.toggleContextHost,
+        resetHostsToOpen: s.resetHostsToOpen,
+        clearAllContextHosts: s.clearAllContextHosts,
+        selectAllContextHosts: s.selectAllContextHosts,
+        respondQuestion: s.respondQuestion,
+        setSessionSearch: s.setSessionSearch,
+        loadStatusAndConfig: s.loadStatusAndConfig,
+        detectEnvironment: s.detectEnvironment,
+        autoDetectDrivers: s.autoDetectDrivers,
+        setActiveDriver: s.setActiveDriver,
+        saveDriver: s.saveDriver,
+        loadSessions: s.loadSessions,
+        createSession: s.createSession,
+        selectSession: s.selectSession,
+        renameSession: s.renameSession,
+        deleteSession: s.deleteSession,
+        undoLastTurn: s.undoLastTurn,
+        loadModels: s.loadModels,
+        warmupDriver: s.warmupDriver,
+        loadSkills: s.loadSkills,
+        startRun: s.startRun,
+        clearMessages: s.clearMessages
+      }
+    })
   )
 
-  const [promptInput, setPromptInput] = useState('')
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({})
   const [skillsModalOpen, setSkillsModalOpen] = useState(false)
   const [driverModalOpen, setDriverModalOpen] = useState(false)
   const [driverModalTool, setDriverModalTool] = useState<AgentDetectedTool | null>(null)
@@ -563,52 +254,104 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
   const [envPanelManualOpen, setEnvPanelManualOpen] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
-  const [modeBusy, setModeBusy] = useState(false)
   const [hostPickerOpen, setHostPickerOpen] = useState(false)
   const [hostSearchQuery, setHostSearchQuery] = useState('')
-  const [modelPickerOpen, setModelPickerOpen] = useState(false)
-  const [customModelInput, setCustomModelInput] = useState('')
+  const [conversationResetSeq, setConversationResetSeq] = useState(0)
+  const [focusSignal, setFocusSignal] = useState(0)
+  const [draggingWidth, setDraggingWidth] = useState(false)
+
   const autoDetectedOnceRef = useRef(false)
-  const scrollEndRef = useRef<HTMLDivElement | null>(null)
-  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const warmedDriverRef = useRef<string>('')
+  const prevOpenRef = useRef<boolean>(open)
+  const asideRef = useRef<HTMLElement | null>(null)
+  const drawerWidthRef = useRef<number>(clampDrawerWidth(aiDrawerWidthPref || DRAWER_DEFAULT_WIDTH))
+  const widthDragStartRef = useRef<{ x: number; w: number } | null>(null)
 
-  const {
-    size: drawerWidth,
-    handleProps: drawerResizeHandle
-  } = useResizableDimension({
-    axis: 'horizontal',
-    edge: 'start',
-    value: aiDrawerWidthPref || 420,
-    defaultValue: 420,
-    min: 320,
-    max: (vw) => Math.max(320, Math.min(900, vw - 420)),
-    onLiveResize: () => {
-      fitAllTerminals()
-    },
-    onCommit: (next) => {
+  useEffect(() => {
+    if (draggingWidth) return
+    const next = clampDrawerWidth(aiDrawerWidthPref || DRAWER_DEFAULT_WIDTH)
+    drawerWidthRef.current = next
+    if (asideRef.current) {
+      asideRef.current.style.width = `${next}px`
+    }
+  }, [aiDrawerWidthPref, draggingWidth])
+
+  // 零 React 重渲染的侧边拖拽调宽：拖动过程只改单个 DOM width，松手后落盘并仅适配当前可见终端
+  useEffect(() => {
+    if (!draggingWidth) return
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (e: PointerEvent) => {
+      const start = widthDragStartRef.current
+      if (!start) return
+      const next = clampDrawerWidth(start.w - (e.clientX - start.x))
+      if (next !== drawerWidthRef.current) {
+        drawerWidthRef.current = next
+        if (asideRef.current) {
+          asideRef.current.style.width = `${next}px`
+        }
+      }
+    }
+
+    const onEnd = () => {
+      setDraggingWidth(false)
+      widthDragStartRef.current = null
+      const finalWidth = drawerWidthRef.current
+      void updatePrefs({ aiDrawerWidth: finalWidth }).catch(() => {})
+      requestAnimationFrame(() => fitVisibleSessionTerminals())
+    }
+
+    const endEvents = ['pointerup', 'pointercancel', 'blur'] as const
+    window.addEventListener('pointermove', onMove)
+    endEvents.forEach((ev) => window.addEventListener(ev, onEnd))
+    return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('pointermove', onMove)
+      endEvents.forEach((ev) => window.removeEventListener(ev, onEnd))
+    }
+  }, [draggingWidth, updatePrefs])
+
+  const handleWidthPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    widthDragStartRef.current = { x: e.clientX, w: drawerWidthRef.current }
+    setDraggingWidth(true)
+  }, [])
+
+  const handleWidthDoubleClick = useCallback(() => {
+    const resetW = clampDrawerWidth(DRAWER_DEFAULT_WIDTH)
+    drawerWidthRef.current = resetW
+    if (asideRef.current) {
+      asideRef.current.style.width = `${resetW}px`
+    }
+    void updatePrefs({ aiDrawerWidth: resetW }).catch(() => {})
+    requestAnimationFrame(() => fitVisibleSessionTerminals())
+  }, [updatePrefs])
+
+  const handleWidthKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home') return
+      e.preventDefault()
+      const next =
+        e.key === 'Home'
+          ? clampDrawerWidth(DRAWER_DEFAULT_WIDTH)
+          : clampDrawerWidth(drawerWidthRef.current + (e.key === 'ArrowLeft' ? 16 : -16))
+      drawerWidthRef.current = next
+      if (asideRef.current) {
+        asideRef.current.style.width = `${next}px`
+      }
       void updatePrefs({ aiDrawerWidth: next }).catch(() => {})
-      requestAnimationFrame(() => fitAllTerminals())
+      requestAnimationFrame(() => fitVisibleSessionTerminals())
     },
-    label: isZh ? '拖动调整 AI 助手抽屉宽度' : 'Resize AI drawer width'
-  })
+    [updatePrefs]
+  )
 
-  const {
-    size: inputHeight,
-    handleProps: inputResizeHandle
-  } = useResizableDimension({
-    axis: 'vertical',
-    edge: 'start',
-    defaultValue: 84,
-    min: 64,
-    max: 300,
-    storageKey: 'arcssh:ai-input-height',
-    label: isZh ? '拖动调整输入框高度' : 'Resize input box height'
-  })
-
-  const activeHostId = useMemo(() => {
-    if (activeView !== 'session' || !activeSshSessionId) return ''
-    return sshSessions.find((s) => s.sessionId === activeSshSessionId)?.hostId ?? ''
-  }, [activeView, activeSshSessionId, sshSessions])
+  const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h.name])), [hosts])
 
   const enabledDrivers = useMemo(
     () => drivers.filter((d) => d.enabled),
@@ -633,41 +376,75 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     return true
   }, [activeDriver, activeDriverId, status])
 
-  const enabledSkillsCount = useMemo(
-    () => skills.filter((s) => s.enabled).length,
-    [skills]
-  )
-  const allowWrites = Boolean(config?.allowWrites)
-
-  const inlineApprovals = useMemo(
-    () => approvalQueue.filter((req) => isInlineDrawerApproval(req, hosts, open)),
-    [approvalQueue, hosts, open]
-  )
-
   useEffect(() => {
     initEvents()
-    void loadStatusAndConfig()
+    let alive = true
+    let rafId = 0
+    const curState = usePiStore.getState()
+    const ensureConfig = curState.config
+      ? Promise.resolve()
+      : loadStatusAndConfig()
+    void ensureConfig
       .then(() => {
-        if (!autoDetectedOnceRef.current) {
-          autoDetectedOnceRef.current = true
-          const curDrivers = usePiStore.getState().drivers
-          if (curDrivers.length === 0) {
-            return autoDetectDrivers().catch(() => undefined)
-          }
+        if (!alive || autoDetectedOnceRef.current) return undefined
+        autoDetectedOnceRef.current = true
+        const curDrivers = usePiStore.getState().drivers
+        if (curDrivers.length === 0) {
+          return autoDetectDrivers().catch(() => undefined)
         }
         return undefined
       })
       .catch(() => {})
-    void loadSkills().catch(() => {})
-    void detectEnvironment().catch(() => {})
-    void loadSessions('').catch(() => {})
-  }, [initEvents, loadStatusAndConfig, autoDetectDrivers, loadSkills, detectEnvironment, loadSessions])
+    if (curState.sessions.length === 0 && !curState.sessionsLoading) {
+      void loadSessions('').catch(() => {})
+    }
+    rafId = window.requestAnimationFrame(() => {
+      if (!alive) return
+      const s = usePiStore.getState()
+      if (s.skills.length === 0 && !s.skillsLoading) {
+        void loadSkills().catch(() => {})
+      }
+    })
+    return () => {
+      alive = false
+      window.cancelAnimationFrame(rafId)
+    }
+  }, [initEvents, loadStatusAndConfig, autoDetectDrivers, loadSkills, loadSessions])
 
-  // 当切换活跃驱动时自动加载对应驱动的可用模型列表（优先命中缓存）
+  // 仅当尚无可用驱动或手动打开 CLI 探测卡时按需拉取环境扫描（带 60s 后端缓存）
+  useEffect(() => {
+    if (!open) return
+    if ((!activeDriverReady || envPanelManualOpen) && !envCheck) {
+      void detectEnvironment().catch(() => {})
+    }
+  }, [open, activeDriverReady, envPanelManualOpen, envCheck, detectEnvironment])
+
+  // 当抽屉打开或切换活跃驱动时，仅在尚未命中缓存时拉取模型，并对后台进程预热做按驱动去重
   useEffect(() => {
     if (!open || !activeDriverId || !activeDriverReady) return
-    void loadModels(activeDriverId, false).catch(() => {})
-  }, [open, activeDriverId, activeDriverReady, loadModels])
+    const raf = window.requestAnimationFrame(() => {
+      const s = usePiStore.getState()
+      const hasCachedModels =
+        s.modelResult?.driverId === activeDriverId && s.models.length > 0
+      if (!hasCachedModels && !s.modelsLoading) {
+        void loadModels(activeDriverId, false).catch(() => {})
+      }
+      if (warmedDriverRef.current !== activeDriverId) {
+        warmedDriverRef.current = activeDriverId
+        void warmupDriver(activeDriverId)
+      }
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [open, activeDriverId, activeDriverReady, loadModels, warmupDriver])
+
+  // 抽屉开关实际切换且当前处于会话视图时，才适配当前可见终端，零后台标签页与静默预挂载重排
+  useEffect(() => {
+    if (prevOpenRef.current === open) return
+    prevOpenRef.current = open
+    if (useSessionsStore.getState().activeView !== 'session') return
+    const timer = window.setTimeout(() => fitVisibleSessionTerminals(), 140)
+    return () => window.clearTimeout(timer)
+  }, [open])
 
   useEffect(() => {
     if (!historyOpen) return
@@ -677,46 +454,66 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     return () => window.clearTimeout(timer)
   }, [historyOpen, sessionSearch, loadSessions])
 
-  const validSelectedHostIds = useMemo(
-    () => selectedHostIds.filter((id) => hosts.some((h) => h.id === id)),
-    [hosts, selectedHostIds]
+  const validAllHostIds = useMemo(() => hosts.map((h) => h.id), [hosts])
+
+  const openHostIds = useMemo(() => {
+    if (!openRemoteHostKey) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const id of openRemoteHostKey.split(',')) {
+      if (!id || !hostsById.has(id) || seen.has(id)) continue
+      seen.add(id)
+      out.push(id)
+    }
+    return out
+  }, [openRemoteHostKey, hostsById])
+
+  const effectiveHostIds = useMemo(
+    () =>
+      computeEffectiveHostIds(
+        openHostIds,
+        manualHostIds,
+        dismissedOpenHostIds,
+        validAllHostIds
+      ),
+    [openHostIds, manualHostIds, dismissedOpenHostIds, validAllHostIds]
   )
 
-  const effectiveHosts = useMemo(
-    () =>
-      validSelectedHostIds.length > 0
-        ? hosts.filter((h) => validSelectedHostIds.includes(h.id))
-        : hosts,
-    [hosts, validSelectedHostIds]
+  const effectiveHosts = useMemo(() => {
+    const hostMap = new Map(hosts.map((h) => [h.id, h]))
+    return effectiveHostIds
+      .map((id) => hostMap.get(id))
+      .filter((h): h is (typeof hosts)[number] => Boolean(h))
+  }, [hosts, effectiveHostIds])
+
+  const effectiveActiveHostId = useMemo(
+    () => (activeHostId && effectiveHostIds.includes(activeHostId) ? activeHostId : ''),
+    [activeHostId, effectiveHostIds]
   )
+
+  const openHostIdSet = useMemo(() => new Set(openHostIds), [openHostIds])
 
   const filteredPickerHosts = useMemo(() => {
-    const q = hostSearchQuery.trim()
-    if (!q) return hosts
-    return hosts.filter((h) =>
-      matchPinyinFields([h.name, h.host, h.username, h.note, ...(h.tags ?? [])], q)
-    )
-  }, [hosts, hostSearchQuery])
-
-  const singleSelectedHost = useMemo(
-    () =>
-      validSelectedHostIds.length === 1
-        ? hosts.find((h) => h.id === validSelectedHostIds[0]) ?? null
-        : null,
-    [hosts, validSelectedHostIds]
-  )
-
-  const selectedHostNamesTitle = useMemo(() => {
-    if (hosts.length === 0) return ''
-    if (validSelectedHostIds.length === 0) {
-      return isZh
-        ? `默认全部主机（共 ${hosts.length} 台）`
-        : `All saved hosts (${hosts.length})`
+    if (!hostPickerOpen) {
+      return { opened: [] as typeof hosts, others: [] as typeof hosts, total: 0 }
     }
-    return effectiveHosts.map((h) => h.name).join('、')
-  }, [hosts.length, validSelectedHostIds.length, effectiveHosts, isZh])
+    const q = hostSearchQuery.trim()
+    const base = !q
+      ? hosts
+      : hosts.filter((h) =>
+          matchPinyinFields([h.name, h.host, h.username, h.note, ...(h.tags ?? [])], q)
+        )
+    const opened: typeof base = []
+    const others: typeof base = []
+    for (const h of base) {
+      if (openHostIdSet.has(h.id)) opened.push(h)
+      else others.push(h)
+    }
+    return { opened, others, total: base.length }
+  }, [hostPickerOpen, hosts, hostSearchQuery, openHostIdSet])
 
   const contextSummary = useMemo(() => {
+    if (effectiveHosts.length === 0) return ''
     const maxItems = 20
     const head = effectiveHosts
       .slice(0, maxItems)
@@ -729,48 +526,24 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
   }, [effectiveHosts])
 
   const sendPrompt = useCallback(
-    async (text = promptInput) => {
-      if (!text.trim() || running) return
-      setPromptInput('')
+    async (text: string) => {
+      if (!text.trim() || usePiStore.getState().running) return
       setHistoryOpen(false)
-      await startRun(
-        text,
-        activeHostId,
-        contextSummary,
-        effectiveHosts.map((h) => h.id)
-      )
+      setConversationResetSeq((seq) => seq + 1)
+      await startRun(text, effectiveActiveHostId, contextSummary, effectiveHostIds)
     },
-    [promptInput, running, startRun, activeHostId, contextSummary, effectiveHosts]
+    [startRun, effectiveActiveHostId, contextSummary, effectiveHostIds]
   )
-
-  useEffect(() => {
-    if (!pendingAskAi) return
-    const payload = consumePendingAskAi()
-    if (!payload?.text?.trim()) return
-    const formatted = formatAskAiPrompt(payload, isZh)
-    if (payload.autoSend && !running && activeDriverReady) {
-      void sendPrompt(formatted)
-      return
-    }
-    setPromptInput(formatted)
-    requestAnimationFrame(() => {
-      inputRef.current?.focus()
-    })
-  }, [pendingAskAi, consumePendingAskAi, running, activeDriverReady, sendPrompt, isZh])
-
-  useEffect(() => {
-    if (!open || historyOpen) return
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [open, historyOpen, messages.length, messages[messages.length - 1]?.text, inlineApprovals.length])
 
   const handleInsertToTerminal = useCallback(
     (code: string) => {
       const safeCmd = code.replace(/[\r\n]+$/, '')
       if (!safeCmd.trim()) return
 
+      const s = useSessionsStore.getState()
       let targetShellId = ''
-      if (activeView === 'session' && activeTabId) {
-        const tab = tabs.find((item) => item.tabId === activeTabId)
+      if (s.activeView === 'session' && s.activeTabId) {
+        const tab = s.tabs.find((item) => item.tabId === s.activeTabId)
         if (tab) {
           const focused = findLeafPane(tab.root, tab.focusedPaneId)
           if (focused?.shellId && hasTerminal(focused.shellId)) {
@@ -778,8 +551,8 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
           }
         }
       }
-      if (!targetShellId && activeSshSessionId) {
-        const mapped = activeShellBySession[activeSshSessionId]
+      if (!targetShellId && s.activeSessionId) {
+        const mapped = s.activeShellBySession[s.activeSessionId]
         if (mapped && hasTerminal(mapped)) {
           targetShellId = mapped
         }
@@ -803,7 +576,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
         }
       })
     },
-    [activeView, activeTabId, tabs, activeSshSessionId, activeShellBySession, isZh]
+    [isZh]
   )
 
   const handleRunInLocalTerminal = useCallback(
@@ -832,27 +605,6 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     [isZh]
   )
 
-  const handleToggleWriteMode = async (nextAllowWrites: boolean) => {
-    if (modeBusy || nextAllowWrites === allowWrites) return
-    setModeBusy(true)
-    try {
-      await setAllowWrites(nextAllowWrites)
-      toast.success(
-        nextAllowWrites
-          ? isZh
-            ? '已切换为「允许修改」模式'
-            : 'Switched to Allow Writes'
-          : isZh
-            ? '已切换为「只读排查」模式'
-            : 'Switched to Read-Only'
-      )
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setModeBusy(false)
-    }
-  }
-
   const handleDriverChange = async (value: string) => {
     if (value === CONFIGURE_ACP_VALUE) {
       setDriverModalTool(null)
@@ -870,7 +622,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     }
   }
 
-  const handleOneClickAutoDetect = async () => {
+  const handleOneClickAutoDetect = useCallback(async () => {
     try {
       const res = await autoDetectDrivers()
       const addedCount = res.added.length
@@ -893,101 +645,54 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
-  }
+  }, [autoDetectDrivers, isZh])
 
-  const handleQuickUseTool = async (tool: AgentDetectedTool) => {
-    const existing = drivers.find((d) => d.id === tool.id)
-    if (existing && tool.acpReady) {
-      try {
-        await setActiveDriver(existing.id)
-        toast.success(isZh ? `已切换至 ${tool.name}` : `Switched to ${tool.name}`)
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err))
+  const handleQuickUseTool = useCallback(
+    async (tool: AgentDetectedTool) => {
+      const existing = drivers.find((d) => d.id === tool.id)
+      if (existing && tool.acpReady) {
+        try {
+          await setActiveDriver(existing.id)
+          toast.success(isZh ? `已切换至 ${tool.name}` : `Switched to ${tool.name}`)
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err))
+        }
+        return
       }
-      return
-    }
-    if (tool.installed && tool.acpReady && tool.acpCommand) {
-      try {
-        await saveDriver({
-          id: tool.id,
-          name: tool.name,
-          protocol: 'acp-stdio',
-          command: tool.acpCommand,
-          args: tool.acpArgs ?? [],
-          adapterKind: tool.adapterKind || 'native',
-          enabled: true,
-          isDefault: true
-        })
-        toast.success(isZh ? `已一键接入 ${tool.name}` : `Connected ${tool.name}`)
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err))
+      if (tool.installed && tool.acpReady && tool.acpCommand) {
+        try {
+          await saveDriver({
+            id: tool.id,
+            name: tool.name,
+            protocol: 'acp-stdio',
+            command: tool.acpCommand,
+            args: tool.acpArgs ?? [],
+            adapterKind: tool.adapterKind || 'native',
+            enabled: true,
+            isDefault: true
+          })
+          toast.success(isZh ? `已一键接入 ${tool.name}` : `Connected ${tool.name}`)
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err))
+        }
+        return
       }
-      return
-    }
-    setDriverModalTool(tool)
-    setDriverModalOpen(true)
-  }
-
-  const handleSelectModel = async (nextModel: string) => {
-    const clean = nextModel.trim() || 'default'
-    setSelectedModel(clean)
-    setModelPickerOpen(false)
-    setCustomModelInput('')
-    if (activeDriver?.id) {
-      try {
-        await saveDriverModel(activeDriver.id, clean, selectedThinking || '')
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err))
-      }
-    }
-  }
-
-  const handleSelectThinking = async (nextLevel: string) => {
-    setSelectedThinking(nextLevel)
-    if (activeDriver?.id) {
-      try {
-        await saveDriverModel(activeDriver.id, selectedModel || 'default', nextLevel)
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err))
-      }
-    }
-  }
-
-  const handleRefreshModels = async () => {
-    if (!activeDriver?.id) return
-    try {
-      const res = await loadModels(activeDriver.id, true)
-      if (res.authRequired && res.loginCmd) {
-        toast.warning(isZh ? `${activeDriver.name} 尚未登录` : `${activeDriver.name} needs login`, {
-          action: {
-            label: isZh ? '终端登录' : 'Login',
-            onClick: () =>
-              void handleRunInLocalTerminal(
-                res.loginCmd!,
-                isZh ? `登录 ${activeDriver.name}` : `Login ${activeDriver.name}`
-              )
-          }
-        })
-      } else if (res.models.length > 0) {
-        toast.success(
-          isZh
-            ? `已更新 ${res.models.length} 个模型（${res.source === 'acp-live' ? 'ACP 实时' : '推荐清单'}）`
-            : `Loaded ${res.models.length} models`
-        )
-      } else if (res.warning) {
-        toast.info(res.warning)
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    }
-  }
+      setDriverModalTool(tool)
+      setDriverModalOpen(true)
+    },
+    [drivers, setActiveDriver, saveDriver, isZh]
+  )
 
   const handleNewSession = async () => {
     if (running) return
     try {
-      await createSession('', activeHostId || selectedHostIds[0] || '', activeDriver?.id || '')
+      await createSession(
+        '',
+        effectiveActiveHostId || effectiveHostIds[0] || '',
+        activeDriver?.id || ''
+      )
       setHistoryOpen(false)
-      requestAnimationFrame(() => inputRef.current?.focus())
+      setFocusSignal((v) => v + 1)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
@@ -1005,7 +710,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
   }
 
   const handleUndoTurn = async () => {
-    if (running || !activeAiSessionId || messages.length === 0) return
+    if (running || !activeAiSessionId || !hasMessages) return
     try {
       await undoLastTurn()
       toast.success(isZh ? '已撤销上一轮对话' : 'Undid last turn')
@@ -1014,72 +719,226 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
     }
   }
 
-  const sendShortcutLabel = `${modKeyLabel()}+Enter`
-  const needsAuth = Boolean(modelResult?.authRequired)
   const showEnvCard = !activeDriverReady || envPanelManualOpen || drivers.length === 0
-  const quickPrompts = isZh ? QUICK_PROMPTS_ZH : QUICK_PROMPTS_EN
   const detectedTools = envCheck?.detectedTools ?? []
 
-  // 模型列表合并：ACP 实时返回或预设清单，外加用户当前手填但不在清单内的模型
-  const displayModels = useMemo(() => {
-    const list = [...models]
-    if (
-      selectedModel &&
-      selectedModel !== 'default' &&
-      !list.some((m) => m.id === selectedModel)
-    ) {
-      list.unshift({
-        id: selectedModel,
-        displayName: selectedModel,
-        provider: 'custom',
-        thinkingLevels: []
-      })
-    }
-    return list
-  }, [models, selectedModel])
+  const envCardNode = useMemo(() => {
+    if (!showEnvCard) return null
+    return (
+      <div className="space-y-2.5 rounded-lg border border-line-subtle bg-surface-2 p-3 text-sm">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-medium text-foreground">
+            <AlertTriangle
+              className={cn(
+                'size-4 shrink-0',
+                activeDriverReady ? 'text-info' : 'text-warning'
+              )}
+            />
+            <span>{t('ai.envCheck')}</span>
+          </div>
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              disabled={autoDetecting}
+              onClick={() => void handleOneClickAutoDetect()}
+            >
+              {autoDetecting ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="size-3.5" />
+              )}
+              <span>{t('ai.rescanTools')}</span>
+            </Button>
+            {activeDriverReady && (
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                onClick={() => setEnvPanelManualOpen(false)}
+                title={t('common.close')}
+              >
+                <X className="size-3.5" />
+              </Button>
+            )}
+          </div>
+        </div>
 
-  const filteredModels = useMemo(() => {
-    const q = customModelInput.trim().toLowerCase()
-    if (!q) return displayModels
-    return displayModels.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q)
+        {envCheck && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <StatusBadge tone={envCheck.hasNode ? 'success' : 'warning'}>
+              Node {envCheck.hasNode ? envCheck.nodeVersion || 'OK' : isZh ? '未安装' : 'Missing'}
+            </StatusBadge>
+            {envCheck.hasPnpm && <StatusBadge tone="neutral">pnpm</StatusBadge>}
+            {envCheck.hasNpm && <StatusBadge tone="neutral">npm</StatusBadge>}
+            {envCheck.hasBrew && <StatusBadge tone="neutral">brew</StatusBadge>}
+            {envCheck.hasWinget && <StatusBadge tone="neutral">winget</StatusBadge>}
+          </div>
+        )}
+
+        {needsAuth && authLoginCmd && (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-warning/40 bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs">
+            <span className="font-medium text-warning">
+              {isZh
+                ? `${activeDriver?.name || 'CLI'} 尚未登录，请先在终端完成授权`
+                : `${activeDriver?.name || 'CLI'} requires authentication`}
+            </span>
+            <Button
+              size="xs"
+              onClick={() =>
+                void handleRunInLocalTerminal(
+                  authLoginCmd,
+                  isZh ? `登录 ${activeDriver?.name || 'CLI'}` : 'CLI Login'
+                )
+              }
+            >
+              <KeyRound className="size-3" />
+              <span>{isZh ? '终端登录' : 'Login'}</span>
+            </Button>
+          </div>
+        )}
+
+        {detectedTools.length > 0 && (
+          <div className="space-y-1">
+            {detectedTools.map((tool) => {
+              const existing = drivers.find((d) => d.id === tool.id)
+              const isCurrent = existing?.id === activeDriver?.id
+              return (
+                <div
+                  key={tool.id}
+                  className="flex items-center justify-between gap-2 rounded-md bg-surface-1 px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {tool.name}
+                      </span>
+                      {tool.installed && (
+                        <StatusBadge tone={tool.acpReady ? 'success' : 'warning'}>
+                          {tool.acpReady
+                            ? adapterLabel(tool.adapterKind, isZh)
+                            : isZh
+                              ? '需 Node'
+                              : 'Needs Node'}
+                        </StatusBadge>
+                      )}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                      {tool.installed
+                        ? tool.version || tool.acpCommand || tool.resolvedPath || tool.command
+                        : tool.installCmd || tool.command}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    {tool.installed && tool.acpReady ? (
+                      <Button
+                        size="xs"
+                        variant={isCurrent ? 'default' : 'secondary'}
+                        onClick={() => void handleQuickUseTool(tool)}
+                      >
+                        {isCurrent
+                          ? isZh
+                            ? '使用中'
+                            : 'Active'
+                          : existing
+                            ? isZh
+                              ? '切换'
+                              : 'Use'
+                            : isZh
+                              ? '一键接入'
+                              : 'Connect'}
+                      </Button>
+                    ) : tool.installCmd ? (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() =>
+                          void handleRunInLocalTerminal(
+                            tool.installCmd!,
+                            isZh ? `安装 ${tool.name}` : `Install ${tool.name}`
+                          )
+                        }
+                      >
+                        <Terminal className="size-3" />
+                        <span>{isZh ? '安装' : 'Install'}</span>
+                      </Button>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          setDriverModalTool(tool)
+                          setDriverModalOpen(true)
+                        }}
+                      >
+                        {isZh ? '配置' : 'Setup'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-1.5">
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              setDriverModalTool(null)
+              setDriverModalOpen(true)
+            }}
+          >
+            <Plug className="size-3" />
+            <span>{t('ai.configureAcp')}</span>
+          </Button>
+        </div>
+      </div>
     )
-  }, [displayModels, customModelInput])
-
-  const activeModelDisplay = useMemo(() => {
-    if (!selectedModel || selectedModel === 'default') {
-      return isZh ? '跟随 CLI 默认' : 'CLI Default'
-    }
-    const found = displayModels.find((m) => m.id === selectedModel)
-    return found?.displayName || selectedModel
-  }, [selectedModel, displayModels, isZh])
-
-  const thinkingOptions = useMemo(() => {
-    const fromModel = models.find((m) => m.id === selectedModel)?.thinkingLevels
-    if (fromModel && fromModel.length > 0) return fromModel
-    if (modelResult?.thinkingLevels && modelResult.thinkingLevels.length > 0) {
-      return modelResult.thinkingLevels
-    }
-    return ['off', 'low', 'medium', 'high']
-  }, [models, selectedModel, modelResult?.thinkingLevels])
+  }, [
+    showEnvCard,
+    activeDriverReady,
+    autoDetecting,
+    envCheck,
+    needsAuth,
+    authLoginCmd,
+    activeDriver?.name,
+    activeDriver?.id,
+    detectedTools,
+    drivers,
+    isZh,
+    t,
+    handleOneClickAutoDetect,
+    handleRunInLocalTerminal,
+    handleQuickUseTool
+  ])
 
   return (
     <>
       <aside
+        ref={asideRef}
         aria-hidden={!open}
-        style={{ width: `${drawerWidth}px` }}
+        style={{ width: `${drawerWidthRef.current}px` }}
         className={cn(
-          'relative h-full shrink-0 flex-col border-l border-line-subtle bg-surface-1',
+          'relative h-full shrink-0 flex-col border-l border-line-subtle bg-surface-1 arc-pane-contain',
           open ? 'flex' : 'hidden'
         )}
       >
-        {/* 左侧拖拽调宽手柄 */}
+        {/* 左侧零重渲染拖拽调宽手柄 */}
         <div
-          {...drawerResizeHandle}
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label={isZh ? '拖动调整 AI 助手抽屉宽度' : 'Resize AI drawer width'}
+          data-separator={draggingWidth ? 'active' : undefined}
+          title={isZh ? '拖动调整 AI 助手抽屉宽度（双击恢复默认）' : 'Drag to resize AI drawer (double-click to reset)'}
+          onPointerDown={handleWidthPointerDown}
+          onDoubleClick={handleWidthDoubleClick}
+          onKeyDown={handleWidthKeyDown}
           className="arc-split-handle-v absolute inset-y-0 left-0 w-1 -translate-x-1/2"
         />
 
-        {/* 顶部栏：ACP 驱动切换 + 一键识别 + 状态徽章 */}
+        {/* 顶部栏：ACP 驱动切换 + 状态徽章 + 工具按钮 */}
         <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-line-subtle px-2.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <Bot className="size-4 shrink-0 text-brand" />
@@ -1093,7 +952,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                 aria-label={t('ai.driver')}
                 className="h-7 min-w-0 max-w-[180px] border-none bg-transparent px-1.5 font-semibold shadow-none hover:bg-hover"
               >
-                <SelectValue placeholder={isZh ? '选择 ACP 驱动' : 'Select ACP Driver'} />
+                <SelectValue placeholder={t('ai.selectDriver')} />
               </SelectTrigger>
               <SelectContent>
                 {enabledDrivers.map((d) => (
@@ -1107,80 +966,97 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
               </SelectContent>
             </Select>
 
-            <button
-              type="button"
-              onClick={() => setEnvPanelManualOpen((v) => !v)}
-              title={isZh ? '查看 CLI 探测与一键接入' : 'CLI detection & setup'}
-              className="shrink-0 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-            >
-              <StatusBadge
-                dot
-                tone={!activeDriverReady ? 'warning' : needsAuth ? 'warning' : 'success'}
-              >
-                {!activeDriverReady
-                  ? isZh
-                    ? '未配置'
-                    : 'Setup'
-                  : needsAuth
-                    ? isZh
-                      ? '需登录'
-                      : 'Login'
-                    : 'ACP'}
-              </StatusBadge>
-            </button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setEnvPanelManualOpen((v) => !v)}
+                  aria-label={t('ai.cliDetectionBtn')}
+                  className="shrink-0 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+                >
+                  <StatusBadge
+                    dot
+                    tone={!activeDriverReady ? 'warning' : needsAuth ? 'warning' : 'success'}
+                  >
+                    {!activeDriverReady
+                      ? t('ai.driverNotReady')
+                      : needsAuth
+                        ? t('ai.driverNeedsLogin')
+                        : 'ACP'}
+                  </StatusBadge>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.cliDetectionBtn')}</TooltipContent>
+            </Tooltip>
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={autoDetecting || running}
-              onClick={() => void handleOneClickAutoDetect()}
-              title={t('ai.rescanTools')}
-              aria-label={t('ai.rescanTools')}
-            >
-              {autoDetecting ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="size-3.5" />
-              )}
-            </Button>
-            <Button
-              variant={historyOpen ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              onClick={() => {
-                const next = !historyOpen
-                setHistoryOpen(next)
-                if (next) void loadSessions(sessionSearch).catch(() => {})
-              }}
-              title={t('ai.sessions')}
-              aria-label={t('ai.sessions')}
-            >
-              <History className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={running}
-              onClick={() => void handleNewSession()}
-              title={t('ai.newSession')}
-              aria-label={t('ai.newSession')}
-            >
-              <Plus className="size-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-              onClick={() => setSkillsModalOpen(true)}
-              title={isZh ? '管理助手技能' : 'Manage skills'}
-              aria-label={isZh ? '管理助手技能' : 'Manage skills'}
-            >
-              <BookMarked className="size-3.5" />
-              <span className="rounded-sm bg-hover px-1 text-[11px] font-medium text-foreground tabular-nums">
-                {enabledSkillsCount}
-              </span>
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={autoDetecting || running}
+                  onClick={() => void handleOneClickAutoDetect()}
+                  aria-label={t('ai.rescanTools')}
+                >
+                  {autoDetecting ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="size-3.5" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.rescanTools')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={historyOpen ? 'secondary' : 'ghost'}
+                  size="icon-sm"
+                  onClick={() => {
+                    const next = !historyOpen
+                    setHistoryOpen(next)
+                    if (next) void loadSessions(sessionSearch).catch(() => {})
+                  }}
+                  aria-label={t('ai.sessions')}
+                >
+                  <History className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.sessions')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={running}
+                  onClick={() => void handleNewSession()}
+                  aria-label={t('ai.newSession')}
+                >
+                  <Plus className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.newSession')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setSkillsModalOpen(true)}
+                  aria-label={t('ai.manageSkills')}
+                >
+                  <BookMarked className="size-3.5" />
+                  <span className="rounded-sm bg-hover px-1 text-[11px] font-medium text-foreground tabular-nums">
+                    {enabledSkillsCount}
+                  </span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.manageSkills')}</TooltipContent>
+            </Tooltip>
             <DropdownMenu openOnHover>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="icon-sm" aria-label={t('common.more')}>
@@ -1189,11 +1065,11 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
                 <DropdownMenuItem
-                  disabled={running || !activeAiSessionId || messages.length === 0}
+                  disabled={running || !activeAiSessionId || !hasMessages}
                   onSelect={() => void handleUndoTurn()}
                 >
                   <Undo2 className="size-3.5" />
-                  <span>{isZh ? '撤销上一轮对话' : 'Undo Last Turn'}</span>
+                  <span>{t('ai.undoTurn')}</span>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
@@ -1207,29 +1083,180 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => openSettingsModal('pi')}>
                   <Settings className="size-3.5" />
-                  <span>{isZh ? 'AI 与密钥设置' : 'AI Settings'}</span>
+                  <span>{t('ai.aiAndKeySettings')}</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setOpen(false)}
-              title={isZh ? '收起' : 'Collapse'}
-              aria-label={isZh ? '收起 AI 助手' : 'Collapse AI drawer'}
-            >
-              <X className="size-3.5" />
-            </Button>
+            <Separator orientation="vertical" className="mx-0.5 h-4" />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setOpen(false)}
+                  aria-label={t('ai.collapseDrawer')}
+                >
+                  <X className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('ai.collapse')}</TooltipContent>
+            </Tooltip>
           </div>
         </div>
 
-        {/* 上下文主机 */}
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3">
-          <span className="shrink-0 text-xs font-medium text-muted-foreground">
-            {isZh ? '上下文主机' : 'Context Hosts'}
-          </span>
+        {/* 上下文主机芯片栏 */}
+        <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3 py-1">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            <span className="shrink-0 text-xs font-medium text-muted-foreground">
+              {t('ai.contextHosts')}
+            </span>
 
-          <div className="flex min-w-0 items-center gap-1.5">
+            {effectiveHosts.length === 0 ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant="outline"
+                    className="h-5 shrink-0 cursor-default px-1.5 text-[11px] font-normal text-subtle-foreground"
+                  >
+                    {t('ai.hostScopeNone')}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>{t('ai.hostScopeNoneTip')}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+                {effectiveHosts.slice(0, 2).map((h) => (
+                  <span
+                    key={h.id}
+                    className="inline-flex h-5 max-w-[130px] shrink-0 items-center gap-1 rounded-md border border-line-subtle bg-surface-2 pl-1.5 pr-1 text-[11px] text-foreground"
+                  >
+                    <Server className="size-2.5 shrink-0 text-brand" />
+                    <span
+                      className="truncate"
+                      title={`${h.name} (${h.username}@${h.host}:${h.port})`}
+                    >
+                      {h.name}
+                    </span>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          disabled={running}
+                          aria-label={t('ai.detachHostTip', { name: h.name })}
+                          onClick={() => detachHostId(h.id, openHostIds)}
+                          className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>{t('ai.detachHostTip', { name: h.name })}</TooltipContent>
+                    </Tooltip>
+                  </span>
+                ))}
+                {effectiveHosts.length > 2 && (
+                  <HoverCard openDelay={100} closeDelay={180}>
+                    <HoverCardTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={t('ai.attachedHostsTitle', { count: effectiveHosts.length })}
+                        className="inline-flex h-5 shrink-0 cursor-default items-center rounded-md border border-line-subtle bg-surface-2 px-1.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-line hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+                      >
+                        {t('ai.moreHostsCount', { count: effectiveHosts.length - 2 })}
+                      </button>
+                    </HoverCardTrigger>
+                    <HoverCardContent
+                      align="start"
+                      sideOffset={6}
+                      className="w-64 overflow-hidden border-line p-0 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-2/45 px-2.5 py-2">
+                        <span className="text-[11px] font-medium text-foreground tabular-nums">
+                          {t('ai.attachedHostsTitle', { count: effectiveHosts.length })}
+                        </span>
+                        {!running && (
+                          <button
+                            type="button"
+                            onClick={() => clearAllContextHosts(openHostIds)}
+                            className="text-[11px] text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                          >
+                            {t('ai.clearAllHosts')}
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-56 space-y-0.5 overflow-y-auto p-1.5">
+                        {effectiveHosts.map((h) => {
+                          const isCurrent = h.id === activeHostId
+                          const isOpen = openHostIdSet.has(h.id)
+                          return (
+                            <div
+                              key={h.id}
+                              className="group flex items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-hover"
+                            >
+                              <Server
+                                className={cn(
+                                  'size-3 shrink-0',
+                                  isOpen ? 'text-brand' : 'text-muted-foreground'
+                                )}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                                    {h.name}
+                                  </span>
+                                  {isCurrent && (
+                                    <span className="shrink-0 rounded-sm bg-selected px-1 text-[10px] font-medium text-brand">
+                                      {t('ai.activeHostBadge')}
+                                    </span>
+                                  )}
+                                  {h.isProduction && (
+                                    <span className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1 text-[10px] font-medium text-danger">
+                                      {isZh ? '生产' : 'PROD'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate font-mono text-[10px] text-subtle-foreground tabular-nums">
+                                  {h.username}@{h.host}:{h.port}
+                                </div>
+                              </div>
+                              {!running && (
+                                <button
+                                  type="button"
+                                  aria-label={t('ai.detachHostTip', { name: h.name })}
+                                  title={t('ai.detachHostTip', { name: h.name })}
+                                  onClick={() => detachHostId(h.id, openHostIds)}
+                                  className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-3 hover:text-foreground"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </HoverCardContent>
+                  </HoverCard>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {hasMessages && !running && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={clearMessages}
+                    aria-label={t('ai.clearChat')}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+                  >
+                    <Eraser className="size-3" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{t('ai.clearChat')}</TooltipContent>
+              </Tooltip>
+            )}
+
             <Popover
               open={hostPickerOpen}
               onOpenChange={(next) => {
@@ -1242,28 +1269,10 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                   variant="secondary"
                   size="xs"
                   disabled={hosts.length === 0}
-                  title={selectedHostNamesTitle}
-                  aria-label={isZh ? '选择上下文主机' : 'Select context hosts'}
-                  className="max-w-52 gap-1.5 px-2 font-normal"
+                  aria-label={t('ai.selectContextHosts')}
+                  className="h-6 gap-1 px-1.5 font-normal"
                 >
-                  <Server className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 truncate tabular-nums">
-                    {hosts.length === 0
-                      ? isZh
-                        ? '暂无主机'
-                        : 'No hosts'
-                      : validSelectedHostIds.length === 0
-                        ? isZh
-                          ? `全部主机 (${hosts.length})`
-                          : `All (${hosts.length})`
-                        : singleSelectedHost
-                          ? isZh
-                            ? `已选 1 台 · ${singleSelectedHost.name}`
-                            : `1 · ${singleSelectedHost.name}`
-                          : isZh
-                            ? `已选 ${validSelectedHostIds.length} 台`
-                            : `${validSelectedHostIds.length} selected`}
-                  </span>
+                  <Plus className="size-3 shrink-0 text-muted-foreground" />
                   <ChevronDown
                     className={cn(
                       'size-3 shrink-0 text-muted-foreground transition-transform duration-140',
@@ -1276,7 +1285,7 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
               <PopoverContent
                 align="end"
                 sideOffset={6}
-                className="flex max-h-[min(340px,55vh)] w-72 flex-col gap-2 overflow-hidden p-2"
+                className="flex max-h-[min(360px,58vh)] w-72 flex-col gap-2 overflow-hidden p-2"
               >
                 {hosts.length > 4 && (
                   <div className="relative shrink-0">
@@ -1284,13 +1293,13 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
                     <Input
                       value={hostSearchQuery}
                       onChange={(e) => setHostSearchQuery(e.target.value)}
-                      placeholder={isZh ? '筛选主机名或地址…' : 'Filter hosts…'}
+                      placeholder={t('ai.filterHostsPlaceholder')}
                       className="h-7 pr-6 pl-7 text-xs"
                     />
                     {hostSearchQuery && (
                       <button
                         type="button"
-                        aria-label={isZh ? '清空筛选' : 'Clear filter'}
+                        aria-label={t('ai.clearFilter')}
                         onClick={() => setHostSearchQuery('')}
                         className="absolute top-1/2 right-1.5 inline-flex size-4 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground"
                       >
@@ -1302,102 +1311,128 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
 
                 <div className="flex shrink-0 items-center justify-between gap-2 px-0.5 text-xs">
                   <span className="truncate text-muted-foreground tabular-nums">
-                    {validSelectedHostIds.length === 0
-                      ? isZh
-                        ? `默认全部 (${hosts.length})`
-                        : `All (${hosts.length})`
-                      : isZh
-                        ? `已选 ${validSelectedHostIds.length}/${hosts.length}`
-                        : `${validSelectedHostIds.length}/${hosts.length}`}
+                    {t('ai.selectedOfTotal', {
+                      selected: effectiveHostIds.length,
+                      total: hosts.length
+                    })}
                   </span>
                   <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-                    {activeHostId && hosts.some((h) => h.id === activeHostId) && (
+                    {openHostIds.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setSelectedHostIds([activeHostId])}
-                        className="text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                        disabled={running}
+                        onClick={() => resetHostsToOpen()}
+                        className="text-muted-foreground transition-colors hover:text-foreground hover:underline disabled:opacity-40"
                       >
-                        {isZh ? '仅当前' : 'Current'}
+                        {t('ai.onlyOpenHosts', { count: openHostIds.length })}
                       </button>
                     )}
-                    {validSelectedHostIds.length > 0 && (
+                    {hosts.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setSelectedHostIds([])}
-                        className="text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                        disabled={running}
+                        onClick={() => selectAllContextHosts(validAllHostIds)}
+                        className="text-muted-foreground transition-colors hover:text-foreground hover:underline disabled:opacity-40"
                       >
-                        {isZh ? '恢复全部' : 'Reset All'}
+                        {t('ai.selectAllHosts', { count: hosts.length })}
+                      </button>
+                    )}
+                    {effectiveHostIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={() => clearAllContextHosts(openHostIds)}
+                        className="text-muted-foreground transition-colors hover:text-foreground hover:underline disabled:opacity-40"
+                      >
+                        {t('ai.clearAllHosts')}
                       </button>
                     )}
                   </div>
                 </div>
 
-                <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
-                  {filteredPickerHosts.length === 0 ? (
+                <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
+                  {filteredPickerHosts.total === 0 ? (
                     <div className="py-5 text-center text-xs text-muted-foreground">
-                      {isZh ? '没有匹配的主机' : 'No matching hosts'}
+                      {t('ai.noMatchingHosts')}
                     </div>
                   ) : (
-                    filteredPickerHosts.map((h) => {
-                      const checked = validSelectedHostIds.includes(h.id)
-                      const isCurrent = h.id === activeHostId
-                      return (
-                        <label
-                          key={h.id}
-                          className={cn(
-                            'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors select-none',
-                            checked
-                              ? 'bg-selected text-foreground'
-                              : 'text-foreground hover:bg-hover'
-                          )}
-                        >
-                          <Checkbox
-                            checked={checked}
-                            onCheckedChange={() => toggleHostId(h.id)}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                                {h.name}
-                              </span>
-                              {isCurrent && (
-                                <span className="shrink-0 rounded-sm bg-hover px-1 text-[10px] font-medium text-brand">
-                                  {isZh ? '当前' : 'Active'}
-                                </span>
+                    <>
+                      {[
+                        {
+                          key: 'open',
+                          label: filteredPickerHosts.opened.length > 0 ? t('ai.openSessionsGroup') : '',
+                          items: filteredPickerHosts.opened
+                        },
+                        {
+                          key: 'other',
+                          label:
+                            filteredPickerHosts.opened.length > 0 && filteredPickerHosts.others.length > 0
+                              ? t('ai.otherHostsGroup')
+                              : '',
+                          items: filteredPickerHosts.others
+                        }
+                      ].map(
+                        (group) =>
+                          group.items.length > 0 && (
+                            <div key={group.key} className="space-y-0.5">
+                              {group.label && (
+                                <div className="px-2 pt-1 text-[10px] font-medium tracking-wide text-subtle-foreground uppercase">
+                                  {group.label}
+                                </div>
                               )}
-                              {h.isProduction && (
-                                <span className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1 text-[10px] font-medium text-danger">
-                                  {isZh ? '生产' : 'PROD'}
-                                </span>
-                              )}
+                              {group.items.map((h) => {
+                                const checked = effectiveHostIds.includes(h.id)
+                                const isCurrent = h.id === activeHostId
+                                return (
+                                  <label
+                                    key={h.id}
+                                    className={cn(
+                                      'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors select-none',
+                                      checked
+                                        ? 'bg-selected text-foreground'
+                                        : 'text-foreground hover:bg-hover'
+                                    )}
+                                  >
+                                    <Checkbox
+                                      checked={checked}
+                                      disabled={running}
+                                      onCheckedChange={() => toggleContextHost(h.id, openHostIds)}
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex min-w-0 items-center gap-1.5">
+                                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                                          {h.name}
+                                        </span>
+                                        {isCurrent && (
+                                          <span className="shrink-0 rounded-sm bg-hover px-1 text-[10px] font-medium text-brand">
+                                            {t('ai.activeHostBadge')}
+                                          </span>
+                                        )}
+                                        {h.isProduction && (
+                                          <span className="shrink-0 rounded-sm bg-[var(--status-danger-bg)] px-1 text-[10px] font-medium text-danger">
+                                            {isZh ? '生产' : 'PROD'}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="truncate font-mono text-[11px] text-subtle-foreground tabular-nums">
+                                        {h.username}@{h.host}:{h.port}
+                                      </div>
+                                    </div>
+                                  </label>
+                                )
+                              })}
                             </div>
-                            <div className="truncate font-mono text-[11px] text-subtle-foreground tabular-nums">
-                              {h.username}@{h.host}:{h.port}
-                            </div>
-                          </div>
-                        </label>
-                      )
-                    })
+                          )
+                      )}
+                    </>
                   )}
                 </div>
               </PopoverContent>
             </Popover>
-
-            {messages.length > 0 && !running && (
-              <button
-                type="button"
-                onClick={clearMessages}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
-                title={isZh ? '清空当前视图并准备新对话' : 'Clear view'}
-              >
-                <Eraser className="size-3" />
-                <span>{isZh ? '清空' : 'Clear'}</span>
-              </button>
-            )}
           </div>
         </div>
 
-        {/* 历史会话面板 或 主对话区 */}
+        {/* 历史会话面板 或 独立隔离的主对话区 */}
         {historyOpen ? (
           <div className="flex min-h-0 flex-1 flex-col p-3">
             <div className="mb-2.5 flex items-center gap-1.5">
@@ -1513,606 +1548,65 @@ function PiAgentDrawerInner({ open }: { open: boolean }) {
             </div>
           </div>
         ) : (
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-            {/* CLI 探测与一键接入卡片 */}
-            {showEnvCard && (
-              <div className="space-y-2.5 rounded-lg border border-line-subtle bg-surface-2 p-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-medium text-foreground">
-                    <AlertTriangle
-                      className={cn(
-                        'size-4 shrink-0',
-                        activeDriverReady ? 'text-info' : 'text-warning'
-                      )}
-                    />
-                    <span>{t('ai.envCheck')}</span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      size="sm"
-                      disabled={autoDetecting}
-                      onClick={() => void handleOneClickAutoDetect()}
-                    >
-                      {autoDetecting ? (
-                        <Loader2 className="size-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="size-3.5" />
-                      )}
-                      <span>{t('ai.rescanTools')}</span>
-                    </Button>
-                    {activeDriverReady && (
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        onClick={() => setEnvPanelManualOpen(false)}
-                        title={t('common.close')}
-                      >
-                        <X className="size-3.5" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
+          <DrawerConversationArea
+            open={open && !historyOpen}
+            activeDriverReady={activeDriverReady}
+            driverName={activeDriver?.name || 'AI'}
+            hostsById={hostsById}
+            resetSeq={conversationResetSeq}
+            envCardNode={envCardNode}
+            onInsertToTerminal={handleInsertToTerminal}
+            onSendQuickPrompt={sendPrompt}
+          />
+        )}
 
-                {envCheck && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <StatusBadge tone={envCheck.hasNode ? 'success' : 'warning'}>
-                      Node {envCheck.hasNode ? envCheck.nodeVersion || 'OK' : isZh ? '未安装' : 'Missing'}
-                    </StatusBadge>
-                    {envCheck.hasPnpm && <StatusBadge tone="neutral">pnpm</StatusBadge>}
-                    {envCheck.hasNpm && <StatusBadge tone="neutral">npm</StatusBadge>}
-                    {envCheck.hasBrew && <StatusBadge tone="neutral">brew</StatusBadge>}
-                    {envCheck.hasWinget && <StatusBadge tone="neutral">winget</StatusBadge>}
-                  </div>
-                )}
-
-                {/* 需要登录提示 */}
-                {needsAuth && modelResult?.loginCmd && (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-warning/40 bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs">
-                    <span className="font-medium text-warning">
-                      {isZh
-                        ? `${activeDriver?.name || 'CLI'} 尚未登录，请先在终端完成授权`
-                        : `${activeDriver?.name || 'CLI'} requires authentication`}
-                    </span>
-                    <Button
-                      size="xs"
-                      onClick={() =>
-                        void handleRunInLocalTerminal(
-                          modelResult.loginCmd!,
-                          isZh ? `登录 ${activeDriver?.name || 'CLI'}` : 'CLI Login'
-                        )
-                      }
-                    >
-                      <KeyRound className="size-3" />
-                      <span>{isZh ? '终端登录' : 'Login'}</span>
-                    </Button>
-                  </div>
-                )}
-
-                {detectedTools.length > 0 && (
-                  <div className="space-y-1">
-                    {detectedTools.map((tool) => {
-                      const existing = drivers.find((d) => d.id === tool.id)
-                      const isCurrent = existing?.id === activeDriver?.id
-                      return (
-                        <div
-                          key={tool.id}
-                          className="flex items-center justify-between gap-2 rounded-md bg-surface-1 px-2.5 py-1.5"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-medium text-foreground">
-                                {tool.name}
-                              </span>
-                              {tool.installed && (
-                                <StatusBadge tone={tool.acpReady ? 'success' : 'warning'}>
-                                  {tool.acpReady
-                                    ? adapterLabel(tool.adapterKind, isZh)
-                                    : isZh
-                                      ? '需 Node'
-                                      : 'Needs Node'}
-                                </StatusBadge>
-                              )}
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-muted-foreground">
-                              {tool.installed
-                                ? tool.version || tool.acpCommand || tool.resolvedPath || tool.command
-                                : tool.installCmd || tool.command}
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            {tool.installed && tool.acpReady ? (
-                              <Button
-                                size="xs"
-                                variant={isCurrent ? 'default' : 'secondary'}
-                                onClick={() => void handleQuickUseTool(tool)}
-                              >
-                                {isCurrent
-                                  ? isZh
-                                    ? '使用中'
-                                    : 'Active'
-                                  : existing
-                                    ? isZh
-                                      ? '切换'
-                                      : 'Use'
-                                    : isZh
-                                      ? '一键接入'
-                                      : 'Connect'}
-                              </Button>
-                            ) : tool.installCmd ? (
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                onClick={() =>
-                                  void handleRunInLocalTerminal(
-                                    tool.installCmd!,
-                                    isZh ? `安装 ${tool.name}` : `Install ${tool.name}`
-                                  )
-                                }
-                              >
-                                <Terminal className="size-3" />
-                                <span>{isZh ? '安装' : 'Install'}</span>
-                              </Button>
-                            ) : (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                onClick={() => {
-                                  setDriverModalTool(tool)
-                                  setDriverModalOpen(true)
-                                }}
-                              >
-                                {isZh ? '配置' : 'Setup'}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-
-                <div className="flex items-center justify-end gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => {
-                      setDriverModalTool(null)
-                      setDriverModalOpen(true)
-                    }}
-                  >
-                    <Plug className="size-3" />
-                    <span>{t('ai.configureAcp')}</span>
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {/* 消息列表或快捷排查提示 */}
-            {messages.length === 0 ? (
-              <div className="space-y-2 py-1">
-                <div className="text-xs font-medium text-subtle-foreground">
-                  {isZh ? '常用排查' : 'Quick Prompts'}
-                </div>
-                <div className="divide-y divide-line-subtle overflow-hidden rounded-lg bg-surface-2">
-                  {quickPrompts.map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      disabled={running || !activeDriverReady}
-                      onClick={() => void sendPrompt(chip)}
-                      className="w-full px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-hover disabled:opacity-45"
-                    >
-                      {chip}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={cn(
-                    'space-y-2 rounded-lg p-3 text-sm',
-                    msg.role === 'user' ? 'ml-6 bg-selected' : 'bg-surface-2'
-                  )}
-                >
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>
-                      {msg.role === 'user'
-                        ? isZh
-                          ? '我的指令'
-                          : 'You'
-                        : activeDriver?.name || 'AI'}
-                    </span>
-                    {msg.status === 'streaming' && (
-                      <span className="inline-flex items-center gap-1 text-brand">
-                        <Loader2 className="size-3 animate-spin" />
-                        <span>{isZh ? '执行中' : 'Running'}</span>
-                      </span>
-                    )}
-                    {msg.status === 'aborted' && (
-                      <span className="text-warning">{isZh ? '已中止' : 'Aborted'}</span>
-                    )}
-                  </div>
-
-                  {msg.thinking && (
-                    <details className="rounded-md bg-surface-1 px-2.5 py-1.5 text-xs text-muted-foreground">
-                      <summary className="cursor-pointer select-none hover:text-foreground">
-                        {isZh ? '思考过程' : 'Thinking'}
-                      </summary>
-                      <pre className="selectable mt-1.5 max-h-36 overflow-auto font-mono text-xs whitespace-pre-wrap break-all">
-                        {msg.thinking}
-                      </pre>
-                    </details>
-                  )}
-
-                  {msg.toolCalls.length > 0 && (
-                    <div className="divide-y divide-line-subtle overflow-hidden rounded-md bg-surface-1">
-                      {msg.toolCalls.map((tc) => {
-                        const isOpen = expandedTools[tc.toolCallId] ?? false
-                        return (
-                          <div key={tc.toolCallId} className="px-2.5 py-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedTools((p) => ({ ...p, [tc.toolCallId]: !isOpen }))
-                              }
-                              className="flex w-full items-center justify-between gap-2 text-xs"
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5 truncate">
-                                {isOpen ? (
-                                  <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
-                                ) : (
-                                  <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
-                                )}
-                                <Wrench className="size-3 shrink-0 text-info" />
-                                <span className="truncate font-mono text-xs text-info">
-                                  {tc.toolName}
-                                </span>
-                              </span>
-                              {!tc.done ? (
-                                <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
-                              ) : tc.isError ? (
-                                <StatusBadge tone="danger">{t('common.failed')}</StatusBadge>
-                              ) : (
-                                <CheckCircle2 className="size-3.5 shrink-0 text-success" />
-                              )}
-                            </button>
-                            {isOpen && (
-                              <div className="mt-1.5 space-y-1 border-t border-line-subtle pt-1.5 font-mono text-xs">
-                                <pre className="selectable max-h-24 overflow-auto whitespace-pre-wrap break-all text-muted-foreground">
-                                  {isZh ? '参数' : 'Args'}: {tc.argsJson}
-                                </pre>
-                                {tc.resultText && (
-                                  <pre className="selectable max-h-36 overflow-auto whitespace-pre-wrap break-all text-foreground">
-                                    {isZh ? '输出' : 'Out'}: {tc.resultText}
-                                  </pre>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
-
-                  {msg.text &&
-                    (msg.role === 'assistant' ? (
-                      <AiMarkdownView
-                        text={msg.text}
-                        streaming={msg.status === 'streaming'}
-                        onInsertToTerminal={handleInsertToTerminal}
-                      />
-                    ) : (
-                      <div className="selectable leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                        {msg.text}
-                      </div>
-                    ))}
-
-                  {msg.error && (
-                    <div className="rounded-md bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-xs text-danger">
-                      {msg.error}
-                    </div>
-                  )}
-
-                  <PiMessageRunFooter msg={msg} t={t} />
-                </div>
-              ))
-            )}
-
-            {inlineApprovals.map((req) => (
-              <InlineApprovalCard key={req.requestId} req={req} onRespond={respondApproval} />
-            ))}
-
-            <div ref={scrollEndRef} />
+        {/* 固定停靠交互提问卡片：独立于消息滚动流，底栏操作按钮永不被顶出视野 */}
+        {!historyOpen && firstPendingQuestion && (
+          <div className="shrink-0 border-t border-line-subtle bg-surface-1/95 px-3 py-2">
+            <AskUserCard
+              key={firstPendingQuestion.requestId}
+              req={firstPendingQuestion}
+              onRespond={respondQuestion}
+            />
           </div>
         )}
 
-        {/* 底部模型选择、可调高输入框与权限控制栏 */}
-        <div className="relative space-y-2 border-t border-line-subtle bg-surface-1 p-3">
-          {/* 顶部横向拖拽调整输入区高度手柄 */}
-          <div
-            {...inputResizeHandle}
-            className="arc-split-handle-h absolute inset-x-0 top-0 h-1 -translate-y-1/2"
-          />
-
-          {/* 通用模型选择与思考深度栏（所有 ACP 驱动可用） */}
-          <div className="flex items-center gap-1.5">
-            <Popover
-              open={modelPickerOpen}
-              onOpenChange={(next) => {
-                setModelPickerOpen(next)
-                if (!next) setCustomModelInput('')
-              }}
-            >
-              <PopoverTrigger asChild>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="secondary"
-                  disabled={!activeDriverReady || running}
-                  className="h-7 min-w-0 flex-1 justify-between gap-1.5 px-2 font-normal"
-                  title={selectedModel && selectedModel !== 'default' ? selectedModel : activeModelDisplay}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Cpu className="size-3 shrink-0 text-muted-foreground" />
-                    <span className="truncate font-mono text-xs">{activeModelDisplay}</span>
-                  </span>
-                  <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="start" sideOffset={6} className="w-72 space-y-2 p-2">
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    value={customModelInput}
-                    onChange={(e) => setCustomModelInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && customModelInput.trim()) {
-                        e.preventDefault()
-                        void handleSelectModel(customModelInput.trim())
-                      }
-                    }}
-                    placeholder={isZh ? '筛选或输入模型 ID 回车' : 'Filter or type model ID'}
-                    className="h-7 min-w-0 flex-1 font-mono text-xs"
-                  />
-                  {customModelInput.trim() && (
-                    <Button
-                      size="xs"
-                      onClick={() => void handleSelectModel(customModelInput.trim())}
-                    >
-                      {isZh ? '应用' : 'Use'}
-                    </Button>
-                  )}
-                </div>
-
-                {modelResult?.warning && (
-                  <div className="rounded bg-surface-2 px-2 py-1 text-[11px] text-warning">
-                    {modelResult.warning}
-                  </div>
-                )}
-
-                <div className="max-h-56 space-y-0.5 overflow-y-auto pr-0.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleSelectModel('default')}
-                    className={cn(
-                      'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors',
-                      !selectedModel || selectedModel === 'default'
-                        ? 'bg-selected font-medium text-foreground'
-                        : 'text-foreground hover:bg-hover'
-                    )}
-                  >
-                    <span>{isZh ? '跟随 CLI 默认模型' : 'Follow CLI Default'}</span>
-                    {(!selectedModel || selectedModel === 'default') && (
-                      <Check className="size-3.5 text-brand" />
-                    )}
-                  </button>
-
-                  {filteredModels.map((m) => {
-                    const active = selectedModel === m.id
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => void handleSelectModel(m.id)}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors',
-                          active
-                            ? 'bg-selected font-medium text-foreground'
-                            : 'text-foreground hover:bg-hover'
-                        )}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs">{m.displayName || m.id}</div>
-                          {m.displayName && m.displayName !== m.id && (
-                            <div className="truncate font-mono text-[10px] text-muted-foreground">
-                              {m.id}
-                            </div>
-                          )}
-                        </div>
-                        {active && <Check className="size-3.5 shrink-0 text-brand" />}
-                      </button>
-                    )
-                  })}
-                </div>
-              </PopoverContent>
-            </Popover>
-
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              disabled={modelsLoading || !activeDriverReady || running}
-              onClick={() => void handleRefreshModels()}
-              title={isZh ? '从 ACP 驱动探测可用模型' : 'Probe available models'}
-            >
-              {modelsLoading ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="size-3.5" />
-              )}
-            </Button>
-
-            <Select
-              value={selectedThinking || 'medium'}
-              disabled={!activeDriverReady || running}
-              onValueChange={(v) => void handleSelectThinking(v)}
-            >
-              <SelectTrigger size="xs" className="w-auto min-w-[78px] shrink-0">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {thinkingOptions.map((lvl) => (
-                  <SelectItem key={lvl} value={lvl}>
-                    {lvl === 'off'
-                      ? isZh
-                        ? '无思考'
-                        : 'Off'
-                      : lvl === 'low'
-                        ? isZh
-                          ? '低强度'
-                          : 'Low'
-                        : lvl === 'medium'
-                          ? isZh
-                            ? '中强度'
-                            : 'Medium'
-                          : lvl === 'high'
-                            ? isZh
-                              ? '高强度'
-                              : 'High'
-                            : lvl === 'xhigh'
-                              ? isZh
-                                ? '极高'
-                                : 'XHigh'
-                              : lvl}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <Textarea
-            ref={inputRef}
-            style={{ height: `${inputHeight}px` }}
-            value={promptInput}
-            onChange={(e) => setPromptInput(e.target.value)}
-            placeholder={
-              !activeDriverReady
-                ? isZh
-                  ? '请先在上方点击「一键识别本机 CLI」接入代理'
-                  : 'Auto-detect or configure an ACP driver first'
-                : isZh
-                  ? `描述需要排查的问题（${sendShortcutLabel} 发送）`
-                  : `Describe the issue to investigate (${sendShortcutLabel} to send)`
-            }
-            className="min-h-16 resize-none"
-            onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                e.preventDefault()
-                void sendPrompt()
-              }
-            }}
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {/* 只读排查 / 允许修改 状态切换 */}
-            <div
-              role="group"
-              aria-label={isZh ? '执行权限模式' : 'Execution permission mode'}
-              className="inline-flex flex-wrap items-center rounded-md bg-surface-2 p-0.5"
-            >
-              <button
-                type="button"
-                disabled={modeBusy || running}
-                onClick={() => void handleToggleWriteMode(false)}
-                className={cn(
-                  'inline-flex h-6 items-center gap-1 rounded-sm px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
-                  !allowWrites
-                    ? 'bg-selected font-medium text-success'
-                    : 'text-muted-foreground hover:text-foreground'
-                )}
-                title={isZh ? '仅允许只读排查工具与安全查询命令' : 'Read-only diagnostics only'}
-              >
-                <ShieldCheck className="size-3.5 shrink-0" />
-                <span>{isZh ? '只读排查' : 'Read-Only'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={modeBusy || running}
-                onClick={() => void handleToggleWriteMode(true)}
-                className={cn(
-                  'inline-flex h-6 items-center gap-1 rounded-sm px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
-                  allowWrites
-                    ? 'bg-[var(--status-warning-bg)] font-medium text-warning'
-                    : 'text-muted-foreground hover:text-foreground'
-                )}
-                title={
-                  isZh
-                    ? '允许调用文件写入与变更命令（仍受策略与生产/高危审批拦截）'
-                    : 'Allow write operations (still guarded by policies and approvals)'
-                }
-              >
-                <ShieldAlert className="size-3.5 shrink-0" />
-                <span>{isZh ? '允许修改' : 'Allow Writes'}</span>
-              </button>
-            </div>
-
-            <div className="ml-auto flex shrink-0 items-center gap-2">
-              <span className="text-xs text-subtle-foreground tabular-nums">
-                {validSelectedHostIds.length === 0
-                  ? isZh
-                    ? `全部 ${hosts.length} 台`
-                    : `All ${hosts.length}`
-                  : isZh
-                    ? `已选 ${validSelectedHostIds.length} 台`
-                    : `${validSelectedHostIds.length} selected`}
-              </span>
-              {running ? (
-                <Button size="md" variant="destructive" onClick={() => void abortRun()}>
-                  <Square className="size-3.5" />
-                  <span>{t('ai.stopRun')}</span>
-                </Button>
-              ) : (
-                <Button
-                  size="md"
-                  disabled={!promptInput.trim() || !activeDriverReady}
-                  onClick={() => void sendPrompt()}
-                >
-                  <Send className="size-3.5" />
-                  <span>{isZh ? '发送' : 'Send'}</span>
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
+        {/* 独立隔离的一体化 AI Composer 输入卡片 */}
+        <PiComposer
+          activeDriverId={activeDriver?.id || ''}
+          activeDriverName={activeDriver?.name}
+          activeDriverReady={activeDriverReady}
+          focusSignal={focusSignal}
+          onSendPrompt={sendPrompt}
+          onRunInLocalTerminal={handleRunInLocalTerminal}
+        />
       </aside>
 
-      <PiSkillsManagerModal open={skillsModalOpen} onOpenChange={setSkillsModalOpen} />
-      <AgentDriverModal
-        open={driverModalOpen}
-        onOpenChange={(next) => {
-          setDriverModalOpen(next)
-          if (!next) setDriverModalTool(null)
-        }}
-        initialTool={driverModalTool}
-      />
+      {skillsModalOpen && (
+        <Suspense fallback={null}>
+          <LazyPiSkillsManagerModal open={skillsModalOpen} onOpenChange={setSkillsModalOpen} />
+        </Suspense>
+      )}
+      {driverModalOpen && (
+        <Suspense fallback={null}>
+          <LazyAgentDriverModal
+            open={driverModalOpen}
+            onOpenChange={(next) => {
+              setDriverModalOpen(next)
+              if (!next) setDriverModalTool(null)
+            }}
+            initialTool={driverModalTool}
+          />
+        </Suspense>
+      )}
     </>
   )
-}
+})
 
 /**
- * 停泊保活容器：首次打开前零渲染；打开后收起仅隐藏 DOM，保留多轮草稿、流式输出与会话上下文不丢。
+ * 停泊保活容器：由外层 LazyPiDrawerSlot 首帧承接按需挂载，打开后切换隐藏/展示保留上下文不丢。
  */
 export function PiAgentDrawer() {
   const open = useUiStore((s) => s.piDrawerOpen)
-  const [mounted, setMounted] = useState(open)
-
-  useEffect(() => {
-    if (open && !mounted) {
-      setMounted(true)
-    }
-  }, [open, mounted])
-
-  if (!mounted) return null
   return <PiAgentDrawerInner open={open} />
 }

@@ -299,6 +299,7 @@ var knownAgentSpecs = []knownAgentSpec{
 		nativeArgs:  []string{"acp", "--stdio"},
 		loginCmd:    "agy acp --login",
 		hintPrefix:  "Antigravity 官方 CLI（原生支持 ACP stdio 协议）",
+		// 仅保留作安装引导元信息；实时可用模型严禁回退至此清单。
 		recommendedModels: []model.PiModelInfo{
 			{ID: "gemini-2.5-pro", DisplayName: "Gemini 2.5 Pro", Provider: "google", ThinkingLevels: []string{"low", "medium", "high"}},
 			{ID: "gemini-2.5-flash", DisplayName: "Gemini 2.5 Flash", Provider: "google", ThinkingLevels: []string{"off", "low", "medium", "high"}},

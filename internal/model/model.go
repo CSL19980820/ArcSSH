@@ -979,6 +979,8 @@ type PiModelInfo struct {
 	ID             string   `json:"id"`
 	DisplayName    string   `json:"displayName"`
 	Provider       string   `json:"provider"`
+	Description    string   `json:"description,omitempty"`
+	Group          string   `json:"group,omitempty"`
 	ThinkingLevels []string `json:"thinkingLevels"`
 }
 
@@ -991,20 +993,35 @@ type PiRunRequest struct {
 	ThinkingLevel  string   `json:"thinkingLevel"`
 	SessionID      string   `json:"sessionId,omitempty"`
 	DriverID       string   `json:"driverId,omitempty"`
+	Locale         string   `json:"locale,omitempty"`
 }
 
 type PiRunEvent struct {
-	RunID        string `json:"runId"`
-	Type         string `json:"type"`
-	Text         string `json:"text"`
-	ToolCallID   string `json:"toolCallId"`
-	ToolName     string `json:"toolName"`
-	ArgsJSON     string `json:"argsJson"`
-	ResultText   string `json:"resultText"`
-	IsError      bool   `json:"isError"`
-	InputTokens  int    `json:"inputTokens"`
-	OutputTokens int    `json:"outputTokens"`
-	Error        string `json:"error"`
+	RunID            string        `json:"runId"`
+	Type             string        `json:"type"`
+	Text             string        `json:"text"`
+	ToolCallID       string        `json:"toolCallId"`
+	ToolName         string        `json:"toolName"`
+	Title            string        `json:"title,omitempty"`
+	Kind             string        `json:"kind,omitempty"`
+	Status           string        `json:"status,omitempty"`
+	ArgsJSON         string        `json:"argsJson"`
+	ResultText       string        `json:"resultText"`
+	IsError          bool          `json:"isError"`
+	DurationMs       int64         `json:"durationMs,omitempty"`
+	Plan             []AiPlanEntry `json:"plan,omitempty"`
+	InputTokens      int           `json:"inputTokens"`
+	OutputTokens     int           `json:"outputTokens"`
+	TotalTokens      int           `json:"totalTokens,omitempty"`
+	CacheReadTokens  int           `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int           `json:"cacheWriteTokens,omitempty"`
+	ThoughtTokens    int           `json:"thoughtTokens,omitempty"`
+	ContextUsed      int           `json:"contextUsed,omitempty"`
+	ContextSize      int           `json:"contextSize,omitempty"`
+	FirstTokenMs     int64         `json:"firstTokenMs,omitempty"`
+	StepCount        int           `json:"stepCount,omitempty"`
+	UsageIncomplete  bool          `json:"usageIncomplete,omitempty"`
+	Error            string        `json:"error"`
 }
 
 type PiRunView struct {
@@ -1231,23 +1248,56 @@ type AiSessionSummary struct {
 	MessageCount int    `json:"messageCount"`
 }
 
+type AiPlanEntry struct {
+	Content  string `json:"content"`
+	Priority string `json:"priority,omitempty"`
+	Status   string `json:"status"`
+}
+
+type AiTimelineBlock struct {
+	ID         string `json:"id"`
+	Type       string `json:"type"` // "thinking" | "tool" | "text"
+	Text       string `json:"text,omitempty"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+	StartedAt  int64  `json:"startedAt,omitempty"`
+	EndedAt    int64  `json:"endedAt,omitempty"`
+}
+
 type AiToolCall struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
+	Title      string `json:"title,omitempty"`
+	Kind       string `json:"kind,omitempty"`
 	ArgsJSON   string `json:"argsJson,omitempty"`
 	ResultText string `json:"resultText,omitempty"`
 	IsError    bool   `json:"isError,omitempty"`
 	Status     string `json:"status,omitempty"`
+	StartedAt  int64  `json:"startedAt,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
 }
 
 type AiMessage struct {
-	ID         string       `json:"id"`
-	Role       string       `json:"role"`
-	Content    string       `json:"content"`
-	Thinking   string       `json:"thinking,omitempty"`
-	CreatedAt  int64        `json:"createdAt"`
-	ToolCalls  []AiToolCall `json:"toolCalls,omitempty"`
-	ApprovalID string       `json:"approvalId,omitempty"`
+	ID               string            `json:"id"`
+	Role             string            `json:"role"`
+	Content          string            `json:"content"`
+	Thinking         string            `json:"thinking,omitempty"`
+	CreatedAt        int64             `json:"createdAt"`
+	ToolCalls        []AiToolCall      `json:"toolCalls,omitempty"`
+	Plan             []AiPlanEntry     `json:"plan,omitempty"`
+	Blocks           []AiTimelineBlock `json:"blocks,omitempty"`
+	ElapsedMs        int64             `json:"elapsedMs,omitempty"`
+	InputTokens      int               `json:"inputTokens,omitempty"`
+	OutputTokens     int               `json:"outputTokens,omitempty"`
+	TotalTokens      int               `json:"totalTokens,omitempty"`
+	CacheReadTokens  int               `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int               `json:"cacheWriteTokens,omitempty"`
+	ThoughtTokens    int               `json:"thoughtTokens,omitempty"`
+	ContextUsed      int               `json:"contextUsed,omitempty"`
+	ContextSize      int               `json:"contextSize,omitempty"`
+	FirstTokenMs     int64             `json:"firstTokenMs,omitempty"`
+	StepCount        int               `json:"stepCount,omitempty"`
+	UsageIncomplete  bool              `json:"usageIncomplete,omitempty"`
+	ApprovalID       string            `json:"approvalId,omitempty"`
 }
 
 // ============================================================================
@@ -1376,11 +1426,16 @@ type TransferBannerEvent struct {
 }
 
 type AiRunUsage struct {
-	InputTokens      int `json:"inputTokens,omitempty"`
-	OutputTokens     int `json:"outputTokens,omitempty"`
-	TotalTokens      int `json:"totalTokens,omitempty"`
-	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+	InputTokens      int   `json:"inputTokens,omitempty"`
+	OutputTokens     int   `json:"outputTokens,omitempty"`
+	TotalTokens      int   `json:"totalTokens,omitempty"`
+	CacheReadTokens  int   `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int   `json:"cacheWriteTokens,omitempty"`
+	ThoughtTokens    int   `json:"thoughtTokens,omitempty"`
+	ContextUsed      int   `json:"contextUsed,omitempty"`
+	ContextSize      int   `json:"contextSize,omitempty"`
+	FirstTokenMs     int64 `json:"firstTokenMs,omitempty"`
+	StepCount        int   `json:"stepCount,omitempty"`
 }
 
 // AiRunStatusEvent 推送 AI 单次运行精细状态：
@@ -1396,4 +1451,39 @@ type AiRunStatusEvent struct {
 	UsageIncomplete bool        `json:"usageIncomplete,omitempty"`
 	Error           string      `json:"error,omitempty"`
 	UpdatedAt       int64       `json:"updatedAt,omitempty"`
+}
+
+type AiQuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+type AiQuestionItem struct {
+	ID          string             `json:"id"`
+	Header      string             `json:"header,omitempty"`
+	Question    string             `json:"question"`
+	MultiSelect bool               `json:"multiSelect,omitempty"`
+	AllowCustom bool               `json:"allowCustom,omitempty"`
+	Options     []AiQuestionOption `json:"options"`
+}
+
+type AiQuestionRequest struct {
+	RequestID string           `json:"requestId"`
+	Source    string           `json:"source,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Questions []AiQuestionItem `json:"questions"`
+	CreatedAt int64            `json:"createdAt"`
+	ExpiresAt int64            `json:"expiresAt"`
+}
+
+type AiQuestionAnswer struct {
+	QuestionID string   `json:"questionId"`
+	Selected   []string `json:"selected,omitempty"`
+	CustomText string   `json:"customText,omitempty"`
+}
+
+type AiQuestionResponse struct {
+	RequestID string             `json:"requestId"`
+	Cancelled bool               `json:"cancelled,omitempty"`
+	Answers   []AiQuestionAnswer `json:"answers,omitempty"`
 }

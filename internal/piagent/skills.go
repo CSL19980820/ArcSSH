@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -413,8 +414,29 @@ func isUnsafeParentForFolderCopy(dir string) bool {
 	return false
 }
 
-// ListSkills returns all builtin, custom, and discovered local environment skills.
+const skillsCacheTTL = 30 * time.Second
+
+func (r *Runtime) invalidateSkillsCache() {
+	r.skillsCacheMu.Lock()
+	r.skillsCache = nil
+	r.skillsCacheAt = time.Time{}
+	r.skillsCacheMu.Unlock()
+}
+
+// ListSkills returns all builtin, custom, and discovered local environment skills (cached for 30s).
 func (r *Runtime) ListSkills() ([]model.PiSkillInfo, error) {
+	r.skillsCacheMu.Lock()
+	if r.skillsCache != nil && time.Since(r.skillsCacheAt) < skillsCacheTTL {
+		out := slices.Clone(r.skillsCache)
+		r.skillsCacheMu.Unlock()
+		return out, nil
+	}
+	r.skillsCacheMu.Unlock()
+	return r.ListSkillsFresh()
+}
+
+// ListSkillsFresh rescans builtin, custom, and system skill directories and refreshes the cache.
+func (r *Runtime) ListSkillsFresh() ([]model.PiSkillInfo, error) {
 	builtins, err := r.ensureBuiltinSkills()
 	if err != nil {
 		return nil, err
@@ -433,6 +455,11 @@ func (r *Runtime) ListSkills() ([]model.PiSkillInfo, error) {
 	all = append(all, builtins...)
 	all = append(all, customs...)
 	all = append(all, systems...)
+
+	r.skillsCacheMu.Lock()
+	r.skillsCache = slices.Clone(all)
+	r.skillsCacheAt = time.Now()
+	r.skillsCacheMu.Unlock()
 	return all, nil
 }
 
@@ -481,7 +508,8 @@ func (r *Runtime) SetSkillEnabled(id string, enabled bool) ([]model.PiSkillInfo,
 	if err := r.Config.setSkillEnabled(items[idx].Source, id, enabled); err != nil {
 		return nil, err
 	}
-	return r.ListSkills()
+	r.invalidateSkillsCache()
+	return r.ListSkillsFresh()
 }
 
 // ImportCustomSkill imports a skill directory (containing SKILL.md or a single .md file)
@@ -593,7 +621,8 @@ func (r *Runtime) ImportCustomSkill(sourcePath string) ([]model.PiSkillInfo, err
 	if err := r.Config.removeCustomSkillPref("custom:" + slug); err != nil {
 		return nil, err
 	}
-	return r.ListSkills()
+	r.invalidateSkillsCache()
+	return r.ListSkillsFresh()
 }
 
 func copySkillAuxFiles(srcDir, mainSkillFile, destDir string) error {
@@ -684,7 +713,8 @@ func (r *Runtime) DeleteCustomSkill(id string) ([]model.PiSkillInfo, error) {
 	if err := r.Config.removeCustomSkillPref(id); err != nil {
 		return nil, err
 	}
-	return r.ListSkills()
+	r.invalidateSkillsCache()
+	return r.ListSkillsFresh()
 }
 
 // ReadSkillContent returns the UTF-8 markdown content of any known skill for read-only preview.

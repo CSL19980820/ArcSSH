@@ -1484,7 +1484,9 @@ function PiExtensionSettingsPane() {
 
   useEffect(() => {
     refreshSkillsCount()
-    void detectEnvironment().catch(() => {})
+    if (!usePiStore.getState().envCheck) {
+      void detectEnvironment().catch(() => {})
+    }
     void loadStatusAndConfig()
       .then(() => {
         const cfg = usePiStore.getState().config

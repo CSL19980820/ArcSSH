@@ -426,8 +426,6 @@
   .arc-glass-popover {
     background: var(--glass-popover);
     border: 1px solid var(--popover-border);
-    backdrop-filter: blur(14px) saturate(135%);
-    -webkit-backdrop-filter: blur(14px) saturate(135%);
   }
 }
 
@@ -598,8 +596,13 @@ html[data-eye-care='true'] {
   .arc-popover-anim[data-state='open'], .arc-popover-anim[data-state='closed'],
   .arc-view-enter, .arc-slide-in-right, .arc-slide-in-left, .arc-dir-swap,
   .arc-status-pulse::after, .arc-shimmer-track::after,
-  .arc-line-flash { animation: none !important; }
+  .arc-line-flash, .arc-ai-shimmer, .arc-terminal-cursor { animation: none !important; }
   .arc-collapsible { transition: none !important; }
+  .arc-ai-shimmer {
+    color: var(--muted-foreground);
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+  }
 }
 
 /* ---------- 编辑器查找高亮与跳行闪烁（适配深色 / 浅色 / 护眼主题） ---------- */
@@ -634,4 +637,43 @@ html[data-eye-care='true'] .cm-arc-search-match-active {
 
 .arc-line-flash {
   animation: arc-line-flash 1.4s var(--ease-out) both;
+}
+
+@keyframes arc-ai-shimmer {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.48;
+  }
+}
+
+.arc-ai-shimmer {
+  display: inline-block;
+  color: var(--foreground);
+  will-change: opacity;
+  animation: arc-ai-shimmer var(--shimmer-duration, 1.8s) ease-in-out infinite;
+}
+
+.arc-ai-msg-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+  contain: layout style;
+}
+
+.arc-ai-msg-item-live {
+  contain: layout style;
+}
+
+@keyframes arc-terminal-cursor {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.arc-terminal-cursor {
+  animation: arc-terminal-cursor 1s steps(1, end) infinite;
 }

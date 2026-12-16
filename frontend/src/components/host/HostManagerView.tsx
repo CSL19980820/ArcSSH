@@ -1611,11 +1611,35 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   useEffect(() => {
     const el = mainSectionRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    const update = () => setMainWidth(Math.round(el.clientWidth))
-    update()
-    const ro = new ResizeObserver(update)
+    let lastWidth = Math.round(el.clientWidth)
+    setMainWidth(lastWidth)
+
+    let rafId = 0
+    let debounceTimer = 0
+    const commitWidth = () => {
+      const next = Math.round(el.clientWidth)
+      if (next === lastWidth) return
+      lastWidth = next
+      React.startTransition(() => setMainWidth(next))
+    }
+    const scheduleUpdate = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer)
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = 0
+        if (rafId) window.cancelAnimationFrame(rafId)
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0
+          commitWidth()
+        })
+      }, 90)
+    }
+    const ro = new ResizeObserver(scheduleUpdate)
     ro.observe(el)
-    return () => ro.disconnect()
+    return () => {
+      ro.disconnect()
+      if (debounceTimer) window.clearTimeout(debounceTimer)
+      if (rafId) window.cancelAnimationFrame(rafId)
+    }
   }, [])
 
   useEffect(() => {

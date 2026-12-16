@@ -285,3 +285,94 @@ func TestStandaloneEngineWiresStartExec(t *testing.T) {
 	}
 	_ = mcpcore.Tools
 }
+
+func TestExplicitBridgeSurvivesHTTP401AndFullIdleHandshake(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := mcpcore.NewEngine(dir, func(string, any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Hosts = func() []model.HostSummary {
+		return []model.HostSummary{{ID: "h1", Name: "node-1"}}
+	}
+	bridge, err := mcpbridge.New(context.Background(), dir, eng, func() int { return 5 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	lease, err := bridge.RegisterManagedPiToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Close)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		done <- runExplicitBridge(ctx, lease.Endpoint(), inR, outW)
+		_ = outW.Close()
+	}()
+
+	br := bufio.NewReader(outR)
+	writeLine := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, s+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readLine := func() string {
+		t.Helper()
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read reply: %v", err)
+		}
+		return strings.TrimSpace(line)
+	}
+
+	// 1. Complete full MCP client discovery handshake while the warm lease is still idle.
+	writeLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"antigravity-client","version":"1.0"}}}`)
+	if reply := readLine(); !strings.Contains(reply, `"arcssh"`) {
+		t.Fatalf("unexpected initialize reply: %s", reply)
+	}
+	writeLine(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	writeLine(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	if reply := readLine(); !strings.Contains(reply, `"arcssh_ask_user"`) {
+		t.Fatalf("expected arcssh_ask_user in tools/list, got: %s", reply)
+	}
+	writeLine(`{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}`)
+	if reply := readLine(); !strings.Contains(reply, `"arcssh://hosts"`) {
+		t.Fatalf("expected resources/list reply, got: %s", reply)
+	}
+	writeLine(`{"jsonrpc":"2.0","id":4,"method":"resources/templates/list","params":{}}`)
+	if reply := readLine(); !strings.Contains(reply, `"resourceTemplates"`) {
+		t.Fatalf("expected resources/templates/list reply, got: %s", reply)
+	}
+
+	// 2. An out-of-turn tools/call returns a JSON-RPC error instead of crashing the stdio bridge.
+	writeLine(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"arcssh_list_hosts","arguments":{}}}`)
+	if reply := readLine(); !strings.Contains(reply, `"error"`) || !strings.Contains(reply, "HTTP 401") {
+		t.Fatalf("expected JSON-RPC 401 error while keeping bridge alive, got: %s", reply)
+	}
+
+	// 3. Once the run activates the lease, the exact same persistent stdio transport executes tools normally.
+	endRun := lease.BeginRun(context.Background(), []string{"h1"}, false)
+	defer endRun()
+	writeLine(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"arcssh_list_hosts","arguments":{}}}`)
+	if reply := readLine(); !strings.Contains(reply, `node-1`) || !strings.Contains(reply, `"isError":false`) {
+		t.Fatalf("expected live tools/call to succeed on same transport, got: %s", reply)
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("explicit bridge exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("explicit bridge did not exit on stdin EOF")
+	}
+}

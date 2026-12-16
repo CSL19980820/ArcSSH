@@ -43,6 +43,7 @@ import { isDesktopShell, isLinux, isMacOS, useIsMobileViewport } from '@/lib/pla
 import { cn } from '@/lib/utils'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { useHostsStore } from '@/stores/hostsStore'
+import { preloadPiAgentDrawer } from '@/components/pi/preloadDrawer'
 import {
   countLeafPanes,
   getSessionsClosedByOtherTabs,
@@ -364,6 +365,8 @@ const AiAssistantButton = memo(function AiAssistantButton({ label }: { label: st
           aria-label={label}
           aria-pressed={piDrawerOpen}
           className={cn(piDrawerOpen && 'bg-selected text-foreground')}
+          onMouseEnter={() => void preloadPiAgentDrawer()}
+          onFocus={() => void preloadPiAgentDrawer()}
           onClick={() => useUiStore.getState().setPiDrawerOpen(!piDrawerOpen)}
         >
           <Bot className={cn('size-4', piDrawerOpen && 'text-brand')} />

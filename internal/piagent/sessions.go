@@ -122,7 +122,22 @@ func (r *Runtime) saveSessionLocked(s storedAiSession) error {
 	if err != nil {
 		return err
 	}
-	return store.WriteAtomic(p, data)
+	if err := store.WriteAtomic(p, data); err != nil {
+		return err
+	}
+	if fi, statErr := os.Stat(p); statErr == nil {
+		r.sessionsCacheMu.Lock()
+		if r.sessionsCache == nil {
+			r.sessionsCache = map[string]cachedSessionFile{}
+		}
+		r.sessionsCache[s.ID] = cachedSessionFile{
+			modTime: fi.ModTime().UnixNano(),
+			size:    fi.Size(),
+			summary: s.summary(),
+		}
+		r.sessionsCacheMu.Unlock()
+	}
+	return nil
 }
 
 func (r *Runtime) ListSessions(query string) ([]model.AiSessionSummary, error) {
@@ -138,11 +153,43 @@ func (r *Runtime) ListSessions(query string) ([]model.AiSessionSummary, error) {
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]model.AiSessionSummary, 0, len(entries))
+	liveIDs := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".json")
+		liveIDs[id] = struct{}{}
+
+		if q == "" {
+			if fi, infoErr := entry.Info(); infoErr == nil {
+				r.sessionsCacheMu.Lock()
+				cached, hit := r.sessionsCache[id]
+				r.sessionsCacheMu.Unlock()
+				if hit && cached.modTime == fi.ModTime().UnixNano() && cached.size == fi.Size() {
+					out = append(out, cached.summary)
+					continue
+				}
+				s, loadErr := r.loadSessionLocked(id)
+				if loadErr != nil {
+					continue
+				}
+				sum := s.summary()
+				r.sessionsCacheMu.Lock()
+				if r.sessionsCache == nil {
+					r.sessionsCache = map[string]cachedSessionFile{}
+				}
+				r.sessionsCache[id] = cachedSessionFile{
+					modTime: fi.ModTime().UnixNano(),
+					size:    fi.Size(),
+					summary: sum,
+				}
+				r.sessionsCacheMu.Unlock()
+				out = append(out, sum)
+				continue
+			}
+		}
+
 		s, loadErr := r.loadSessionLocked(id)
 		if loadErr != nil {
 			continue
@@ -162,6 +209,15 @@ func (r *Runtime) ListSessions(query string) ([]model.AiSessionSummary, error) {
 			}
 		}
 		out = append(out, s.summary())
+	}
+	if q == "" {
+		r.sessionsCacheMu.Lock()
+		for id := range r.sessionsCache {
+			if _, ok := liveIDs[id]; !ok {
+				delete(r.sessionsCache, id)
+			}
+		}
+		r.sessionsCacheMu.Unlock()
 	}
 	slices.SortFunc(out, func(a, b model.AiSessionSummary) int {
 		if a.UpdatedAt != b.UpdatedAt {
@@ -238,6 +294,10 @@ func (r *Runtime) DeleteSession(id string) error {
 	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	r.sessionsCacheMu.Lock()
+	delete(r.sessionsCache, strings.TrimSpace(id))
+	r.sessionsCacheMu.Unlock()
+	r.resetWarmAppSession(strings.TrimSpace(id))
 	return nil
 }
 
@@ -266,6 +326,7 @@ func (r *Runtime) UndoLastTurn(id string) ([]model.AiMessage, error) {
 	if err := r.saveSessionLocked(s); err != nil {
 		return nil, err
 	}
+	r.resetWarmAppSession(strings.TrimSpace(id))
 	return slices.Clone(s.Messages), nil
 }
 
@@ -394,6 +455,10 @@ func (r *Runtime) pruneOldSessionsLocked() {
 // buildPriorConversationContext formats recent session history for drivers that do not
 // maintain native on-disk transcripts across restarts.
 func buildPriorConversationContext(prior []model.AiMessage) string {
+	return buildPriorConversationContextLocalized(prior, false)
+}
+
+func buildPriorConversationContextLocalized(prior []model.AiMessage, zh bool) string {
 	if len(prior) == 0 {
 		return ""
 	}
@@ -402,19 +467,33 @@ func buildPriorConversationContext(prior []model.AiMessage) string {
 	for i := len(prior) - 1; i >= 0; i-- {
 		m := prior[i]
 		role := "User"
+		if zh {
+			role = "用户"
+		}
 		if m.Role == "assistant" {
 			role = "Assistant"
+			if zh {
+				role = "助手"
+			}
 		}
 		body := strings.TrimSpace(m.Content)
 		if len(body) > maxTurnSummaryTextChars {
-			body = body[:maxTurnSummaryTextChars] + "…[truncated]"
+			if zh {
+				body = body[:maxTurnSummaryTextChars] + "…[已截断]"
+			} else {
+				body = body[:maxTurnSummaryTextChars] + "…[truncated]"
+			}
 		}
 		if len(m.ToolCalls) > 0 {
 			names := make([]string, 0, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
 				names = append(names, tc.Name)
 			}
-			body = fmt.Sprintf("[tools: %s]\n%s", strings.Join(names, ", "), body)
+			if zh {
+				body = fmt.Sprintf("[已调工具: %s]\n%s", strings.Join(names, ", "), body)
+			} else {
+				body = fmt.Sprintf("[tools: %s]\n%s", strings.Join(names, ", "), body)
+			}
 		}
 		if body == "" {
 			continue

@@ -90,7 +90,7 @@ func Classify(tool, command, target, arguments string, rules []model.McpCustomRu
 		Reasons:   []string{},
 	}
 	switch tool {
-	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal", "arcssh_exec_poll", "arcssh_exec_stop":
+	case "arcssh_list_hosts", "arcssh_host_status", "arcssh_list_services", "arcssh_discover_services", "arcssh_sftp_list", "arcssh_sftp_read", "arcssh_sftp_tail", "arcssh_open_terminal", "arcssh_exec_poll", "arcssh_exec_stop", "arcssh_ask_user":
 		if (tool == "arcssh_sftp_read" || tool == "arcssh_sftp_tail") && sensitiveCredentialArg(target) {
 			c.Required, c.Risk, c.RiskLevel = "full", "high_risk", "high"
 			c.Reasons = append(c.Reasons, "目标为系统敏感凭据路径")

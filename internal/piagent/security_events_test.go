@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -102,6 +103,93 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 				os.Exit(0)
 
+			case "readonly_and_trusted_read":
+				askPermWithInput := func(id int, toolName, kind string, rawInput map[string]any) string {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "acp-sec-1",
+							"toolCall": map[string]any{
+								"toolCallId": fmt.Sprintf("call-%d", id),
+								"name":       toolName,
+								"kind":       kind,
+								"rawInput":   rawInput,
+							},
+							"options": []map[string]any{
+								{"optionId": "allow-1", "kind": "allow_once"},
+								{"optionId": "reject-1", "kind": "reject_once"},
+							},
+						},
+					})
+					if scanner.Scan() {
+						var resp struct {
+							Result struct {
+								Outcome struct {
+									Outcome  string `json:"outcome"`
+									OptionID string `json:"optionId"`
+								} `json:"outcome"`
+							} `json:"result"`
+						}
+						_ = json.Unmarshal(scanner.Bytes(), &resp)
+						return resp.Result.Outcome.Outcome + ":" + resp.Result.Outcome.OptionID
+					}
+					return "eof"
+				}
+				rStatus := askPermWithInput(201, "arcssh_host_status", "read", map[string]any{"hostId": "h1"})
+				rExecRO := askPermWithInput(202, "arcssh_exec_readonly", "read", map[string]any{"hostId": "h1", "command": "uptime"})
+				rExecWrite := askPermWithInput(203, "arcssh_exec", "execute", map[string]any{"hostId": "h1", "command": "touch /tmp/x"})
+				rMcpRO := askPermWithInput(204, "call_mcp_tool", "execute", map[string]any{"ServerName": "arcssh", "ToolName": "arcssh_exec_readonly"})
+				rMcpWrite := askPermWithInput(205, "call_mcp_tool", "execute", map[string]any{"ServerName": "arcssh", "ToolName": "arcssh_exec"})
+				rMcpOther := askPermWithInput(206, "call_mcp_tool", "execute", map[string]any{"ServerName": "other", "ToolName": "arcssh_host_status"})
+				rSkill := askPermWithInput(207, "read_file", "read", map[string]any{"Path": os.Getenv("TEST_SKILL_PATH")})
+				rSchema := askPermWithInput(208, "read_file", "read", map[string]any{"Path": os.Getenv("TEST_SCHEMA_PATH")})
+				rOutside := askPermWithInput(209, "read_file", "read", map[string]any{"Path": os.Getenv("TEST_OUTSIDE_PATH")})
+				rAskUser := askPermWithInput(210, "arcssh_ask_user", "read", map[string]any{"question": "which host?"})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content": map[string]any{
+								"type": "text",
+								"text": fmt.Sprintf(
+									"status=%s|ro=%s|wr=%s|mcpro=%s|mcpwr=%s|mcpother=%s|skill=%s|schema=%s|outside=%s|ask=%s",
+									rStatus, rExecRO, rExecWrite, rMcpRO, rMcpWrite, rMcpOther, rSkill, rSchema, rOutside, rAskUser,
+								),
+							},
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
+			case "echo_prompt_scope":
+				var promptParams struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				}
+				_ = json.Unmarshal(req.Params, &promptParams)
+				promptText := ""
+				if len(promptParams.Prompt) > 0 {
+					promptText = promptParams.Prompt[0].Text
+				}
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"text":          promptText,
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
 			case "lifecycle_with_usage":
 				// Delay before first chunk to trigger waiting_long (test threshold 60ms).
 				time.Sleep(130 * time.Millisecond)
@@ -123,7 +211,29 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 				write(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
-					"params":  map[string]any{"update": map[string]any{"sessionUpdate": "agent_message_chunk", "text": "done"}},
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"text":          "done",
+							"usage": map[string]any{
+								"inputTokens":     120,
+								"outputTokens":    45,
+								"cacheReadTokens": 30,
+								"thoughtTokens":   18,
+							},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          226732,
+							"size":          512000,
+						},
+					},
 				})
 				write(map[string]any{
 					"jsonrpc": "2.0",
@@ -134,6 +244,9 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 							"inputTokens":     120,
 							"outputTokens":    45,
 							"cacheReadTokens": 30,
+							"output_tokens_details": map[string]any{
+								"reasoning_tokens": 18,
+							},
 						},
 					},
 				})
@@ -191,6 +304,7 @@ func setupSecTestRuntime(t *testing.T, behavior string, allowWrites bool, longWa
 			events = append(events, payload.(model.PiRunEvent))
 		}
 	})
+	t.Cleanup(rt.Wait)
 	rt.longWaitThreshold = longWait
 
 	if _, err := rt.Config.Save(model.PiConfigSaveRequest{AllowWrites: allowWrites}); err != nil {
@@ -316,12 +430,24 @@ func TestRunStatusLifecycleLongWaitUsageAbortAndFailure(t *testing.T) {
 	if lastStatus.RunID != runID || lastStatus.ElapsedMs <= 0 || lastStatus.Usage == nil ||
 		lastStatus.Usage.InputTokens != 120 || lastStatus.Usage.OutputTokens != 45 ||
 		lastStatus.Usage.TotalTokens != 165 || lastStatus.Usage.CacheReadTokens != 30 ||
+		lastStatus.Usage.ThoughtTokens != 18 || lastStatus.Usage.ContextUsed != 226732 ||
+		lastStatus.Usage.ContextSize != 512000 || lastStatus.Usage.StepCount != 1 ||
 		lastStatus.UsageIncomplete {
 		t.Fatalf("unexpected final status event: %+v", lastStatus)
 	}
-	if endEv.InputTokens != 120 || endEv.OutputTokens != 45 {
+	if endEv.InputTokens != 120 || endEv.OutputTokens != 45 ||
+		endEv.ThoughtTokens != 18 || endEv.ContextUsed != 226732 ||
+		endEv.ContextSize != 512000 || endEv.UsageIncomplete {
 		t.Fatalf("PiRunEvent did not mirror real protocol usage: %+v", endEv)
 	}
+	mu.Lock()
+	for _, s := range *statuses {
+		if strings.EqualFold(strings.TrimSpace(s.Detail), "execute") || strings.Contains(s.Detail, "模型响应耗时") {
+			mu.Unlock()
+			t.Fatalf("status event leaked forbidden detail %q: %+v", s.Detail, s)
+		}
+	}
+	mu.Unlock()
 
 	// 2. Abort transition: stopping -> stopped.
 	rtAbort, abortStatuses, _, abortMu, abortDone := setupSecTestRuntime(t, "hang_for_abort", false, 5*time.Second)
@@ -371,5 +497,253 @@ func TestRunStatusLifecycleLongWaitUsageAbortAndFailure(t *testing.T) {
 	failMu.Unlock()
 	if failLast.Status != RunStatusFailed || !strings.Contains(failLast.Error, "upstream model error") {
 		t.Fatalf("unexpected failed event: %+v", failLast)
+	}
+}
+
+func TestACPPermissionReadOnlyArcSSHToolsAndTrustedReads(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+
+	schemaDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "mcp", "arcssh")
+	if err := os.MkdirAll(schemaDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	schemaFile := filepath.Join(schemaDir, "arcssh_host_status.json")
+	if err := os.WriteFile(schemaFile, []byte(`{"name":"arcssh_host_status"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, _, _, _, doneCh := setupSecTestRuntime(t, "readonly_and_trusted_read", false, 5*time.Second)
+	skills, err := rt.ListSkills()
+	if err != nil || len(skills) == 0 {
+		t.Fatalf("expected builtin skills for test, got %+v err=%v", skills, err)
+	}
+	skillFile := skills[0].Path
+
+	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
+		ID:       "sec-acp",
+		Name:     "Sec ACP",
+		Protocol: "acp-stdio",
+		Command:  os.Args[0],
+		Args:     []string{"-test.run=^TestMockACPSecurityAndEventsHelper$"},
+		Env: map[string]string{
+			"MOCK_ACP_SEC_MODE":     "1",
+			"MOCK_ACP_SEC_BEHAVIOR": "readonly_and_trusted_read",
+			"TEST_SKILL_PATH":       skillFile,
+			"TEST_SCHEMA_PATH":      schemaFile,
+			"TEST_OUTSIDE_PATH":     outsideFile,
+		},
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := rt.Start(
+		model.PiRunRequest{Prompt: "test readonly and trusted reads", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for readonly_and_trusted_read run")
+	}
+
+	view, err := rt.Get(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "status=selected:allow-1|ro=selected:allow-1|wr=selected:reject-1|mcpro=selected:allow-1|mcpwr=selected:reject-1|mcpother=selected:reject-1|skill=selected:allow-1|schema=selected:allow-1|outside=selected:reject-1|ask=selected:allow-1"
+	if !strings.Contains(view.Text, want) {
+		t.Fatalf("unexpected permission outcomes:\n got: %q\nwant: %q", view.Text, want)
+	}
+}
+
+func TestRuntimeStrictZeroHostScopeWhenHostIDsEmpty(t *testing.T) {
+	rt, _, _, _, doneCh := setupSecTestRuntime(t, "echo_prompt_scope", false, 5*time.Second)
+	if _, err := rt.Start(
+		model.PiRunRequest{Prompt: "inspect servers", HostIDs: []string{}, ActiveHostID: "h2", DriverID: "sec-acp"},
+		[]model.HostSummary{
+			{ID: "h1", Name: "alpha"},
+			{ID: "h2", Name: "beta"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for echo_prompt_scope run")
+	}
+	// Run with single explicit host keeps only h1.
+	runID2, err := rt.Start(
+		model.PiRunRequest{Prompt: "check alpha", HostIDs: []string{"h1"}, ActiveHostID: "h2", DriverID: "sec-acp"},
+		[]model.HostSummary{
+			{ID: "h1", Name: "alpha"},
+			{ID: "h2", Name: "beta"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for explicit single-host run")
+	}
+	view2, err := rt.Get(runID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view2.Text, `"ID":"h1"`) || strings.Contains(view2.Text, `"ID":"h2"`) || strings.Contains(view2.Text, "beta") {
+		t.Fatalf("expected strict single host h1 without injecting activeHost h2, got %q", view2.Text)
+	}
+	if !strings.Contains(view2.Text, "arcssh_ask_user") {
+		t.Fatalf("expected prompt to guide arcssh_ask_user usage, got %q", view2.Text)
+	}
+
+	// Verify 0-host run prompt never injects saved hosts.
+	runID1, err := rt.Start(
+		model.PiRunRequest{Prompt: "inspect servers", HostIDs: nil, ActiveHostID: "h2", DriverID: "sec-acp"},
+		[]model.HostSummary{
+			{ID: "h1", Name: "alpha"},
+			{ID: "h2", Name: "beta"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for 0-host run")
+	}
+	view1, err := rt.Get(runID1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view1.Text, "No SSH host is currently attached") || strings.Contains(view1.Text, "alpha") || strings.Contains(view1.Text, "beta") {
+		t.Fatalf("expected zero-host prompt without expanding saved hosts, got %q", view1.Text)
+	}
+}
+
+func TestBuildRunPromptEnforcesLocaleForThinkingAndReply(t *testing.T) {
+	zhPrompt := buildRunPrompt(
+		model.PiRunRequest{Prompt: "hello check status", Locale: "zh-CN"},
+		`[{"ID":"h1","Name":"node-a"}]`,
+		1,
+		"h1",
+		nil,
+		[]model.AiMessage{{Role: "user", Content: "上一轮问候"}},
+	)
+	if !strings.Contains(zhPrompt, "【最高优先级语言铁律】") || !strings.Contains(zhPrompt, "内部思考与思考摘要") || !strings.Contains(zhPrompt, "arcssh_ask_user") || !strings.Contains(zhPrompt, "ask_question") {
+		t.Fatalf("expected strict Chinese thinking/reply and ask_user rule in zh-CN prompt, got %q", zhPrompt)
+	}
+	if strings.Contains(zhPrompt, "Current Request:") || strings.Contains(zhPrompt, "Previous conversation") {
+		t.Fatalf("expected zh-CN prompt scaffolding to avoid English headers, got %q", zhPrompt)
+	}
+	if !strings.Contains(zhPrompt, "用户: 上一轮问候") {
+		t.Fatalf("expected localized Chinese history role label, got %q", zhPrompt)
+	}
+
+	tmpZh := t.TempDir()
+	seedTempWorkspaceLocaleRules(tmpZh, "zh-CN")
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		raw, err := os.ReadFile(filepath.Join(tmpZh, name))
+		if err != nil {
+			t.Fatalf("expected %s to be seeded: %v", name, err)
+		}
+		ruleText := string(raw)
+		if !strings.Contains(ruleText, "语言铁律") {
+			t.Fatalf("expected Chinese workspace rule in %s, got %q", name, ruleText)
+		}
+		for _, r := range ruleText {
+			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+				t.Fatalf("expected pure Chinese workspace rule without ASCII letters in %s, found %q in %q", name, r, ruleText)
+			}
+		}
+	}
+
+	tmpEn := t.TempDir()
+	seedTempWorkspaceLocaleRules(tmpEn, "en")
+	rawEn, err := os.ReadFile(filepath.Join(tmpEn, "AGENTS.md"))
+	if err != nil || !strings.Contains(string(rawEn), "Language Rule (Highest Priority)") {
+		t.Fatalf("expected English workspace rule in AGENTS.md, got %q err=%v", string(rawEn), err)
+	}
+
+	enPrompt := buildRunPrompt(
+		model.PiRunRequest{Prompt: "帮我看看服务状态", Locale: "en"},
+		"[]",
+		0,
+		"",
+		nil,
+		nil,
+	)
+	if !strings.Contains(enPrompt, "[Strict Language Requirement]") || !strings.Contains(enPrompt, "No SSH host is currently attached") {
+		t.Fatalf("expected strict English thinking/reply rule in en prompt, got %q", enPrompt)
+	}
+}
+
+func TestDetectEnvironmentCacheAndTrackerDetailSanitization(t *testing.T) {
+	rt, statuses, _, mu, doneCh := setupSecTestRuntime(t, "readonly_and_trusted_read", true, 5*time.Second)
+	skills, err := rt.ListSkills()
+	if err != nil || len(skills) == 0 {
+		t.Fatalf("expected builtin skills, got %+v err=%v", skills, err)
+	}
+	if _, err := rt.Config.SaveDriver(model.AgentDriverConfig{
+		ID:       "sec-acp",
+		Name:     "Sec ACP",
+		Protocol: "acp-stdio",
+		Command:  os.Args[0],
+		Args:     []string{"-test.run=^TestMockACPSecurityAndEventsHelper$"},
+		Env: map[string]string{
+			"MOCK_ACP_SEC_MODE":     "1",
+			"MOCK_ACP_SEC_BEHAVIOR": "readonly_and_trusted_read",
+			"TEST_SKILL_PATH":       skills[0].Path,
+			"TEST_SCHEMA_PATH":      skills[0].Path,
+			"TEST_OUTSIDE_PATH":     filepath.Join(t.TempDir(), "x.txt"),
+		},
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Start(
+		model.PiRunRequest{Prompt: "check approval detail", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for approval detail test")
+	}
+	mu.Lock()
+	for _, s := range *statuses {
+		if strings.EqualFold(strings.TrimSpace(s.Detail), "execute") {
+			mu.Unlock()
+			t.Fatalf("approval status leaked raw kind detail %q: %+v", s.Detail, s)
+		}
+	}
+	mu.Unlock()
+
+	// Verify DetectEnvironment 60s cache returns fast on second invocation.
+	freshStart := time.Now()
+	_ = rt.DetectEnvironmentFresh()
+	freshDur := time.Since(freshStart)
+	start := time.Now()
+	cached := rt.DetectEnvironment()
+	elapsed := time.Since(start)
+	if len(cached.DetectedTools) == 0 || elapsed > 50*time.Millisecond || (freshDur > 100*time.Millisecond && elapsed > freshDur/5) {
+		t.Fatalf("expected cached DetectEnvironment within 50ms (fresh=%v), got len=%d elapsed=%v", freshDur, len(cached.DetectedTools), elapsed)
 	}
 }
