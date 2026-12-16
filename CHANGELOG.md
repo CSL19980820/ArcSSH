@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-16
+
+### ACP AI Assistant Architecture & `shadcn/ui` AI Elements
+- **Full `ai-elements` Component Suite**: Rebuilt the ACP assistant conversation experience on top of the existing `shadcn/ui` + Radix primitives with `<Reasoning>` (streaming auto-expand & timed collapse), `<Tool>` / `<ChainOfThought>` timelines, `<Terminal>` with 16/256/TrueColor ANSI & `\r` progress rendering, `<Plan>`, `<Shimmer>`, `<Conversation>` smart stick-to-bottom container, and an integrated focus-linked composer card.
+- **Interactive User Question Card (`arcssh_ask_user`)**: Added a structured multi-question MCP tool and fixed-dock `<AskUserCard>` (single/multi-select, custom answers, step tabs, fixed-height internal scrolling, countdown & skip) so agents clarify host scope or diagnostic branches interactively instead of scanning all hosts.
+- **Strict Default Host Scope & Context Hover**: Changed default AI context to attach only currently open remote SSH terminals (0 hosts when none are open) with per-host quick detach, `+N` hover preview, and strict backend enforcement (`arcssh_list_hosts` honors exact attached scope without expanding all saved hosts).
+- **Context Window & Usage Dashboard (`<Context>`)**: Added real-time `usage_update` tracking (`thoughtTokens`, `cacheReadTokens`, `cacheWriteTokens`, `contextUsed`, `contextSize`, `firstTokenMs`, `stepCount`) paired with a compact hover-card context gauge and per-turn/session token breakdown.
+
+### ACP Protocol Reliability, Security & Localization
+- **Real Driver Models & Isolation**: Removed static fallback model lists when drivers are unauthenticated or empty (`acp-live` / `cached` / `empty` / `auth-required` / `error`), filtered hidden/deprecated models, isolated caches by driver fingerprint, and stripped outer host environment leaks (`T3_*`, `ANTIGRAVITY_*`, `NODE_OPTIONS`, etc.).
+- **Managed Warm Lease Handshake & Resilience**: Fixed idle-lease MCP discovery (`initialize`, `notifications/initialized`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, `ping`) while keeping `tools/call`, `resources/read`, and batched RPC strictly fail-closed (`401`); kept `arcssh-mcp` persistent stdio transport alive on single rejected RPCs; activated per-run leases prior to `session/new`.
+- **Full Bilingual Localization & Locale Enforcement**: Unified zh-CN / en translations across all AI drawer, status, and `ai-elements` surfaces, and passed active UI locale end-to-end into isolated temporary workspace rules (`AGENTS.md` / `CLAUDE.md`) and prompts.
+
+### Performance & Desktop Polish
+- **Warm ACP Worker Pool & Native Session Reuse**: Added persistent per-driver warm ACP process pooling (`pool.go`) with native session reuse, 7-day disk-backed model caching, `32 ms / 512 B` streaming delta micro-batching, and cached environment/session/skill reads.
+- **Zero-Stutter Drawer Opening & Streaming Rendering**: Split `PiAgentDrawer` into memoized `PiMessageList` + `PiComposer` with rAF event coalescing, zero-rerender DOM width/height dragging, memoized Markdown blocks, idle silent drawer premounting, staggered background warmup, and debounced `startTransition` resize handling in `HostManagerView`.
+- **Windows Installer Shell Icon Refresh**: Added `SHChangeNotify` icon cache refresh macros in `build/windows/installer/project.nsi` after install, upgrade, and uninstall.
+
 ## [0.13.0] - 2026-12-15
 
 ### SSH Protocol, Terminal & Reliability
