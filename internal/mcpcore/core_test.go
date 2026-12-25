@@ -583,3 +583,15 @@ func TestClassifierCodeExecBypassAndQuotedSensitiveRedirect(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlyFilterPipelinesAllowed(t *testing.T) {
+	for _, cmd := range []string{
+		"netstat -antp | grep :8504 | head -n 50",
+		"ss -ant | awk '{print $1}' | sort | uniq -c",
+	} {
+		c := Classify("arcssh_exec_readonly", cmd, "", "", nil)
+		if c.Deny != "" || c.Required != "read" || c.RiskLevel != "low" {
+			t.Fatalf("expected readonly filter pipeline %q allowed as read/low, got %+v", cmd, c)
+		}
+	}
+}

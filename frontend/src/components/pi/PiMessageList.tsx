@@ -373,16 +373,18 @@ const InlineApprovalCard = memo(function InlineApprovalCard({
     }
   }
 
+  const isExternalTool = req.callerSource === 'pi-agent-external'
+  const cardTitle = isExternalTool
+    ? `${isZh ? '外部工具确认' : 'External Tool Approval'} · ${req.hostName || req.tool}`
+    : `${isZh ? '写操作确认' : 'Write Approval'} · ${req.hostName || req.hostId}`
+
   return (
     <div className="space-y-2 rounded-lg border border-warning/45 bg-[var(--status-warning-bg)] p-3 text-sm">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-warning">
           <ShieldAlert className="size-4 shrink-0" />
-          <span
-            className="truncate"
-            title={`${isZh ? '写操作确认' : 'Write Approval'} · ${req.hostName || req.hostId}`}
-          >
-            {isZh ? '写操作确认' : 'Write Approval'} · {req.hostName || req.hostId}
+          <span className="truncate" title={cardTitle}>
+            {cardTitle}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">

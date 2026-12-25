@@ -189,7 +189,15 @@ export function ToolHeader({
           <>
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
               <ToolSemanticIcon kind={iconKind} />
-              <span className="shrink-0 font-medium text-foreground">{title}</span>
+              <span
+                className={cn(
+                  'truncate font-medium text-foreground',
+                  summary ? 'max-w-[55%] shrink-0' : 'min-w-0'
+                )}
+                title={title}
+              >
+                {title}
+              </span>
               {summary && (
                 <span className="truncate font-mono text-[11px] text-muted-foreground" title={summary}>
                   {summary}

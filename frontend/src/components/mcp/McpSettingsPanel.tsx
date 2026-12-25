@@ -127,6 +127,7 @@ function parseListInput(raw: string): string[] {
 function formatTransportBadge(entry: McpAuditEntry): string {
   const t = (entry.transport || '').toLowerCase()
   if (t === 'http' || entry.callerSource === 'http-mcp') return 'HTTP'
+  if (entry.callerSource === 'pi-agent-external') return 'Pi(外部)'
   if (t === 'pi' || entry.callerSource === 'pi-agent') return 'Pi'
   return 'stdio'
 }

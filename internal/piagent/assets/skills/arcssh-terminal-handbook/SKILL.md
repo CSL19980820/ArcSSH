@@ -17,7 +17,7 @@ description: ArcSSH 终端与 MCP 操作手册：可用 arcssh_* 工具规范、
 - `arcssh_sftp_list`：列出远端绝对路径目录内容（`path` 必须为规范绝对路径）。
 - `arcssh_sftp_read`：读取 UTF-8 配置文件或小文本文件（受编辑大小上限保护）。
 - `arcssh_sftp_tail`：读取大日志文件的末尾指定行数（默认 100 行，最大 1000 行）或按字节偏移分段读取。
-- `arcssh_exec_readonly`：执行经静态安全校验的只读诊断命令（**不允许管道、重定向、命令替换或写入操作**）。
+- `arcssh_exec_readonly`：执行经静态安全校验的只读诊断命令（**允许纯只读过滤管道**如 `| grep`、`| awk`、`| head`、`| tail`、`| sort`、`| uniq`、`| wc`；仍拒绝重定向、命令替换、管道喂给解释器或任何写入操作）。
 - `arcssh_open_terminal`：在 ArcSSH 桌面端为目标主机打开交互式终端标签并切到指定目录。
 
 ### 2. 变更类工具（仅在用户开启「允许修改」且通过策略审批后可用）
@@ -30,7 +30,7 @@ description: ArcSSH 终端与 MCP 操作手册：可用 arcssh_* 工具规范、
 1. **只读优先**：
    - 先用 `arcssh_host_status`、`arcssh_discover_services`、`arcssh_sftp_tail`、`arcssh_sftp_read`、`arcssh_exec_readonly` 收集事实证据，再下结论。
    - 查看日志优先使用 `arcssh_sftp_tail` 控制行数，不要用 `arcssh_sftp_read` 直接拉取大日志文件。
-   - 使用 `arcssh_exec_readonly` 时，严禁在命令中拼接 `|`、`>`、`&&`、`;`、`$(...)` 等 Shell 组合符，应拆成单条纯只读指令。
+   - 使用 `arcssh_exec_readonly` 时，优先在远端利用安全只读管道（`| grep`、`| awk`、`| sort`、`| uniq -c`、`| head`、`| tail`、`| wc`）精简输出体积，**严禁调用本机 `run_command` / PowerShell / bash 来二次解析远程输出**；仍严禁拼接 `>`、`$(...)`、`| sh` 或任何写入/变更操作。
 2. **文件读写与安全备份**：
    - 修改线上配置前，必须先通过 `arcssh_sftp_read` 读取并确认原文件内容。
    - 先向用户说明具体修改行与影响范围；执行写入前建议先做带时间戳的备份副本（如 `.bak`），写入后执行对应语法检查（例如 `nginx -t`）再决定是否重载服务。

@@ -9,11 +9,14 @@ import (
 	files "arcssh/internal/sftp"
 	"arcssh/internal/sshclient"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -48,7 +51,207 @@ func (a *App) startMCP(dir string) error {
 	b.SetDataDirMode(a.dataDirMode)
 	a.bridge = b
 	a.pi = piagent.New(a.ctx, dir, b, a.emit)
+	a.pi.ExternalPermissionHandler = a.handleExternalAgentPermission
 	return nil
+}
+
+func isLikelyReadOnlyExternalTool(toolName, opKind string) bool {
+	kind := strings.ToLower(strings.TrimSpace(opKind))
+	if kind != "read" && kind != "search" && kind != "fetch" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	for _, bad := range []string{"write", "edit", "delete", "remove", "exec", "bash", "shell", "run", "command"} {
+		if strings.Contains(lower, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseExternalPermissionTarget(toolName string, rawInput json.RawMessage) (displayTool, hostName, cmdPreview, argsJSON string) {
+	rawName := strings.TrimSpace(toolName)
+	lowerName := strings.ToLower(rawName)
+	argsJSON = strings.TrimSpace(string(rawInput))
+	if argsJSON == "" || argsJSON == "null" {
+		argsJSON = "{}"
+	}
+
+	var server, innerTool string
+	previewSource := rawInput
+
+	if lowerName == "call_mcp_tool" || lowerName == "list_resources" || lowerName == "read_resource" {
+		var wrap struct {
+			ServerName      string          `json:"ServerName"`
+			ServerNameCamel string          `json:"serverName"`
+			ServerNameSnake string          `json:"server_name"`
+			Server          string          `json:"server"`
+			ToolName        string          `json:"ToolName"`
+			ToolNameCamel   string          `json:"toolName"`
+			ToolNameSnake   string          `json:"tool_name"`
+			Tool            string          `json:"tool"`
+			Arguments       json.RawMessage `json:"Arguments"`
+			ArgumentsCamel  json.RawMessage `json:"arguments"`
+		}
+		if len(rawInput) > 0 && json.Unmarshal(rawInput, &wrap) == nil {
+			for _, cand := range []string{wrap.ServerName, wrap.ServerNameCamel, wrap.ServerNameSnake, wrap.Server} {
+				if v := strings.TrimSpace(cand); v != "" {
+					server = v
+					break
+				}
+			}
+			for _, cand := range []string{wrap.ToolName, wrap.ToolNameCamel, wrap.ToolNameSnake, wrap.Tool} {
+				if v := strings.TrimSpace(cand); v != "" {
+					innerTool = v
+					break
+				}
+			}
+			if len(wrap.Arguments) > 0 {
+				previewSource = wrap.Arguments
+			} else if len(wrap.ArgumentsCamel) > 0 {
+				previewSource = wrap.ArgumentsCamel
+			}
+		}
+		if lowerName != "call_mcp_tool" && innerTool == "" {
+			innerTool = rawName
+		}
+	} else {
+		trimmed := rawName
+		if rest, ok := strings.CutPrefix(trimmed, "mcp__"); ok {
+			if srv, tl, sep := strings.Cut(rest, "__"); sep && srv != "" && tl != "" {
+				server = srv
+				innerTool = tl
+			}
+		} else if srv, tl, sep := strings.Cut(trimmed, "/"); sep && srv != "" && tl != "" && !strings.Contains(srv, "\\") {
+			server = srv
+			innerTool = tl
+		} else if srv, tl, sep := strings.Cut(trimmed, ":"); sep && len(srv) > 1 && tl != "" && !strings.Contains(srv, "\\") {
+			server = srv
+			innerTool = tl
+		}
+	}
+
+	if server != "" {
+		hostName = "外部 MCP · " + server
+		if innerTool != "" {
+			displayTool = server + "/" + innerTool
+		} else {
+			displayTool = server
+		}
+	} else {
+		hostName = "本机 / 外部工具"
+		if rawName != "" {
+			displayTool = rawName
+		} else {
+			displayTool = "external_tool"
+		}
+	}
+
+	var argsMap map[string]any
+	if len(previewSource) > 0 && json.Unmarshal(previewSource, &argsMap) == nil {
+		for _, key := range []string{"command", "cmd", "CommandLine", "path", "Path", "file_path", "url", "query"} {
+			if val, ok := argsMap[key]; ok {
+				if s, isStr := val.(string); isStr && strings.TrimSpace(s) != "" {
+					cmdPreview = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+	}
+	if cmdPreview == "" && argsJSON != "{}" {
+		var pretty any
+		if json.Unmarshal([]byte(argsJSON), &pretty) == nil {
+			if b, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				cmdPreview = string(b)
+			}
+		}
+	}
+	return displayTool, hostName, cmdPreview, argsJSON
+}
+
+func (a *App) handleExternalAgentPermission(ctx context.Context, req piagent.ExternalPermissionRequest) (bool, error) {
+	if a.AppLockGuard() != nil || a.engine == nil || a.engine.Approvals == nil {
+		return false, nil
+	}
+	start := time.Now()
+	displayTool, hostName, cmdPreview, argsJSON := parseExternalPermissionTarget(req.ToolName, req.RawInput)
+
+	risk := "high_risk"
+	riskLevel := "high"
+	if isLikelyReadOnlyExternalTool(displayTool, req.Kind) {
+		risk = "write"
+		riskLevel = "medium"
+	}
+
+	approvalReq := model.McpApprovalRequest{
+		RequestID:     uuid.NewString(),
+		Tool:          displayTool,
+		CallerSource:  "pi-agent-external",
+		HostID:        "",
+		HostName:      hostName,
+		Command:       cmdPreview,
+		ArgumentsJSON: argsJSON,
+		Risk:          risk,
+		RiskLevel:     riskLevel,
+		Reasons:       []string{"AI 助手请求调用外部工具，需您确认后方可执行"},
+		AllowTimed:    false,
+	}
+
+	timeoutSec := a.engine.Policy.Get().ApprovalTimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 90
+	}
+	decision, waitErr := a.engine.Approvals.Wait(ctx, approvalReq, timeoutSec)
+
+	logDecision := "denied"
+	approvalDecision := "denied"
+	switch decision {
+	case "once":
+		if waitErr == nil {
+			logDecision = "approved"
+			approvalDecision = "once"
+		}
+	case "timeout":
+		logDecision = "timeout"
+		approvalDecision = "timeout"
+	}
+	errText := ""
+	if waitErr != nil {
+		errText = waitErr.Error()
+	}
+	if a.engine.Audit != nil {
+		summary := displayTool
+		if cmdPreview != "" {
+			summary = fmt.Sprintf("%s: %s", displayTool, cmdPreview)
+			if len([]rune(summary)) > 120 {
+				summary = string([]rune(summary)[:120]) + "…"
+			}
+		}
+		_ = a.engine.Audit.Append(model.McpAuditEntry{
+			ID:               uuid.NewString(),
+			RequestID:        approvalReq.RequestID,
+			Timestamp:        start.UnixMilli(),
+			CallerSource:     "pi-agent-external",
+			Transport:        "pi",
+			ApprovalDecision: approvalDecision,
+			HostID:           "",
+			HostName:         hostName,
+			Tool:             displayTool,
+			Summary:          summary,
+			Command:          cmdPreview,
+			Risk:             risk,
+			Decision:         logDecision,
+			DurationMs:       time.Since(start).Milliseconds(),
+			Error:            errText,
+		})
+	}
+	if waitErr != nil {
+		return false, nil
+	}
+	if decision == "timeout" {
+		return false, piagent.ErrPermissionTimeout
+	}
+	return decision == "once", nil
 }
 
 func (a *App) relayMCP(ctx context.Context, v mcpcore.Args) (any, error) {

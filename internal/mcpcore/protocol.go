@@ -107,7 +107,7 @@ func toolSchema(name string) object {
 		desc = "Stream files or directories directly from source host to destination host via SFTP"
 	case "arcssh_exec_readonly":
 		hostProps()
-		props["command"] = object{"type": "string", "description": "Safe read-only diagnostic shell command (pipes, redirections and mutating commands are rejected)"}
+		props["command"] = object{"type": "string", "description": "Safe read-only diagnostic shell command; safe read-only filter pipes (| grep, | awk, | head, | tail, | sort, | uniq, | wc) are allowed to keep output compact, while redirections, command substitutions and mutating commands are rejected"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
 		required = []string{"command"}
 		desc = "Execute a statically verified read-only diagnostic command on a saved host"
@@ -136,7 +136,7 @@ func toolSchema(name string) object {
 	case "arcssh_exec_batch_readonly":
 		props["hostIds"] = object{"type": "array", "items": object{"type": "string"}, "description": "Target saved host IDs (total 2-20 hosts combined with hostNames)"}
 		props["hostNames"] = object{"type": "array", "items": object{"type": "string"}, "description": "Target saved host names or addresses (total 2-20 hosts combined with hostIds)"}
-		props["command"] = object{"type": "string", "description": "Statically verified read-only diagnostic command executed concurrently across target hosts"}
+		props["command"] = object{"type": "string", "description": "Statically verified read-only diagnostic command executed concurrently across target hosts (safe read-only filter pipes such as | grep, | awk, | head, | tail, | sort, | uniq, | wc are allowed to keep output compact)"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
 		props["maxConcurrency"] = object{"type": "integer", "minimum": 1, "maximum": 8, "description": "Max concurrent hosts (default 6, max 8)"}
 		required = []string{"command"}

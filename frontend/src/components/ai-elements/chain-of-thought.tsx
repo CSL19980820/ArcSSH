@@ -222,7 +222,15 @@ export function ChainOfThoughtStep({
                 className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left transition-colors hover:bg-hover/70"
               >
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <span className="shrink-0 font-medium text-foreground">{label}</span>
+                  <span
+                    className={cn(
+                      'truncate font-medium text-foreground',
+                      description ? 'max-w-[55%] shrink-0' : 'min-w-0'
+                    )}
+                    title={label}
+                  >
+                    {label}
+                  </span>
                   {description && (
                     <span
                       className="truncate font-mono text-[11px] text-muted-foreground"
@@ -266,7 +274,15 @@ export function ChainOfThoughtStep({
         ) : (
           <div className="flex items-center justify-between gap-2 px-1.5 py-0.5">
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
-              <span className="shrink-0 font-medium text-foreground">{label}</span>
+              <span
+                className={cn(
+                  'truncate font-medium text-foreground',
+                  description ? 'max-w-[55%] shrink-0' : 'min-w-0'
+                )}
+                title={label}
+              >
+                {label}
+              </span>
               {description && (
                 <span
                   className="truncate font-mono text-[11px] text-muted-foreground"

@@ -21,9 +21,11 @@ function formatCallerDisplay(source: string, clientName?: string): string {
   const channel =
     source === 'pi-agent'
       ? '内置 Pi 助手'
-      : source === 'http-mcp'
-        ? 'HTTP MCP'
-        : 'stdio MCP'
+      : source === 'pi-agent-external'
+        ? '内置 AI 助手（外部工具）'
+        : source === 'http-mcp'
+          ? 'HTTP MCP'
+          : 'stdio MCP'
   if (clientName?.trim()) {
     return `${clientName.trim()} (${channel})`
   }
@@ -73,6 +75,7 @@ function McpApprovalDialogInner() {
   const urgent = remainSec <= 10
 
   const isHighRisk = current.risk === 'high_risk'
+  const isExternalTool = current.callerSource === 'pi-agent-external'
   const matchedHost = hosts.find((h) => h.id === current.hostId)
   const isProduction = Boolean(current.isProduction || matchedHost?.isProduction)
   // 高危操作与生产主机严格禁止限时放行，仅提供拒绝与单次放行
@@ -105,7 +108,7 @@ function McpApprovalDialogInner() {
       open
       title={
         <span className="inline-flex items-center gap-2">
-          <span>MCP 操作人工审批</span>
+          <span>{isExternalTool ? '外部工具权限审批' : 'MCP 操作人工审批'}</span>
           {isProduction && <StatusBadge tone="danger">生产</StatusBadge>}
         </span>
       }
@@ -200,7 +203,7 @@ function McpApprovalDialogInner() {
               value: formatCallerDisplay(current.callerSource, current.clientName)
             },
             {
-              label: '目标主机',
+              label: isExternalTool ? '调用范围' : '目标主机',
               value: (
                 <span className="inline-flex max-w-full min-w-0 items-center gap-2">
                   <span className="min-w-0 truncate" title={current.hostName || current.hostId}>
@@ -218,7 +221,7 @@ function McpApprovalDialogInner() {
               label: '风险评级',
               value: (
                 <StatusBadge tone={isHighRisk ? 'danger' : 'warning'}>
-                  {isHighRisk ? '高危操作' : '写入变更'}
+                  {isHighRisk ? '高危操作' : isExternalTool ? '外部工具调用' : '写入变更'}
                 </StatusBadge>
               )
             }

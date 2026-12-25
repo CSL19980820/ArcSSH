@@ -4,10 +4,14 @@ import (
 	"arcssh/internal/model"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrPermissionTimeout indicates that an ExternalPermissionHandler timed out waiting for user approval.
+var ErrPermissionTimeout = errors.New("permission approval timeout")
 
 const (
 	// EventTopicRunStatus emits fine-grained AiRunStatusEvent updates for UI status badges.

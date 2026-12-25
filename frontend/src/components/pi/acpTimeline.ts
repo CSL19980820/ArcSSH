@@ -160,6 +160,64 @@ function readStringField(obj: Record<string, unknown> | null, ...keys: string[])
   return ''
 }
 
+const ARCSSH_SERVER_HASH_RE = /^arcssh[_-][0-9a-f]{4,16}$/
+
+export function isArcSshServerName(server: string): boolean {
+  const s = server.trim().toLowerCase()
+  return s === 'arcssh' || ARCSSH_SERVER_HASH_RE.test(s)
+}
+
+function stripMcpToolWrapper(raw: string): string {
+  let s = raw.trim().toLowerCase()
+  while (s) {
+    const prev = s
+    s = s.trim()
+    if (s.startsWith('mcp tool ')) {
+      s = s.slice('mcp tool '.length).trim()
+      continue
+    }
+    if (s.startsWith('mcp(') && s.endsWith(')')) {
+      s = s.slice(4, -1).trim()
+      continue
+    }
+    if (
+      s.length >= 2 &&
+      ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+    ) {
+      s = s.slice(1, -1).trim()
+      continue
+    }
+    if (s === prev) break
+  }
+  return s
+}
+
+function stripArcSshPrefix(rawNorm: string): string {
+  const s = stripMcpToolWrapper(rawNorm)
+  if (!s) return ''
+  if (s.startsWith('mcp__')) {
+    const rest = s.slice('mcp__'.length)
+    const idx = rest.indexOf('__')
+    if (idx > 0 && isArcSshServerName(rest.slice(0, idx))) {
+      return rest.slice(idx + 2)
+    }
+  }
+  for (const sep of ['/', ':', '__']) {
+    const idx = s.indexOf(sep)
+    if (idx > 0 && isArcSshServerName(s.slice(0, idx))) {
+      return s.slice(idx + sep.length)
+    }
+  }
+  if (s.startsWith('mcp_')) {
+    const rest = s.slice('mcp_'.length)
+    const idx = rest.indexOf('_arcssh_')
+    if (idx > 0 && isArcSshServerName(rest.slice(0, idx))) {
+      return 'arcssh_' + rest.slice(idx + '_arcssh_'.length)
+    }
+  }
+  return s
+}
+
 function unwrapToolNameAndArgs(
   rawName: string,
   rawArgsJson: string
@@ -170,7 +228,7 @@ function unwrapToolNameAndArgs(
 
   const lower = name.toLowerCase()
   if (lower === 'call_mcp_tool' && argsObj) {
-    const innerName = readStringField(argsObj, 'ToolName', 'toolName', 'tool')
+    const innerName = readStringField(argsObj, 'ToolName', 'toolName', 'tool_name', 'tool')
     const innerArgs = argsObj.Arguments ?? argsObj.arguments
     if (innerName) {
       name = innerName
@@ -187,13 +245,7 @@ function unwrapToolNameAndArgs(
     }
   }
 
-  let norm = name.toLowerCase()
-  for (const prefix of ['mcp__arcssh__', 'arcssh/', 'arcssh:']) {
-    if (norm.startsWith(prefix)) {
-      norm = norm.slice(prefix.length)
-      break
-    }
-  }
+  const norm = stripArcSshPrefix(name)
   return { normName: norm, argsObj, effectiveArgsJson }
 }
 
@@ -299,8 +351,14 @@ function isRedundantToolTitle(title: string, normName: string, rawName: string):
   const clean = title.trim().toLowerCase()
   if (!clean) return true
   if (clean === normName.toLowerCase() || clean === rawName.trim().toLowerCase()) return true
-  if (clean.startsWith('mcp tool arcssh_') || clean.startsWith('mcp tool mcp__arcssh__')) return true
-  if (clean.startsWith('arcssh_') || clean.startsWith('mcp__arcssh__')) return true
+  const stripped = stripArcSshPrefix(clean)
+  if (stripped === normName.toLowerCase()) return true
+  if (clean.startsWith('mcp tool ') || clean.startsWith('mcp(')) {
+    if (stripped.startsWith('arcssh_')) return true
+  }
+  if (stripped.startsWith('arcssh_') || clean.startsWith('arcssh_') || clean.startsWith('mcp__arcssh')) {
+    return true
+  }
   return false
 }
 
@@ -317,6 +375,21 @@ export function localizeToolName(rawName: string, isZh: boolean): string {
   if (normName === 'write_file' || normName === 'edit' || normName === 'edit_file') {
     return isZh ? '编辑文件' : 'Edit file'
   }
+  if (normName === 'run_command' || normName === 'bash' || normName === 'shell' || normName === 'execute_command') {
+    return isZh ? '执行本机命令' : 'Run local command'
+  }
+  if (normName === 'update_steps') {
+    return isZh ? '更新排查步骤' : 'Update steps'
+  }
+  if (normName === 'grep_search' || normName === 'find_by_name' || normName === 'search_files') {
+    return isZh ? '搜索文件' : 'Search files'
+  }
+  if (normName === 'search_web') {
+    return isZh ? '联网搜索' : 'Web search'
+  }
+  if (normName === 'list_dir') {
+    return isZh ? '查看目录' : 'List directory'
+  }
   return rawName.trim() || 'tool'
 }
 
@@ -327,7 +400,8 @@ export function describeToolCall(
 ): DescribedToolCall {
   const { normName, argsObj, effectiveArgsJson } = unwrapToolNameAndArgs(tc.toolName, tc.argsJson)
   const hostLabel = resolveHostLabel(argsObj, hostsById, isZh)
-  const commandText = readStringField(argsObj, 'command', 'cmd')
+  const commandText = readStringField(argsObj, 'command', 'cmd', 'CommandLine')
+  const toolSummary = readStringField(argsObj, 'toolSummary')
   const filePath = readStringField(
     argsObj,
     'remotePath',
@@ -352,6 +426,21 @@ export function describeToolCall(
     } else if (normName === 'write_file' || normName === 'edit' || normName === 'edit_file') {
       actionLabel = isZh ? '编辑文件' : 'Edit file'
       iconKind = 'file-write'
+    } else if (normName === 'run_command' || normName === 'bash' || normName === 'shell' || normName === 'execute_command') {
+      actionLabel = isZh ? '执行本机命令' : 'Run local command'
+      iconKind = 'terminal'
+    } else if (normName === 'update_steps') {
+      actionLabel = isZh ? '更新排查步骤' : 'Update steps'
+      iconKind = 'tool'
+    } else if (normName === 'grep_search' || normName === 'find_by_name' || normName === 'search_files') {
+      actionLabel = isZh ? '搜索文件' : 'Search files'
+      iconKind = 'search'
+    } else if (normName === 'search_web') {
+      actionLabel = isZh ? '联网搜索' : 'Web search'
+      iconKind = 'search'
+    } else if (normName === 'list_dir') {
+      actionLabel = isZh ? '查看目录' : 'List directory'
+      iconKind = 'file-read'
     } else if (normName === 'list_resources') {
       actionLabel = isZh ? '读取工具资源' : 'List MCP resources'
     } else if (normName === 'read_resource') {
@@ -364,7 +453,9 @@ export function describeToolCall(
   }
 
   let detailPart = ''
-  if (commandText) {
+  if (normName === 'run_command' && toolSummary) {
+    detailPart = toolSummary
+  } else if (commandText) {
     detailPart = commandText.replace(/\s+/g, ' ').trim()
   } else if (Array.isArray(argsObj?.commands) && argsObj.commands.length > 0) {
     const first = typeof argsObj.commands[0] === 'string' ? argsObj.commands[0].trim() : ''

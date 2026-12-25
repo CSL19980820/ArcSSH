@@ -66,7 +66,7 @@ export function isInlineDrawerApproval(
   piDrawerOpen: boolean
 ): boolean {
   if (!piDrawerOpen) return false
-  if (req.callerSource !== 'pi-agent') return false
+  if (req.callerSource !== 'pi-agent' && req.callerSource !== 'pi-agent-external') return false
   if (req.risk === 'high_risk') return false
   const matchedHost = hosts.find((h) => h.id === req.hostId)
   if (req.isProduction || matchedHost?.isProduction) return false

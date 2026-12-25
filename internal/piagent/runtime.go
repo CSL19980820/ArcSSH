@@ -34,18 +34,21 @@ func driverFingerprint(d storedDriver) string {
 }
 
 type run struct {
-	text      strings.Builder
-	thinking  strings.Builder
-	toolCalls []model.AiToolCall
-	plan      []model.AiPlanEntry
-	blocks    []model.AiTimelineBlock
-	startedAt time.Time
-	sessionID string
-	driverID  string
-	view      model.PiRunView
-	tracker   *runStatusTracker
-	cancel    context.CancelFunc
-	done      chan struct{}
+	text               strings.Builder
+	thinking           strings.Builder
+	toolCalls          []model.AiToolCall
+	plan               []model.AiPlanEntry
+	blocks             []model.AiTimelineBlock
+	lastPermDeniedTool string
+	lastPermDeniedKind string
+	stopReason         string
+	startedAt          time.Time
+	sessionID          string
+	driverID           string
+	view               model.PiRunView
+	tracker            *runStatusTracker
+	cancel             context.CancelFunc
+	done               chan struct{}
 }
 
 type Runtime struct {
@@ -391,6 +394,42 @@ func (r *Runtime) recordRunPlan(id string, entries []model.AiPlanEntry) {
 	r.mu.Unlock()
 }
 
+func (r *Runtime) recordRunPermissionDenied(id, toolName, kind string) {
+	r.mu.Lock()
+	if v := r.runs[id]; v != nil {
+		v.lastPermDeniedTool = strings.TrimSpace(toolName)
+		v.lastPermDeniedKind = strings.TrimSpace(kind)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) recordRunStopReason(id, reason string) {
+	r.mu.Lock()
+	if v := r.runs[id]; v != nil {
+		v.stopReason = strings.TrimSpace(reason)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) snapshotRunOutcome(id string) (textLen, thinkLen, toolCount int, lastToolName, lastToolRes, deniedTool, deniedKind, stopReason string) {
+	r.mu.Lock()
+	if v := r.runs[id]; v != nil {
+		textLen = len(strings.TrimSpace(v.text.String()))
+		thinkLen = len(strings.TrimSpace(v.thinking.String()))
+		toolCount = len(v.toolCalls)
+		if toolCount > 0 {
+			last := v.toolCalls[toolCount-1]
+			lastToolName = last.Name
+			lastToolRes = last.ResultText
+		}
+		deniedTool = v.lastPermDeniedTool
+		deniedKind = v.lastPermDeniedKind
+		stopReason = v.stopReason
+	}
+	r.mu.Unlock()
+	return
+}
+
 func (r *Runtime) finalizeOpenToolCalls(id string, aborted bool, errText string) {
 	now := time.Now().UnixMilli()
 	var toEmit []model.PiRunEvent
@@ -723,6 +762,72 @@ func (r *Runtime) Start(req model.PiRunRequest, hosts []model.HostSummary) (stri
 			errMsg = runErr.Error()
 		}
 		r.finalizeOpenToolCalls(id, aborted, errMsg)
+
+		// 当底层代理未输出任何正文就结束时，按实际中止原因补全可读说明，避免静默标成绿色已完成。
+		if !aborted && errMsg == "" {
+			textLen, thinkLen, toolCount, lastToolName, lastToolRes, deniedTool, deniedKind, stopReason := r.snapshotRunOutcome(id)
+			if textLen == 0 {
+				isZh := resolvedLocale == "zh-CN"
+				lastNorm, _ := normalizeArcSSHToolName(lastToolName)
+				userSkippedAsk := lastNorm == "arcssh_ask_user" && strings.Contains(strings.ToLower(lastToolRes), "cancelled")
+				var fallbackText string
+				switch {
+				case userSkippedAsk:
+					if isZh {
+						fallbackText = "你已跳过本次交互确认，如需继续请直接告诉我下一步指令。"
+					} else {
+						fallbackText = "You skipped the interactive confirmation. Let me know how you'd like to proceed."
+					}
+				case deniedKind == "timeout":
+					toolLabel := deniedTool
+					if toolLabel == "" {
+						toolLabel = "外部工具"
+						if !isZh {
+							toolLabel = "external tool"
+						}
+					}
+					if isZh {
+						fallbackText = fmt.Sprintf("外部工具「%s」审批超时，底层 AI 代理提前中止了本轮回复。已获取的排查结果仍在当前对话上下文中，可直接回复「继续」让我直接汇总结论。", toolLabel)
+						errMsg = fmt.Sprintf("外部工具「%s」审批超时导致提前中止", toolLabel)
+					} else {
+						fallbackText = fmt.Sprintf("Approval for external tool \"%s\" timed out, so the agent stopped before producing a reply. Previous findings remain in context—send \"continue\" to summarize them.", toolLabel)
+						errMsg = fmt.Sprintf("Approval timed out for external tool \"%s\"", toolLabel)
+					}
+				case deniedKind == "denied":
+					toolLabel := deniedTool
+					if toolLabel == "" {
+						toolLabel = "外部工具"
+						if !isZh {
+							toolLabel = "external tool"
+						}
+					}
+					if isZh {
+						fallbackText = fmt.Sprintf("外部工具「%s」未被批准，底层 AI 代理提前中止了本轮回复。可直接回复「继续」，让我跳过该工具并基于已有结果输出结论。", toolLabel)
+					} else {
+						fallbackText = fmt.Sprintf("External tool \"%s\" was not approved, so the agent stopped before producing a reply. Send \"continue\" to skip it and summarize existing findings.", toolLabel)
+					}
+				case (stopReason != "" && !strings.EqualFold(stopReason, "end_turn")) || toolCount > 0 || thinkLen > 0:
+					if isZh {
+						if stopReason != "" {
+							fallbackText = fmt.Sprintf("底层 AI 代理在未输出最终正文的情况下提前结束了本轮（结束原因：%s）。可直接回复「继续」让我接着汇总结论。", stopReason)
+						} else {
+							fallbackText = "底层 AI 代理在执行排查步骤后未输出最终正文就提前结束了本轮。可直接回复「继续」让我接着汇总结论。"
+						}
+					} else {
+						if stopReason != "" {
+							fallbackText = fmt.Sprintf("The underlying AI agent ended this turn without a final reply (stopReason: %s). Send \"continue\" to resume summarizing.", stopReason)
+						} else {
+							fallbackText = "The underlying AI agent ended this turn without producing a final reply. Send \"continue\" to resume summarizing."
+						}
+					}
+				}
+				if fallbackText != "" {
+					r.recordRunText(id, fallbackText)
+					r.emit("pi:event", model.PiRunEvent{RunID: id, Type: "text_delta", Text: fallbackText})
+				}
+			}
+		}
+
 		inTok, outTok, snapUsage, usageIncomplete := tracker.snapshotUsage()
 		var totTok, cacheReadTok, cacheWriteTok, thoughtTok, ctxUsed, ctxSize, stepCnt int
 		var firstTokMs int64
@@ -891,7 +996,7 @@ func buildRunPrompt(
 	var b strings.Builder
 	if isZh {
 		b.WriteString("【最高优先级语言铁律】当前应用界面语言为简体中文。每一轮内部思考与思考摘要（特别是刚读完英文工具输出或英文配置后的新一轮思考）开头先用纯中文展开，整段内部思考正文严禁出现任何英文字母或英文单词，遇到英文工具名与字段名一律先转为中文意译再分析，避免思考摘要变成英文；最终回复、步骤说明以及向用户发起交互提问的标题、题干、选项与描述也必须全部使用简体中文（仅正式回复里的命令、路径、日志原文与代码符号保留原样）。凡是需要向用户提问、确认偏好或给出选项（无论排障还是日常互动问答），只要已挂载 arcssh_ask_user 就必须调用它弹出桌面问答卡片，严禁调用内置 ask_question 或手写 [1][2] 文本选项；若极端情况下未挂载该工具则不要卡顿纠结，直接简洁文字回复。\n")
-		b.WriteString("远程操作仅允许使用已注册的 arcssh_* 工具。")
+		b.WriteString("远程操作仅允许使用已注册的 arcssh_* 工具（只读查询默认免审批直接执行；写入操作或外部工具会自动向用户发起确认审批，若操作被拒绝或需二次确认，应调用 arcssh_ask_user 向用户说明并确认下一步，避免直接中止）。arcssh_exec_readonly 支持安全只读过滤管道（如 | grep、| awk、| head、| tail、| sort、| uniq、| wc），请优先在远端筛选并控制输出体积；严禁为分析远程命令输出而调用本机 run_command / PowerShell / bash。")
 		if targetCount == 0 {
 			b.WriteString("当前对话未关联任何远程主机，禁止扫描已保存主机；如需明确目标主机或排查范围，请直接调用 arcssh_ask_user 向用户提问确认，或引导用户在「上下文主机」栏勾选目标主机。")
 		} else {
@@ -923,7 +1028,7 @@ func buildRunPrompt(
 	}
 
 	b.WriteString("[Strict Language Requirement] The current application UI locale is English. You MUST write ALL internal reasoning/thinking summaries (including thoughts immediately after reading non-English tool outputs or logs), your final reply, and every title, question, option label, and description passed to arcssh_ask_user strictly in clear, natural English (preserve raw commands, paths, log excerpts, and identifiers verbatim only when quoting them). Whenever you need to ask the user questions or present choices (diagnostic or conversational), always call the arcssh MCP tool arcssh_ask_user when available instead of built-in ask_question or plain-text numbered choices; only if arcssh_ask_user is missing, reply concisely without stalling.\n")
-	b.WriteString("Use only registered arcssh_* tools for remote SSH/SFTP operations. ")
+	b.WriteString("Use only registered arcssh_* tools for remote SSH/SFTP operations (read-only queries execute directly without approval; write operations or external tools automatically prompt the user for approval—if denied or needing re-confirmation, call arcssh_ask_user to explain and confirm next steps rather than halting abruptly). arcssh_exec_readonly supports safe read-only filter pipes (e.g. | grep, | awk, | head, | tail, | sort, | uniq, | wc); filter output on the remote host first, and do NOT invoke local run_command / PowerShell / bash to parse remote output. ")
 	if targetCount == 0 {
 		b.WriteString("No SSH host is currently attached to this conversation. Do NOT scan saved hosts; if a target host or clarification is needed, call arcssh_ask_user to ask the user or guide them to select hosts in Context Hosts.")
 	} else {
@@ -966,7 +1071,7 @@ func buildContinuationPrompt(
 	isZh := resolvePromptLocale(req.Locale, req.Prompt) == "zh-CN"
 	var b strings.Builder
 	if isZh {
-		b.WriteString("【本轮语言与主机范围提醒】继续严格遵守纯简体中文内部思考/摘要与回复铁律；凡向用户提问或给选项一律调用 arcssh_ask_user（严禁调用内置 ask_question）。")
+		b.WriteString("【本轮语言与主机范围提醒】继续严格遵守纯简体中文内部思考/摘要与回复铁律；凡向用户提问或给选项一律调用 arcssh_ask_user（严禁调用内置 ask_question）；只读查询免审直通（arcssh_exec_readonly 支持安全只读管道筛选，请勿调用本机 run_command/PowerShell 解析远程输出），写入或外部工具会自动弹出审批，若被拒绝请用 arcssh_ask_user 向用户确认下一步。")
 		if targetCount == 0 {
 			b.WriteString("本轮未关联任何远程主机，禁止扫描已保存主机，需要目标主机请用 arcssh_ask_user 提问。")
 		} else {
@@ -987,7 +1092,7 @@ func buildContinuationPrompt(
 		return b.String()
 	}
 
-	b.WriteString("[Turn Scope & Locale Reminder] Continue following the strict English thinking and reply rule; always use arcssh_ask_user (never built-in ask_question) to ask the user questions. ")
+	b.WriteString("[Turn Scope & Locale Reminder] Continue following the strict English thinking and reply rule; always use arcssh_ask_user (never built-in ask_question) to ask the user questions. Read-only queries run without approval (arcssh_exec_readonly supports safe read-only filter pipes; do not call local run_command/PowerShell to parse remote output); writes and external tools prompt the user for approval—if denied, call arcssh_ask_user to confirm next steps. ")
 	if targetCount == 0 {
 		b.WriteString("No SSH host is attached for this turn; do not scan saved hosts and call arcssh_ask_user if a host is needed.")
 	} else {

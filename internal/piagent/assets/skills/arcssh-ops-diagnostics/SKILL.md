@@ -5,7 +5,7 @@ description: Linux 服务器安全排查手册：覆盖 CPU、内存、磁盘、
 
 # Linux 服务器安全只读排查手册
 
-排查故障时遵循「先总览指标 → 再定位进程/端口 → 最后核查配置与近期日志」的顺序。若调用 `arcssh_exec_readonly`，请使用单条无管道、无重定向的纯只读命令，避免被只读校验拦截。
+排查故障时遵循「先总览指标 → 再定位进程/端口 → 最后核查配置与近期日志」的顺序。`arcssh_exec_readonly` 支持安全只读过滤管道（如 `netstat -antp | grep :8504 | head -n 80`、`ps -ef | grep mysql`、`ss -ant | awk '{print $1}' | sort | uniq -c`），请优先在远端用管道和 `head`/`tail` 精简输出体积；严禁为了二次解析远程输出而调用本机 `run_command` / PowerShell / bash。仍禁止写入重定向（`>`）、命令替换（`$(...)`）及任何变更操作。
 
 ## 一、系统资源总览（第一步）
 

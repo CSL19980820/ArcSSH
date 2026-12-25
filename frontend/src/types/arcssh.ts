@@ -936,7 +936,7 @@ export interface McpClassification {
 export interface McpApprovalRequest {
   requestId: string
   tool: string
-  callerSource: 'external-mcp' | 'http-mcp' | 'pi-agent'
+  callerSource: 'external-mcp' | 'http-mcp' | 'pi-agent' | 'pi-agent-external'
   clientName?: string
   hostId: string
   hostName: string

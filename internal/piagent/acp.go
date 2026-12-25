@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -407,10 +408,11 @@ func formatACPExitError(p *process, fallback string, driver storedDriver) error 
 }
 
 type acpSessionClient struct {
-	proc   *process
-	reader *bufio.Reader
-	driver storedDriver
-	nextID int
+	proc    *process
+	reader  *bufio.Reader
+	driver  storedDriver
+	nextID  int
+	writeMu sync.Mutex
 }
 
 func (c *acpSessionClient) allocID() int {
@@ -424,6 +426,8 @@ func (c *acpSessionClient) sendJSON(payload any) error {
 		return err
 	}
 	b = append(b, '\n')
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	_, err = c.proc.in.Write(b)
 	return err
 }
@@ -996,10 +1000,20 @@ func (r *Runtime) runACPSession(
 	coalescer := newDeltaCoalescer(runID, r.emit)
 	defer coalescer.Close()
 
+	permCtx, cancelPerms := context.WithCancel(ctx)
+	var permWG sync.WaitGroup
+	defer func() {
+		cancelPerms()
+		permWG.Wait()
+	}()
+	didAutoRecover := false
+
 	for {
 		msg, rErr := w.client.readNext(ctx)
 		if rErr != nil {
 			coalescer.Flush()
+			cancelPerms()
+			permWG.Wait()
 			stopAbort()
 			w.close()
 			slot.worker = nil
@@ -1008,6 +1022,8 @@ func (r *Runtime) runACPSession(
 		if jsonIDEquals(msg.ID, promptID) {
 			coalescer.Flush()
 			if msg.Error != nil {
+				cancelPerms()
+				permWG.Wait()
 				stopAbort()
 				w.close()
 				slot.worker = nil
@@ -1018,19 +1034,86 @@ func (r *Runtime) runACPSession(
 			}
 			// Some agents return final text in result.text when not streamed via chunks.
 			var res struct {
-				Text string `json:"text"`
+				Text            string `json:"text"`
+				StopReason      string `json:"stopReason"`
+				StopReasonSnake string `json:"stop_reason"`
 			}
-			if json.Unmarshal(msg.Result, &res) == nil && res.Text != "" {
-				r.mu.Lock()
-				hasText := r.runs[runID] != nil && r.runs[runID].text.Len() > 0
-				r.mu.Unlock()
-				if !hasText {
-					if tracker != nil {
-						tracker.onText()
+			stopReason := ""
+			if json.Unmarshal(msg.Result, &res) == nil {
+				stopReason = strings.TrimSpace(res.StopReason)
+				if stopReason == "" {
+					stopReason = strings.TrimSpace(res.StopReasonSnake)
+				}
+				if stopReason != "" {
+					r.recordRunStopReason(runID, stopReason)
+				}
+				if res.Text != "" {
+					r.mu.Lock()
+					hasText := r.runs[runID] != nil && r.runs[runID].text.Len() > 0
+					r.mu.Unlock()
+					if !hasText {
+						if tracker != nil {
+							tracker.onText()
+						}
+						r.recordRunText(runID, res.Text)
+						coalescer.Push("text_delta", res.Text)
+						coalescer.Flush()
 					}
-					r.recordRunText(runID, res.Text)
-					coalescer.Push("text_delta", res.Text)
-					coalescer.Flush()
+				}
+			}
+
+			cancelPerms()
+			permWG.Wait()
+
+			// 单次自动收尾补救：若已完成排查步骤但因审批超时/拒绝或提前中断而零正文输出，自动补发一次收尾提示。
+			if !didAutoRecover && w.alive() && ctx.Err() == nil {
+				textLen, _, toolCount, lastToolName, lastToolRes, deniedTool, deniedKind, _ := r.snapshotRunOutcome(runID)
+				lastNorm, _ := normalizeArcSSHToolName(lastToolName)
+				userSkippedAsk := lastNorm == "arcssh_ask_user" && strings.Contains(strings.ToLower(lastToolRes), "cancelled")
+				shouldRecover := textLen == 0 && toolCount > 0 && !userSkippedAsk && (deniedKind == "timeout" ||
+					deniedKind == "denied" ||
+					strings.EqualFold(stopReason, "cancelled") ||
+					strings.EqualFold(stopReason, "canceled") ||
+					strings.EqualFold(stopReason, "end_turn"))
+				if shouldRecover {
+					didAutoRecover = true
+					permCtx, cancelPerms = context.WithCancel(ctx)
+					var recoverPrompt string
+					if resolvePromptLocale(locale, "") == "zh-CN" {
+						reasonText := "上一轮在工具执行后未输出最终正文即提前结束。"
+						if deniedKind == "timeout" {
+							reasonText = fmt.Sprintf("外部工具「%s」审批超时，导致上一轮提前中断。", deniedTool)
+						} else if deniedKind == "denied" {
+							reasonText = fmt.Sprintf("外部工具「%s」未被批准，导致上一轮提前中断。", deniedTool)
+						}
+						recoverPrompt = reasonText + "不要再调用刚才被拒绝或超时的本机/外部命令（严禁调用本机 run_command / PowerShell）。请直接基于本轮已获取的排查结果，用简体中文输出清晰的结论、关键证据和下一步建议；如仍需补充远端筛选数据，请仅使用 arcssh_exec_readonly 配合安全只读管道（如 | grep、| head、| awk），或调用 arcssh_ask_user 向用户确认。"
+					} else {
+						reasonText := "The previous turn ended after tool execution without producing a final reply."
+						if deniedKind == "timeout" {
+							reasonText = fmt.Sprintf("Approval for external tool \"%s\" timed out and interrupted the turn.", deniedTool)
+						} else if deniedKind == "denied" {
+							reasonText = fmt.Sprintf("External tool \"%s\" was denied and interrupted the turn.", deniedTool)
+						}
+						recoverPrompt = reasonText + " Do NOT call the denied or timed-out local/external command again (avoid local run_command / PowerShell). Summarize your findings, key evidence, and next steps directly based on data already collected; if additional remote filtering is needed, use arcssh_exec_readonly with safe read-only filter pipes (| grep, | head, | awk) or call arcssh_ask_user."
+					}
+					promptID = w.client.allocID()
+					if sendErr := w.client.sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      promptID,
+						"method":  "session/prompt",
+						"params": map[string]any{
+							"sessionId": externalSessionID,
+							"prompt": []map[string]any{
+								{"type": "text", "text": recoverPrompt},
+							},
+						},
+					}); sendErr == nil {
+						if tracker != nil {
+							tracker.transition(RunStatusWaitingModel, "", "", true)
+						}
+						continue
+					}
+					cancelPerms()
 				}
 			}
 
@@ -1050,7 +1133,7 @@ func (r *Runtime) runACPSession(
 		// for external non-arcssh_* tools even when AllowWrites=true.
 		if msg.Method == "session/request_permission" && len(msg.ID) > 0 {
 			coalescer.Flush()
-			r.handleACPPermissionRequest(ctx, w.client, runID, tracker, writes, w.workDir, msg.ID, msg.Params)
+			r.handleACPPermissionRequest(permCtx, &permWG, w.client, runID, tracker, writes, w.workDir, msg.ID, msg.Params)
 			continue
 		}
 
@@ -1060,27 +1143,116 @@ func (r *Runtime) runACPSession(
 	}
 }
 
-func normalizeArcSSHToolName(rawName string) (string, bool) {
-	name := strings.ToLower(strings.TrimSpace(rawName))
-	if name == "" {
-		return "", false
+func isArcSSHServerName(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "arcssh" {
+		return true
 	}
-	for _, prefix := range []string{"mcp__arcssh__", "arcssh/", "arcssh:"} {
-		if trimmed, ok := strings.CutPrefix(name, prefix); ok {
-			name = trimmed
+	var suffix string
+	switch {
+	case strings.HasPrefix(s, "arcssh_"):
+		suffix = strings.TrimPrefix(s, "arcssh_")
+	case strings.HasPrefix(s, "arcssh-"):
+		suffix = strings.TrimPrefix(s, "arcssh-")
+	default:
+		return false
+	}
+	if len(suffix) < 4 || len(suffix) > 16 {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownArcSSHTool(normalized string) bool {
+	if isReadOnlyArcSSHTool(normalized) {
+		return true
+	}
+	switch normalized {
+	case "arcssh_exec",
+		"arcssh_exec_start",
+		"arcssh_sftp_write",
+		"arcssh_sftp_relay":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripArcSSHToolWrapper(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	for {
+		prev := s
+		s = strings.TrimSpace(s)
+		if rest, ok := strings.CutPrefix(s, "mcp tool "); ok {
+			s = strings.TrimSpace(rest)
+			continue
+		}
+		if strings.HasPrefix(s, "mcp(") && strings.HasSuffix(s, ")") {
+			s = strings.TrimSpace(s[4 : len(s)-1])
+			continue
+		}
+		if strings.HasPrefix(s, "mcp \"") && strings.HasSuffix(s, "\"") && len(s) >= 6 {
+			s = strings.TrimSpace(s[5 : len(s)-1])
+			continue
+		}
+		if strings.HasPrefix(s, "mcp '") && strings.HasSuffix(s, "'") && len(s) >= 6 {
+			s = strings.TrimSpace(s[5 : len(s)-1])
+			continue
+		}
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		if s == prev {
 			break
 		}
 	}
-	if !strings.HasPrefix(name, "arcssh_") || len(name) <= len("arcssh_") {
+	return s
+}
+
+func normalizeArcSSHToolName(rawName string) (string, bool) {
+	name := stripArcSSHToolWrapper(rawName)
+	if name == "" {
 		return "", false
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
-			return "", false
+	// 1. mcp__<server>__<tool>
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if server, tool, hasSep := strings.Cut(rest, "__"); hasSep && isArcSSHServerName(server) && isKnownArcSSHTool(tool) {
+			return tool, true
 		}
 	}
-	return name, true
+	// 2. <server>/<tool>
+	if server, tool, hasSep := strings.Cut(name, "/"); hasSep && isArcSSHServerName(server) && isKnownArcSSHTool(tool) {
+		return tool, true
+	}
+	// 3. <server>:<tool>
+	if server, tool, hasSep := strings.Cut(name, ":"); hasSep && isArcSSHServerName(server) && isKnownArcSSHTool(tool) {
+		return tool, true
+	}
+	// 4. <server>__<tool>
+	if server, tool, hasSep := strings.Cut(name, "__"); hasSep && isArcSSHServerName(server) && isKnownArcSSHTool(tool) {
+		return tool, true
+	}
+	// 5. mcp_<server>_<tool> (single-underscore style)
+	if rest, ok := strings.CutPrefix(name, "mcp_"); ok {
+		if server, tail, hasSep := strings.Cut(rest, "_arcssh_"); hasSep {
+			tool := "arcssh_" + tail
+			if isArcSSHServerName(server) && isKnownArcSSHTool(tool) {
+				return tool, true
+			}
+		}
+	}
+	// 6. Direct <tool>
+	if isKnownArcSSHTool(name) {
+		return name, true
+	}
+	return "", false
 }
 
 func isControlledArcSSHTool(rawName string) bool {
@@ -1110,7 +1282,7 @@ func isReadOnlyArcSSHTool(normalizedName string) bool {
 }
 
 // resolveControlledArcSSHTool detects direct arcssh_* tools as well as lazy-loaded
-// MCP dispatch wrappers (e.g. call_mcp_tool / read_resource / list_resources targeting server "arcssh").
+// MCP dispatch wrappers (e.g. call_mcp_tool / read_resource / list_resources targeting server "arcssh" or "arcssh_<hex>").
 func resolveControlledArcSSHTool(toolName string, rawInput json.RawMessage) (normalized string, isReadOnly bool, ok bool) {
 	if norm, direct := normalizeArcSSHToolName(toolName); direct {
 		return norm, isReadOnlyArcSSHTool(norm), true
@@ -1122,29 +1294,35 @@ func resolveControlledArcSSHTool(toolName string, rawInput json.RawMessage) (nor
 	var args struct {
 		ServerName      string `json:"ServerName"`
 		ServerNameCamel string `json:"serverName"`
+		ServerNameSnake string `json:"server_name"`
 		Server          string `json:"server"`
 		ToolName        string `json:"ToolName"`
 		ToolNameCamel   string `json:"toolName"`
+		ToolNameSnake   string `json:"tool_name"`
+		Tool            string `json:"tool"`
 	}
 	if len(rawInput) == 0 || json.Unmarshal(rawInput, &args) != nil {
 		return "", false, false
 	}
-	server := strings.ToLower(strings.TrimSpace(args.ServerName))
-	if server == "" {
-		server = strings.ToLower(strings.TrimSpace(args.ServerNameCamel))
+	server := ""
+	for _, cand := range []string{args.ServerName, args.ServerNameCamel, args.ServerNameSnake, args.Server} {
+		if trimmed := strings.ToLower(strings.TrimSpace(cand)); trimmed != "" {
+			server = trimmed
+			break
+		}
 	}
-	if server == "" {
-		server = strings.ToLower(strings.TrimSpace(args.Server))
-	}
-	if server != "arcssh" {
+	if !isArcSSHServerName(server) {
 		return "", false, false
 	}
 	if lower == "list_resources" || lower == "read_resource" {
 		return lower, true, true
 	}
-	innerTool := strings.TrimSpace(args.ToolName)
-	if innerTool == "" {
-		innerTool = strings.TrimSpace(args.ToolNameCamel)
+	innerTool := ""
+	for _, cand := range []string{args.ToolName, args.ToolNameCamel, args.ToolNameSnake, args.Tool} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			innerTool = trimmed
+			break
+		}
 	}
 	if norm, valid := normalizeArcSSHToolName(innerTool); valid {
 		return norm, isReadOnlyArcSSHTool(norm), true
@@ -1258,9 +1436,9 @@ func (r *Runtime) isTrustedInternalReadRequest(toolName, opKind string, rawInput
 		return true
 	}
 
-	// 4. Read-only MCP tool schema cache under ~/.gemini, ~/.antigravity, ~/.t3, or ~/.config/**/mcp/arcssh/*.{json,md}.
+	// 4. Read-only MCP tool schema cache and agent step output spills under ~/.gemini, ~/.antigravity, ~/.t3, or ~/.config.
 	ext := strings.ToLower(filepath.Ext(target))
-	if ext == ".json" || ext == ".md" {
+	if ext == ".json" || ext == ".md" || ext == ".txt" || ext == ".log" {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			for _, root := range []string{
 				filepath.Join(home, ".gemini"),
@@ -1270,8 +1448,23 @@ func (r *Runtime) isTrustedInternalReadRequest(toolName, opKind string, rawInput
 			} {
 				if isPathWithinDir(target, root) {
 					norm := strings.ToLower(filepath.ToSlash(target))
-					if strings.Contains(norm, "/mcp/arcssh/") {
+					if (ext == ".txt" || ext == ".json" || ext == ".log") && strings.Contains(norm, "/.system_generated/steps/") {
 						return true
+					}
+					if ext == ".json" || ext == ".md" {
+						search := norm
+						for {
+							idx := strings.Index(search, "/mcp/")
+							if idx < 0 {
+								break
+							}
+							rest := search[idx+len("/mcp/"):]
+							dir, _, hasSlash := strings.Cut(rest, "/")
+							if hasSlash && isArcSSHServerName(dir) {
+								return true
+							}
+							search = rest
+						}
 					}
 				}
 			}
@@ -1282,7 +1475,8 @@ func (r *Runtime) isTrustedInternalReadRequest(toolName, opKind string, rawInput
 }
 
 func (r *Runtime) handleACPPermissionRequest(
-	ctx context.Context,
+	permCtx context.Context,
+	permWG *sync.WaitGroup,
 	client *acpSessionClient,
 	runID string,
 	tracker *runStatusTracker,
@@ -1299,6 +1493,12 @@ func (r *Runtime) handleACPPermissionRequest(
 			Name       string          `json:"name"`
 			Kind       string          `json:"kind"`
 			RawInput   json.RawMessage `json:"rawInput"`
+			Meta       struct {
+				ToolName string `json:"toolName"`
+			} `json:"meta"`
+			UnderscoreMeta struct {
+				ToolName string `json:"toolName"`
+			} `json:"_meta"`
 		} `json:"toolCall"`
 		ToolName string          `json:"toolName"`
 		Name     string          `json:"name"`
@@ -1313,19 +1513,6 @@ func (r *Runtime) handleACPPermissionRequest(
 	}
 	_ = json.Unmarshal(params, &req)
 
-	toolName := strings.TrimSpace(req.ToolCall.Name)
-	if toolName == "" {
-		toolName = strings.TrimSpace(req.ToolName)
-	}
-	if toolName == "" {
-		toolName = strings.TrimSpace(req.Name)
-	}
-	if toolName == "" {
-		toolName = strings.TrimSpace(req.ToolCall.Title)
-	}
-	if toolName == "" {
-		toolName = strings.TrimSpace(req.Title)
-	}
 	opKind := strings.TrimSpace(req.ToolCall.Kind)
 	if opKind == "" {
 		opKind = strings.TrimSpace(req.Kind)
@@ -1335,97 +1522,166 @@ func (r *Runtime) handleACPPermissionRequest(
 		rawInput = req.RawInput
 	}
 
+	candidates := []string{
+		strings.TrimSpace(req.ToolCall.Name),
+		strings.TrimSpace(req.ToolCall.UnderscoreMeta.ToolName),
+		strings.TrimSpace(req.ToolCall.Meta.ToolName),
+		strings.TrimSpace(req.ToolName),
+		strings.TrimSpace(req.Name),
+		strings.TrimSpace(req.ToolCall.Title),
+		strings.TrimSpace(req.Title),
+	}
+	toolName := ""
+	readOnlyArcTool := false
+	controlled := false
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if toolName == "" {
+			toolName = cand
+		}
+		if _, ro, ok := resolveControlledArcSSHTool(cand, rawInput); ok {
+			toolName = cand
+			readOnlyArcTool = ro
+			controlled = true
+			break
+		}
+	}
+
 	if tracker != nil {
 		tracker.onNeedsApproval(toolName, "")
 	}
 
-	_, readOnlyArcTool, controlled := resolveControlledArcSSHTool(toolName, rawInput)
-	allowed := false
+	isAskQuestion := strings.EqualFold(strings.TrimSpace(toolName), "ask_question")
+	settleAndReply := func(allowed bool, deniedKind string, denyMsg string) {
+		chosen := ""
+		if allowed {
+			for _, opt := range req.Options {
+				if opt.Kind == "allow_once" {
+					chosen = opt.OptionID
+					break
+				}
+			}
+			if chosen == "" {
+				for _, opt := range req.Options {
+					if strings.HasPrefix(opt.Kind, "allow") && opt.Kind != "allow_always" {
+						chosen = opt.OptionID
+						break
+					}
+				}
+			}
+			if chosen == "" && controlled && readOnlyArcTool {
+				for _, opt := range req.Options {
+					if strings.HasPrefix(opt.Kind, "allow") {
+						chosen = opt.OptionID
+						break
+					}
+				}
+			}
+		}
+
+		var outcome map[string]any
+		if chosen != "" {
+			outcome = map[string]any{"outcome": "selected", "optionId": chosen}
+		} else {
+			rejectOpt := ""
+			for _, opt := range req.Options {
+				if opt.Kind == "reject_once" || opt.Kind == "reject" || opt.Kind == "deny" {
+					rejectOpt = opt.OptionID
+					break
+				}
+			}
+			if rejectOpt != "" {
+				outcome = map[string]any{"outcome": "selected", "optionId": rejectOpt}
+			} else {
+				outcome = map[string]any{"outcome": "cancelled"}
+			}
+			allowed = false
+		}
+
+		if !allowed && deniedKind != "" {
+			r.recordRunPermissionDenied(runID, toolName, deniedKind)
+		}
+		if !allowed && req.ToolCall.ToolCallID != "" {
+			durMs := r.recordRunToolEnd(runID, req.ToolCall.ToolCallID, toolName, strings.TrimSpace(req.ToolCall.Title), opKind, denyMsg, true)
+			r.emit("pi:event", model.PiRunEvent{
+				RunID:      runID,
+				Type:       "tool_call_end",
+				ToolCallID: req.ToolCall.ToolCallID,
+				ToolName:   toolName,
+				Title:      strings.TrimSpace(req.ToolCall.Title),
+				Kind:       opKind,
+				ResultText: denyMsg,
+				IsError:    true,
+				DurationMs: durMs,
+			})
+		}
+
+		if tracker != nil {
+			tracker.onApprovalSettled(allowed, toolName)
+		}
+		_ = client.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msgID,
+			"result":  map[string]any{"outcome": outcome},
+		})
+	}
+
 	switch {
 	case controlled && readOnlyArcTool:
-		// Read-only arcssh_* tools are safe to invoke and still pass through mcpcore ACL & redaction.
-		allowed = true
+		// Read-only arcssh_* tools and arcssh_ask_user are safe to invoke and still pass through mcpcore ACL & redaction.
+		settleAndReply(true, "", "")
 	case controlled:
 		// Write arcssh_* tools require AllowWrites=true and are still gated by 7-layer ACLs & desktop approvals.
-		allowed = writes
+		if writes {
+			settleAndReply(true, "", "")
+		} else {
+			settleAndReply(false, "readonly", "当前处于只读模式，未启用写入操作；如需执行变更命令请在 AI 助手底部切换为「允许写入」，或改用 arcssh_exec_readonly")
+		}
+	case isAskQuestion:
+		// Always guide the agent to use arcssh_ask_user instead of headless built-in ask_question.
+		settleAndReply(false, "policy", "请改用 arcssh MCP 提供的 arcssh_ask_user 工具向用户发起桌面交互问答卡片")
 	case r.isTrustedInternalReadRequest(toolName, opKind, rawInput, workDir):
-		allowed = true
+		settleAndReply(true, "", "")
 	case r.ExternalPermissionHandler != nil:
-		ok, err := r.ExternalPermissionHandler(ctx, ExternalPermissionRequest{
+		// Async path: never block the main session/update & permission reader loop while awaiting user click.
+		handler := r.ExternalPermissionHandler
+		extReq := ExternalPermissionRequest{
 			RunID:      runID,
 			SessionID:  req.SessionID,
 			ToolCallID: req.ToolCall.ToolCallID,
 			ToolName:   toolName,
 			Kind:       opKind,
 			RawInput:   rawInput,
-		})
-		allowed = err == nil && ok
-	}
-
-	chosen := ""
-	if allowed {
-		for _, opt := range req.Options {
-			if opt.Kind == "allow_once" {
-				chosen = opt.OptionID
-				break
-			}
 		}
-		if chosen == "" {
-			for _, opt := range req.Options {
-				if strings.HasPrefix(opt.Kind, "allow") && opt.Kind != "allow_always" {
-					chosen = opt.OptionID
-					break
-				}
+		runAsync := func() {
+			ok, err := handler(permCtx, extReq)
+			if permCtx.Err() != nil && !errors.Is(err, ErrPermissionTimeout) {
+				return
 			}
-		}
-	}
-
-	var outcome map[string]any
-	if chosen != "" {
-		outcome = map[string]any{"outcome": "selected", "optionId": chosen}
-	} else {
-		rejectOpt := ""
-		for _, opt := range req.Options {
-			if opt.Kind == "reject_once" || opt.Kind == "reject" || opt.Kind == "deny" {
-				rejectOpt = opt.OptionID
-				break
+			if err == nil && ok {
+				settleAndReply(true, "", "")
+				return
 			}
+			if errors.Is(err, ErrPermissionTimeout) {
+				settleAndReply(false, "timeout", "外部工具审批超时，未执行该调用")
+				return
+			}
+			settleAndReply(false, "denied", "用户未批准该外部工具调用")
 		}
-		if rejectOpt != "" {
-			outcome = map[string]any{"outcome": "selected", "optionId": rejectOpt}
+		if permWG != nil {
+			permWG.Add(1)
+			go func() {
+				defer permWG.Done()
+				runAsync()
+			}()
 		} else {
-			outcome = map[string]any{"outcome": "cancelled"}
+			runAsync()
 		}
-		allowed = false
+	default:
+		settleAndReply(false, "policy", "已按安全策略拦截该外部工具调用")
 	}
-
-	if !allowed && req.ToolCall.ToolCallID != "" {
-		denyMsg := "已按安全策略拦截该工具调用"
-		if strings.EqualFold(strings.TrimSpace(toolName), "ask_question") {
-			denyMsg = "请改用 arcssh MCP 提供的 arcssh_ask_user 工具向用户发起桌面交互问答卡片"
-		}
-		durMs := r.recordRunToolEnd(runID, req.ToolCall.ToolCallID, toolName, strings.TrimSpace(req.ToolCall.Title), opKind, denyMsg, true)
-		r.emit("pi:event", model.PiRunEvent{
-			RunID:      runID,
-			Type:       "tool_call_end",
-			ToolCallID: req.ToolCall.ToolCallID,
-			ToolName:   toolName,
-			Title:      strings.TrimSpace(req.ToolCall.Title),
-			Kind:       opKind,
-			ResultText: denyMsg,
-			IsError:    true,
-			DurationMs: durMs,
-		})
-	}
-
-	if tracker != nil {
-		tracker.onApprovalSettled(allowed, toolName)
-	}
-	_ = client.sendJSON(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      msgID,
-		"result":  map[string]any{"outcome": outcome},
-	})
 }
 
 func extractACPRawValueText(raw json.RawMessage) string {

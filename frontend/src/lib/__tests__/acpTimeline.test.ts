@@ -5,9 +5,11 @@ import {
   describeToolCall,
   extractThinkingHeadline,
   formatArgsForDisplay,
+  isArcSshServerName,
   localizeToolName,
   parseToolResultPayload
 } from '@/components/pi/acpTimeline'
+import { isInlineDrawerApproval } from '@/stores/mcpStore'
 import { backendApi } from '@/api/backend'
 import {
   applyStatusToMessage,
@@ -516,5 +518,105 @@ describe('strict open-host scope and arcssh_ask_user parsing', () => {
       true
     )
     expect(skipped.badgeText).toBe('已跳过')
+  })
+
+  it('正确识别并本地化带动态哈希后缀的 ArcSSH MCP 工具名', () => {
+    expect(isArcSshServerName('arcssh')).toBe(true)
+    expect(isArcSshServerName('arcssh_d283f580')).toBe(true)
+    expect(isArcSshServerName('arcssh-a1b2c3d4')).toBe(true)
+    expect(isArcSshServerName('arcssh_evil')).toBe(false)
+    expect(isArcSshServerName('other')).toBe(false)
+
+    expect(localizeToolName('arcssh_d283f580/arcssh_exec_readonly', true)).toBe('执行只读命令')
+    expect(localizeToolName('mcp__arcssh_d283f580__arcssh_ask_user', true)).toBe('向用户确认')
+    expect(localizeToolName('mcp(arcssh_d283f580/arcssh_exec_readonly)', true)).toBe('执行只读命令')
+
+    const hosts = new Map([['h1', '固态mysql']])
+    const d1 = describeToolCall(
+      {
+        toolCallId: 'hx-1',
+        toolName: 'arcssh_d283f580/arcssh_exec_readonly',
+        title: 'MCP Tool arcssh_d283f580/arcssh_exec_readonly',
+        argsJson: JSON.stringify({ hostId: 'h1', command: 'ss -tulpn' }),
+        resultText: '',
+        isError: false,
+        done: true
+      },
+      hosts,
+      true
+    )
+    expect(d1.iconKind).toBe('terminal')
+    expect(d1.actionLabel).toBe('执行只读命令')
+    expect(d1.hostLabel).toBe('固态mysql')
+    expect(d1.summary).toBe('ss -tulpn')
+
+    const d2 = describeToolCall(
+      {
+        toolCallId: 'hx-2',
+        toolName: 'call_mcp_tool',
+        argsJson: JSON.stringify({
+          ServerName: 'arcssh_d283f580',
+          ToolName: 'arcssh_exec_readonly',
+          Arguments: { hostId: 'h1', command: 'docker ps -a' }
+        }),
+        resultText: '',
+        isError: false,
+        done: true
+      },
+      hosts,
+      true
+    )
+    expect(d2.actionLabel).toBe('执行只读命令')
+    expect(d2.hostLabel).toBe('固态mysql')
+    expect(d2.summary).toBe('docker ps -a')
+  })
+
+  it('isInlineDrawerApproval 正确分层路由 pi-agent-external 审批请求', () => {
+    const baseReq = {
+      requestId: 'ext-1',
+      tool: 'other_srv/search_docs',
+      callerSource: 'pi-agent-external' as const,
+      hostId: '',
+      hostName: '外部 MCP · other_srv',
+      command: 'query',
+      argumentsJson: '{}',
+      risk: 'write' as const,
+      reasons: ['external'],
+      allowTimed: false,
+      createdAt: 0,
+      expiresAt: 60_000
+    }
+    expect(isInlineDrawerApproval(baseReq, [], true)).toBe(true)
+    expect(isInlineDrawerApproval(baseReq, [], false)).toBe(false)
+    expect(isInlineDrawerApproval({ ...baseReq, risk: 'high_risk' }, [], true)).toBe(false)
+    expect(isInlineDrawerApproval({ ...baseReq, callerSource: 'external-mcp' }, [], true)).toBe(false)
+  })
+
+  it('语义化 run_command 等外部工具并优先使用 toolSummary 防止长命令溢出标题', () => {
+    const longCmd =
+      "$j28 = Get-Content -Raw 'C:\\Users\\demo\\steps\\28\\output.txt' | ConvertFrom-Json; " +
+      'Write-Output ("len=" + $j28.stdout.Length); '.repeat(4)
+    const d = describeToolCall(
+      {
+        toolCallId: 'rc-1',
+        toolName: 'run_command',
+        title: longCmd,
+        argsJson: JSON.stringify({
+          CommandLine: longCmd,
+          toolSummary: '检查截断状态与本地套接字连接'
+        }),
+        resultText: '',
+        isError: false,
+        done: false
+      },
+      new Map(),
+      true
+    )
+    expect(d.iconKind).toBe('terminal')
+    expect(d.actionLabel).toBe('执行本机命令')
+    expect(d.summary).toBe('检查截断状态与本地套接字连接')
+    expect(d.commandText).toBe(longCmd.trim())
+    expect(localizeToolName('update_steps', true)).toBe('更新排查步骤')
+    expect(localizeToolName('search_web', false)).toBe('Web search')
   })
 })

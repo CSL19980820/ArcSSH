@@ -71,23 +71,8 @@ const SingleToolItem = memo(function SingleToolItem({
   const isTerminalTool =
     desc.iconKind === 'terminal' && Boolean(desc.commandText || parsed.text || isRunning)
 
-  if (isTerminalTool && isRunning) {
-    return (
-      <Terminal
-        output={parsed.text}
-        command={desc.commandText || desc.summary}
-        hostLabel={desc.hostLabel}
-        isStreaming
-        autoScroll
-        onInsertToTerminal={onInsertToTerminal}
-      />
-    )
-  }
-
-  const defaultOpen = tc.isError || (isTerminalTool && hasOutput)
-
   return (
-    <Tool status={status} defaultOpen={defaultOpen}>
+    <Tool status={status} defaultOpen={false}>
       <ToolHeader
         title={desc.actionLabel}
         summary={desc.summary}
@@ -104,6 +89,8 @@ const SingleToolItem = memo(function SingleToolItem({
               output={parsed.text}
               command={desc.commandText}
               hostLabel={desc.hostLabel}
+              isStreaming={isRunning}
+              autoScroll={isRunning}
               exitCode={parsed.exitCode}
               durationMs={parsed.durationMs ?? tc.durationMs}
               truncated={parsed.truncated}
@@ -153,7 +140,6 @@ const ToolGroupStepItem = memo(function ToolGroupStepItem({
   const hasDetail = Boolean(
     isTerminalStep || desc.effectiveArgsJson || parsed.text || tc.isError
   )
-  const isStepActiveOrErr = isRunning || tc.isError
 
   return (
     <ChainOfThoughtStep
@@ -166,7 +152,7 @@ const ToolGroupStepItem = memo(function ToolGroupStepItem({
       iconKind={desc.iconKind}
       durationMs={parsed.durationMs ?? tc.durationMs}
       isLast={isLast}
-      defaultDetailOpen={isStepActiveOrErr}
+      defaultDetailOpen={false}
     >
       {hasDetail && (
         <>
@@ -230,7 +216,6 @@ const ToolGroupBlock = memo(function ToolGroupBlock({
   const completedCount = toolCalls.filter((item) => item.done && !item.isError).length
   const runningTool = toolCalls.find((item) => !item.done)
   const errorCount = toolCalls.filter((item) => item.done && item.isError).length
-  const hasActiveOrError = Boolean(runningTool) || errorCount > 0
   const totalDurationMs = toolCalls.reduce((sum, item) => sum + (item.durationMs ?? 0), 0)
 
   let title = t('ai.executedSteps', { count: toolCalls.length })
@@ -244,7 +229,7 @@ const ToolGroupBlock = memo(function ToolGroupBlock({
   }
 
   return (
-    <ChainOfThought defaultOpen={hasActiveOrError}>
+    <ChainOfThought defaultOpen={false}>
       <ChainOfThoughtHeader
         title={title}
         countLabel={`${completedCount}/${toolCalls.length}`}

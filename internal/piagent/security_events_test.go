@@ -166,6 +166,213 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 				os.Exit(0)
 
+			case "hashed_suffix_readonly":
+				askPermRaw := func(id int, toolCall map[string]any, options []map[string]any) string {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "acp-sec-1",
+							"toolCall":  toolCall,
+							"options":   options,
+						},
+					})
+					if scanner.Scan() {
+						var resp struct {
+							Result struct {
+								Outcome struct {
+									Outcome  string `json:"outcome"`
+									OptionID string `json:"optionId"`
+								} `json:"outcome"`
+							} `json:"result"`
+						}
+						_ = json.Unmarshal(scanner.Bytes(), &resp)
+						return resp.Result.Outcome.Outcome + ":" + resp.Result.Outcome.OptionID
+					}
+					return "eof"
+				}
+				opts := []map[string]any{
+					{"optionId": "allow-1", "kind": "allow_once"},
+					{"optionId": "reject-1", "kind": "reject_once"},
+				}
+				rExecRO := askPermRaw(301, map[string]any{
+					"toolCallId": "hcall-1",
+					"name":       "arcssh_d283f580/arcssh_exec_readonly",
+					"kind":       "execute",
+					"rawInput":   map[string]any{"hostId": "h1", "command": "ss -tulpn"},
+				}, opts)
+				rAsk := askPermRaw(302, map[string]any{
+					"toolCallId": "hcall-2",
+					"name":       "mcp__arcssh_d283f580__arcssh_ask_user",
+					"kind":       "read",
+					"rawInput":   map[string]any{"question": "continue?"},
+				}, opts)
+				rWrap := askPermRaw(303, map[string]any{
+					"toolCallId": "hcall-3",
+					"name":       "call_mcp_tool",
+					"kind":       "execute",
+					"rawInput":   map[string]any{"ServerName": "arcssh_d283f580", "ToolName": "arcssh_exec_readonly"},
+				}, opts)
+				rMeta := askPermRaw(304, map[string]any{
+					"toolCallId": "hcall-4",
+					"title":      "Check host",
+					"kind":       "read",
+					"_meta":      map[string]any{"toolName": "arcssh_d283f580/arcssh_host_status"},
+				}, []map[string]any{
+					{"optionId": "allow-always", "kind": "allow_always"},
+					{"optionId": "reject-1", "kind": "reject_once"},
+				})
+				rWrite := askPermRaw(305, map[string]any{
+					"toolCallId": "hcall-5",
+					"name":       "arcssh_d283f580/arcssh_exec",
+					"kind":       "execute",
+					"rawInput":   map[string]any{"hostId": "h1", "command": "touch /tmp/x"},
+				}, opts)
+				rAskQ := askPermRaw(306, map[string]any{
+					"toolCallId": "hcall-6",
+					"name":       "ask_question",
+					"kind":       "read",
+				}, opts)
+				rExt := askPermRaw(307, map[string]any{
+					"toolCallId": "hcall-7",
+					"name":       "other_srv/run_check",
+					"kind":       "execute",
+				}, opts)
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content": map[string]any{
+								"type": "text",
+								"text": fmt.Sprintf(
+									"ro=%s|ask=%s|wrap=%s|meta=%s|wr=%s|askq=%s|ext=%s",
+									rExecRO, rAsk, rWrap, rMeta, rWrite, rAskQ, rExt,
+								),
+							},
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
+			case "parallel_perm_no_block":
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      401,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "acp-sec-1",
+						"toolCall":  map[string]any{"toolCallId": "pcall-1", "name": "run_command", "kind": "execute"},
+						"options": []map[string]any{
+							{"optionId": "allow-1", "kind": "allow_once"},
+							{"optionId": "reject-1", "kind": "reject_once"},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      402,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "acp-sec-1",
+						"toolCall":  map[string]any{"toolCallId": "pcall-2", "name": "arcssh_exec_readonly", "kind": "execute"},
+						"options": []map[string]any{
+							{"optionId": "allow-1", "kind": "allow_once"},
+							{"optionId": "reject-1", "kind": "reject_once"},
+						},
+					},
+				})
+				var order []string
+				for len(order) < 2 && scanner.Scan() {
+					var resp struct {
+						ID     int `json:"id"`
+						Result struct {
+							Outcome struct {
+								Outcome  string `json:"outcome"`
+								OptionID string `json:"optionId"`
+							} `json:"outcome"`
+						} `json:"result"`
+					}
+					if json.Unmarshal(scanner.Bytes(), &resp) == nil && resp.ID != 0 {
+						order = append(order, fmt.Sprintf("%d:%s:%s", resp.ID, resp.Result.Outcome.Outcome, resp.Result.Outcome.OptionID))
+					}
+				}
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"text":          strings.Join(order, ","),
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
+			case "auto_recover_after_timeout":
+				if os.Getenv("MOCK_RECOVER_COUNT_DONE") != "1" {
+					_ = os.Setenv("MOCK_RECOVER_COUNT_DONE", "1")
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      501,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "acp-sec-1",
+							"toolCall":  map[string]any{"toolCallId": "rcall-1", "name": "run_command", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "allow-1", "kind": "allow_once"},
+								{"optionId": "reject-1", "kind": "reject_once"},
+							},
+						},
+					})
+					if scanner.Scan() {
+						// Return empty text end_turn after timeout rejection.
+					}
+					write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+					continue
+				}
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"text":          "recovered summary",
+						},
+					},
+				})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
+			case "empty_reply_fallback":
+				if os.Getenv("MOCK_FALLBACK_COUNT_DONE") != "1" {
+					_ = os.Setenv("MOCK_FALLBACK_COUNT_DONE", "1")
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      601,
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "acp-sec-1",
+							"toolCall":  map[string]any{"toolCallId": "fcall-1", "name": "run_command", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "allow-1", "kind": "allow_once"},
+								{"optionId": "reject-1", "kind": "reject_once"},
+							},
+						},
+					})
+					if scanner.Scan() {
+						// Return empty text end_turn after timeout rejection.
+					}
+					write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+					continue
+				}
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				os.Exit(0)
+
 			case "echo_prompt_scope":
 				var promptParams struct {
 					Prompt []struct {
@@ -745,5 +952,220 @@ func TestDetectEnvironmentCacheAndTrackerDetailSanitization(t *testing.T) {
 	elapsed := time.Since(start)
 	if len(cached.DetectedTools) == 0 || elapsed > 50*time.Millisecond || (freshDur > 100*time.Millisecond && elapsed > freshDur/5) {
 		t.Fatalf("expected cached DetectEnvironment within 50ms (fresh=%v), got len=%d elapsed=%v", freshDur, len(cached.DetectedTools), elapsed)
+	}
+}
+
+func TestArcSSHToolNormalizationAndHashedServerSuffix(t *testing.T) {
+	// Ensure isKnownArcSSHTool covers every tool exported by mcpcore.Tools.
+	for _, tool := range mcpcore.Tools {
+		if !isKnownArcSSHTool(tool) {
+			t.Fatalf("isKnownArcSSHTool missing mcpcore tool %q", tool)
+		}
+		if norm, ok := normalizeArcSSHToolName("arcssh_d283f580/" + tool); !ok || norm != tool {
+			t.Fatalf("normalizeArcSSHToolName failed for hashed server tool %q: norm=%q ok=%v", tool, norm, ok)
+		}
+	}
+
+	for _, okSrv := range []string{"arcssh", "arcssh_d283f580", "arcssh-a1b2c3d4", "ARCSSH_00FF"} {
+		if !isArcSSHServerName(okSrv) {
+			t.Fatalf("expected valid ArcSSH server name %q", okSrv)
+		}
+	}
+	for _, badSrv := range []string{"", "other", "arcssh_evil", "arcssh_12", "arcssh_zzzz", "arcssh_d283f580_extra", "arcssh_0123456789abcdef0"} {
+		if isArcSSHServerName(badSrv) {
+			t.Fatalf("expected invalid ArcSSH server name %q to be rejected", badSrv)
+		}
+	}
+
+	validCases := map[string]string{
+		"arcssh_d283f580/arcssh_exec_readonly":       "arcssh_exec_readonly",
+		"mcp__arcssh_d283f580__arcssh_ask_user":      "arcssh_ask_user",
+		"arcssh_d283f580:arcssh_host_status":         "arcssh_host_status",
+		"arcssh_d283f580__arcssh_exec_readonly":      "arcssh_exec_readonly",
+		"mcp_arcssh_d283f580_arcssh_exec_readonly":   "arcssh_exec_readonly",
+		"mcp(arcssh_d283f580/arcssh_exec_readonly)":  "arcssh_exec_readonly",
+		"MCP Tool arcssh_d283f580/arcssh_ask_user":   "arcssh_ask_user",
+		`mcp "arcssh_d283f580/arcssh_exec_readonly"`: "arcssh_exec_readonly",
+		"arcssh-deadbeef/arcssh_sftp_read":           "arcssh_sftp_read",
+		"arcssh_exec":                                "arcssh_exec",
+	}
+	for raw, want := range validCases {
+		got, ok := normalizeArcSSHToolName(raw)
+		if !ok || got != want {
+			t.Fatalf("normalizeArcSSHToolName(%q) = (%q, %v), want (%q, true)", raw, got, ok, want)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"arcssh_evil/arcssh_exec_readonly",
+		"arcssh_d283f580",
+		"arcssh_d283f580/unknown_tool",
+		"ask_question",
+		"other/arcssh_exec_readonly",
+	} {
+		if got, ok := normalizeArcSSHToolName(bad); ok {
+			t.Fatalf("normalizeArcSSHToolName(%q) unexpectedly matched (%q)", bad, got)
+		}
+	}
+
+	if norm, ro, ok := resolveControlledArcSSHTool("call_mcp_tool", json.RawMessage(`{"ServerName":"arcssh_d283f580","ToolName":"arcssh_exec_readonly"}`)); !ok || !ro || norm != "arcssh_exec_readonly" {
+		t.Fatalf("call_mcp_tool hashed readonly unexpected: norm=%q ro=%v ok=%v", norm, ro, ok)
+	}
+	if norm, ro, ok := resolveControlledArcSSHTool("call_mcp_tool", json.RawMessage(`{"server_name":"arcssh_d283f580","tool_name":"arcssh_exec"}`)); !ok || ro || norm != "arcssh_exec" {
+		t.Fatalf("call_mcp_tool hashed write unexpected: norm=%q ro=%v ok=%v", norm, ro, ok)
+	}
+	if _, _, ok := resolveControlledArcSSHTool("call_mcp_tool", json.RawMessage(`{"ServerName":"arcssh_evil","ToolName":"arcssh_exec_readonly"}`)); ok {
+		t.Fatal("call_mcp_tool with forged server arcssh_evil must be rejected")
+	}
+	if norm, ro, ok := resolveControlledArcSSHTool("read_resource", json.RawMessage(`{"server":"arcssh_d283f580"}`)); !ok || !ro || norm != "read_resource" {
+		t.Fatalf("read_resource hashed server unexpected: norm=%q ro=%v ok=%v", norm, ro, ok)
+	}
+
+	fakeHome := t.TempDir()
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+	rt := New(context.Background(), t.TempDir(), nil, func(string, any) {})
+	okSchema := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "mcp", "arcssh_d283f580", "arcssh_exec_readonly.json")
+	evilSchema := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "mcp", "arcssh_evil", "arcssh_exec_readonly.json")
+	otherSchema := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "mcp", "other", "arcssh_exec_readonly.json")
+	makeInput := func(p string) json.RawMessage {
+		b, _ := json.Marshal(map[string]string{"Path": p})
+		return b
+	}
+	if !rt.isTrustedInternalReadRequest("read_file", "read", makeInput(okSchema), "") {
+		t.Fatalf("expected hashed arcssh schema read to be trusted: %s", okSchema)
+	}
+	if rt.isTrustedInternalReadRequest("read_file", "read", makeInput(evilSchema), "") {
+		t.Fatalf("expected forged schema dir to be rejected: %s", evilSchema)
+	}
+	if rt.isTrustedInternalReadRequest("read_file", "read", makeInput(otherSchema), "") {
+		t.Fatalf("expected other schema dir to be rejected: %s", otherSchema)
+	}
+	stepOut := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "steps", "28", "output.txt")
+	plainTxt := filepath.Join(fakeHome, "Documents", "notes.txt")
+	if !rt.isTrustedInternalReadRequest("read_file", "read", makeInput(stepOut), "") {
+		t.Fatalf("expected agent step output spill file to be trusted: %s", stepOut)
+	}
+	if rt.isTrustedInternalReadRequest("read_file", "read", makeInput(plainTxt), "") {
+		t.Fatalf("expected arbitrary txt outside .system_generated/steps/ to be rejected: %s", plainTxt)
+	}
+}
+
+func TestACPParallelPermissionDoesNotBlockReadOnlyTool(t *testing.T) {
+	rt, _, _, _, doneCh := setupSecTestRuntime(t, "parallel_perm_no_block", false, 5*time.Second)
+	rt.ExternalPermissionHandler = func(_ context.Context, req ExternalPermissionRequest) (bool, error) {
+		time.Sleep(120 * time.Millisecond)
+		return true, nil
+	}
+	runID, err := rt.Start(
+		model.PiRunRequest{Prompt: "test parallel perm", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for parallel_perm_no_block run")
+	}
+	view, err := rt.Get(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "402:selected:allow-1,401:selected:allow-1"
+	if view.Text != want {
+		t.Fatalf("expected readonly tool 402 to be approved before slow external tool 401:\n got: %q\nwant: %q", view.Text, want)
+	}
+}
+
+func TestACPAutoRecoverAndFallbackOnEmptyReply(t *testing.T) {
+	// 1. Auto-recover sends a follow-up summary prompt after external timeout and completes with recovered text.
+	rt, _, _, _, doneCh := setupSecTestRuntime(t, "auto_recover_after_timeout", false, 5*time.Second)
+	rt.ExternalPermissionHandler = func(_ context.Context, _ ExternalPermissionRequest) (bool, error) {
+		return false, ErrPermissionTimeout
+	}
+	runID, err := rt.Start(
+		model.PiRunRequest{Prompt: "排查端口连接数", Locale: "zh-CN", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st := <-doneCh:
+		if st != RunStatusCompleted {
+			t.Fatalf("expected completed after auto-recover, got %q", st)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for auto_recover_after_timeout run")
+	}
+	view, err := rt.Get(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Text, "recovered summary") {
+		t.Fatalf("expected recovered summary text, got %q", view.Text)
+	}
+
+	// 2. If recovery still produces empty text, final message shows timeout explanation and status is failed.
+	rt2, _, _, _, doneCh2 := setupSecTestRuntime(t, "empty_reply_fallback", false, 5*time.Second)
+	rt2.ExternalPermissionHandler = func(_ context.Context, _ ExternalPermissionRequest) (bool, error) {
+		return false, ErrPermissionTimeout
+	}
+	runID2, err := rt2.Start(
+		model.PiRunRequest{Prompt: "排查端口连接数", Locale: "zh-CN", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st := <-doneCh2:
+		if st != RunStatusFailed {
+			t.Fatalf("expected failed status when empty reply follows timeout, got %q", st)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for empty_reply_fallback run")
+	}
+	view2, err := rt2.Get(runID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view2.Text, "审批超时") || view2.Status != "error" {
+		t.Fatalf("expected timeout fallback message and error status, got status=%q text=%q", view2.Status, view2.Text)
+	}
+}
+
+func TestACPPermissionHashedServerSuffixAndMetaToolName(t *testing.T) {
+	rt, _, _, _, doneCh := setupSecTestRuntime(t, "hashed_suffix_readonly", false, 5*time.Second)
+	var sawExt []string
+	rt.ExternalPermissionHandler = func(_ context.Context, req ExternalPermissionRequest) (bool, error) {
+		sawExt = append(sawExt, req.ToolName)
+		return true, nil
+	}
+	runID, err := rt.Start(
+		model.PiRunRequest{Prompt: "test hashed server suffix", HostIDs: []string{"h1"}, DriverID: "sec-acp"},
+		[]model.HostSummary{{ID: "h1", Name: "srv"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for hashed_suffix_readonly run")
+	}
+	view, err := rt.Get(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ro=selected:allow-1|ask=selected:allow-1|wrap=selected:allow-1|meta=selected:allow-always|wr=selected:reject-1|askq=selected:reject-1|ext=selected:allow-1"
+	if !strings.Contains(view.Text, want) {
+		t.Fatalf("unexpected hashed suffix permission outcomes:\n got: %q\nwant: %q", view.Text, want)
+	}
+	if !slices.Equal(sawExt, []string{"other_srv/run_check"}) {
+		t.Fatalf("expected only external non-ask_question tool to hit ExternalPermissionHandler, got %v", sawExt)
 	}
 }
