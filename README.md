@@ -13,7 +13,7 @@
     <a href="CHANGELOG.md">更新日志</a>
   </p>
   <p>
-    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="版本: v0.14.0" src="https://img.shields.io/badge/Version-v0.14.0-4c8dff" /></a>
+    <a href="https://github.com/CSL19980820/ArcSSH/releases"><img alt="版本: v0.14.1" src="https://img.shields.io/badge/Version-v0.14.1-4c8dff" /></a>
     <img alt="开源协议: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" />
     <img alt="支持平台" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2ea44f" />
     <img alt="技术栈" src="https://img.shields.io/badge/Core-Go%20%2B%20Wails%20v2%20%2B%20React-00ADD8" />
@@ -94,9 +94,9 @@ ArcSSH 专为厌倦了 Electron 臃肿体积与高内存占用的研发和运维
 
 ## 同行业对比
 
-以下是 **ArcSSH（`v0.14.0`）** 与常见 SSH 工具的客观横向对比。优势不夸大，目前的缺口也如实列出：
+以下是 **ArcSSH（`v0.14.1`）** 与常见 SSH 工具的客观横向对比。优势不夸大，目前的缺口也如实列出：
 
-| 对比维度 | ArcSSH (`v0.14.0`) | Netcatty | Termius | Tabby | FinalShell | WindTerm | Electerm |
+| 对比维度 | ArcSSH (`v0.14.1`) | Netcatty | Termius | Tabby | FinalShell | WindTerm | Electerm |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **开源与收费** | ✅ Apache-2.0 开源免费 | ✅ GPL-3.0 开源免费 | ❌ 闭源，高阶功能付费订阅 | ✅ MIT 开源免费 | ⚠️ 闭源，高阶功能付费 | ⚠️ 部分开源免费 | ✅ MIT 开源免费 |
 | **架构与轻量化** | ✅ Go + 原生 WebView + WebGL（`v0.11.0` Win x64 仅 `13.86 MB`） | ❌ Electron 45（包体大、常态内存偏高） | ❌ Electron（客户端偏重） | ❌ Electron（100 MB+） | ⚠️ Java 运行时（内存占用偏高） | ✅ C/C++ 原生，极轻极快 | ❌ Electron（100 MB+） |
@@ -142,9 +142,9 @@ ArcSSH 在工程演化过程中诚实借鉴了多个优秀产品与开放标准�
 
 ```powershell
 # Windows 校验安装包哈希 (PowerShell)
-Get-FileHash .\ArcSSH-0.14.0-windows-amd64-setup.exe -Algorithm SHA256
+Get-FileHash .\ArcSSH-0.14.1-windows-amd64-setup.exe -Algorithm SHA256
 # Windows ARM64 安装包：
-Get-FileHash .\ArcSSH-0.14.0-windows-arm64-setup.exe -Algorithm SHA256
+Get-FileHash .\ArcSSH-0.14.1-windows-arm64-setup.exe -Algorithm SHA256
 ```
 
 ```bash

@@ -1,6 +1,6 @@
 {
   "name": "arcssh-website",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "private": true,
   "description": "Zero-dependency static bilingual documentation site for ArcSSH.",
   "type": "module",

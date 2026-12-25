@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-25
+
+### Fixed
+- **Single-Instance Startup Coordination & Crashlog Isolation**: Coordinated single-instance detection and forwarding (`WM_COPYDATA` on Windows, D-Bus `NameHasOwner`/`SendMessage` on Linux) before opening the data directory lock (`.lock`) and initializing `crashlog`. Eliminated false `The process cannot access the file because another process has locked a portion of the file.` startup errors and concurrent `crash.log`/`arcssh.log` contention during duplicate launches, simultaneous dual starts, and exit/restart handoffs.
+- **Cross-Privilege Detection & Exit Cleanup**: Exported `store.ErrLocked` (wrapping Windows `ERROR_LOCK_VIOLATION`/`ERROR_SHARING_VIOLATION` and Unix `EWOULDBLOCK`/`EAGAIN`), recognized `ERROR_ACCESS_DENIED` on `OpenMutex` as an active instance running under different elevation privileges, returned clear Chinese guidance without polluting the running instance's logs on lock timeout, reset `windowHidden` before cold-start reveal forwarding, and closed the owning Wails single-instance target window (`WM_CLOSE`) upon quit.
+- **ACP Permission Context Cleanup**: Fixed a `cancelPerms()` context leak on the `session/prompt` send-failure branch during automatic single-turn recovery (`go vet` clean).
+
+### Added & Improved
+- **ACP External Tool Permission Governance**: Wired `ExternalPermissionHandler` in `internal/app/mcp.go` to route non-`arcssh_*` tool calls through the approval dialog and audit trail with distinct caller/scope labels (`pi-agent-external`).
+- **ACP Timeline Unwrapping & Auto-Recovery**: Enhanced `arcssh_*` server prefix stripping and wrapper unwrapping in `acpTimeline.ts`, and added a single-shot automatic finalization prompt when a turn ends with zero text output after tool execution due to approval denial, timeout, or premature stop.
+- **Benchmark Documentation**: Added `docs/research/netcatty-benchmark/` reference notes and gap matrix.
+
 ## [0.14.0] - 2026-12-16
 
 ### ACP AI Assistant Architecture & `shadcn/ui` AI Elements
