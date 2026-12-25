@@ -329,7 +329,33 @@ func verify(o options, d deps, out io.Writer) error {
 func getRelease(o options, d deps) (githubRelease, error) {
 	raw, err := d.gh("api", "repos/"+o.repo+"/releases/tags/"+o.tag)
 	if err != nil {
-		return githubRelease{}, fmt.Errorf("read release %s: %w", o.tag, err)
+		if !o.allowDraft {
+			return githubRelease{}, fmt.Errorf("read release %s: %w", o.tag, err)
+		}
+		listRaw, listErr := d.gh("api", "repos/"+o.repo+"/releases?per_page=100")
+		if listErr != nil {
+			return githubRelease{}, fmt.Errorf("read release %s: %w (draft fallback list failed: %v)", o.tag, err, listErr)
+		}
+		var list []githubRelease
+		if parseErr := json.Unmarshal([]byte(listRaw), &list); parseErr != nil {
+			return githubRelease{}, fmt.Errorf("parse releases list for %s: %w", o.tag, parseErr)
+		}
+		var firstMatch *githubRelease
+		for i := range list {
+			if list[i].TagName != o.tag {
+				continue
+			}
+			if list[i].Draft {
+				return list[i], nil
+			}
+			if firstMatch == nil {
+				firstMatch = &list[i]
+			}
+		}
+		if firstMatch != nil {
+			return *firstMatch, nil
+		}
+		return githubRelease{}, fmt.Errorf("read release %s: %w (not found in releases list)", o.tag, err)
 	}
 	var rel githubRelease
 	if err := json.Unmarshal([]byte(raw), &rel); err != nil {

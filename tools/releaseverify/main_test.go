@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -264,4 +265,34 @@ func TestVerifyDraftHandlingAndTamperRejection(t *testing.T) {
 			t.Fatal("expected tampered sample download to fail")
 		}
 	})
+}
+
+func TestVerifyDraftFallbackWhenTagEndpointReturns404(t *testing.T) {
+	rf := makeFixture(t, true)
+	d := rf.deps(t)
+	d.gh = func(args ...string) (string, error) {
+		if len(args) >= 2 && strings.Contains(args[1], "/releases/tags/") {
+			return "", errors.New("gh api: HTTP 404 Not Found")
+		}
+		if len(args) >= 2 && strings.Contains(args[1], "/releases?per_page=100") {
+			other := githubRelease{TagName: "v0.0.1", Draft: false, Name: "Old", Body: "notes"}
+			raw, _ := json.Marshal([]githubRelease{other, rf.rel})
+			return string(raw), nil
+		}
+		return "", fmt.Errorf("unexpected gh args: %v", args)
+	}
+
+	opts := options{tag: rf.tag, repo: defaultRepo, pubkeySpec: hex.EncodeToString(rf.pub), allowDraft: false, sample: false}
+	if err := verify(opts, d, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected allowDraft=false to fail on HTTP 404")
+	}
+
+	opts.allowDraft = true
+	var out bytes.Buffer
+	if err := verify(opts, d, &out); err != nil {
+		t.Fatalf("expected allowDraft=true to succeed via releases list fallback, got %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "all release checks passed") {
+		t.Fatalf("unexpected output:\n%s", out.String())
+	}
 }
