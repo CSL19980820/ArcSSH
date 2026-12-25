@@ -3,6 +3,7 @@ package store
 import (
 	"arcssh/internal/model"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -323,5 +324,27 @@ func TestLayoutPrefsNormalization(t *testing.T) {
 	defer reopened.Close()
 	if got := reopened.AppPrefs(); got.SftpSidebarWidth != 720 || got.AiDrawerWidth != 900 || got.TerminalMinHeight != 360 {
 		t.Fatalf("layout prefs did not persist cleanly: %+v", got)
+	}
+}
+
+func TestOpenLockedDirReturnsErrLocked(t *testing.T) {
+	dir := t.TempDir()
+	first, err := Open(dir)
+	if err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	if _, err := Open(dir); !errors.Is(err, ErrLocked) {
+		_ = first.Close()
+		t.Fatalf("expected ErrLocked while dir is locked, got %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first store failed: %v", err)
+	}
+	second, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open after Close failed: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("close second store failed: %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,12 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"arcssh/internal/app"
 	"arcssh/internal/buildinfo"
 	"arcssh/internal/fidoaskpass"
 	"arcssh/internal/model"
 	"arcssh/internal/selfupdate"
+	"arcssh/internal/store"
 )
 
 func TestResolveAppearanceWithSystem(t *testing.T) {
@@ -565,4 +568,146 @@ func TestCountActiveTransfersAndFatalFormat(t *testing.T) {
 	if title != "ArcSSH Dev 无法启动" || !strings.Contains(body, "boom") || !strings.Contains(body, "C:/Users/me/AppData/Roaming/ArcSSH/logs") || !strings.Contains(body, "arcssh.log") {
 		t.Fatalf("unexpected fatal format: title=%q body=%q", title, body)
 	}
+}
+
+func TestAcquireSingleInstanceBackend(t *testing.T) {
+	newClock := func() (func() time.Time, func(time.Duration)) {
+		cur := time.Date(2026, 12, 25, 14, 10, 0, 0, time.UTC)
+		return func() time.Time { return cur }, func(d time.Duration) { cur = cur.Add(d) }
+	}
+	lockedErr := fmt.Errorf("lock dir: %w", store.ErrLocked)
+	fakeApp := &app.App{}
+
+	t.Run("forwards immediately without opening backend", func(t *testing.T) {
+		openCalls := 0
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward: func() bool { return true },
+			openBackend: func() (*app.App, error) {
+				openCalls++
+				return fakeApp, nil
+			},
+		})
+		if !res.forwarded || res.backend != nil || res.err != nil || res.locked || openCalls != 0 {
+			t.Fatalf("unexpected result: %+v openCalls=%d", res, openCalls)
+		}
+	})
+
+	t.Run("opens backend on first attempt when free", func(t *testing.T) {
+		openCalls := 0
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward: func() bool { return false },
+			openBackend: func() (*app.App, error) {
+				openCalls++
+				return fakeApp, nil
+			},
+		})
+		if res.forwarded || res.backend != fakeApp || res.err != nil || res.locked || openCalls != 1 {
+			t.Fatalf("unexpected result: %+v openCalls=%d", res, openCalls)
+		}
+	})
+
+	t.Run("concurrent dual launch waits then forwards once primary registers window", func(t *testing.T) {
+		nowFn, sleepFn := newClock()
+		forwardCalls, openCalls := 0, 0
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward: func() bool {
+				forwardCalls++
+				return forwardCalls >= 4
+			},
+			openBackend: func() (*app.App, error) {
+				openCalls++
+				return nil, lockedErr
+			},
+			maxWait:      500 * time.Millisecond,
+			pollInterval: 50 * time.Millisecond,
+			now:          nowFn,
+			sleep:        sleepFn,
+		})
+		if !res.forwarded || res.err != nil || res.locked || openCalls < 1 {
+			t.Fatalf("unexpected result: %+v forwardCalls=%d openCalls=%d", res, forwardCalls, openCalls)
+		}
+	})
+
+	t.Run("exit handoff waits then acquires released lock", func(t *testing.T) {
+		nowFn, sleepFn := newClock()
+		openCalls := 0
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward: func() bool { return false },
+			openBackend: func() (*app.App, error) {
+				openCalls++
+				if openCalls <= 2 {
+					return nil, lockedErr
+				}
+				return fakeApp, nil
+			},
+			maxWait:      500 * time.Millisecond,
+			pollInterval: 50 * time.Millisecond,
+			now:          nowFn,
+			sleep:        sleepFn,
+		})
+		if res.forwarded || res.backend != fakeApp || res.err != nil || res.locked || openCalls != 3 {
+			t.Fatalf("unexpected result: %+v openCalls=%d", res, openCalls)
+		}
+	})
+
+	t.Run("non-lock initialization error fails immediately without retry", func(t *testing.T) {
+		nowFn, sleepFn := newClock()
+		openCalls, sleepCalls := 0, 0
+		boom := errors.New("corrupt vault")
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward: func() bool { return false },
+			openBackend: func() (*app.App, error) {
+				openCalls++
+				return nil, boom
+			},
+			maxWait:      500 * time.Millisecond,
+			pollInterval: 50 * time.Millisecond,
+			now:          nowFn,
+			sleep: func(d time.Duration) {
+				sleepCalls++
+				sleepFn(d)
+			},
+		})
+		if res.forwarded || res.locked || !errors.Is(res.err, boom) || openCalls != 1 || sleepCalls != 0 {
+			t.Fatalf("unexpected result: %+v openCalls=%d sleepCalls=%d", res, openCalls, sleepCalls)
+		}
+	})
+
+	t.Run("lock timeout with opposite privilege alive reports privilege guidance", func(t *testing.T) {
+		nowFn, sleepFn := newClock()
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward:      func() bool { return false },
+			openBackend:     func() (*app.App, error) { return nil, lockedErr },
+			isOppositeAlive: func() bool { return true },
+			maxWait:         120 * time.Millisecond,
+			pollInterval:    60 * time.Millisecond,
+			now:             nowFn,
+			sleep:           sleepFn,
+		})
+		if res.forwarded || !res.locked || res.err == nil || !strings.Contains(res.err.Error(), "不同权限") {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !errors.Is(res.err, store.ErrLocked) {
+			t.Fatalf("expected wrapped store.ErrLocked, got %v", res.err)
+		}
+	})
+
+	t.Run("lock timeout without opposite privilege reports running or hung guidance", func(t *testing.T) {
+		nowFn, sleepFn := newClock()
+		res := acquireSingleInstanceBackend(startupAcquireOps{
+			tryForward:      func() bool { return false },
+			openBackend:     func() (*app.App, error) { return nil, lockedErr },
+			isOppositeAlive: func() bool { return false },
+			maxWait:         120 * time.Millisecond,
+			pollInterval:    60 * time.Millisecond,
+			now:             nowFn,
+			sleep:           sleepFn,
+		})
+		if res.forwarded || !res.locked || res.err == nil || !strings.Contains(res.err.Error(), "已在运行并锁定当前数据目录") {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !errors.Is(res.err, store.ErrLocked) {
+			t.Fatalf("expected wrapped store.ErrLocked, got %v", res.err)
+		}
+	})
 }

@@ -782,6 +782,92 @@ func lookupWinVK(key string) (uint32, bool) {
 	return 0, false
 }
 
+const (
+	defaultStartupLockWait     = 4 * time.Second
+	defaultStartupPollInterval = 60 * time.Millisecond
+)
+
+type startupAcquireOps struct {
+	tryForward      func() bool
+	openBackend     func() (*app.App, error)
+	isOppositeAlive func() bool
+	maxWait         time.Duration
+	pollInterval    time.Duration
+	now             func() time.Time
+	sleep           func(time.Duration)
+}
+
+type startupAcquireResult struct {
+	backend   *app.App
+	forwarded bool
+	locked    bool
+	err       error
+}
+
+// acquireSingleInstanceBackend coordinates single-instance startup before crashlog or WebView2 starts.
+func acquireSingleInstanceBackend(ops startupAcquireOps) startupAcquireResult {
+	nowFn := ops.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := ops.sleep
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	tryForward := ops.tryForward
+	if tryForward == nil {
+		tryForward = func() bool { return false }
+	}
+
+	if tryForward() {
+		return startupAcquireResult{forwarded: true}
+	}
+
+	backend, err := ops.openBackend()
+	if err == nil {
+		return startupAcquireResult{backend: backend}
+	}
+	if !errors.Is(err, store.ErrLocked) {
+		return startupAcquireResult{err: fmt.Errorf("initialize ArcSSH: %w", err)}
+	}
+
+	lastErr := err
+	deadline := nowFn().Add(ops.maxWait)
+	for !nowFn().After(deadline) {
+		if tryForward() {
+			return startupAcquireResult{forwarded: true}
+		}
+		if ops.pollInterval > 0 {
+			sleepFn(ops.pollInterval)
+		}
+		if tryForward() {
+			return startupAcquireResult{forwarded: true}
+		}
+		backend, retryErr := ops.openBackend()
+		if retryErr == nil {
+			return startupAcquireResult{backend: backend}
+		}
+		if !errors.Is(retryErr, store.ErrLocked) {
+			return startupAcquireResult{err: fmt.Errorf("initialize ArcSSH: %w", retryErr)}
+		}
+		lastErr = retryErr
+	}
+
+	if tryForward() {
+		return startupAcquireResult{forwarded: true}
+	}
+	if ops.isOppositeAlive != nil && ops.isOppositeAlive() {
+		return startupAcquireResult{
+			locked: true,
+			err:    fmt.Errorf("检测到另一个不同权限（管理员或普通权限）的 ArcSSH 实例正在使用当前数据目录，无法同时打开。请先切换到已打开的窗口，或完全退出后再试。（%w）", lastErr),
+		}
+	}
+	return startupAcquireResult{
+		locked: true,
+		err:    fmt.Errorf("ArcSSH 已在运行并锁定当前数据目录（可能正在启动、退出或无响应）。请先切换到已打开的窗口，或在任务管理器中结束残留进程后重试。（%w）", lastErr),
+	}
+}
+
 func run() (string, error) {
 	resolved, err := paths.ResolveDataDir()
 	if err != nil {
@@ -827,9 +913,6 @@ func run() (string, error) {
 		}
 	}
 
-	if !hasExistingSingleInstance(instanceID) {
-		startCrashLog()
-	}
 	defer stopCrashLog()
 
 	initIntent := parseDesktopLaunchArgs(os.Args[1:])
@@ -931,8 +1014,8 @@ func run() (string, error) {
 	}
 
 	showMainWindow := func() {
+		windowHidden.Store(false)
 		if ctx := runtimeCtx.Load(); ctx != nil {
-			windowHidden.Store(false)
 			runtime.WindowUnminimise(*ctx)
 			runtime.WindowShow(*ctx)
 			focusMainWindowNative(*ctx)
@@ -1019,6 +1102,7 @@ func run() (string, error) {
 		quitOnce.Do(func() {
 			forceQuit.Store(true)
 			windowHidden.Store(true)
+			closeOwnSingleInstanceWindow(instanceID)
 			if ctx := runtimeCtx.Load(); ctx != nil {
 				hideWindowNonBlocking(*ctx)
 			}
@@ -1066,7 +1150,8 @@ func run() (string, error) {
 		}
 	}
 
-	backend, err = app.New(resolved.Dir, app.EmitterFunc(func(name string, value any) {
+	workDir, _ := os.Getwd()
+	emitter := app.EmitterFunc(func(name string, value any) {
 		if ctx := runtimeCtx.Load(); ctx != nil {
 			runtime.EventsEmit(*ctx, name, value)
 		}
@@ -1077,7 +1162,8 @@ func run() (string, error) {
 		case "transfer:progress":
 			go refreshMemoryLimit(false)
 		}
-	}), app.Dialogs{
+	})
+	dialogs := app.Dialogs{
 		SelectPrivateKey: func() (string, error) {
 			ctx, err := dialogContext()
 			if err != nil {
@@ -1122,12 +1208,35 @@ func run() (string, error) {
 		},
 		ForceQuit:  initiateQuit,
 		HideToTray: hideMainWindow,
-	})
-	if err != nil {
-		initErr := fmt.Errorf("initialize ArcSSH: %w", err)
-		log.Printf("arcssh: %v", initErr)
-		return activeLogDir, initErr
 	}
+
+	oppositeInstanceID := resolveSingleInstanceID(resolved.Dir, !elevated)
+	acq := acquireSingleInstanceBackend(startupAcquireOps{
+		tryForward: func() bool {
+			return tryForwardToExistingInstance(instanceID, os.Args[1:], workDir)
+		},
+		openBackend: func() (*app.App, error) {
+			return app.New(resolved.Dir, emitter, dialogs)
+		},
+		isOppositeAlive: func() bool {
+			return hasExistingSingleInstance(oppositeInstanceID)
+		},
+		maxWait:      defaultStartupLockWait,
+		pollInterval: defaultStartupPollInterval,
+	})
+	if acq.forwarded {
+		return "", nil
+	}
+	if acq.err != nil {
+		if !acq.locked {
+			startCrashLog()
+			log.Printf("arcssh: %v", acq.err)
+			return activeLogDir, acq.err
+		}
+		return "", acq.err
+	}
+	backend = acq.backend
+	startCrashLog()
 	if initIntent.OpenDir != "" || initIntent.SSHReq != nil {
 		backend.SetPendingLaunchIntent(initIntent.OpenDir, initIntent.SSHReq)
 	}
@@ -1308,6 +1417,7 @@ func run() (string, error) {
 				}
 			}
 			// Hide native window asynchronously and detach tray teardown before exit.
+			closeOwnSingleInstanceWindow(instanceID)
 			windowHidden.Store(true)
 			hideWindowNonBlocking(ctx)
 			go stopTray()

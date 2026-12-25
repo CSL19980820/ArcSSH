@@ -4,6 +4,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -16,6 +17,9 @@ func lockDir(dir string) (*os.File, error) {
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			err = fmt.Errorf("%w: %w", ErrLocked, err)
+		}
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil

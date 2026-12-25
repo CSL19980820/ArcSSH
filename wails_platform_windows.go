@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	goruntime "runtime"
 	"sync/atomic"
 	"unsafe"
 
@@ -17,6 +20,13 @@ import (
 const (
 	swHide = 0
 
+	wmClose    = 0x0010
+	wmCopyData = 0x004A
+
+	smtoAbortIfHung                  = 0x0002
+	wailsSingleInstanceCopyDataID    = 1542
+	wailsSingleInstanceSendTimeoutMS = 3000
+
 	swpNoSize   = 0x0001
 	swpNoMove   = 0x0002
 	swpShowWin  = 0x0040
@@ -24,9 +34,18 @@ const (
 	hwndNoTop   = ^uintptr(0) - 1 // HWND_NOTOPMOST (-2)
 )
 
+type winCopyDataStruct struct {
+	dwData uintptr
+	cbData uint32
+	lpData uintptr
+}
+
 var (
+	procFindWindowW              = modUser32.NewProc("FindWindowW")
 	procFindWindowExW            = modUser32.NewProc("FindWindowExW")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
+	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
+	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 	procShowWindowAsync          = modUser32.NewProc("ShowWindowAsync")
 	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
 	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
@@ -42,22 +61,113 @@ func isProcessElevated() bool {
 	return syswin.GetCurrentProcessToken().IsElevated()
 }
 
+func wailsSingleInstanceNames(instanceID string) (mutexName, className, windowName string) {
+	id := "wails-app-" + instanceID
+	return id + "sim", id + "-sic", id + "-siw"
+}
+
 // hasExistingSingleInstance probes read-only whether Wails already holds the named
 // single-instance mutex so secondary launches do not touch the primary crash.log.
 func hasExistingSingleInstance(instanceID string) bool {
 	if instanceID == "" {
 		return false
 	}
-	name, err := syswin.UTF16PtrFromString("wails-app-" + instanceID + "sim")
+	mutexName, _, _ := wailsSingleInstanceNames(instanceID)
+	name, err := syswin.UTF16PtrFromString(mutexName)
 	if err != nil {
 		return false
 	}
 	h, err := syswin.OpenMutex(syswin.SYNCHRONIZE, false, name)
-	if err != nil || h == 0 {
+	if err == nil && h != 0 {
+		_ = syswin.CloseHandle(h)
+		return true
+	}
+	return errors.Is(err, syswin.ERROR_ACCESS_DENIED)
+}
+
+func tryForwardToExistingInstance(instanceID string, args []string, workDir string) bool {
+	return forwardToSingleInstanceWindow(instanceID, args, workDir, syswin.GetCurrentProcessId())
+}
+
+func forwardToSingleInstanceWindow(instanceID string, args []string, workDir string, selfPID uint32) bool {
+	if instanceID == "" {
 		return false
 	}
-	_ = syswin.CloseHandle(h)
-	return true
+	_, className, windowName := wailsSingleInstanceNames(instanceID)
+	classPtr, err := syswin.UTF16PtrFromString(className)
+	if err != nil {
+		return false
+	}
+	winPtr, err := syswin.UTF16PtrFromString(windowName)
+	if err != nil {
+		return false
+	}
+	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), uintptr(unsafe.Pointer(winPtr)))
+	if hwnd == 0 {
+		return false
+	}
+	var targetPID uint32
+	_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&targetPID)))
+	if targetPID != 0 && targetPID == selfPID {
+		return false
+	}
+	if targetPID != 0 {
+		_, _, _ = procAllowSetForegroundWindow.Call(uintptr(targetPID))
+	}
+	raw, err := json.Marshal(options.SecondInstanceData{
+		Args:             args,
+		WorkingDirectory: workDir,
+	})
+	if err != nil {
+		return false
+	}
+	utf16Buf, err := syswin.UTF16FromString(string(raw))
+	if err != nil || len(utf16Buf) == 0 {
+		return false
+	}
+	cds := winCopyDataStruct{
+		dwData: wailsSingleInstanceCopyDataID,
+		cbData: uint32(len(utf16Buf) * 2),
+		lpData: uintptr(unsafe.Pointer(&utf16Buf[0])),
+	}
+	var res uintptr
+	r1, _, _ := procSendMessageTimeoutW.Call(
+		hwnd,
+		wmCopyData,
+		0,
+		uintptr(unsafe.Pointer(&cds)),
+		smtoAbortIfHung,
+		wailsSingleInstanceSendTimeoutMS,
+		uintptr(unsafe.Pointer(&res)),
+	)
+	goruntime.KeepAlive(utf16Buf)
+	goruntime.KeepAlive(&cds)
+	return r1 != 0
+}
+
+func closeOwnSingleInstanceWindow(instanceID string) {
+	if instanceID == "" {
+		return
+	}
+	_, className, windowName := wailsSingleInstanceNames(instanceID)
+	classPtr, err := syswin.UTF16PtrFromString(className)
+	if err != nil {
+		return
+	}
+	winPtr, err := syswin.UTF16PtrFromString(windowName)
+	if err != nil {
+		return
+	}
+	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), uintptr(unsafe.Pointer(winPtr)))
+	if hwnd == 0 {
+		return
+	}
+	var winPID uint32
+	_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&winPID)))
+	if winPID != syswin.GetCurrentProcessId() {
+		return
+	}
+	_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
 }
 
 // isSystemLightTheme reads Windows Personalize AppsUseLightTheme so boot themeMode="system" matches OS appearance on frame 0.

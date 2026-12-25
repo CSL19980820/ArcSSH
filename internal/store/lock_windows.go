@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -15,6 +16,9 @@ func lockDir(dir string) (*os.File, error) {
 		return nil, err
 	}
 	if err = windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{}); err != nil {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			err = fmt.Errorf("%w: %w", ErrLocked, err)
+		}
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil

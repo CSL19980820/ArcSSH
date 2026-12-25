@@ -23,6 +23,9 @@ import (
 
 const usageFlushDelay = 500 * time.Millisecond
 
+// ErrLocked is returned by Open when another ArcSSH process already holds the data directory lock.
+var ErrLocked = errors.New("data directory is locked by another instance")
+
 func defaultAuthOrder() []string {
 	return []string{"key", "password", "keyboard-interactive"}
 }

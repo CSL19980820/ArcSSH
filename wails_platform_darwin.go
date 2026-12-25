@@ -23,6 +23,12 @@ func hasExistingSingleInstance(string) bool {
 	return false
 }
 
+func tryForwardToExistingInstance(string, []string, string) bool {
+	return false
+}
+
+func closeOwnSingleInstanceWindow(string) {}
+
 func isSystemLightTheme() (bool, bool) {
 	return false, false
 }
