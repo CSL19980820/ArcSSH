@@ -81,6 +81,37 @@ func runSubcommandWithIO(
 }
 
 func parseApplyUpdateJob(args []string) (selfupdate.HelperJob, error) {
+	if len(args) == 1 {
+		jobPath := ""
+		if !strings.HasPrefix(args[0], "-") {
+			jobPath = strings.TrimSpace(args[0])
+		} else if after, ok := strings.CutPrefix(args[0], "--job="); ok {
+			jobPath = strings.TrimSpace(after)
+		}
+		if jobPath != "" {
+			raw, err := os.ReadFile(jobPath)
+			if err != nil {
+				return selfupdate.HelperJob{}, fmt.Errorf("read update job file %q: %w", jobPath, err)
+			}
+			var wrapped struct {
+				Job selfupdate.HelperJob `json:"job"`
+			}
+			var job selfupdate.HelperJob
+			if err := json.Unmarshal(raw, &wrapped); err == nil && (wrapped.Job.StagedExe != "" || wrapped.Job.Install.Exe != "") {
+				job = wrapped.Job
+			} else if err := json.Unmarshal(raw, &job); err != nil {
+				return selfupdate.HelperJob{}, fmt.Errorf("parse update job file %q: %w", jobPath, err)
+			}
+			if job.Install.Root == "" && job.Install.Exe != "" {
+				job.Install.Root = filepath.Dir(job.Install.Exe)
+			}
+			if job.Install.Exe == "" || job.Install.Root == "" || job.StagedExe == "" {
+				return selfupdate.HelperJob{}, errors.New("incomplete update job paths")
+			}
+			return job, nil
+		}
+	}
+
 	var job selfupdate.HelperJob
 	for i := 0; i < len(args); i++ {
 		arg := args[i]

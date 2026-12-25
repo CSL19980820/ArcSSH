@@ -463,6 +463,8 @@ function AboutSettingsPane({
     }
   }
 
+  const briefToastError = (msg: string) => (msg.length > 140 ? `${msg.slice(0, 137)}...` : msg)
+
   const handleCheckUpdate = async () => {
     if (checkingUpdate) return
     setCheckingUpdate(true)
@@ -474,7 +476,7 @@ function AboutSettingsPane({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setUpdateError(msg)
-      toast.error(msg)
+      toast.error(briefToastError(msg))
     } finally {
       setCheckingUpdate(false)
     }
@@ -495,7 +497,7 @@ function AboutSettingsPane({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setUpdateError(msg)
-      toast.error(msg)
+      toast.error(briefToastError(msg))
     } finally {
       setApplyingUpdate(false)
     }
@@ -648,7 +650,20 @@ function AboutSettingsPane({
           </div>
         )}
 
-        {updateError && <div className="px-4 py-3 text-sm text-danger">{updateError}</div>}
+        {updateError && (
+          <div className="flex flex-wrap items-start justify-between gap-2 border-t border-line-subtle px-4 py-3 text-sm text-danger">
+            <span className="min-w-0 flex-1 break-words">{updateError}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="shrink-0"
+              onClick={() => window.open('https://github.com/CSL19980820/ArcSSH/releases', '_blank', 'noopener,noreferrer')}
+            >
+              <ExternalLink className="size-3.5" />
+              <span>前往 Releases 下载</span>
+            </Button>
+          </div>
+        )}
 
         {updateResult?.hasUpdate && (
           <div className="space-y-2.5 px-4 py-3">

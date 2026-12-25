@@ -314,6 +314,53 @@ func TestSubcommandFidoAskpassAndApplyUpdate(t *testing.T) {
 		}
 	})
 
+	t.Run("apply-update parses pending_job.json file path", func(t *testing.T) {
+		jobFile := filepath.Join(t.TempDir(), "pending_job.json")
+		payload := map[string]any{
+			"version": "0.14.1",
+			"job": map[string]any{
+				"ParentPID": 5678,
+				"Install": map[string]any{
+					"Exe": `C:\Apps\ArcSSH\ArcSSH.exe`,
+				},
+				"StagedExe": `C:\Temp\ArcSSH-new.exe`,
+				"Relaunch":  true,
+				"Args":      []string{"--background"},
+			},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(jobFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var captured selfupdate.HelperJob
+		var out, errOut bytes.Buffer
+		handled, code := runSubcommandWithIO(
+			[]string{"--apply-update", jobFile},
+			false,
+			&out,
+			&errOut,
+			func(_ context.Context, job selfupdate.HelperJob) error {
+				captured = job
+				return nil
+			},
+		)
+		if !handled || code != 0 {
+			t.Fatalf("apply-update job file failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+		}
+		if captured.ParentPID != 5678 ||
+			captured.Install.Exe != `C:\Apps\ArcSSH\ArcSSH.exe` ||
+			captured.Install.Root != `C:\Apps\ArcSSH` ||
+			captured.StagedExe != `C:\Temp\ArcSSH-new.exe` ||
+			!captured.Relaunch ||
+			!slices.Equal(captured.Args, []string{"--background"}) {
+			t.Fatalf("unexpected HelperJob from JSON file: %+v", captured)
+		}
+	})
+
 	t.Run("apply-update rejects incomplete arguments", func(t *testing.T) {
 		var out, errOut bytes.Buffer
 		handled, code := runSubcommandWithIO(

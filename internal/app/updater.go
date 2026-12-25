@@ -3,6 +3,7 @@ package app
 import (
 	"arcssh/internal/model"
 	"arcssh/internal/selfupdate"
+	"arcssh/internal/systemproxy"
 	"arcssh/internal/updatesign"
 	"arcssh/internal/version"
 	"context"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,9 +30,30 @@ import (
 )
 
 const (
-	defaultUpdateManifestURL = "https://github.com/CSL19980820/ArcSSH/releases/latest/download/latest.json"
-	maxUpdateManifestBytes   = 1 << 20
-	maxUpdatePackageBytes    = 256 << 20
+	defaultUpdateManifestURL      = "https://github.com/CSL19980820/ArcSSH/releases/latest/download/latest.json"
+	defaultGitHubLatestReleaseAPI = "https://api.github.com/repos/CSL19980820/ArcSSH/releases/latest"
+	defaultUpdateMaxAttempts      = 3
+	defaultUpdateCheckTimeout     = 20 * time.Second
+	maxUpdateManifestBytes        = 1 << 20
+	maxUpdatePackageBytes         = 256 << 20
+)
+
+var (
+	updateURLQueryPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	updateRetryDelays     = []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
+	updateRetrySleep      = func(ctx context.Context, d time.Duration) error {
+		if d <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 )
 
 type updateManifest struct {
@@ -133,9 +156,246 @@ func compareSemver(a, b string) int {
 // CheckForUpdates fetches the latest release manifest (latest.json) and compares
 // it with the running ArcSSH version, returning the matching platform installer link.
 func (a *App) CheckForUpdates() (model.UpdateCheckResult, error) {
-	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, defaultUpdateCheckTimeout)
 	defer cancel()
-	return checkForUpdatesFromURL(ctx, version.Version, runtime.GOOS, runtime.GOARCH, updateManifestURL())
+	return checkForUpdatesWithFallback(ctx, version.Version, runtime.GOOS, runtime.GOARCH, updateManifestURL(), defaultGitHubLatestReleaseAPI)
+}
+
+func isLoopbackHost(host string) bool {
+	clean := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(clean, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(clean); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func resolveUpdateProxy(
+	req *http.Request,
+	envProxy func(*http.Request) (*url.URL, error),
+	sysLookup func() systemproxy.Settings,
+) (*url.URL, error) {
+	if envProxy != nil {
+		if pu, err := envProxy(req); err != nil || pu != nil {
+			return pu, err
+		}
+	}
+	if req == nil || req.URL == nil || isLoopbackHost(req.URL.Hostname()) {
+		return nil, nil
+	}
+	if sysLookup == nil {
+		return nil, nil
+	}
+	sys := sysLookup()
+	if !sys.Enabled() {
+		return nil, nil
+	}
+	host := req.URL.Hostname()
+	if systemproxy.ShouldBypass(host, systemproxy.ParseBypass(sys.Bypass)) {
+		return nil, nil
+	}
+	type proxyCandidate struct {
+		raw      string
+		fallback string
+	}
+	var candidates []proxyCandidate
+	if strings.EqualFold(req.URL.Scheme, "https") {
+		candidates = []proxyCandidate{
+			{sys.HTTPS, "http"},
+			{sys.HTTP, "http"},
+			{sys.All, "socks5"},
+		}
+	} else {
+		candidates = []proxyCandidate{
+			{sys.HTTP, "http"},
+			{sys.All, "socks5"},
+		}
+	}
+	for _, c := range candidates {
+		raw := strings.TrimSpace(c.raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = c.fallback + "://" + raw
+		}
+		pu, err := url.Parse(raw)
+		if err == nil && pu.Host != "" {
+			return pu, nil
+		}
+	}
+	return nil, nil
+}
+
+func newUpdateHTTPClient(timeout time.Duration, manifestIsHTTPS bool, responseHeaderTimeout time.Duration) *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		return resolveUpdateProxy(req, http.ProxyFromEnvironment, systemproxy.Lookup)
+	}
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	if responseHeaderTimeout > 0 {
+		tr.ResponseHeaderTimeout = responseHeaderTimeout
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("更新跳转次数过多")
+			}
+			if !isSafeUpdateURL(next.URL.String(), !manifestIsHTTPS) {
+				return errors.New("拒绝不安全的非 HTTPS 更新跳转")
+			}
+			return nil
+		},
+	}
+}
+
+func isRetryableUpdateNetErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"unexpected eof",
+		"connection reset",
+		"broken pipe",
+		"forcibly closed",
+		"tls handshake timeout",
+		"http2: client connection lost",
+		"server closed idle connection",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryDelayForAttempt(attempt int) time.Duration {
+	if len(updateRetryDelays) == 0 {
+		return 0
+	}
+	if attempt < len(updateRetryDelays) {
+		return updateRetryDelays[attempt]
+	}
+	return updateRetryDelays[len(updateRetryDelays)-1]
+}
+
+func doUpdateRequestWithRetry(
+	ctx context.Context,
+	client *http.Client,
+	makeReq func() (*http.Request, error),
+	maxAttempts int,
+) (*http.Response, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := makeReq()
+		if err != nil {
+			return nil, err
+		}
+		if attempt > 0 {
+			req.Close = true
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+				lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				if attempt+1 < maxAttempts {
+					_ = resp.Body.Close()
+					if sErr := updateRetrySleep(ctx, retryDelayForAttempt(attempt)); sErr != nil {
+						return nil, lastErr
+					}
+					continue
+				}
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !isRetryableUpdateNetErr(err) || attempt+1 >= maxAttempts {
+			return nil, err
+		}
+		if sErr := updateRetrySleep(ctx, retryDelayForAttempt(attempt)); sErr != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func stripURLQueryStrings(raw string) string {
+	return updateURLQueryPattern.ReplaceAllStringFunc(raw, func(match string) string {
+		if u, err := url.Parse(match); err == nil && u.Host != "" {
+			return u.Host
+		}
+		if idx := strings.IndexByte(match, '?'); idx >= 0 {
+			return match[:idx]
+		}
+		return match
+	})
+}
+
+func formatUpdateRequestError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	host := "更新服务器"
+	inner := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if u, pErr := url.Parse(urlErr.URL); pErr == nil && u.Host != "" {
+			host = u.Host
+		}
+		if urlErr.Err != nil {
+			inner = urlErr.Err
+		}
+	}
+	lower := strings.ToLower(inner.Error())
+
+	switch {
+	case strings.Contains(lower, "proxyconnect"):
+		return fmt.Errorf("%s：无法连接当前系统代理，请检查代理软件是否已启动或端口是否正确", action)
+	case errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) ||
+		strings.Contains(lower, "connection reset") || strings.Contains(lower, "forcibly closed"):
+		return fmt.Errorf("%s：与更新服务器（%s）的连接被中断，请检查网络或系统代理后重试，也可前往 GitHub Releases 手动下载", action, host)
+	case errors.Is(inner, context.DeadlineExceeded) || func() bool {
+		var ne net.Error
+		return errors.As(inner, &ne) && ne.Timeout()
+	}():
+		return fmt.Errorf("%s：连接更新服务器（%s）超时，请检查网络或系统代理后重试", action, host)
+	case func() bool {
+		var dnsErr *net.DNSError
+		return errors.As(inner, &dnsErr)
+	}():
+		return fmt.Errorf("%s：无法解析更新服务器域名（%s），请检查 DNS 或网络代理设置", action, host)
+	case strings.Contains(lower, "tls:") || strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate"):
+		return fmt.Errorf("%s：与更新服务器（%s）建立 HTTPS 安全连接失败，请检查代理或系统时间", action, host)
+	default:
+		brief := strings.TrimSpace(stripURLQueryStrings(inner.Error()))
+		if len(brief) > 160 {
+			brief = brief[:157] + "..."
+		}
+		if brief == "" {
+			brief = "未知网络错误"
+		}
+		return fmt.Errorf("%s：访问 %s 失败（%s）", action, host, brief)
+	}
 }
 
 func isSafeUpdateURL(raw string, allowLoopbackHTTP bool) bool {
@@ -147,13 +407,7 @@ func isSafeUpdateURL(raw string, allowLoopbackHTTP bool) bool {
 		return true
 	}
 	if allowLoopbackHTTP && strings.EqualFold(u.Scheme, "http") {
-		h := strings.Trim(u.Hostname(), "[]")
-		if strings.EqualFold(h, "localhost") {
-			return true
-		}
-		if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
-			return true
-		}
+		return isLoopbackHost(u.Hostname())
 	}
 	return false
 }
@@ -166,43 +420,169 @@ func isValidSHA256Hex(raw string) bool {
 	return err == nil
 }
 
+type githubReleaseAssetDTO struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
+}
+
+type githubLatestReleaseDTO struct {
+	TagName     string                  `json:"tag_name"`
+	HTMLURL     string                  `json:"html_url"`
+	PublishedAt string                  `json:"published_at"`
+	Body        string                  `json:"body"`
+	Assets      []githubReleaseAssetDTO `json:"assets"`
+}
+
+func platformReleaseAssetSuffixes(goos, goarch string) []string {
+	switch goos {
+	case "windows":
+		return []string{
+			"-windows-" + goarch + "-setup.exe",
+			"-windows-" + goarch + ".zip",
+		}
+	case "darwin":
+		return []string{
+			"-macos-universal.dmg",
+			"-macos-universal.zip",
+		}
+	case "linux":
+		return []string{
+			"-linux-" + goarch + ".AppImage",
+			"-linux-" + goarch + ".deb",
+			"-linux-" + goarch + ".rpm",
+		}
+	case "android":
+		return []string{
+			"-android-universal.apk",
+		}
+	default:
+		return []string{"-" + goos + "-" + goarch}
+	}
+}
+
+func fetchUpdateFromGitHubAPI(
+	ctx context.Context,
+	client *http.Client,
+	apiURL, currentVer, goos, goarch string,
+	allowLoopbackHTTP bool,
+) (model.UpdateCheckResult, error) {
+	if !isSafeUpdateURL(apiURL, true) {
+		return model.UpdateCheckResult{}, errors.New("更新接口地址仅支持 HTTPS 协议")
+	}
+	resp, err := doUpdateRequestWithRetry(ctx, client, func() (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "ArcSSH/"+currentVer)
+		return req, nil
+	}, 2)
+	if err != nil {
+		return model.UpdateCheckResult{}, formatUpdateRequestError("检查更新失败", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return model.UpdateCheckResult{}, fmt.Errorf("检查更新失败：GitHub 接口返回 HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateManifestBytes+1))
+	if err != nil || len(body) > maxUpdateManifestBytes {
+		return model.UpdateCheckResult{}, errors.New("读取更新信息失败或体积超限")
+	}
+	var rel githubLatestReleaseDTO
+	if err := json.Unmarshal(body, &rel); err != nil {
+		return model.UpdateCheckResult{}, fmt.Errorf("解析更新信息失败: %w", err)
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	if latest == "" {
+		return model.UpdateCheckResult{}, errors.New("更新信息缺少版本号")
+	}
+	releaseURL := strings.TrimSpace(rel.HTMLURL)
+	if releaseURL != "" && !isSafeUpdateURL(releaseURL, allowLoopbackHTTP) {
+		releaseURL = ""
+	}
+	result := model.UpdateCheckResult{
+		CurrentVersion: currentVer,
+		LatestVersion:  latest,
+		HasUpdate:      compareSemver(currentVer, latest) < 0,
+		ReleaseURL:     releaseURL,
+		Notes:          strings.TrimSpace(rel.Body),
+		PublishedAt:    strings.TrimSpace(rel.PublishedAt),
+		CheckedAt:      time.Now().UnixMilli(),
+	}
+	for _, suffix := range platformReleaseAssetSuffixes(goos, goarch) {
+		lowerSuffix := strings.ToLower(suffix)
+		for _, a := range rel.Assets {
+			if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.Name)), lowerSuffix) {
+				continue
+			}
+			dl := strings.TrimSpace(a.BrowserDownloadURL)
+			if dl == "" || !isSafeUpdateURL(dl, allowLoopbackHTTP) {
+				continue
+			}
+			sha := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a.Digest)), "sha256:"))
+			if !isValidSHA256Hex(sha) {
+				sha = ""
+			}
+			result.DownloadURL = dl
+			result.SHA256 = sha
+			return result, nil
+		}
+	}
+	return result, nil
+}
+
 func checkForUpdatesFromURL(ctx context.Context, currentVer, goos, goarch, manifestURL string) (model.UpdateCheckResult, error) {
+	return checkForUpdatesWithFallback(ctx, currentVer, goos, goarch, manifestURL, "")
+}
+
+func checkForUpdatesWithFallback(ctx context.Context, currentVer, goos, goarch, manifestURL, fallbackAPIURL string) (model.UpdateCheckResult, error) {
 	if !isSafeUpdateURL(manifestURL, true) {
 		return model.UpdateCheckResult{}, errors.New("更新地址仅支持 HTTPS 协议")
 	}
 	manifestParsed, _ := url.Parse(manifestURL)
 	manifestIsHTTPS := manifestParsed != nil && strings.EqualFold(manifestParsed.Scheme, "https")
+	client := newUpdateHTTPClient(defaultUpdateCheckTimeout, manifestIsHTTPS, 12*time.Second)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	resp, err := doUpdateRequestWithRetry(ctx, client, func() (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "ArcSSH/"+currentVer)
+		return req, nil
+	}, defaultUpdateMaxAttempts)
 	if err != nil {
-		return model.UpdateCheckResult{}, fmt.Errorf("构建更新请求失败: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "ArcSSH/"+currentVer)
-
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("更新跳转次数过多")
+		friendlyErr := formatUpdateRequestError("检查更新失败", err)
+		if fallbackAPIURL != "" && (manifestURL == defaultUpdateManifestURL || !manifestIsHTTPS) {
+			if manifestURL == defaultUpdateManifestURL || fallbackAPIURL != defaultGitHubLatestReleaseAPI {
+				if fbRes, fbErr := fetchUpdateFromGitHubAPI(ctx, client, fallbackAPIURL, currentVer, goos, goarch, !manifestIsHTTPS); fbErr == nil {
+					return fbRes, nil
+				}
 			}
-			if !isSafeUpdateURL(next.URL.String(), !manifestIsHTTPS) {
-				return errors.New("拒绝不安全的非 HTTPS 更新跳转")
-			}
-			return nil
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return model.UpdateCheckResult{}, fmt.Errorf("检查更新失败: %w", err)
+		}
+		return model.UpdateCheckResult{}, friendlyErr
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return model.UpdateCheckResult{}, fmt.Errorf("更新服务器返回状态 HTTP %d", resp.StatusCode)
+		statusErr := fmt.Errorf("更新服务器返回状态 HTTP %d", resp.StatusCode)
+		if fallbackAPIURL != "" && (manifestURL == defaultUpdateManifestURL || fallbackAPIURL != defaultGitHubLatestReleaseAPI) {
+			if fbRes, fbErr := fetchUpdateFromGitHubAPI(ctx, client, fallbackAPIURL, currentVer, goos, goarch, !manifestIsHTTPS); fbErr == nil {
+				return fbRes, nil
+			}
+		}
+		return model.UpdateCheckResult{}, statusErr
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateManifestBytes+1))
 	if err != nil {
-		return model.UpdateCheckResult{}, fmt.Errorf("读取更新清单失败: %w", err)
+		if fallbackAPIURL != "" && (manifestURL == defaultUpdateManifestURL || fallbackAPIURL != defaultGitHubLatestReleaseAPI) {
+			if fbRes, fbErr := fetchUpdateFromGitHubAPI(ctx, client, fallbackAPIURL, currentVer, goos, goarch, !manifestIsHTTPS); fbErr == nil {
+				return fbRes, nil
+			}
+		}
+		return model.UpdateCheckResult{}, formatUpdateRequestError("读取更新清单失败", err)
 	}
 	if len(body) > maxUpdateManifestBytes {
 		return model.UpdateCheckResult{}, errors.New("更新清单体积超过上限")
@@ -392,37 +772,35 @@ func (a *App) downloadAndApplyUpdateWithOptions(
 		return st, errors.New(capInfo.Reason)
 	}
 
-	reqCtx, cancelManifest := context.WithTimeout(parentCtx, 15*time.Second)
+	reqCtx, cancelManifest := context.WithTimeout(parentCtx, defaultUpdateCheckTimeout)
 	defer cancelManifest()
-	httpClient := &http.Client{
-		Timeout: 10 * time.Minute,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("更新跳转次数过多")
-			}
-			if !isSafeUpdateURL(next.URL.String(), !manifestIsHTTPS) {
-				return errors.New("拒绝不安全的非 HTTPS 更新跳转")
-			}
-			return nil
-		},
-	}
+	httpClient := newUpdateHTTPClient(10*time.Minute, manifestIsHTTPS, 15*time.Second)
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, manifestURL, nil)
+	resp, err := doUpdateRequestWithRetry(reqCtx, httpClient, func() (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodGet, manifestURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "ArcSSH/"+currentVer)
+		return req, nil
+	}, defaultUpdateMaxAttempts)
 	if err != nil {
-		return model.UpdateApplyStatus{}, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "ArcSSH/"+currentVer)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return model.UpdateApplyStatus{}, err
+		friendlyErr := formatUpdateRequestError("读取更新清单失败", err)
+		a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Error: friendlyErr.Error()})
+		return model.UpdateApplyStatus{}, friendlyErr
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return model.UpdateApplyStatus{}, fmt.Errorf("更新服务器返回状态 HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpdateManifestBytes+1))
-	if err != nil || len(body) > maxUpdateManifestBytes {
+	if err != nil {
+		friendlyErr := formatUpdateRequestError("读取更新清单失败", err)
+		a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Error: friendlyErr.Error()})
+		return model.UpdateApplyStatus{}, friendlyErr
+	}
+	if len(body) > maxUpdateManifestBytes {
 		return model.UpdateApplyStatus{}, errors.New("读取更新清单失败或体积超限")
 	}
 
@@ -492,78 +870,108 @@ func (a *App) downloadAndApplyUpdateWithOptions(
 
 	dlCtx, cancelDL := context.WithTimeout(parentCtx, 8*time.Minute)
 	defer cancelDL()
-	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, matchedAsset.URL, nil)
-	if err != nil {
-		return model.UpdateApplyStatus{}, err
-	}
-	dlReq.Header.Set("User-Agent", "ArcSSH/"+currentVer)
-	dlResp, err := httpClient.Do(dlReq)
-	if err != nil {
-		a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: err.Error()})
-		return model.UpdateApplyStatus{}, err
-	}
-	defer dlResp.Body.Close()
-	if dlResp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("下载更新包失败: HTTP %d", dlResp.StatusCode)
-		a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: err.Error()})
-		return model.UpdateApplyStatus{}, err
-	}
 
-	outFile, err := os.OpenFile(pkgPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return model.UpdateApplyStatus{}, err
-	}
-	hasher := sha256.New()
-	limitedBody := io.LimitReader(dlResp.Body, maxUpdatePackageBytes+1)
+	var (
+		actualSHA string
+		written   int64
+		total     int64
+	)
 	buf := make([]byte, 32*1024)
-	var written int64
-	total := matchedAsset.Size
-	if total <= 0 && dlResp.ContentLength > 0 {
-		total = dlResp.ContentLength
-	}
-	for {
-		n, rErr := limitedBody.Read(buf)
-		if n > 0 {
-			written += int64(n)
-			if written > maxUpdatePackageBytes {
-				_ = outFile.Close()
-				_ = os.Remove(pkgPath)
-				err := errors.New("更新包超过 256 MiB 体积上限")
-				a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: err.Error()})
-				return model.UpdateApplyStatus{}, err
+	for dlAttempt := 0; dlAttempt < defaultUpdateMaxAttempts; dlAttempt++ {
+		dlResp, dErr := doUpdateRequestWithRetry(dlCtx, httpClient, func() (*http.Request, error) {
+			dlReq, rErr := http.NewRequestWithContext(dlCtx, http.MethodGet, matchedAsset.URL, nil)
+			if rErr != nil {
+				return nil, rErr
 			}
-			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
-				_ = outFile.Close()
-				_ = os.Remove(pkgPath)
-				return model.UpdateApplyStatus{}, wErr
+			dlReq.Header.Set("User-Agent", "ArcSSH/"+currentVer)
+			if dlAttempt > 0 {
+				dlReq.Close = true
 			}
-			_, _ = hasher.Write(buf[:n])
-			var pct float64
-			if total > 0 {
-				pct = float64(written) * 100 / float64(total)
-			}
-			a.recordUpdateStatus(model.UpdateApplyStatus{
-				State:      "downloading",
-				Version:    latest,
-				BytesDone:  written,
-				BytesTotal: total,
-				Percent:    pct,
-				Message:    "正在下载更新包",
-			})
+			return dlReq, nil
+		}, defaultUpdateMaxAttempts)
+		if dErr != nil {
+			friendlyErr := formatUpdateRequestError("下载更新包失败", dErr)
+			a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: friendlyErr.Error()})
+			return model.UpdateApplyStatus{}, friendlyErr
 		}
-		if rErr == io.EOF {
+		if dlResp.StatusCode != http.StatusOK {
+			_ = dlResp.Body.Close()
+			err := fmt.Errorf("下载更新包失败: HTTP %d", dlResp.StatusCode)
+			a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: err.Error()})
+			return model.UpdateApplyStatus{}, err
+		}
+
+		outFile, oErr := os.OpenFile(pkgPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if oErr != nil {
+			_ = dlResp.Body.Close()
+			return model.UpdateApplyStatus{}, oErr
+		}
+		hasher := sha256.New()
+		limitedBody := io.LimitReader(dlResp.Body, maxUpdatePackageBytes+1)
+		written = 0
+		total = matchedAsset.Size
+		if total <= 0 && dlResp.ContentLength > 0 {
+			total = dlResp.ContentLength
+		}
+
+		var readFail error
+		for {
+			n, rErr := limitedBody.Read(buf)
+			if n > 0 {
+				written += int64(n)
+				if written > maxUpdatePackageBytes {
+					_ = outFile.Close()
+					_ = dlResp.Body.Close()
+					_ = os.Remove(pkgPath)
+					err := errors.New("更新包超过 256 MiB 体积上限")
+					a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: err.Error()})
+					return model.UpdateApplyStatus{}, err
+				}
+				if _, wErr := outFile.Write(buf[:n]); wErr != nil {
+					_ = outFile.Close()
+					_ = dlResp.Body.Close()
+					_ = os.Remove(pkgPath)
+					return model.UpdateApplyStatus{}, wErr
+				}
+				_, _ = hasher.Write(buf[:n])
+				var pct float64
+				if total > 0 {
+					pct = float64(written) * 100 / float64(total)
+				}
+				a.recordUpdateStatus(model.UpdateApplyStatus{
+					State:      "downloading",
+					Version:    latest,
+					BytesDone:  written,
+					BytesTotal: total,
+					Percent:    pct,
+					Message:    "正在下载更新包",
+				})
+			}
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				readFail = rErr
+				break
+			}
+		}
+		_ = outFile.Close()
+		_ = dlResp.Body.Close()
+
+		if readFail == nil {
+			actualSHA = hex.EncodeToString(hasher.Sum(nil))
 			break
 		}
-		if rErr != nil {
-			_ = outFile.Close()
-			_ = os.Remove(pkgPath)
-			a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: rErr.Error()})
-			return model.UpdateApplyStatus{}, rErr
+		_ = os.Remove(pkgPath)
+		if isRetryableUpdateNetErr(readFail) && dlAttempt+1 < defaultUpdateMaxAttempts {
+			if sErr := updateRetrySleep(dlCtx, retryDelayForAttempt(dlAttempt)); sErr == nil {
+				continue
+			}
 		}
+		friendlyErr := formatUpdateRequestError("下载更新包失败", readFail)
+		a.recordUpdateStatus(model.UpdateApplyStatus{State: "error", Version: latest, Error: friendlyErr.Error()})
+		return model.UpdateApplyStatus{}, friendlyErr
 	}
-	_ = outFile.Close()
-
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
 	if expSHA := strings.TrimSpace(matchedAsset.SHA256); expSHA != "" && !strings.EqualFold(actualSHA, expSHA) {
 		_ = os.Remove(pkgPath)
 		err := errors.New("更新包 SHA-256 校验不匹配")

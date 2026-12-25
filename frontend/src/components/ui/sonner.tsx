@@ -35,7 +35,7 @@ const Toaster = ({ theme = "dark", richColors: _richColors, toastOptions, ...pro
       toastOptions={{
         ...toastOptions,
         classNames: {
-          toast: "text-base! shadow-[var(--shadow-popover)]!",
+          toast: "max-w-[420px]! break-words! text-base! shadow-[var(--shadow-popover)]!",
           description: "text-sm! text-muted-foreground!",
           ...toastOptions?.classNames,
         },
