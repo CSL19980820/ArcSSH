@@ -20,6 +20,7 @@ type expectedBuild struct {
 	target       string
 	arch         string
 	requireNoCGO bool
+	requireVCS   bool
 }
 
 func main() {
@@ -39,6 +40,7 @@ func run(args []string, out io.Writer) error {
 	flags.StringVar(&expected.target, "target", "", "expected GOOS")
 	flags.StringVar(&expected.arch, "arch", "", "expected GOARCH")
 	flags.BoolVar(&expected.requireNoCGO, "require-nocgo", true, "require CGO_ENABLED=0 in embedded build settings")
+	flags.BoolVar(&expected.requireVCS, "require-vcs", true, "require embedded vcs/vcs.revision/vcs.modified metadata (set false for wails build which forces -buildvcs=false)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -53,6 +55,9 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("%s: %w", program, err)
 	}
 	rev := settingValue(info, "vcs.revision")
+	if rev == "" {
+		rev = "disabled"
+	}
 	fmt.Fprintf(out, "verified build %s %s/%s cgo=%s\n", rev, expected.target, expected.arch, settingValue(info, "CGO_ENABLED"))
 	return nil
 }
@@ -73,10 +78,17 @@ func (expected expectedBuild) check(info *debug.BuildInfo) error {
 	}
 
 	checks := []struct{ key, want string }{
-		{"vcs", "git"},
-		{"vcs.modified", "false"},
 		{"GOOS", expected.target},
 		{"GOARCH", expected.arch},
+	}
+	if expected.requireVCS {
+		checks = append(
+			[]struct{ key, want string }{
+				{"vcs", "git"},
+				{"vcs.modified", "false"},
+			},
+			checks...,
+		)
 	}
 	if expected.requireNoCGO {
 		checks = append(checks, struct{ key, want string }{"CGO_ENABLED", "0"})
@@ -85,6 +97,13 @@ func (expected expectedBuild) check(info *debug.BuildInfo) error {
 		if got := settings[field.key]; got != field.want {
 			return fmt.Errorf("%s=%q, want %q", field.key, got, field.want)
 		}
+	}
+
+	if !expected.requireVCS {
+		if got := settings["vcs.modified"]; got == "true" {
+			return fmt.Errorf("vcs.modified=%q, want \"false\"", got)
+		}
+		return nil
 	}
 
 	rev := strings.TrimSpace(settings["vcs.revision"])

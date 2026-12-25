@@ -244,7 +244,7 @@ try {
             $wailsModified = $false
         }
         Write-Step "Verifying non-CGO build provenance via tools/checkbuild..."
-        & go run ./tools/checkbuild -program $desktopExe -revision $verInfo.FullCommit -target windows -arch $Arch
+        & go run ./tools/checkbuild -program $desktopExe -target windows -arch $Arch -require-vcs=false
         Assert-LastExitCode "checkbuild ArcSSH.exe"
         & go run ./tools/checkbuild -program $mcpExe -revision $verInfo.FullCommit -target windows -arch $Arch
         Assert-LastExitCode "checkbuild arcssh-mcp-$Arch.exe"

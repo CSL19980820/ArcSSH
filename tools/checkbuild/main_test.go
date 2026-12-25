@@ -20,6 +20,7 @@ func TestCheckRejectsMissingMismatchedDirtyAndCGOBuilds(t *testing.T) {
 		target:       "windows",
 		arch:         "amd64",
 		requireNoCGO: true,
+		requireVCS:   true,
 	}
 	valid := []debug.BuildSetting{
 		{Key: "vcs", Value: "git"},
@@ -35,7 +36,7 @@ func TestCheckRejectsMissingMismatchedDirtyAndCGOBuilds(t *testing.T) {
 	}
 
 	// Prefix revision without explicit -time also passes.
-	noTime := expectedBuild{revision: "01234567", target: "windows", arch: "amd64", requireNoCGO: true}
+	noTime := expectedBuild{revision: "01234567", target: "windows", arch: "amd64", requireNoCGO: true, requireVCS: true}
 	if err := noTime.check(&debug.BuildInfo{Settings: valid}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +149,7 @@ func TestReadRealCompiledBinariesAcrossTargetsAndDirtyTreeRejection(t *testing.T
 				target:       target,
 				arch:         runtime.GOARCH,
 				requireNoCGO: true,
+				requireVCS:   true,
 			}).check(info); err != nil {
 				t.Fatal(err)
 			}
@@ -181,5 +183,45 @@ func TestReadRealCompiledBinariesAcrossTargetsAndDirtyTreeRejection(t *testing.T
 	err := run([]string{"-program", dirtyBin, "-revision", rev, "-target", runtime.GOOS, "-arch", runtime.GOARCH}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "vcs.modified") {
 		t.Fatalf("expected vcs.modified rejection, got %v", err)
+	}
+}
+
+func TestCheckAllowsMissingVCSWhenRelaxed(t *testing.T) {
+	noVCS := []debug.BuildSetting{
+		{Key: "GOOS", Value: "windows"},
+		{Key: "GOARCH", Value: "amd64"},
+		{Key: "CGO_ENABLED", Value: "0"},
+	}
+	expected := expectedBuild{
+		target:       "windows",
+		arch:         "amd64",
+		requireNoCGO: true,
+		requireVCS:   false,
+	}
+	if err := expected.check(&debug.BuildInfo{Settings: noVCS}); err != nil {
+		t.Fatalf("expected missing VCS to pass when requireVCS=false: %v", err)
+	}
+
+	for _, tc := range []struct{ key, val string }{
+		{"GOOS", "linux"},
+		{"GOARCH", "arm64"},
+		{"CGO_ENABLED", "1"},
+	} {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			mut := append([]debug.BuildSetting(nil), noVCS...)
+			for i := range mut {
+				if mut[i].Key == tc.key {
+					mut[i].Value = tc.val
+				}
+			}
+			if err := expected.check(&debug.BuildInfo{Settings: mut}); err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("expected error naming %s, got %v", tc.key, err)
+			}
+		})
+	}
+
+	dirty := append(append([]debug.BuildSetting(nil), noVCS...), debug.BuildSetting{Key: "vcs.modified", Value: "true"})
+	if err := expected.check(&debug.BuildInfo{Settings: dirty}); err == nil || !strings.Contains(err.Error(), "vcs.modified") {
+		t.Fatalf("expected vcs.modified=true rejection even with requireVCS=false, got %v", err)
 	}
 }
