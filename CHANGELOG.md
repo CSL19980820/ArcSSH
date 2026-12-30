@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
+### Added
+- With write access enabled, high-risk shell commands now prompt for approval in ArcSSH or in trusted MCP clients that support form elicitation. Clients without form support use the desktop dialog.
+- Equivalent service actions can be approved for the current conversation or MCP session on one host. Production hosts, critical commands and custom approval rules still require individual confirmation. Chats sharing an MCP session share its grants.
+
+### Changed
+- Aligned icons and controls across command approvals, assistant questions and the prompt composer. Narrow windows keep actions visible and grouped.
+- Improved file browsing, filtering, multi-selection, transfer progress and large log navigation.
+
+### Fixed
+- Preserved terminal split assignments across reconnects and kept editor drafts available when saving fails.
+- Isolated overwrite decisions between transfers and rechecked destination files before replacement.
+
 ## [0.14.1] - 2026-12-25
 
 ### Fixed
