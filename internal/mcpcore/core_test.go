@@ -311,6 +311,140 @@ func TestScopedResourcesHostNameAndApprovalQueueCap(t *testing.T) {
 	e.Approvals.InvalidateAll("cleanup")
 }
 
+func TestPiHighRiskCommandApproval(t *testing.T) {
+	const command = "/opt/nacos/bin/nacosctl.sh start -m standalone"
+	raw := json.RawMessage(`{"hostId":"h","command":"` + command + `"}`)
+	caller := Caller{Source: "pi-agent", HostIDs: []string{"h"}}
+	for _, tc := range []struct {
+		tool, policy, decision, wantAudit string
+	}{
+		{"arcssh_exec", "high_risk", "once", "approved_once"},
+		{"arcssh_exec", "off", "deny", "denied"},
+		{"arcssh_exec", "high_risk", "timeout", "timeout"},
+		{"arcssh_exec_start", "off", "once", "approved_once"},
+		{"arcssh_exec_start", "off", "deny", "denied"},
+		{"arcssh_exec", "high_risk", "host_changed", "denied"},
+	} {
+		t.Run(tc.tool+"/"+tc.decision, func(t *testing.T) {
+			var e *Engine
+			var err error
+			var req model.McpApprovalRequest
+			e, err = NewEngine(t.TempDir(), func(name string, data any) {
+				if name != "mcp:approval" {
+					return
+				}
+				req = data.(model.McpApprovalRequest)
+				if req.AllowTimed || e.Approvals.Respond(req.RequestID, "hour") == nil {
+					t.Fatal("high-risk approval must be once-only")
+				}
+				switch tc.decision {
+				case "timeout":
+					return
+				case "host_changed":
+					e.InvalidatePendingAndGrants("host_changed")
+				default:
+					if err := e.Approvals.Respond(req.RequestID, tc.decision); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := e.Policy.Get()
+			p.DefaultAccess, p.CallConfirmation = "write", tc.policy
+			if _, err := e.Policy.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			if tc.decision == "timeout" {
+				e.ApprovalHandler = func(ctx context.Context, req model.McpApprovalRequest, _ int) (string, error) {
+					return e.Approvals.Wait(ctx, req, 0)
+				}
+			}
+			e.Hosts = func() []model.HostSummary { return []model.HostSummary{{ID: "h"}} }
+			var runs []Args
+			e.Run = func(_ context.Context, _ string, args Args) (any, error) {
+				runs = append(runs, args)
+				return "ok", nil
+			}
+			_, err = e.Call(t.Context(), caller, tc.tool, raw)
+			e.Jobs.StopAll()
+			if req.Command != command || req.HostID != "h" || req.Tool != tc.tool || req.Risk != "high_risk" || req.RiskLevel != "high" {
+				t.Fatalf("expected high-risk prompt, got %+v, err=%v", req, err)
+			}
+			if tc.decision == "once" {
+				if err != nil || len(runs) != 1 || runs[0].Command != command || runs[0].HostID != "h" {
+					t.Fatalf("runs=%+v, err=%v", runs, err)
+				}
+			} else if err == nil || len(runs) != 0 {
+				t.Fatalf("non-approved command: runs=%+v, err=%v", runs, err)
+			}
+			log, err := e.Audit.List(1)
+			if err != nil || len(log) != 1 || log[0].RequestID != req.RequestID || log[0].ApprovalDecision != tc.wantAudit {
+				t.Fatalf("audit=%+v, err=%v", log, err)
+			}
+		})
+	}
+}
+
+func TestPiHighRiskApprovalRespectsAccessLimits(t *testing.T) {
+	e, err := NewEngine(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.Policy.Get()
+	p.DefaultAccess = "write"
+	p.HostRules["read"] = model.McpHostRule{Access: "read"}
+	p.HostRules["none"] = model.McpHostRule{Access: "none"}
+	p.EnabledTools = map[string]bool{"arcssh_exec_start": false}
+	p.CustomRules = []model.McpCustomRule{{Enabled: true, Pattern: "blocked.sh", Action: "deny"}}
+	if _, err := e.Policy.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	e.Hosts = func() []model.HostSummary {
+		return []model.HostSummary{{ID: "h"}, {ID: "other"}, {ID: "read"}, {ID: "none"}, {ID: "protected", ReadOnly: true}}
+	}
+	e.ApprovalHandler = func(context.Context, model.McpApprovalRequest, int) (string, error) {
+		t.Fatal("blocked request reached approval")
+		return "deny", nil
+	}
+	e.Run = func(context.Context, string, Args) (any, error) {
+		t.Fatal("blocked request executed")
+		return nil, nil
+	}
+	pi := Caller{Source: "pi-agent", HostIDs: []string{"h", "read", "none", "protected"}}
+	for _, tc := range []struct {
+		caller              Caller
+		host, tool, command string
+	}{
+		{Caller{Source: "pi-agent", HostIDs: pi.HostIDs, ReadOnly: true}, "h", "arcssh_exec", "/opt/start.sh"},
+		{Caller{Source: "external-mcp", ReadOnly: true}, "h", "arcssh_exec", "/opt/start.sh"},
+		{Caller{Source: "http-mcp"}, "read", "arcssh_exec", "/opt/start.sh"},
+		{pi, "other", "arcssh_exec", "/opt/start.sh"},
+		{pi, "read", "arcssh_exec", "/opt/start.sh"},
+		{pi, "none", "arcssh_exec", "/opt/start.sh"},
+		{pi, "protected", "arcssh_exec", "/opt/start.sh"},
+		{pi, "h", "arcssh_exec", "/opt/blocked.sh"},
+		{pi, "h", "arcssh_exec_start", "/opt/start.sh"},
+		{pi, "h", "arcssh_exec_readonly", "/opt/start.sh"},
+	} {
+		raw := json.RawMessage(fmt.Sprintf(`{"hostId":%q,"command":%q}`, tc.host, tc.command))
+		if _, err := e.Call(t.Context(), tc.caller, tc.tool, raw); err == nil {
+			t.Fatalf("expected denial for %+v", tc)
+		}
+	}
+	if _, err := e.Call(t.Context(), pi, "arcssh_sftp_write", json.RawMessage(`{"hostId":"h","path":"/etc/example.conf","content":"a"}`)); err == nil {
+		t.Fatal("sensitive file writes still require full access")
+	}
+	p.EmergencyReadOnly = true
+	if _, err := e.Policy.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Call(t.Context(), pi, "arcssh_exec", json.RawMessage(`{"hostId":"h","command":"/opt/start.sh"}`)); err == nil {
+		t.Fatal("emergency lock must block high-risk commands")
+	}
+}
+
 func TestHighRiskAlwaysOnceOnlyAndDualHostRelayDrift(t *testing.T) {
 	dir := t.TempDir()
 	asked := make(chan model.McpApprovalRequest, 2)

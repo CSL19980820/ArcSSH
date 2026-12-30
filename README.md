@@ -82,7 +82,7 @@ ArcSSH 专为厌倦了 Electron 臃肿体积与高内存占用的研发和运维
 
 ### 4. 免 Agent 监控、受控 SSH MCP 与 ACP AI 助手
 - **免 Agent 监控与服务发现**：无需安装远端 Agent，秒级采集 CPU 单核/峰值、内存/Swap、网卡速率与磁盘占用及热门进程；自动发现监听端口、运行命令、工作目录与日志路径并一键挂载探针。
-- **企业级 SSH MCP 网关（16 个工具）**：独立双模 `arcssh-mcp`（支持 `stdio` 与 Streamable HTTP），一键增量配置 8 款 AI 客户端（Claude Code、Claude Desktop、Cursor、Windsurf、VS Code、Codex、Antigravity、OpenCode）。受 7 层安全防线保护：主机可见隔离、5 级规则继承、主机只读/生产硬锁、一键紧急全局只读锁、完整未截断命令桌面弹窗审批（桌面关闭时高危操作严格 fail-closed 拒绝）、**主机名/IP 假名脱敏与密钥 256 KiB 脱敏截断**及结构化审计日志。
+- **企业级 SSH MCP 网关（16 个工具）**：独立双模 `arcssh-mcp`（支持 `stdio` 与 Streamable HTTP），一键增量配置 8 款 AI 客户端（Claude Code、Claude Desktop、Cursor、Windsurf、VS Code、Codex、Antigravity、OpenCode）。受 7 层安全防线保护：主机可见隔离、5 级规则继承、主机只读/生产硬锁、一键紧急全局只读锁、高危命令人工确认、**主机名/IP 假名脱敏与密钥 256 KiB 脱敏截断**及结构化审计日志。
 - **零捆绑 ACP AI 助手抽屉**：不内置任何沉重 Node 运行时，自动识别本机已安装的 7 款终端 AI 代理（**OpenAI Codex CLI、Antigravity CLI、Claude Code CLI、Gemini CLI、OpenCode CLI、Kiro CLI、Qwen Code CLI**），基于标准 **ACP (`acp-stdio`)** 协议提供多轮持久化排障对话。
 
 ### 5. 安全保险库、端到端加密云同步与全端覆盖
@@ -173,7 +173,11 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 - **只读与诊断（10 个工具）**：`arcssh_list_hosts`、`arcssh_list_services`、`arcssh_host_status`、`arcssh_discover_services`、`arcssh_sftp_list`、`arcssh_sftp_read`、`arcssh_sftp_tail`、`arcssh_exec_readonly`、`arcssh_exec_batch_readonly`（2–20 台并发巡检）、`arcssh_exec_poll`
 - **受控执行与传输（6 个工具）**：`arcssh_exec`、`arcssh_exec_start`、`arcssh_exec_stop`、`arcssh_sftp_write`、`arcssh_sftp_relay`、`arcssh_open_terminal`
 
-> 桌面端未开启时，只读与免审工具仍可通过 `arcssh-mcp` 正常运行；遇到需要确认的高危命令会自动连接桌面审批桥，桌面端未运行时严格拒绝（fail-closed）。
+**高危命令人工确认。** 主机需有标准读写或完全权限。内置助手还需开启「允许修改」。外部客户端支持 MCP 表单问询时，`arcssh_exec` 和 `arcssh_exec_start` 会在对话中请求确认，极高危命令需输入确认词。ArcSSH 信任客户端提交的答复，请只向可信的客户端开放读写权限。
+
+“放行本次”仅执行当前命令。“放行同类”仅在当前内置对话或外部 MCP 会话内有效，限同一主机、执行方式、动作和目标。例如，`systemctl restart demo` 与 `systemctl restart demo.service` 视为等价。支持部分服务管理命令、容器操作及绝对路径的服务脚本，脚本参数须一致。生产主机、极高危命令及自定义强制审批仍逐次确认。外部客户端若让多个聊天共用一个 MCP 会话，授权也会共用。
+
+不支持表单时，由 ArcSSH 桌面弹窗确认。此时若桌面端未运行，请先打开 ArcSSH。拒绝、取消或超时后，命令不会执行，也不会再次弹窗。
 
 ---
 
@@ -182,7 +186,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 - **数据与程序隔离**（可通过 `ARCSSH_DATA_DIR` 覆盖，或在可执行文件旁放置 `portable.arcssh` 启用便携模式）：
   - Windows：`%APPDATA%\ArcSSH` · macOS：`~/Library/Application Support/ArcSSH` · Linux：`~/.config/arcssh` · Android：`filesDir/arcssh`
 - **零明文保险库**：AES-256-GCM（`gcm:v1:`），主密钥交由 Windows DPAPI、macOS Keychain、Linux Secret Service 与 Android Keystore 原生托管，支持主密码应用锁。
-- **7 层 MCP 防线**：主机可见范围隔离、5 级规则继承、只读/生产硬锁、一键紧急全局只读开关、完整未截断命令逐次确认、密钥脱敏 + 主机/IP 假名脱敏及结构化审计日志。
+- **7 层 MCP 防线**：主机可见范围隔离、5 级规则继承、只读/生产硬锁、一键紧急全局只读开关、审批时显示完整命令、密钥脱敏 + 主机/IP 假名脱敏及结构化审计日志。
 
 安全漏洞反馈请见 [SECURITY.md](SECURITY.md)。
 

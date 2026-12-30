@@ -1,306 +1,237 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import {
-  AlertTriangle,
-  Check,
-  Clock,
-  ShieldAlert,
-  XCircle
-} from '@/components/icons'
+import { PromptAction, PromptTimer } from '@/components/ai-elements/prompt-controls'
+import { AlertTriangle, Check, ChevronDown, Copy, Layers, Server, ShieldAlert, Terminal, X } from '@/components/icons'
+import { localizeToolName } from '@/components/pi/acpTimeline'
+import { AppModal } from '@/components/ui/app-dialog'
+import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { Input } from '@/components/ui/input'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { useI18n } from '@/lib/i18n'
+import { copyTextCrossPlatform } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
 import { useUiStore } from '@/stores/uiStore'
-import { AppModal } from '@/components/ui/app-dialog'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { StatusBadge } from '@/components/ui/status-badge'
-import { KeyValueGrid } from '@/components/ui/surface'
+import type { McpApprovalRequest } from '@/types/arcssh'
 
-function formatCallerDisplay(source: string, clientName?: string): string {
-  const channel =
-    source === 'pi-agent'
-      ? '内置 Pi 助手'
-      : source === 'pi-agent-external'
-        ? '内置 AI 助手（外部工具）'
-        : source === 'http-mcp'
-          ? 'HTTP MCP'
-          : 'stdio MCP'
-  if (clientName?.trim()) {
-    return `${clientName.trim()} (${channel})`
+function ApprovalPreview({ req, inline }: { req: McpApprovalRequest; inline: boolean }) {
+  const { t, isZh } = useI18n()
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1600)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  const text = req.command || req.argumentsJson
+  const copy = async () => {
+    if (await copyTextCrossPlatform(text)) setCopied(true)
+    else toast.error(isZh ? '复制失败，请手动选择内容' : 'Copy failed. Select the text to copy it.')
   }
-  return channel
+  return (
+    <div className="overflow-hidden rounded-lg border border-line bg-surface-2">
+      <div className="flex items-center justify-between gap-2 border-b border-line-subtle px-2.5 py-1">
+        <div className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
+          <Terminal className="size-4 shrink-0" />
+          <span className="truncate font-medium" title={req.tool}>{localizeToolName(req.tool, isZh)}</span>
+        </div>
+        <Button size="sm" variant="ghost" className="min-w-[4.75rem] justify-start" onClick={() => void copy()}>
+          {copied ? <Check className="text-success" aria-hidden="true" /> : <Copy aria-hidden="true" />}
+          {copied ? t('common.copied') : t('common.copy')}
+        </Button>
+      </div>
+      <pre dir="ltr" className={cn('selectable overflow-auto whitespace-pre-wrap break-all p-3 font-mono leading-relaxed text-foreground', inline ? 'max-h-32 text-sm' : 'max-h-60 text-base')}>{text}</pre>
+    </div>
+  )
 }
 
-function McpApprovalDialogInner() {
-  const hosts = useHostsStore((s) => s.hosts)
-  const rawQueue = useMcpStore((s) => s.approvalQueue)
-  const respondApproval = useMcpStore((s) => s.respondApproval)
-  const piDrawerOpen = useUiStore((s) => s.piDrawerOpen)
-
-  // 风险分层协同：已由打开的 AI 抽屉行内承接的非生产普通写操作不重复弹窗；
-  // 生产主机、高危操作、外部 MCP 或抽屉收起态一律由强阻断弹窗承接。
-  const queue = useMemo(
-    () => rawQueue.filter((req) => !isInlineDrawerApproval(req, hosts, piDrawerOpen)),
-    [rawQueue, hosts, piDrawerOpen]
-  )
-
-  const current = queue[0] ?? null
-  const [now, setNow] = useState(Date.now())
-  const [submitting, setSubmitting] = useState(false)
-  const [confirmWordInput, setConfirmWordInput] = useState('')
-
-  useEffect(() => {
-    setConfirmWordInput('')
-    if (!current) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => {
-      setNow(Date.now())
-    }, 250)
-    return () => window.clearInterval(timer)
-  }, [current?.requestId])
-
-  if (!current) return null
-
-  const fallbackTotal = 90_000
-  const totalMs = Math.max(
-    1000,
-    current.expiresAt > current.createdAt
-      ? current.expiresAt - current.createdAt
-      : fallbackTotal
-  )
-  const remainMs = Math.max(0, current.expiresAt - now)
-  const remainSec = Math.ceil(remainMs / 1000)
-  const remainPct = Math.min(100, Math.max(0, (remainMs / totalMs) * 100))
-  const urgent = remainSec <= 10
-
-  const isHighRisk = current.risk === 'high_risk'
-  const isExternalTool = current.callerSource === 'pi-agent-external'
-  const matchedHost = hosts.find((h) => h.id === current.hostId)
-  const isProduction = Boolean(current.isProduction || matchedHost?.isProduction)
-  // 高危操作与生产主机严格禁止限时放行，仅提供拒绝与单次放行
-  const canAllowTimed = Boolean(current.allowTimed && !isHighRisk && !isProduction)
-  const requiredConfirmWord = current.requireConfirmWord?.trim() || ''
-  const confirmWordReady = !requiredConfirmWord || confirmWordInput.trim() === requiredConfirmWord
-
-  const handleDecision = async (decision: 'once' | 'hour' | 'deny') => {
-    if (submitting) return
-    if (decision !== 'deny' && !confirmWordReady) {
-      toast.warning(`请输入精确确认词「${requiredConfirmWord}」`)
-      return
-    }
-    setSubmitting(true)
+export function ApprovalPrompt({
+  req, inline = false, count = 1
+}: {
+  req: McpApprovalRequest
+  inline?: boolean
+  count?: number
+}) {
+  const { isZh, t } = useI18n()
+  const respond = useMcpStore((s) => s.respondApproval)
+  type Decision = Parameters<typeof respond>[1]
+  const production = useHostsStore((s) => Boolean(req.isProduction || s.hosts.find((h) => h.id === req.hostId)?.isProduction))
+  const [pending, setPending] = useState<Decision | null>(null)
+  const submitting = pending !== null
+  const [timed, setTimed] = useState(false)
+  const [word, setWord] = useState('')
+  const required = req.requireConfirmWord?.trim()
+  const ready = !required || word.trim() === required
+  const high = req.risk === 'high_risk'
+  const canAllowTimed = req.allowTimed && !high && !production
+  const scope = !production && !required && req.sessionScope
+  const externalTool = req.callerSource === 'pi-agent-external'
+  const source = {
+    'pi-agent': isZh ? '内置助手' : 'AI assistant',
+    'pi-agent-external': isZh ? '外部工具' : 'External tool',
+    'http-mcp': 'HTTP MCP',
+    'external-mcp': 'stdio MCP'
+  }[req.callerSource]
+  const title = externalTool
+    ? isZh ? '确认调用外部工具' : 'Confirm external tool'
+    : req.tool.startsWith('arcssh_exec') ? isZh ? '确认执行命令' : 'Confirm command'
+      : isZh ? '确认操作' : 'Confirm operation'
+  const approve = async (decision: Decision) => {
+    if (submitting || (decision !== 'deny' && !ready)) return
+    setPending(decision)
     try {
-      await respondApproval(
-        current.requestId,
-        decision,
-        decision === 'deny' ? '' : confirmWordInput.trim()
-      )
+      await respond(req.requestId, decision, decision === 'deny' ? '' : word.trim())
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
-      setSubmitting(false)
+      setPending(null)
     }
   }
-
+  const actionClass = scope ? 'max-sm:gap-1 max-sm:px-1.5' : undefined
+  const actions = (
+    <>
+      <PromptAction
+        icon={X}
+        variant="outline"
+        className={actionClass}
+        title={inline ? undefined : t('common.cancel') + ' (Esc)'}
+        aria-keyshortcuts={inline ? undefined : 'Escape'}
+        disabled={submitting}
+        pending={pending === 'deny'}
+        onClick={() => void approve('deny')}
+      >
+        {t('common.cancel')}
+      </PromptAction>
+      {scope && (
+        <PromptAction
+          icon={Layers}
+          variant="outline"
+          className={actionClass}
+          disabled={submitting}
+          pending={pending === 'session'}
+          onClick={() => void approve('session')}
+        >
+          {isZh ? '放行同类' : 'Allow similar'}
+        </PromptAction>
+      )}
+      <PromptAction
+        icon={Check}
+        className={actionClass}
+        variant={production || req.riskLevel === 'critical' ? 'destructive' : 'default'}
+        disabled={submitting || !ready}
+        pending={pending === 'once' || pending === 'hour'}
+        onClick={() => void approve(canAllowTimed && timed ? 'hour' : 'once')}
+      >
+        {canAllowTimed && timed ? isZh ? '放行 1 小时' : 'Allow for 1h' : isZh ? '放行本次' : 'Allow once'}
+      </PromptAction>
+    </>
+  )
+  const clock = (
+    <div className="flex items-center gap-3">
+      {count > 1 && <span className="text-sm text-muted-foreground">{isZh ? `待确认 ${count} 项` : `${count} pending`}</span>}
+      <PromptTimer expiresAt={req.expiresAt} />
+    </div>
+  )
+  const body = (
+    <div className="min-w-0 space-y-3">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+          <Server className="size-4 shrink-0 text-muted-foreground" />
+          <span className="selectable break-all">{req.hostName || req.hostId || req.tool}</span>
+        </span>
+        {production && <StatusBadge tone="danger">{isZh ? '生产环境' : 'Production'}</StatusBadge>}
+        {high && <StatusBadge tone="danger">{req.riskLevel === 'critical' ? (isZh ? '极高危' : 'Critical') : (isZh ? '高危' : 'High risk')}</StatusBadge>}
+        <span className="min-w-0 break-all text-sm text-muted-foreground">
+          {isZh ? '来自 ' : 'From '}{req.clientName ? `${req.clientName} (${source})` : source}
+        </span>
+      </div>
+      <ApprovalPreview req={req} inline={inline} />
+      {Boolean(req.reasons?.length) && (
+        <div className="flex gap-2 text-sm leading-relaxed">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+          <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+            {req.reasons.map((reason, i) => <p key={i}>{reason}</p>)}
+            {req.saferSuggestion && <p className="text-muted-foreground">{req.saferSuggestion}</p>}
+          </div>
+        </div>
+      )}
+      {req.command && req.argumentsJson && req.argumentsJson !== '{}' && (
+        <Collapsible>
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" size="sm" className="group -ml-1.5">
+              <ChevronDown className="transition-transform group-data-[state=open]:rotate-180" />
+              {isZh ? '原始参数' : 'Request arguments'}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <pre dir="ltr" className="selectable mt-1 max-h-44 overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-2.5 font-mono text-sm leading-relaxed">{req.tool}{'\n'}{req.argumentsJson}</pre>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+      {required && (
+        <label className="block space-y-1.5 font-medium">
+          <span>{isZh ? '输入 ' : 'Type '}<code className="selectable font-mono text-danger">{required}</code>{isZh ? ' 后放行' : ' to allow'}</span>
+          <Input value={word} onChange={(e) => setWord(e.target.value)} autoComplete="off" spellCheck={false} className="font-mono" />
+        </label>
+      )}
+      {canAllowTimed && (
+        <label className="flex cursor-pointer items-center gap-2 text-sm">
+          <Checkbox checked={timed} onCheckedChange={(v) => setTimed(v === true)} disabled={submitting} />
+          {isZh ? '1 小时内相同操作免确认' : 'Remember this exact operation for 1 hour'}
+        </label>
+      )}
+      {scope && (
+        <div className="space-y-1 border-t border-line-subtle pt-2.5 text-sm">
+          <div className="font-medium">
+            {isZh ? '本次会话仅放行这台主机上的等价命令' : 'Only equivalent commands on this host in this session'}
+          </div>
+          {scope !== req.command && <code dir="ltr" className="selectable block break-all text-muted-foreground">{scope}</code>}
+        </div>
+      )}
+    </div>
+  )
+  if (inline) {
+    return (
+      <section className="min-w-0 space-y-3 rounded-lg border border-line bg-surface-1 p-3 text-base">
+        <div className="flex items-center justify-between gap-2 font-medium">
+          <span className="inline-flex items-center gap-1.5"><ShieldAlert className="size-4 text-warning" />{title}</span>
+          {clock}
+        </div>
+        {body}
+        <div className="flex flex-wrap justify-end gap-2">{actions}</div>
+      </section>
+    )
+  }
   return (
     <AppModal
       open
-      title={
-        <span className="inline-flex items-center gap-2">
-          <span>{isExternalTool ? '外部工具权限审批' : 'MCP 操作人工审批'}</span>
-          {isProduction && <StatusBadge tone="danger">生产</StatusBadge>}
-        </span>
-      }
+      title={title}
       icon={<ShieldAlert className="size-4" />}
-      size="lg"
-      tone={isProduction || isHighRisk ? 'danger' : 'warning'}
+      size="md"
+      tone={production || high ? 'danger' : 'warning'}
       showCloseButton={false}
       preventOutsideClose
       onEscapeKeyDown={(e) => {
         e.preventDefault()
-        void handleDecision('deny')
+        void approve('deny')
       }}
-      headerExtra={
-        <div className="flex items-center gap-2">
-          <StatusBadge tone={queue.length > 1 ? 'warning' : 'neutral'} mono>
-            1 / {queue.length}
-          </StatusBadge>
-          <StatusBadge tone={urgent ? 'danger' : 'neutral'} mono>
-            <Clock className="size-3" />
-            <span>{remainSec}s</span>
-          </StatusBadge>
-        </div>
-      }
-      footerLeft={
-        <Button
-          type="button"
-          size="lg"
-          variant="destructive"
-          disabled={submitting}
-          onClick={() => void handleDecision('deny')}
-        >
-          <XCircle className="size-4" />
-          <span>拒绝 (Esc)</span>
-        </Button>
-      }
-      footerRight={
-        <>
-          {canAllowTimed && (
-            <Button
-              type="button"
-              size="lg"
-              variant="secondary"
-              disabled={submitting || !confirmWordReady}
-              onClick={() => void handleDecision('hour')}
-            >
-              <Clock className="size-4" />
-              <span>1 小时内免审</span>
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="lg"
-            disabled={submitting || !confirmWordReady}
-            onClick={() => void handleDecision('once')}
-          >
-            <Check className="size-4" />
-            <span>{isProduction ? '确认放行（生产）' : '放行本次'}</span>
-          </Button>
-        </>
-      }
+      headerExtra={clock}
+      footerRight={actions}
     >
-      <div className="space-y-4">
-        {/* 倒计时进度条 */}
-        <div className="h-1 w-full overflow-hidden rounded-full bg-hover">
-          <div
-            className={cn(
-              'h-full rounded-full transition-transform duration-100 ease-linear',
-              urgent ? 'bg-danger' : 'bg-brand'
-            )}
-            style={{
-              width: '100%',
-              transformOrigin: 'left center',
-              transform: `scaleX(${remainPct / 100})`
-            }}
-          />
-        </div>
-
-        {/* 生产主机警报条 */}
-        {isProduction && (
-          <div className="flex items-center gap-2 rounded-lg bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-base font-medium text-danger">
-            <ShieldAlert className="size-4 shrink-0" />
-            <span>目标为生产主机，请核对命令后放行。</span>
-          </div>
-        )}
-
-        {/* 单列清晰左右键值行，避免窄列挤爆折行 */}
-        <KeyValueGrid
-          columns={2}
-          items={[
-            {
-              label: '调用客户端',
-              value: formatCallerDisplay(current.callerSource, current.clientName)
-            },
-            {
-              label: isExternalTool ? '调用范围' : '目标主机',
-              value: (
-                <span className="inline-flex max-w-full min-w-0 items-center gap-2">
-                  <span className="min-w-0 truncate" title={current.hostName || current.hostId}>
-                    {current.hostName || current.hostId}
-                  </span>
-                  {isProduction && <StatusBadge tone="danger" className="shrink-0 whitespace-nowrap">生产</StatusBadge>}
-                </span>
-              )
-            },
-            {
-              label: 'MCP 工具',
-              value: <span className="font-mono text-sm break-all text-info">{current.tool}</span>
-            },
-            {
-              label: '风险评级',
-              value: (
-                <StatusBadge tone={isHighRisk ? 'danger' : 'warning'}>
-                  {isHighRisk ? '高危操作' : isExternalTool ? '外部工具调用' : '写入变更'}
-                </StatusBadge>
-              )
-            }
-          ]}
-        />
-
-        {(current.reasons ?? []).length > 0 && (
-          <div className="rounded-lg bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-sm">
-            <div className="mb-1 flex items-center gap-1.5 font-medium text-warning">
-              <AlertTriangle className="size-3.5 shrink-0" />
-              <span>触发审批原因</span>
-            </div>
-            <ul className="list-disc space-y-0.5 pl-4 text-foreground">
-              {current.reasons.map((reason, idx) => (
-                <li key={idx}>{reason}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {current.saferSuggestion?.trim() && (
-          <div className="rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-3.5 py-2.5 text-sm">
-            <div className="mb-1 font-medium text-info">安全替代建议</div>
-            <div className="selectable font-mono text-xs whitespace-pre-wrap text-foreground">
-              {current.saferSuggestion}
-            </div>
-          </div>
-        )}
-
-        {requiredConfirmWord && (
-          <div className="space-y-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-sm">
-            <div className="font-medium text-danger">
-              极高危操作二次验证：请输入精确确认词{' '}
-              <code className="rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs">
-                {requiredConfirmWord}
-              </code>{' '}
-              以解锁放行
-            </div>
-            <Input
-              value={confirmWordInput}
-              onChange={(e) => setConfirmWordInput(e.target.value)}
-              placeholder={`输入 ${requiredConfirmWord}`}
-              className="font-mono text-xs"
-              autoComplete="off"
-            />
-          </div>
-        )}
-
-        {/* 完整命令预览 */}
-        <div className="space-y-2">
-          <div className="text-sm font-medium text-muted-foreground">完整执行内容</div>
-          <pre className="selectable max-h-60 overflow-auto rounded-lg border border-line-subtle bg-terminal p-3 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all text-foreground">
-            {current.command || current.argumentsJson}
-          </pre>
-
-          {current.command && current.argumentsJson && (
-            <details className="rounded-lg border border-line-subtle bg-surface-1 px-3 py-2">
-              <summary className="text-sm text-muted-foreground hover:text-foreground">
-                查看原始参数 JSON
-              </summary>
-              <pre className="selectable mt-2 max-h-40 overflow-auto font-mono text-xs whitespace-pre-wrap break-all text-muted-foreground">
-                {current.argumentsJson}
-              </pre>
-            </details>
-          )}
-        </div>
-      </div>
+      {body}
     </AppModal>
   )
 }
 
-/** 门卫化组件：无须弹窗承接的待审请求时直接 return null，零定时器零渲染开销 */
 export function McpApprovalDialog() {
   const hosts = useHostsStore((s) => s.hosts)
-  const rawQueue = useMcpStore((s) => s.approvalQueue)
-  const piDrawerOpen = useUiStore((s) => s.piDrawerOpen)
-  const hasModalPending = rawQueue.some((req) => !isInlineDrawerApproval(req, hosts, piDrawerOpen))
-  if (!hasModalPending) return null
-  return <McpApprovalDialogInner />
+  const drawerOpen = useUiStore((s) => s.piDrawerOpen)
+  const queue = useMcpStore((s) => s.approvalQueue).filter((req) => !isInlineDrawerApproval(req, hosts, drawerOpen))
+  const current = queue[0]
+  // 切换请求时清空确认词、免审选择和已展开的参数。
+  return current ? <ApprovalPrompt key={current.requestId} req={current} count={queue.length} /> : null
 }
 
 export default McpApprovalDialog

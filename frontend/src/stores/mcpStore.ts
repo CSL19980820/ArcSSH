@@ -290,7 +290,7 @@ interface McpState {
   applyClientConfig: (clientId: string, transport: string) => Promise<McpClientWriteResult>
   respondApproval: (
     requestId: string,
-    decision: 'once' | 'hour' | 'deny',
+    decision: 'once' | 'hour' | 'session' | 'deny',
     confirmWord?: string
   ) => Promise<void>
   setLastTemplateClient: (clientId: string) => void

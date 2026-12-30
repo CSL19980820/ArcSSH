@@ -16,8 +16,9 @@ const MaxPendingApprovals = 16
 var ErrApprovalQueueFull = errors.New("HTTP 429: approval queue full (max 16 pending requests)")
 
 type pending struct {
-	req      model.McpApprovalRequest
-	decision chan string
+	req             model.McpApprovalRequest
+	decision        chan string
+	session, parent string
 }
 
 type Approvals struct {
@@ -35,15 +36,17 @@ func (a *Approvals) ListPending() []model.McpApprovalRequest {
 	defer a.mu.Unlock()
 	out := make([]model.McpApprovalRequest, 0, len(a.pending))
 	for _, v := range a.pending {
-		out = append(out, v.req)
+		if v.session == "" {
+			out = append(out, v.req)
+		}
 	}
 	return out
 }
 
-func (a *Approvals) settle(id, decision string) error {
+func (a *Approvals) settle(id, session, decision string) error {
 	a.mu.Lock()
 	v, ok := a.pending[id]
-	if !ok {
+	if !ok || v.session != session {
 		a.mu.Unlock()
 		return errors.New("approval already resolved")
 	}
@@ -51,10 +54,14 @@ func (a *Approvals) settle(id, decision string) error {
 		a.mu.Unlock()
 		return errors.New("timed approval is disabled for high-risk or production operations")
 	}
+	if decision == "session" && v.req.SessionScope == "" {
+		a.mu.Unlock()
+		return errors.New("session approval unavailable for this command")
+	}
 	delete(a.pending, id)
 	v.decision <- decision
 	a.mu.Unlock()
-	if a.emit != nil {
+	if a.emit != nil && session == "" {
 		a.emit("mcp:approval:resolved", map[string]string{"requestId": id, "decision": decision})
 	}
 	return nil
@@ -70,7 +77,9 @@ func (a *Approvals) InvalidateAll(reason string) {
 	for id, v := range a.pending {
 		delete(a.pending, id)
 		v.decision <- reason
-		items = append(items, v)
+		if v.session == "" {
+			items = append(items, v)
+		}
 	}
 	a.mu.Unlock()
 	if a.emit != nil {
@@ -82,13 +91,17 @@ func (a *Approvals) InvalidateAll(reason string) {
 
 func (a *Approvals) Respond(id, decision string) error {
 	switch decision {
-	case "once", "hour", "deny":
-		return a.settle(id, decision)
+	case "once", "hour", "session", "deny":
+		return a.settle(id, "", decision)
 	}
 	return errors.New("invalid decision")
 }
 
 func (a *Approvals) Wait(ctx context.Context, r model.McpApprovalRequest, seconds int) (string, error) {
+	return a.wait(ctx, r, seconds, nil)
+}
+
+func (a *Approvals) wait(ctx context.Context, r model.McpApprovalRequest, seconds int, form *FormChannel) (string, error) {
 	if r.RequestID == "" {
 		r.RequestID = uuid.NewString()
 	}
@@ -96,7 +109,10 @@ func (a *Approvals) Wait(ctx context.Context, r model.McpApprovalRequest, second
 	r.CreatedAt = now.UnixMilli()
 	deadline := now.Add(time.Duration(seconds) * time.Second)
 	r.ExpiresAt = deadline.UnixMilli()
-	v := pending{r, make(chan string, 1)}
+	v := pending{req: r, decision: make(chan string, 1)}
+	if form != nil {
+		v.session, v.parent = form.Session, form.parent
+	}
 
 	a.mu.Lock()
 	if len(a.pending) >= MaxPendingApprovals {
@@ -106,10 +122,17 @@ func (a *Approvals) Wait(ctx context.Context, r model.McpApprovalRequest, second
 	a.pending[r.RequestID] = v
 	a.mu.Unlock()
 
-	if a.emit != nil {
-		a.emit("mcp:approval", r)
+	if form != nil {
+		if err := form.Send(commandForm(r)); err != nil {
+			_ = a.settle(r.RequestID, v.session, "deny")
+			return "", err
+		}
+	} else {
+		if a.emit != nil {
+			a.emit("mcp:approval", r)
+		}
+		platform.RequestAttention()
 	}
-	platform.RequestAttention()
 
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
@@ -117,9 +140,9 @@ func (a *Approvals) Wait(ctx context.Context, r model.McpApprovalRequest, second
 	case decision := <-v.decision:
 		return decision, nil
 	case <-ctx.Done():
-		_ = a.settle(r.RequestID, "deny")
+		_ = a.settle(r.RequestID, v.session, "deny")
 	case <-timer.C:
-		_ = a.settle(r.RequestID, "timeout")
+		_ = a.settle(r.RequestID, v.session, "timeout")
 	}
 	return <-v.decision, nil
 }

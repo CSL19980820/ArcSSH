@@ -16,12 +16,14 @@ import (
 )
 
 type Caller struct {
-	Source        string
-	Transport     string
-	ClientName    string
-	ClientVersion string
-	HostIDs       []string
-	ReadOnly      bool
+	Source         string
+	Transport      string
+	ClientName     string
+	ClientVersion  string
+	HostIDs        []string
+	ReadOnly       bool
+	Form           *FormChannel
+	CommandSession *CommandSession
 }
 
 func (c Caller) permits(id string) bool {
@@ -98,6 +100,7 @@ type Engine struct {
 	ApprovalHandler func(ctx context.Context, req model.McpApprovalRequest, timeoutSec int) (string, error)
 	mu              sync.Mutex
 	grants          map[grantKey]time.Time
+	grantEpoch      uint64
 	clients         map[string]clientMeta
 }
 
@@ -178,6 +181,7 @@ func (e *Engine) lastClient(source string) (string, string) {
 func (e *Engine) InvalidatePendingAndGrants(reason string) {
 	e.mu.Lock()
 	clear(e.grants)
+	e.grantEpoch++
 	e.mu.Unlock()
 	if e.Pseudonyms != nil {
 		e.Pseudonyms.ResetAll()
@@ -473,6 +477,12 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 	if v, set := p.EnabledTools[tool]; set && !v {
 		return nil, errors.New("tool disabled by policy")
 	}
+	// 即使常规审批关闭也要先问。自定义规则的 Force 仍表示必须逐次确认。
+	confirmCommand := (c.Source == "pi-agent" || c.external()) && !c.ReadOnly && (tool == "arcssh_exec" || tool == "arcssh_exec_start") &&
+		class.Risk == "high_risk" && class.Required == "full"
+	if confirmCommand {
+		class.Required = "write"
+	}
 	if args.TimeoutSec == 0 && (tool == "arcssh_exec" || tool == "arcssh_exec_readonly" || tool == "arcssh_exec_batch_readonly") {
 		args.TimeoutSec = p.DefaultExecTimeoutSec
 	}
@@ -521,7 +531,7 @@ func (e *Engine) Call(ctx context.Context, c Caller, tool string, raw json.RawMe
 		}
 		log.HostID, log.HostName = h.ID, h.Name
 
-		mustConfirm := requiresConfirmation(p, h, class)
+		mustConfirm := confirmCommand || requiresConfirmation(p, h, class)
 		digest := ""
 		if e.Hash != nil {
 			digest, err = e.Hash(h.ID)
@@ -679,17 +689,37 @@ func (e *Engine) confirmSingleHost(ctx context.Context, c Caller, p model.McpPol
 		CallerSource:       c.Source,
 		AllowTimed:         allowTimed,
 	}
-	decision := "cached_grant"
-	if !allowTimed || !e.hasTimedGrant(key) {
+	var epoch uint64
+	decision := ""
+	if c.CommandSession != nil && !h.IsProduction && !class.Force && !class.Irreversible &&
+		class.RiskLevel == "high" && class.RequireConfirmWord == "" && (tool == "arcssh_exec" || tool == "arcssh_exec_start") {
+		req.SessionScope = serviceCommandScope(args.Command)
+	}
+	if req.SessionScope != "" {
+		key.args = req.SessionScope
+		e.mu.Lock()
+		epoch = e.grantEpoch
+		if v, ok := c.CommandSession.grants[key]; ok && v == epoch {
+			decision = "cached_session"
+		}
+		e.mu.Unlock()
+	} else if allowTimed && e.hasTimedGrant(key) {
+		decision = "cached_grant"
+	}
+	if decision == "" {
 		log.RequestID = req.RequestID
 		var waitErr error
-		decision, waitErr = e.waitApproval(ctx, req, p.ApprovalTimeoutSec)
+		if c.external() && c.Form != nil && (tool == "arcssh_exec" || tool == "arcssh_exec_start") {
+			decision, waitErr = e.confirmInClient(ctx, c, req, p.ApprovalTimeoutSec)
+		} else {
+			decision, waitErr = e.waitApproval(ctx, req, p.ApprovalTimeoutSec)
+		}
 		if waitErr != nil {
 			log.Decision = "denied"
 			log.ApprovalDecision = "denied"
 			return waitErr
 		}
-		if decision != "once" && decision != "hour" {
+		if decision != "once" && decision != "hour" && !(decision == "session" && req.SessionScope != "") {
 			log.Decision = "denied"
 			log.ApprovalDecision = "denied"
 			if decision == "timeout" {
@@ -737,8 +767,25 @@ func (e *Engine) confirmSingleHost(ctx context.Context, c Caller, p model.McpPol
 	if decision == "hour" && allowTimed {
 		e.saveTimedGrant(key)
 	}
+	if decision == "session" || decision == "cached_session" {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.grantEpoch != epoch || hosts[i].IsProduction {
+			return errors.New("approval drift: session approval invalidated")
+		}
+		if decision == "session" {
+			if c.CommandSession.grants == nil {
+				c.CommandSession.grants = make(map[grantKey]uint64)
+			}
+			c.CommandSession.grants[key] = epoch
+		}
+	}
 	log.Decision = "approved"
 	switch decision {
+	case "session":
+		log.ApprovalDecision = "approved_session"
+	case "cached_session":
+		log.ApprovalDecision = "cached_session"
 	case "hour":
 		log.ApprovalDecision = "approved_timed"
 	case "cached_grant":

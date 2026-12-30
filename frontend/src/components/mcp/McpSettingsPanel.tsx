@@ -95,8 +95,8 @@ const GLOBAL_ACCESS_CARDS: Array<{
   summary: string
 }> = [
   { value: 'read', title: '只读检查', tone: 'info', summary: '读文件、查日志与只读诊断' },
-  { value: 'write', title: '标准读写', tone: 'warning', summary: '允许常规文件写入与非高危命令' },
-  { value: 'full', title: '完全权限', tone: 'danger', summary: '开放高危命令，仍受人工审核保护' }
+  { value: 'write', title: '标准读写', tone: 'warning', summary: '常规读写，高危命令需确认' },
+  { value: 'full', title: '完全权限', tone: 'danger', summary: '额外允许访问受限文件和系统路径' }
 ]
 
 const RISK_META: Record<ToolCatalogItem['risk'], { label: string; tone: StatusTone }> = {
@@ -916,7 +916,7 @@ export function McpSettingsPanel() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="high_risk">高危操作逐次确认</SelectItem>
+                          <SelectItem value="high_risk">高危操作确认</SelectItem>
                           <SelectItem value="write_and_high_risk">全部写入与高危操作确认</SelectItem>
                           <SelectItem value="off">关闭交互确认</SelectItem>
                         </SelectContent>
@@ -1212,7 +1212,7 @@ function AuditRow({ entry, expanded, decision, transportLabel, clientLabel, onTo
                 <span>请求 ID：<code className="font-mono text-foreground">{entry.requestId || '—'}</code></span>
                 <span>风险：<code className="font-mono text-foreground">{entry.risk || '—'}</code></span>
                 {entry.approvalDecision && (
-                  <span>审批：<code className="font-mono text-foreground">{entry.approvalDecision}</code></span>
+                  <span>审批：<span className="text-foreground">{entry.approvalDecision === 'approved_session' ? '本次会话放行同类' : entry.approvalDecision === 'cached_session' ? '沿用本次会话授权' : entry.approvalDecision}</span></span>
                 )}
               </div>
               {[

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronRight, Clock, Loader2, Sparkles, X } from '@/components/icons'
+import { PromptAction, PromptTimer } from '@/components/ai-elements/prompt-controls'
+import { ArrowLeft, ArrowRight, Check, Sparkles, X } from '@/components/icons'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
@@ -23,18 +23,15 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
   const questions = req.questions ?? []
   const [stepIndex, setStepIndex] = useState(0)
   const [drafts, setDrafts] = useState<Record<string, DraftAnswerState>>({})
-  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState<'skip' | 'submit' | null>(null)
+  const busy = pending !== null
   const [errorMsg, setErrorMsg] = useState('')
-  const [now, setNow] = useState(() => Date.now())
   const bodyRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     setStepIndex(0)
     setDrafts({})
     setErrorMsg('')
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 500)
-    return () => window.clearInterval(timer)
   }, [req.requestId])
 
   const safeIndex = questions.length > 0 ? Math.min(stepIndex, questions.length - 1) : 0
@@ -44,9 +41,6 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
       bodyRef.current.scrollTop = 0
     }
   }, [req.requestId, safeIndex])
-
-  const remainSec = Math.max(0, Math.ceil((req.expiresAt - now) / 1000))
-  const urgent = remainSec <= 30
 
   const isQuestionAnswered = (qId: string): boolean => {
     const d = drafts[qId]
@@ -100,7 +94,7 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
 
   const handleSubmit = async (cancelled: boolean) => {
     if (busy) return
-    setBusy(true)
+    setPending(cancelled ? 'skip' : 'submit')
     setErrorMsg('')
     try {
       const answers: AiQuestionAnswer[] = cancelled
@@ -121,7 +115,7 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(false)
+      setPending(null)
     }
   }
 
@@ -130,28 +124,22 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
   const hasNext = safeIndex < questions.length - 1
 
   return (
-    <div className="flex max-h-[52vh] flex-col overflow-hidden rounded-xl border border-brand/40 bg-surface-1 text-sm shadow-[var(--shadow-card)]">
+    <div className="@container flex max-h-[52vh] flex-col overflow-hidden rounded-lg border border-line bg-surface-1 text-sm shadow-[var(--shadow-card)]">
       {/* 固定顶栏：标题、题号与倒计时 */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-surface-2/45 px-3">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-foreground">
-          <Sparkles className="size-3.5 shrink-0 text-brand" />
-          <span className="truncate text-xs font-semibold" title={headerTitle}>
+          <Sparkles className="size-4 shrink-0 text-brand" aria-hidden="true" />
+          <span className="truncate text-base font-semibold" title={headerTitle}>
             {headerTitle}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {isMultiQuestion && (
-            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+            <Badge variant="outline" className="h-5 px-1.5 text-sm tabular-nums">
               {safeIndex + 1}/{questions.length}
             </Badge>
           )}
-          <Badge
-            variant={urgent ? 'warning' : 'secondary'}
-            className="h-5 gap-1 px-1.5 font-mono text-[10px] tabular-nums"
-          >
-            <Clock className="size-2.5" />
-            <span>{remainSec}s</span>
-          </Badge>
+          <PromptTimer expiresAt={req.expiresAt} />
         </div>
       </div>
 
@@ -165,18 +153,19 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
               <button
                 key={q.id}
                 type="button"
+                aria-current={active ? 'step' : undefined}
                 onClick={() => setStepIndex(idx)}
                 className={cn(
-                  'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                  'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                   active
                     ? 'border-brand/55 bg-selected font-medium text-foreground'
                     : 'border-transparent bg-surface-2/70 text-muted-foreground hover:bg-hover hover:text-foreground'
                 )}
               >
                 {answered ? (
-                  <Check className="size-3 shrink-0 text-success" />
+                  <Check className="size-3.5 shrink-0 text-success" />
                 ) : (
-                  <span className="font-mono text-[10px] text-subtle-foreground tabular-nums">
+                  <span className="w-3.5 text-center text-sm text-muted-foreground tabular-nums">
                     {idx + 1}
                   </span>
                 )}
@@ -199,10 +188,10 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
       >
         {/* 题干与单/多选标识 */}
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 flex-1 text-[13px] leading-snug font-medium text-foreground">
+          <div className="min-w-0 flex-1 text-base font-medium text-foreground [overflow-wrap:anywhere]">
             {currentQ.question}
           </div>
-          <Badge variant="outline" className="mt-0.5 shrink-0 px-1.5 py-0 text-[10px]">
+          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-sm">
             {isMultiSelect ? t('ai.askUserMulti') : t('ai.askUserSingle')}
           </Badge>
         </div>
@@ -216,42 +205,34 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
                 <button
                   key={`${currentQ.id}-${opt.label}-${idx}`}
                   type="button"
+                  aria-pressed={selected}
                   disabled={busy}
                   onClick={() => toggleOption(opt.label)}
                   className={cn(
-                    'flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                    'flex w-full items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
                     selected
-                      ? 'border-brand/60 bg-selected/90 text-foreground'
+                      ? 'border-brand/60 bg-brand/10 text-foreground'
                       : 'border-line-subtle bg-surface-2/55 text-foreground hover:border-line hover:bg-hover'
                   )}
                 >
-                  <div className="mt-0.5 flex shrink-0 items-center">
-                    {isMultiSelect ? (
-                      <Checkbox checked={selected} tabIndex={-1} aria-hidden="true" />
-                    ) : (
-                      <span
-                        className={cn(
-                          'inline-flex size-4 items-center justify-center rounded-full border font-mono text-[10px] tabular-nums transition-colors',
-                          selected
-                            ? 'border-brand bg-brand font-semibold text-brand-foreground'
-                            : 'border-line-strong text-muted-foreground'
-                        )}
-                      >
-                        {idx + 1}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'mt-px inline-flex size-4 shrink-0 items-center justify-center border text-sm tabular-nums',
+                      isMultiSelect ? 'rounded-sm' : 'rounded-full',
+                      selected ? 'border-brand bg-brand text-brand-foreground' : 'border-line-strong text-muted-foreground'
+                    )}
+                  >
+                    {selected ? <Check weight="bold" className="size-3" /> : !isMultiSelect && idx + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                    <span className="block text-base font-medium">{opt.label}</span>
+                    {opt.description && (
+                      <span className="mt-0.5 block text-sm leading-snug text-muted-foreground">
+                        {opt.description}
                       </span>
                     )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium leading-snug">{opt.label}</div>
-                    {opt.description && (
-                      <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
-                        {opt.description}
-                      </div>
-                    )}
-                  </div>
-                  {selected && !isMultiSelect && (
-                    <Check className="mt-0.5 size-3.5 shrink-0 text-brand" />
-                  )}
+                  </span>
                 </button>
               )
             })}
@@ -265,7 +246,7 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
             disabled={busy}
             onChange={(e) => updateCustomText(e.target.value)}
             placeholder={t('ai.askUserCustomPlaceholder')}
-            className="h-8 text-xs"
+            className="h-8 text-base"
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && anyAnswered) {
                 e.preventDefault()
@@ -278,69 +259,62 @@ export function AskUserCard({ req, onRespond }: AskUserCardProps) {
 
       {/* 固定报错区（有错才现，不藏在滚动区底部） */}
       {errorMsg && (
-        <div className="shrink-0 border-t border-danger/25 bg-[var(--status-danger-bg)] px-3 py-1.5 text-xs text-danger">
+        <div className="shrink-0 border-t border-danger/25 bg-[var(--status-danger-bg)] px-3 py-1.5 text-sm text-danger">
           {errorMsg}
         </div>
       )}
 
-      {/* 固定锚定操作栏：高度与按钮位置跨题完全一致 */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-line-subtle bg-surface-2/45 px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => void handleSubmit(true)}
-            className="h-7 px-2 text-muted-foreground hover:text-foreground"
-          >
-            <X className="size-3.5" />
-            <span>{t('ai.askUserSkip')}</span>
-          </Button>
-          {isMultiQuestion && (
-            <span className="truncate font-mono text-[11px] text-subtle-foreground tabular-nums">
+      {/* 换题时保留右侧操作组 */}
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line-subtle px-3 py-2">
+        {isMultiQuestion && (
+          <div className="mr-auto flex items-center gap-1">
+            <span className="mr-1 hidden text-sm text-muted-foreground tabular-nums @[490px]:inline">
               {t('ai.askUserAnsweredCount', { done: answeredCount, total: questions.length })}
             </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {isMultiQuestion && (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                disabled={busy || !hasPrev}
-                onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
-                className="h-7 px-2.5"
-              >
-                <ChevronRight className="size-3.5 rotate-180" />
-                <span>{t('ai.askUserPrev')}</span>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                disabled={busy || !hasNext}
-                onClick={() => setStepIndex((i) => Math.min(questions.length - 1, i + 1))}
-                className="h-7 px-2.5"
-              >
-                <span>{t('ai.askUserNext')}</span>
-                <ChevronRight className="size-3.5" />
-              </Button>
-            </>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            disabled={busy || !anyAnswered}
-            onClick={() => void handleSubmit(false)}
-            className="h-7 px-3"
+            <Button
+              size="lg"
+              variant="ghost"
+              aria-label={t('ai.askUserPrev')}
+              title={t('ai.askUserPrev')}
+              disabled={busy || !hasPrev}
+              onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
+              className="px-2"
+            >
+              <ArrowLeft aria-hidden="true" />
+              <span className="hidden @[400px]:inline">{t('ai.askUserPrev')}</span>
+            </Button>
+            <Button
+              size="lg"
+              variant="ghost"
+              aria-label={t('ai.askUserNext')}
+              title={t('ai.askUserNext')}
+              disabled={busy || !hasNext}
+              onClick={() => setStepIndex((i) => Math.min(questions.length - 1, i + 1))}
+              className="px-2"
+            >
+              <ArrowRight aria-hidden="true" />
+              <span className="hidden @[400px]:inline">{t('ai.askUserNext')}</span>
+            </Button>
+          </div>
+        )}
+        <div className="flex shrink-0 items-center gap-2">
+          <PromptAction
+            icon={X}
+            variant="outline"
+            disabled={busy}
+            pending={pending === 'skip'}
+            onClick={() => void handleSubmit(true)}
           >
-            {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
-            <span>{t('ai.askUserSubmit')}</span>
-          </Button>
+            {t('ai.askUserSkip')}
+          </PromptAction>
+          <PromptAction
+            icon={Check}
+            disabled={busy || !anyAnswered}
+            pending={pending === 'submit'}
+            onClick={() => void handleSubmit(false)}
+          >
+            {t('ai.askUserSubmit')}
+          </PromptAction>
         </div>
       </div>
     </div>

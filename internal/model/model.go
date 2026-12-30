@@ -830,6 +830,7 @@ type McpApprovalRequest struct {
 	SaferSuggestion    string   `json:"saferSuggestion,omitempty"`
 	RequireConfirmWord string   `json:"requireConfirmWord,omitempty"`
 	AllowTimed         bool     `json:"allowTimed"`
+	SessionScope       string   `json:"sessionScope,omitempty"`
 	CreatedAt          int64    `json:"createdAt"`
 	ExpiresAt          int64    `json:"expiresAt"`
 }

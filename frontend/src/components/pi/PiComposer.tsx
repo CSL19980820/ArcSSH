@@ -11,8 +11,8 @@ import { toast } from 'sonner'
 import { useShallow } from 'zustand/react/shallow'
 import { Send, ShieldAlert, ShieldCheck, Square } from '@/components/icons'
 import { Context } from '@/components/ai-elements'
+import { PromptAction } from '@/components/ai-elements/prompt-controls'
 import { ModelPickerBar } from '@/components/pi/ModelPickerBar'
-import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -26,6 +26,7 @@ const INPUT_HEIGHT_STORAGE_KEY = 'arcssh:ai-input-height'
 const INPUT_MIN_HEIGHT = 64
 const INPUT_MAX_HEIGHT = 300
 const INPUT_DEFAULT_HEIGHT = 84
+const modeButtonClass = 'inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-sm whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40 @max-[360px]/composer:gap-1 @max-[360px]/composer:px-1'
 
 function readStoredInputHeight(): number {
   if (typeof window === 'undefined') return INPUT_DEFAULT_HEIGHT
@@ -386,7 +387,7 @@ export const PiComposer = memo(function PiComposer({
         className="arc-split-handle-h absolute inset-x-0 top-0 h-1 -translate-y-1/2"
       />
 
-      <div className="flex flex-col gap-1.5 rounded-xl border border-line-subtle bg-background/70 p-2 shadow-xs transition-colors focus-within:border-brand/50 focus-within:ring-2 focus-within:ring-brand/15">
+      <div className="@container/composer flex flex-col gap-1.5 rounded-xl border border-line-subtle bg-background/70 p-2 shadow-xs transition-colors focus-within:border-brand/50 focus-within:ring-2 focus-within:ring-brand/15">
         <ModelPickerBar
           models={models}
           modelResult={modelResult}
@@ -421,7 +422,7 @@ export const PiComposer = memo(function PiComposer({
           }}
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 @max-[360px]/composer:gap-1">
           {/* 只读排查 / 允许修改 状态切换 */}
           <div
             role="group"
@@ -432,16 +433,17 @@ export const PiComposer = memo(function PiComposer({
               <TooltipTrigger asChild>
                 <button
                   type="button"
+                  aria-pressed={!allowWrites}
                   disabled={modeBusy || running}
                   onClick={() => void handleToggleWriteMode(false)}
                   className={cn(
-                    'inline-flex h-6 items-center gap-1 rounded-sm px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                    modeButtonClass,
                     !allowWrites
                       ? 'bg-selected font-medium text-success'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
-                  <ShieldCheck className="size-3.5 shrink-0" />
+                  <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />
                   <span>{t('ai.readOnlyMode')}</span>
                 </button>
               </TooltipTrigger>
@@ -452,16 +454,17 @@ export const PiComposer = memo(function PiComposer({
               <TooltipTrigger asChild>
                 <button
                   type="button"
+                  aria-pressed={allowWrites}
                   disabled={modeBusy || running}
                   onClick={() => void handleToggleWriteMode(true)}
                   className={cn(
-                    'inline-flex h-6 items-center gap-1 rounded-sm px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-brand/40',
+                    modeButtonClass,
                     allowWrites
                       ? 'bg-[var(--status-warning-bg)] font-medium text-warning'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
-                  <ShieldAlert className="size-3.5 shrink-0" />
+                  <ShieldAlert className="size-4 shrink-0" aria-hidden="true" />
                   <span>{t('ai.allowWritesMode')}</span>
                 </button>
               </TooltipTrigger>
@@ -469,24 +472,18 @@ export const PiComposer = memo(function PiComposer({
             </Tooltip>
           </div>
 
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 @max-[360px]/composer:gap-1">
             <DrawerContextUsage modelId={selectedModel} />
-            <Separator orientation="vertical" className="h-3.5" />
-            {running ? (
-              <Button size="sm" variant="destructive" onClick={() => void abortRun()}>
-                <Square className="size-3.5" />
-                <span>{t('ai.stopRun')}</span>
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                disabled={!promptInput.trim() || !activeDriverReady}
-                onClick={() => void submitCurrent()}
-              >
-                <Send className="size-3.5" />
-                <span>{t('ai.sendBtn')}</span>
-              </Button>
-            )}
+            <Separator orientation="vertical" className="h-3.5 @max-[360px]/composer:hidden" />
+            <PromptAction
+              icon={running ? Square : Send}
+              className="@max-[360px]/composer:gap-1 @max-[360px]/composer:px-1.5"
+              variant={running ? 'destructive' : 'default'}
+              disabled={!running && (!promptInput.trim() || !activeDriverReady)}
+              onClick={() => void (running ? abortRun() : submitCurrent())}
+            >
+              {running ? t('ai.stopRun') : t('ai.sendBtn')}
+            </PromptAction>
           </div>
         </div>
       </div>

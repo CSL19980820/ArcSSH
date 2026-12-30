@@ -150,17 +150,17 @@ export const ModelPickerBar = memo(function ModelPickerBar({
         <PopoverTrigger asChild>
           <Button
             type="button"
-            size="xs"
+            size="md"
             variant="ghost"
             disabled={!activeDriverReady || running}
-            className="h-6 min-w-0 flex-1 justify-between gap-1.5 rounded-md bg-surface-2/75 px-2 font-normal text-foreground hover:bg-hover"
+            className="group min-w-0 flex-1 justify-between bg-surface-2/75 px-2 font-normal text-foreground hover:bg-hover"
             title={selectedModel && selectedModel !== 'default' ? selectedModel : activeModelDisplay}
           >
             <span className="flex min-w-0 items-center gap-1.5">
-              <Cpu className="size-3 shrink-0 text-muted-foreground" />
-              <span className="truncate font-mono text-[11px]">{activeModelDisplay}</span>
+              <Cpu className="size-4 text-muted-foreground" aria-hidden="true" />
+              <span className="truncate text-sm">{activeModelDisplay}</span>
             </span>
-            <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
+            <ChevronDown aria-hidden="true" className="size-3.5 text-muted-foreground transition-transform group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
           </Button>
         </PopoverTrigger>
 
@@ -176,10 +176,11 @@ export const ModelPickerBar = memo(function ModelPickerBar({
                 }
               }}
               placeholder={t('ai.modelSearchPlaceholder')}
-              className="h-7 min-w-0 flex-1 font-mono text-xs"
+              className="h-7 min-w-0 flex-1 font-mono text-sm"
             />
             {customInput.trim() && (
-              <Button size="xs" onClick={() => handleChooseModel(customInput.trim())}>
+              <Button onClick={() => handleChooseModel(customInput.trim())}>
+                <Check aria-hidden="true" />
                 {t('ai.apply')}
               </Button>
             )}
@@ -208,7 +209,7 @@ export const ModelPickerBar = memo(function ModelPickerBar({
                     )
                   }
                 >
-                  <KeyRound className="size-3" />
+                  <KeyRound aria-hidden="true" />
                   <span>{t('ai.loginTerminal')}</span>
                 </Button>
               )}
@@ -224,33 +225,33 @@ export const ModelPickerBar = memo(function ModelPickerBar({
           <div className="max-h-60 space-y-1 overflow-y-auto pr-0.5">
             <button
               type="button"
+              aria-pressed={!selectedModel || selectedModel === 'default'}
               onClick={() => handleChooseModel('default')}
               className={cn(
-                'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors',
+                'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors',
                 !selectedModel || selectedModel === 'default'
                   ? 'bg-selected font-medium text-foreground'
                   : 'text-foreground hover:bg-hover'
               )}
             >
+              <Check aria-hidden="true" className={cn('size-3.5 shrink-0 text-brand', selectedModel && selectedModel !== 'default' && 'invisible')} />
               <span>{t('ai.followCliDefaultFull')}</span>
-              {(!selectedModel || selectedModel === 'default') && (
-                <Check className="size-3.5 text-brand" />
-              )}
             </button>
 
             {isCustomActive && !customInput.trim() && (
               <button
                 type="button"
+                aria-pressed
                 onClick={() => handleChooseModel(selectedModel)}
                 className="flex w-full items-center justify-between gap-2 rounded-md bg-selected px-2 py-1.5 text-left font-medium text-foreground"
               >
+                <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate font-mono text-xs">{selectedModel}</div>
+                  <div className="truncate font-mono text-sm">{selectedModel}</div>
                   <div className="text-[10px] text-muted-foreground">
                     {t('ai.customModelCurrent')}
                   </div>
                 </div>
-                <Check className="size-3.5 shrink-0 text-brand" />
               </button>
             )}
 
@@ -267,6 +268,7 @@ export const ModelPickerBar = memo(function ModelPickerBar({
                     <button
                       key={m.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => handleChooseModel(m.id)}
                       className={cn(
                         'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors',
@@ -275,8 +277,9 @@ export const ModelPickerBar = memo(function ModelPickerBar({
                           : 'text-foreground hover:bg-hover'
                       )}
                     >
+                      <Check aria-hidden="true" className={cn('size-3.5 shrink-0 text-brand', !active && 'invisible')} />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs">{m.displayName || m.id}</div>
+                        <div className="truncate text-sm">{m.displayName || m.id}</div>
                         {m.displayName && m.displayName !== m.id && (
                           <div className="truncate font-mono text-[10px] text-muted-foreground">
                             {m.id}
@@ -288,7 +291,6 @@ export const ModelPickerBar = memo(function ModelPickerBar({
                           </div>
                         )}
                       </div>
-                      {active && <Check className="size-3.5 shrink-0 text-brand" />}
                     </button>
                   )
                 })}
@@ -301,17 +303,16 @@ export const ModelPickerBar = memo(function ModelPickerBar({
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
-            size="icon-sm"
+            size="icon"
             variant="ghost"
             disabled={modelsLoading || !activeDriverReady || running}
             aria-label={t('ai.refreshModels')}
             onClick={() => void onRefreshModels()}
-            className="size-6 shrink-0"
           >
             {modelsLoading ? (
-              <Loader2 className="size-3 animate-spin" />
+              <Loader2 aria-hidden="true" className="motion-safe:animate-spin" />
             ) : (
-              <RefreshCw className="size-3" />
+              <RefreshCw aria-hidden="true" />
             )}
           </Button>
         </TooltipTrigger>
@@ -324,15 +325,15 @@ export const ModelPickerBar = memo(function ModelPickerBar({
         onValueChange={(v) => void onSelectThinking(v)}
       >
         <SelectTrigger
-          size="xs"
+          size="sm"
           aria-label={t('ai.thinkingDepthAria')}
-          className="h-6 w-auto min-w-[74px] shrink-0 border-none bg-surface-2/75 px-2 text-[11px] shadow-none hover:bg-hover"
+          className="w-auto min-w-[74px] shrink-0 border-none bg-surface-2/75 px-2 text-sm shadow-none hover:bg-hover"
         >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           {thinkingOptions.map((lvl) => (
-            <SelectItem key={lvl} value={lvl}>
+            <SelectItem key={lvl} value={lvl} className="pr-2 pl-7 text-sm [&_[data-slot=select-item-indicator]]:right-auto [&_[data-slot=select-item-indicator]]:left-2">
               {formatThinkingLabel(lvl, t)}
             </SelectItem>
           ))}

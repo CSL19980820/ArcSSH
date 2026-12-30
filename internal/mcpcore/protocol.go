@@ -42,8 +42,8 @@ func (e *Engine) Handle(ctx context.Context, c Caller, raw []byte) any {
 
 func negotiateProtocolVersion(requested string) string {
 	switch requested {
-	case "2025-11-25":
-		return "2025-11-25"
+	case "2025-11-25", "2025-06-18":
+		return requested
 	default:
 		return "2025-03-26"
 	}
@@ -116,13 +116,13 @@ func toolSchema(name string) object {
 		props["command"] = object{"type": "string", "description": "Shell command to run on the host"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 120}
 		required = []string{"command"}
-		desc = "Execute a shell command on a saved host (gated by 7-layer ACL, risk classifier, custom rules, and desktop approval)"
+		desc = "Execute a shell command on a saved host. Explain its effect first. ArcSSH asks the user in the client or desktop to approve high-risk commands, optionally for equivalent service actions in this session. Never retry a declined or cancelled operation."
 	case "arcssh_exec_start":
 		hostProps()
 		props["command"] = object{"type": "string", "description": "Long-running shell command to start asynchronously (builds, scans, log tailing)"}
 		props["timeoutSec"] = object{"type": "integer", "minimum": 1, "maximum": 1800, "description": "Optional max lifetime in seconds (default 600, max 1800)"}
 		required = []string{"command"}
-		desc = "Start a long-running shell command asynchronously and return a jobId for incremental polling (same 7-layer security & approval checks as arcssh_exec)"
+		desc = "Start a long-running command and return a jobId. Explain its effect first. The same approval rules as arcssh_exec apply. Do not retry after refusal."
 	case "arcssh_exec_poll":
 		props["jobId"] = object{"type": "string", "description": "Async job ID returned by arcssh_exec_start"}
 		props["offsetBytes"] = object{"type": "integer", "minimum": 0, "description": "Byte offset to resume incremental output from (reuse returned nextOffset)"}
@@ -272,6 +272,11 @@ func (e *Engine) one(ctx context.Context, c Caller, raw []byte) any {
 		}
 		if c.ClientName == "" {
 			c.ClientName, c.ClientVersion = e.lastClient(c.Source)
+		}
+		if c.Form != nil {
+			form := *c.Form
+			form.parent = string(req.ID)
+			c.Form = &form
 		}
 		v, err := e.Call(ctx, c, tool, params.Arguments)
 		body, marshalErr := json.Marshal(v)

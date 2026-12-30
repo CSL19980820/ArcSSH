@@ -82,7 +82,7 @@ ArcSSH is built for developers and operations engineers who want a fast, native 
 
 ### 4. Agentless Monitor, Governed SSH MCP & ACP AI Drawer
 - **Agentless Monitor & Service Discovery**: Real-time CPU per-core/peak, RAM/Swap, network throughput, disk usage, and top processes—plus one-click discovery of listening ports, working directories, and logs with HTTP/TCP probes.
-- **Governed SSH MCP (`16 Tools`)**: Dual-mode standalone `arcssh-mcp` (`stdio` & Streamable HTTP) with one-click setup for 8 AI clients (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Codex, Antigravity, OpenCode). Protected by 7 safety layers: host visibility filter, 5-level ACL inheritance, Read-Only & Production hard locks, Emergency Read-Only kill switch, untruncated desktop approval bridge (fail-closed when desktop is closed), host/IP pseudonymization + key/token output redaction, and structured audit logs.
+- **Governed SSH MCP (`16 Tools`)**: Dual-mode standalone `arcssh-mcp` (`stdio` & Streamable HTTP) with one-click setup for 8 AI clients (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Codex, Antigravity, OpenCode). Protected by 7 safety layers: host visibility filter, 5-level ACL inheritance, Read-Only & Production hard locks, Emergency Read-Only kill switch, one-time command approvals, host/IP pseudonymization + key/token output redaction, and structured audit logs.
 - **Zero-Bundle ACP AI Assistant**: Detects locally installed CLI agents on demand (**OpenAI Codex CLI, Antigravity CLI, Claude Code CLI, Gemini CLI, OpenCode CLI, Kiro CLI, Qwen Code CLI**) and communicates over standard **ACP (`acp-stdio`)** with persistent multi-turn sessions—without bundling Node.js inside the installer.
 
 ### 5. Security, Encrypted Cloud Sync & 4 Platforms
@@ -173,7 +173,11 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 - **Read-only & discovery (10 tools)**: `arcssh_list_hosts`, `arcssh_list_services`, `arcssh_host_status`, `arcssh_discover_services`, `arcssh_sftp_list`, `arcssh_sftp_read`, `arcssh_sftp_tail`, `arcssh_exec_readonly`, `arcssh_exec_batch_readonly` (2–20 hosts concurrently), `arcssh_exec_poll`
 - **Governed execution & transfer (6 tools)**: `arcssh_exec`, `arcssh_exec_start`, `arcssh_exec_stop`, `arcssh_sftp_write`, `arcssh_sftp_relay`, `arcssh_open_terminal`
 
-> Read-only and pre-approved tools work via `arcssh-mcp` even when the desktop app is closed. High-risk commands connect to the desktop approval bridge and **fail closed** if the desktop window is unavailable.
+**High-risk commands require user approval.** The host must have write or full access. The built-in assistant also requires Allow Writes. External clients that support MCP form elicitation prompt in chat for `arcssh_exec` and `arcssh_exec_start`. Critical commands require the confirmation word. ArcSSH trusts the client's response, so grant write access only to trusted clients.
+
+Allow once covers a single invocation. Allow similar applies only in the active built-in conversation or external MCP session, for the same host, execution mode, action and target. For example, `systemctl restart demo` and `systemctl restart demo.service` are equivalent. This option covers selected service and container commands and absolute-path service scripts with unchanged arguments. Production hosts, critical operations and custom approval rules still require individual approval. Chats sharing an external MCP session also share its approvals.
+
+Clients without form support use the ArcSSH desktop dialog and require the desktop app to be running. Declining, cancelling or timing out stops the command without a second prompt.
 
 ---
 

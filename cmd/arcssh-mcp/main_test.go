@@ -359,7 +359,7 @@ func TestExplicitBridgeSurvivesHTTP401AndFullIdleHandshake(t *testing.T) {
 	}
 
 	// 3. Once the run activates the lease, the exact same persistent stdio transport executes tools normally.
-	endRun := lease.BeginRun(context.Background(), []string{"h1"}, false)
+	endRun := lease.BeginRun(context.Background(), []string{"h1"}, false, false)
 	defer endRun()
 	writeLine(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"arcssh_list_hosts","arguments":{}}}`)
 	if reply := readLine(); !strings.Contains(reply, `node-1`) || !strings.Contains(reply, `"isError":false`) {

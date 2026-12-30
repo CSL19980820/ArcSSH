@@ -421,7 +421,7 @@ export const zhCN = {
   'ai.readOnlyMode': '只读排查',
   'ai.readOnlyModeTip': '仅允许只读排查工具与安全查询命令',
   'ai.allowWritesMode': '允许修改',
-  'ai.allowWritesModeTip': '允许调用文件写入与变更命令（仍受策略与生产/高危审批拦截）',
+  'ai.allowWritesModeTip': '按主机权限修改，高危命令需确认',
   'ai.switchedReadOnly': '已切换为「只读排查」模式',
   'ai.switchedAllowWrites': '已切换为「允许修改」模式',
   'ai.modeGroupAria': '执行权限模式',

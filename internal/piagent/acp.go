@@ -897,7 +897,7 @@ func (r *Runtime) runACPSession(
 	// any initial MCP server handshake launched by session/new sees the live authorized run scope.
 	endRun := func() {}
 	if w.lease != nil {
-		endRun = w.lease.BeginRun(ctx, hostIDs, writes)
+		endRun = w.lease.BeginRun(ctx, hostIDs, writes, sameAppSession && canReuseNative)
 	}
 	defer endRun()
 

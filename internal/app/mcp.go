@@ -564,7 +564,7 @@ func (a *App) McpApprove(id, decision, confirmWord string) error {
 	if cleanID == "" {
 		return errors.New("审批请求 ID 不能为空")
 	}
-	if decision == "once" || decision == "hour" {
+	if decision == "once" || decision == "hour" || decision == "session" {
 		for _, req := range a.engine.Approvals.ListPending() {
 			if req.RequestID == cleanID && strings.TrimSpace(req.RequireConfirmWord) != "" {
 				if strings.TrimSpace(confirmWord) != strings.TrimSpace(req.RequireConfirmWord) {

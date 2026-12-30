@@ -949,6 +949,7 @@ export interface McpApprovalRequest {
   saferSuggestion?: string
   requireConfirmWord?: string
   allowTimed: boolean
+  sessionScope?: string
   createdAt: number
   expiresAt: number
 }

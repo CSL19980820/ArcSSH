@@ -349,7 +349,7 @@ func (s *riskState) words(ws []shellWord, in riskStdin, depth int, a *riskAcc) {
 	r := riskLookupRule(name)
 	if r == nil {
 		if strings.Contains(n.text, "/") {
-			a.add(riskHigh, "执行本地路径程序或脚本 ("+riskShort(n.text)+")，无法静态审计", "请先使用 cat 查看脚本内容确认安全后再执行")
+			a.add(riskHigh, "无法预判 "+riskShort(name)+" 会修改哪些内容", "请先核对程序来源或脚本内容")
 		} else {
 			a.add(riskMedium, "未收录的命令 "+riskShort(name)+"，默认按变更类操作审查", "")
 		}
@@ -401,7 +401,18 @@ func (s *riskState) applyRule(r *riskRule, c *riskCall, a *riskAcc) {
 			}
 		}
 	}
-	a.add(lvl, c.label+": "+riskLevelPhrase(lvl), r.safer)
+	reason := c.label + ": " + riskLevelPhrase(lvl)
+	switch c.label {
+	case "systemctl start":
+		reason = "将启动指定服务"
+	case "systemctl restart":
+		reason = "重启服务可能中断当前请求"
+	case "systemctl reload":
+		reason = "将重新加载服务配置"
+	case "systemctl stop":
+		reason = "停止后服务将不可用"
+	}
+	a.add(lvl, reason, r.safer)
 	if r.check != nil {
 		r.check(c, a)
 	}

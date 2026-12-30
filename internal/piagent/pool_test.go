@@ -311,7 +311,7 @@ func TestManagedPiTokenLeaseStrictIsolation(t *testing.T) {
 	}
 
 	// 2. Active run permits real tool calls within authorized scope.
-	endRun := lease.BeginRun(context.Background(), []string{"h1"}, false)
+	endRun := lease.BeginRun(context.Background(), []string{"h1"}, false, false)
 	if code := callBridge(toolCallBody); code != http.StatusOK {
 		t.Fatalf("expected active managed lease tools/call to return 200, got %d", code)
 	}

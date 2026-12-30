@@ -374,14 +374,14 @@ export function ContextTrigger({
       <button
         type="button"
         onClick={onClick}
-        aria-label={t('ai.ctxTitle')}
+        aria-label={m.hasAnyUsage ? t('ai.ctxTitle') + ' ' + label : t('ai.ctxTitle')}
         className={cn(
-          'inline-flex h-6 items-center gap-1.5 rounded-md border border-line-subtle bg-surface-2 px-2 font-mono text-[11px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-line hover:bg-hover hover:text-foreground',
+          'inline-flex h-8 items-center gap-1.5 rounded-md border border-line-subtle bg-surface-2 px-2 text-sm font-medium text-muted-foreground tabular-nums transition-colors hover:border-line hover:bg-hover hover:text-foreground @max-[360px]/composer:gap-1 @max-[360px]/composer:px-1.5',
           className
         )}
       >
-        <ContextRingIcon percent={m.exactUsagePercent} size={13} strokeWidth={2.4} />
-        <span>{label}</span>
+        <ContextRingIcon percent={m.exactUsagePercent} size={16} strokeWidth={2.4} />
+        <span className={m.hasAnyUsage ? '@max-[310px]/composer:sr-only' : '@max-[360px]/composer:sr-only'}>{label}</span>
       </button>
     </HoverCardTrigger>
   )

@@ -423,7 +423,7 @@ export const en: I18nDict = {
   'ai.readOnlyMode': 'Read-Only',
   'ai.readOnlyModeTip': 'Read-only diagnostics only',
   'ai.allowWritesMode': 'Allow Writes',
-  'ai.allowWritesModeTip': 'Allow write operations (still guarded by policies and approvals)',
+  'ai.allowWritesModeTip': 'Host permissions apply. High-risk commands require approval.',
   'ai.switchedReadOnly': 'Switched to Read-Only',
   'ai.switchedAllowWrites': 'Switched to Allow Writes',
   'ai.modeGroupAria': 'Execution permission mode',

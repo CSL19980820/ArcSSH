@@ -80,6 +80,7 @@ type scoped struct {
 // Between runs the lease stays inactive with zero host access and read-only mode so an idle
 // background agent can never invoke ArcSSH MCP tools outside an explicit user run.
 type PiTokenLease struct {
+	commands *mcpcore.CommandSession
 	srv      *Server
 	key      string
 	endpoint Endpoint
@@ -95,7 +96,7 @@ func (l *PiTokenLease) Endpoint() Endpoint {
 	return l.endpoint
 }
 
-func (l *PiTokenLease) BeginRun(runCtx context.Context, ids []string, writes bool) func() {
+func (l *PiTokenLease) BeginRun(runCtx context.Context, ids []string, writes, sameConversation bool) func() {
 	if l == nil || l.srv == nil {
 		return func() {}
 	}
@@ -117,12 +118,16 @@ func (l *PiTokenLease) BeginRun(runCtx context.Context, ids []string, writes boo
 	if prev, ok := l.srv.runs[l.key]; ok && prev.cancel != nil {
 		prev.cancel()
 	}
+	if !sameConversation || !writes || l.commands == nil {
+		l.commands = &mcpcore.CommandSession{}
+	}
 	l.srv.runs[l.key] = scoped{
 		caller: mcpcore.Caller{
-			Source:    "pi-agent",
-			Transport: "pi",
-			HostIDs:   slices.Clone(ids),
-			ReadOnly:  !writes,
+			CommandSession: l.commands,
+			Source:         "pi-agent",
+			Transport:      "pi",
+			HostIDs:        slices.Clone(ids),
+			ReadOnly:       !writes,
 		},
 		ctx:    ctx,
 		cancel: cancel,
@@ -190,6 +195,16 @@ func (l *PiTokenLease) Close() {
 	l.srv.mu.Unlock()
 }
 
+type bridgeSession struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
+	commands      *mcpcore.CommandSession
+	seen          time.Time
+	source        string
+	forms         bool
+	name, version string
+}
+
 type Server struct {
 	mu                       sync.RWMutex
 	dir                      string
@@ -201,7 +216,7 @@ type Server struct {
 	httpCfg                  model.McpHTTPConfig
 	external, token, httpErr string
 	runs                     map[string]scoped
-	sessions                 map[string]time.Time
+	sessions                 map[string]bridgeSession
 	diag                     []string
 	authFails                map[string]authFailRecord
 	configMu                 sync.Mutex
@@ -219,7 +234,7 @@ func New(ctx context.Context, dir string, e *mcpcore.Engine, maxEditMB func() in
 		maxEditMB: maxEditMB,
 		external:  token(),
 		runs:      map[string]scoped{},
-		sessions:  map[string]time.Time{},
+		sessions:  map[string]bridgeSession{},
 		diag:      make([]string, 0, maxDiagLogs),
 		authFails: map[string]authFailRecord{},
 	}
@@ -489,8 +504,27 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 				return
 			}
 			b.clearAuthFailures(clientIP)
+			reqSessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+			if r.Method == http.MethodDelete && httpMode {
+				b.mu.Lock()
+				s, found := b.sessions[reqSessionID]
+				if !found || s.source != caller.Source {
+					b.mu.Unlock()
+					http.Error(w, "Session not found", http.StatusNotFound)
+					return
+				}
+				delete(b.sessions, reqSessionID)
+				b.mu.Unlock()
+				s.cancel()
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if r.Method != "POST" {
-				w.Header().Set("Allow", "POST")
+				if httpMode {
+					w.Header().Set("Allow", "POST, DELETE")
+				} else {
+					w.Header().Set("Allow", "POST")
+				}
 				http.Error(w, "Method not allowed", 405)
 				return
 			}
@@ -515,15 +549,39 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 				http.Error(w, "Unauthorized", 401)
 				return
 			}
-			reqSessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
 			isInit := isInitializeRPC(raw)
+			streaming := false
 			if reqSessionID != "" && !isInit {
-				if !b.touchSession(reqSessionID) {
+				session, exists := b.touchSession(reqSessionID, caller.Source)
+				if !exists {
 					b.addDiag("rejected stale Mcp-Session-Id (404)")
 					http.Error(w, "Session not found", http.StatusNotFound)
 					return
 				}
 				w.Header().Set("Mcp-Session-Id", reqSessionID)
+				if caller.Source != "pi-agent" {
+					caller.CommandSession = session.commands
+					runCtx = session.ctx
+				}
+				if session.name != "" {
+					caller.ClientName, caller.ClientVersion = session.name, session.version
+				}
+				if session.forms && !caller.ReadOnly {
+					if b.engine.Approvals.HandleFormReply(reqSessionID, raw) {
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+						caller.Form = &mcpcore.FormChannel{Session: reqSessionID, Send: func(msg []byte) error {
+							streaming = true
+							w.Header().Set("Content-Type", "text/event-stream")
+							if _, err := fmt.Fprintf(w, "data: %s\n\n", msg); err != nil {
+								return err
+							}
+							return http.NewResponseController(w).Flush()
+						}}
+					}
+				}
 			}
 			requestCtx := r.Context()
 			if runCtx != nil {
@@ -539,11 +597,31 @@ func (b *Server) listen(addr, endpointPath string, httpMode bool) (*listener, er
 			}
 			result := b.engine.Handle(requestCtx, caller, raw)
 			if isInit && result != nil {
-				sid := b.createSession()
+				// 旧版 stdio 转发程序只读取整段 JSON，不能接收中途的表单请求。
+				canStream := httpMode || r.Header.Get("X-Arcssh-Form") == "1"
+				var init struct {
+					Params struct {
+						ClientInfo struct{ Name, Version string }
+					}
+				}
+				_ = json.Unmarshal(raw, &init)
+				info := init.Params.ClientInfo
+				sid := b.createSession(ctx, bridgeSession{
+					commands: &mcpcore.CommandSession{},
+					source:   caller.Source, name: info.Name, version: info.Version,
+					forms: caller.Source != "pi-agent" && canStream && mcpcore.SupportsForms(raw),
+				})
 				w.Header().Set("Mcp-Session-Id", sid)
 			}
 			if result == nil {
 				w.WriteHeader(202)
+				return
+			}
+			if streaming {
+				data, err := json.Marshal(result)
+				if err == nil {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+				}
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -781,7 +859,7 @@ func isSafeIdleMetadataRPC(raw []byte) bool {
 	}
 }
 
-func (b *Server) createSession() string {
+func (b *Server) createSession(ctx context.Context, session bridgeSession) string {
 	sid := token()
 	now := time.Now()
 	b.mu.Lock()
@@ -790,28 +868,33 @@ func (b *Server) createSession() string {
 		// Evict oldest session when reaching capacity.
 		var oldestID string
 		var oldestTime time.Time
-		for k, ts := range b.sessions {
-			if oldestID == "" || ts.Before(oldestTime) {
+		for k, session := range b.sessions {
+			if oldestID == "" || session.seen.Before(oldestTime) {
 				oldestID = k
-				oldestTime = ts
+				oldestTime = session.seen
 			}
 		}
 		if oldestID != "" {
+			b.sessions[oldestID].cancel()
 			delete(b.sessions, oldestID)
 		}
 	}
-	b.sessions[sid] = now
+	session.ctx, session.cancel = context.WithCancel(ctx)
+	session.seen = now
+	b.sessions[sid] = session
 	return sid
 }
 
-func (b *Server) touchSession(sid string) bool {
+func (b *Server) touchSession(sid, source string) (bridgeSession, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.sessions[sid]; !ok {
-		return false
+	s, ok := b.sessions[sid]
+	if !ok || s.source != source || s.ctx.Err() != nil {
+		return bridgeSession{}, false
 	}
-	b.sessions[sid] = time.Now()
-	return true
+	s.seen = time.Now()
+	b.sessions[sid] = s
+	return s, true
 }
 
 func (b *Server) Close() error {

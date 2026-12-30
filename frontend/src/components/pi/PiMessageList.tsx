@@ -1,13 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { toast } from 'sonner'
+import { ApprovalPrompt } from '@/components/mcp/McpApprovalDialog'
 import { useShallow } from 'zustand/react/shallow'
 import {
   Check,
-  Clock,
   Copy,
-  Loader2,
-  ShieldAlert,
-  XCircle
+  Loader2
 } from '@/components/icons'
 import {
   Conversation,
@@ -17,9 +14,6 @@ import {
 } from '@/components/ai-elements'
 import { localizeToolName } from '@/components/pi/acpTimeline'
 import { AssistantMessageBody } from '@/components/pi/AssistantMessageBody'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { StatusBadge } from '@/components/ui/status-badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useI18n, type I18nKey, type I18nVars } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
@@ -27,7 +21,7 @@ import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { isInlineDrawerApproval, useMcpStore } from '@/stores/mcpStore'
 import { usePiStore, type PiChatMessage } from '@/stores/piStore'
-import type { AiRunStatus, McpApprovalRequest } from '@/types/arcssh'
+import type { AiRunStatus } from '@/types/arcssh'
 
 const QUICK_PROMPTS_ZH = [
   '扫描并分析当前关联主机的异常监听端口与进程',
@@ -321,145 +315,6 @@ const ChatMessageCard = memo(function ChatMessageCard({
   )
 })
 
-/**
- * 抽屉行内紧凑审批卡片：仅承接来自内置 AI 助手、非生产主机、非高危的普通写操作。
- */
-const InlineApprovalCard = memo(function InlineApprovalCard({
-  req,
-  onRespond
-}: {
-  req: McpApprovalRequest
-  onRespond: (
-    requestId: string,
-    decision: 'once' | 'hour' | 'deny',
-    confirmWord?: string
-  ) => Promise<void>
-}) {
-  const { isZh, t } = useI18n()
-  const [now, setNow] = useState(Date.now())
-  const [busy, setBusy] = useState(false)
-  const [confirmInput, setConfirmInput] = useState('')
-
-  useEffect(() => {
-    setConfirmInput('')
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [req.requestId])
-
-  const remainSec = Math.max(0, Math.ceil((req.expiresAt - now) / 1000))
-  const urgent = remainSec <= 10
-  const canAllowTimed = Boolean(req.allowTimed && req.risk !== 'high_risk' && !req.isProduction)
-  const requiredWord = req.requireConfirmWord?.trim() || ''
-  const confirmReady = !requiredWord || confirmInput.trim() === requiredWord
-
-  const handleAction = async (decision: 'once' | 'hour' | 'deny') => {
-    if (busy) return
-    if (decision !== 'deny' && !confirmReady) {
-      toast.warning(
-        isZh
-          ? `请输入精确确认词「${requiredWord}」`
-          : `Type exact confirmation word "${requiredWord}"`
-      )
-      return
-    }
-    setBusy(true)
-    try {
-      await onRespond(req.requestId, decision, decision === 'deny' ? '' : confirmInput.trim())
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const isExternalTool = req.callerSource === 'pi-agent-external'
-  const cardTitle = isExternalTool
-    ? `${isZh ? '外部工具确认' : 'External Tool Approval'} · ${req.hostName || req.tool}`
-    : `${isZh ? '写操作确认' : 'Write Approval'} · ${req.hostName || req.hostId}`
-
-  return (
-    <div className="space-y-2 rounded-lg border border-warning/45 bg-[var(--status-warning-bg)] p-3 text-sm">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-warning">
-          <ShieldAlert className="size-4 shrink-0" />
-          <span className="truncate" title={cardTitle}>
-            {cardTitle}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="max-w-28 truncate font-mono text-[11px] text-info" title={req.tool}>
-            {req.tool}
-          </span>
-          <StatusBadge tone={urgent ? 'danger' : 'warning'} mono>
-            <Clock className="size-3" />
-            <span>{remainSec}s</span>
-          </StatusBadge>
-        </div>
-      </div>
-
-      {(req.reasons ?? []).length > 0 && (
-        <div className="text-xs text-foreground/90">{req.reasons.join('；')}</div>
-      )}
-
-      {req.saferSuggestion?.trim() && (
-        <div className="rounded-md border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-2.5 py-1.5 text-xs text-foreground">
-          <span className="font-medium text-info">{t('ai.saferPrefix')}</span>
-          <span className="font-mono">{req.saferSuggestion}</span>
-        </div>
-      )}
-
-      {requiredWord && (
-        <Input
-          value={confirmInput}
-          onChange={(e) => setConfirmInput(e.target.value)}
-          placeholder={t('ai.confirmWordPlaceholder', { word: requiredWord })}
-          className="h-7 font-mono text-xs"
-          autoComplete="off"
-        />
-      )}
-
-      <pre className="selectable max-h-28 overflow-auto rounded-md border border-line-subtle bg-terminal p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground">
-        {req.command || req.argumentsJson}
-      </pre>
-
-      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-        <Button
-          type="button"
-          size="sm"
-          variant="destructive"
-          disabled={busy}
-          onClick={() => void handleAction('deny')}
-        >
-          <XCircle className="size-3.5" />
-          <span>{t('ai.deny')}</span>
-        </Button>
-        {canAllowTimed && (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={busy || !confirmReady}
-            onClick={() => void handleAction('hour')}
-          >
-            <Clock className="size-3.5" />
-            <span>{isZh ? '1 小时放行' : 'Allow 1h'}</span>
-          </Button>
-        )}
-        <Button
-          type="button"
-          size="sm"
-          disabled={busy || !confirmReady}
-          onClick={() => void handleAction('once')}
-        >
-          <Check className="size-3.5" />
-          <span>{t('ai.approveOnce')}</span>
-        </Button>
-      </div>
-    </div>
-  )
-})
-
 export interface DrawerConversationAreaProps {
   open: boolean
   activeDriverReady: boolean
@@ -494,12 +349,7 @@ export const DrawerConversationArea = memo(function DrawerConversationArea({
       pendingQuestionsCount: s.pendingQuestions.length
     }))
   )
-  const { approvalQueue, respondApproval } = useMcpStore(
-    useShallow((s) => ({
-      approvalQueue: s.approvalQueue,
-      respondApproval: s.respondApproval
-    }))
-  )
+  const approvalQueue = useMcpStore((s) => s.approvalQueue)
 
   const inlineApprovals = useMemo(
     () => approvalQueue.filter((req) => isInlineDrawerApproval(req, hosts, open)),
@@ -567,7 +417,7 @@ export const DrawerConversationArea = memo(function DrawerConversationArea({
         )}
 
         {inlineApprovals.map((req) => (
-          <InlineApprovalCard key={req.requestId} req={req} onRespond={respondApproval} />
+          <ApprovalPrompt key={req.requestId} req={req} inline />
         ))}
       </ConversationContent>
 

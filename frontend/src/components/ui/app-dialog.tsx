@@ -196,8 +196,8 @@ export function AppModal({
 
         {hasFooter && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line-subtle px-4 py-2.5">
-            <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>
-            <div className="flex shrink-0 items-center gap-2">{footerRight}</div>
+            {footerLeft && <div className="flex min-w-0 items-center gap-2">{footerLeft}</div>}
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">{footerRight}</div>
           </div>
         )}
       </DialogContent>

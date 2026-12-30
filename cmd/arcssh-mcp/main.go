@@ -36,8 +36,11 @@ import (
 )
 
 type clientIdentity struct {
-	name    string
-	version string
+	commands      *mcpcore.CommandSession
+	name          string
+	version       string
+	forms         *stdioForms
+	supportsForms bool
 }
 
 type bridgeSession struct {
@@ -194,6 +197,8 @@ func peekClientRequest(raw []byte, cur *clientIdentity, sess *bridgeSession) {
 	if sess != nil {
 		sess.rememberInitialize(envelope.Params)
 	}
+	cur.supportsForms = mcpcore.SupportsForms(raw)
+	cur.commands = &mcpcore.CommandSession{}
 	var initP struct {
 		ClientInfo struct {
 			Name    string `json:"name"`
@@ -235,6 +240,9 @@ func sendBridgeHTTP(ctx context.Context, client *http.Client, ep mcpbridge.Endpo
 	req.Header.Set("Authorization", "Bearer "+ep.Token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if id.supportsForms && id.forms != nil {
+		req.Header.Set("X-Arcssh-Form", "1")
+	}
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
 	}
@@ -252,6 +260,10 @@ func sendBridgeHTTP(ctx context.Context, client *http.Client, ep mcpbridge.Endpo
 		return 0, nil, "", err
 	}
 	respSessionID = strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
+	if id.forms != nil && id.supportsForms && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		data, err := id.forms.readStream(ctx, client, ep, id, sessionID, resp.Body)
+		return resp.StatusCode, data, respSessionID, err
+	}
 	data, readErr := io.ReadAll(resp.Body)
 	if err := errors.Join(readErr, resp.Body.Close()); err != nil {
 		return resp.StatusCode, nil, respSessionID, err
@@ -267,6 +279,16 @@ func forwardHTTP(ctx context.Context, client *http.Client, ep mcpbridge.Endpoint
 	if sess != nil {
 		sess.ensureEndpoint(epKey)
 		usedID = sess.sessionID()
+		// 客户端可能在桌面启动之前已完成初始化，切回桌面时补上同一份能力声明。
+		if usedID == "" && id.supportsForms {
+			var head struct{ Method string }
+			if json.Unmarshal(raw, &head) == nil && head.Method == "tools/call" {
+				if err := sess.renew(ctx, client, ep, id, ""); err != nil {
+					return 0, nil, err
+				}
+				usedID = sess.sessionID()
+			}
+		}
 	}
 
 	status, data, respSID, err := sendBridgeHTTP(ctx, client, ep, raw, id, usedID)
@@ -300,8 +322,8 @@ func (w chunkWriter) Write(p []byte) (int, error) {
 }
 
 // standaloneEngine runs MCP tools directly against the local ArcSSH data directory
-// when the desktop app is not running. Any operation requiring desktop approval or
-// UI coordination fails closed with an actionable guidance message.
+// when the desktop app is not running. Commands can use client form approval.
+// Operations that still require desktop UI fail with actionable guidance.
 type standaloneEngine struct {
 	dir       string
 	store     *store.Store
@@ -333,6 +355,7 @@ func newStandaloneEngine(dir string) (*standaloneEngine, error) {
 	eng.Hosts = func() []model.HostSummary { return ro.ListHosts().Hosts }
 	eng.Groups = func() []model.Group { return ro.ListHosts().Groups }
 	eng.Secrets = ro.HostSecrets
+	eng.PseudonymizeEnabled = func() bool { return ro.AppPrefs().McpPseudonymize }
 	eng.ApprovalHandler = func(ctx context.Context, req model.McpApprovalRequest, timeoutSec int) (string, error) {
 		return "", errors.New("APPROVAL_DESKTOP_REQUIRED: 该操作需要人工确认，请先启动 ArcSSH 桌面端后重试")
 	}
@@ -385,13 +408,17 @@ func (s *standaloneEngine) handle(ctx context.Context, raw []byte, id clientIden
 		return unavailableBackend{dir: s.dir, reason: fmt.Sprintf("重新加载 MCP 策略失败: %v", err)}.handle(raw)
 	}
 	caller := mcpcore.Caller{
-		Source:        "external-mcp",
-		Transport:     "stdio",
-		ClientName:    id.name,
-		ClientVersion: id.version,
+		Source:         "external-mcp",
+		CommandSession: id.commands,
+		Transport:      "stdio",
+		ClientName:     id.name,
+		ClientVersion:  id.version,
 	}
 	if v, ok := os.LookupEnv("ARCSSH_MCP_ALLOW_WRITES"); ok && !mcpcore.AllowsWrites(v) {
 		caller.ReadOnly = true
+	}
+	if id.supportsForms && id.forms != nil {
+		return id.forms.standalone(ctx, s, caller, raw)
 	}
 	return s.engine.Handle(ctx, caller, raw)
 }
@@ -653,8 +680,8 @@ func (u unavailableBackend) one(raw []byte) any {
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
-		if json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == "2025-11-25" {
-			proto = "2025-11-25"
+		if json.Unmarshal(req.Params, &p) == nil && (p.ProtocolVersion == "2025-11-25" || p.ProtocolVersion == "2025-06-18") {
+			proto = p.ProtocolVersion
 		}
 		return ok(map[string]any{
 			"protocolVersion": proto,
@@ -694,11 +721,12 @@ func (u unavailableBackend) one(raw []byte) any {
 
 // scanLinesCtx reads non-empty JSON-RPC lines from in while allowing immediate
 // cancellation via ctx even if stdin is held open by Windows grandchild inheritance.
-func scanLinesCtx(ctx context.Context, in io.Reader) (<-chan []byte, <-chan error) {
-	lines := make(chan []byte, 1)
+func scanLinesCtx(ctx context.Context, in io.Reader, forms *stdioForms) (<-chan []byte, <-chan error) {
+	lines := make(chan []byte, mcpcore.MaxPendingApprovals)
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(lines)
+		defer forms.close()
 		scan := bufio.NewScanner(in)
 		scan.Buffer(make([]byte, 8192), model.EditRequestBytes(model.MaxEditFileSizeMB))
 		for scan.Scan() {
@@ -707,6 +735,9 @@ func scanLinesCtx(ctx context.Context, in io.Reader) (<-chan []byte, <-chan erro
 				continue
 			}
 			cp := append([]byte(nil), trimmed...)
+			if forms.route(cp) {
+				continue
+			}
 			select {
 			case lines <- cp:
 			case <-ctx.Done():
@@ -728,9 +759,9 @@ func runExplicitBridge(ctx context.Context, ep mcpbridge.Endpoint, in io.Reader,
 		Timeout:       12 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	var id clientIdentity
+	id := clientIdentity{forms: &stdioForms{out: out}}
 	sess := newBridgeSession()
-	lines, readErrCh := scanLinesCtx(ctx, in)
+	lines, readErrCh := scanLinesCtx(ctx, in, id.forms)
 	for {
 		select {
 		case <-ctx.Done():
@@ -816,9 +847,9 @@ func runDualMode(ctx context.Context, in io.Reader, out io.Writer) error {
 		return stand, initErr
 	}
 
-	var id clientIdentity
+	id := clientIdentity{forms: &stdioForms{out: out}}
 	sess := newBridgeSession()
-	lines, readErrCh := scanLinesCtx(ctx, in)
+	lines, readErrCh := scanLinesCtx(ctx, in, id.forms)
 	for {
 		select {
 		case <-ctx.Done():
@@ -839,6 +870,14 @@ func runDualMode(ctx context.Context, in io.Reader, out io.Writer) error {
 			if dataDir != "" {
 				if ep, ok := readBridgeFile(dataDir); ok {
 					status, data, err := forwardHTTP(ctx, client, ep, line, id, sess)
+					if err != nil && status != 0 {
+						// 桌面端已收到请求，响应中断时不能在独立模式重复执行。
+						resp := unavailableBackend{dir: dataDir, reason: "桌面端回复中断，执行结果未知，请先核对执行状态"}.handle(line)
+						if err := writeResponseValue(out, resp); err != nil {
+							return err
+						}
+						continue
+					}
 					if err == nil {
 						switch status {
 						case http.StatusAccepted:
