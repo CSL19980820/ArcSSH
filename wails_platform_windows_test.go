@@ -3,8 +3,10 @@
 package main
 
 import (
+	"arcssh/internal/paths"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"syscall"
@@ -195,5 +197,20 @@ func TestWindowsSingleInstanceForwardAndClose(t *testing.T) {
 	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), uintptr(unsafe.Pointer(winPtr)))
 	if hwnd != 0 {
 		t.Fatalf("expected message window to be destroyed, found hwnd=%#x", hwnd)
+	}
+}
+
+func TestPortableBrowserProfile(t *testing.T) {
+	dir := t.TempDir()
+	for _, mode := range []string{paths.ModeStandard, paths.ModePortable} {
+		opts := &options.App{}
+		applyPlatformOptions(opts, bootThemes["obsidian"], nil, paths.Resolution{Mode: mode, Dir: dir})
+		want := ""
+		if mode == paths.ModePortable {
+			want = filepath.Join(dir, "webview2")
+		}
+		if got := opts.Windows.WebviewUserDataPath; got != want {
+			t.Fatalf("%s: browser profile %q, want %q", mode, got, want)
+		}
 	}
 }

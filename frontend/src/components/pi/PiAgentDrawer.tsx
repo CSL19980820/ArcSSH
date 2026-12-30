@@ -47,7 +47,7 @@ import { useHostsStore } from '@/stores/hostsStore'
 import { computeEffectiveHostIds, usePiStore } from '@/stores/piStore'
 import {
   findLeafPane,
-  RESTORED_PLACEHOLDER_MARKER,
+  isPendingSessionId,
   useSessionsStore
 } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
@@ -88,7 +88,7 @@ const LazyPiSkillsManagerModal = lazy(() =>
 )
 
 const CONFIGURE_ACP_VALUE = '__configure_acp__'
-const DRAWER_MIN_WIDTH = 320
+const DRAWER_MIN_WIDTH = 360
 const DRAWER_DEFAULT_WIDTH = 420
 
 function clampDrawerWidth(val: number): number {
@@ -142,7 +142,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
     let key = ''
     for (let i = 0; i < s.sessions.length; i++) {
       const item = s.sessions[i]
-      if (item.isLocal || !item.hostId || item.error === RESTORED_PLACEHOLDER_MARKER) continue
+      if (item.isLocal || !item.hostId || isPendingSessionId(item.sessionId)) continue
       key += (key ? ',' : '') + item.hostId
     }
     return key
@@ -260,7 +260,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
   const [focusSignal, setFocusSignal] = useState(0)
   const [draggingWidth, setDraggingWidth] = useState(false)
 
-  const autoDetectedOnceRef = useRef(false)
+  const [initializing, setInitializing] = useState(true)
   const warmedDriverRef = useRef<string>('')
   const prevOpenRef = useRef<boolean>(open)
   const asideRef = useRef<HTMLElement | null>(null)
@@ -319,7 +319,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
     if (e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
-    widthDragStartRef.current = { x: e.clientX, w: drawerWidthRef.current }
+    widthDragStartRef.current = { x: e.clientX, w: asideRef.current!.offsetWidth }
     setDraggingWidth(true)
   }, [])
 
@@ -340,7 +340,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
       const next =
         e.key === 'Home'
           ? clampDrawerWidth(DRAWER_DEFAULT_WIDTH)
-          : clampDrawerWidth(drawerWidthRef.current + (e.key === 'ArrowLeft' ? 16 : -16))
+          : clampDrawerWidth(asideRef.current!.offsetWidth + (e.key === 'ArrowLeft' ? 16 : -16))
       drawerWidthRef.current = next
       if (asideRef.current) {
         asideRef.current.style.width = `${next}px`
@@ -386,15 +386,19 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
       : loadStatusAndConfig()
     void ensureConfig
       .then(() => {
-        if (!alive || autoDetectedOnceRef.current) return undefined
-        autoDetectedOnceRef.current = true
+        if (!alive) return undefined
         const curDrivers = usePiStore.getState().drivers
         if (curDrivers.length === 0) {
-          return autoDetectDrivers().catch(() => undefined)
+          return autoDetectDrivers()
         }
         return undefined
       })
-      .catch(() => {})
+      .catch((error) => {
+        if (alive) toast.error(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => {
+        if (alive) setInitializing(false)
+      })
     if (curState.sessions.length === 0 && !curState.sessionsLoading) {
       void loadSessions('').catch(() => {})
     }
@@ -413,11 +417,11 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
 
   // 仅当尚无可用驱动或手动打开 CLI 探测卡时按需拉取环境扫描（带 60s 后端缓存）
   useEffect(() => {
-    if (!open) return
+    if (!open || initializing) return
     if ((!activeDriverReady || envPanelManualOpen) && !envCheck) {
       void detectEnvironment().catch(() => {})
     }
-  }, [open, activeDriverReady, envPanelManualOpen, envCheck, detectEnvironment])
+  }, [open, initializing, activeDriverReady, envPanelManualOpen, envCheck, detectEnvironment])
 
   // 当抽屉打开或切换活跃驱动时，仅在尚未命中缓存时拉取模型，并对后台进程预热做按驱动去重
   useEffect(() => {
@@ -719,7 +723,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
     }
   }
 
-  const showEnvCard = !activeDriverReady || envPanelManualOpen || drivers.length === 0
+  const showEnvCard = !initializing && (!activeDriverReady || envPanelManualOpen || drivers.length === 0)
   const detectedTools = envCheck?.detectedTools ?? []
 
   const envCardNode = useMemo(() => {
@@ -920,7 +924,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
         aria-hidden={!open}
         style={{ width: `${drawerWidthRef.current}px` }}
         className={cn(
-          'relative h-full shrink-0 flex-col border-l border-line-subtle bg-surface-1 arc-pane-contain',
+          'relative h-full max-w-full flex-col border-l border-line-subtle bg-surface-1 arc-pane-contain md:min-w-[360px]',
           open ? 'flex' : 'hidden'
         )}
       >
@@ -944,7 +948,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
             <Bot className="size-4 shrink-0 text-brand" />
             <Select
               value={activeDriver?.id || CONFIGURE_ACP_VALUE}
-              disabled={running}
+              disabled={running || initializing}
               onValueChange={(v) => void handleDriverChange(v)}
             >
               <SelectTrigger
@@ -966,28 +970,32 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
               </SelectContent>
             </Select>
 
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={() => setEnvPanelManualOpen((v) => !v)}
-                  aria-label={t('ai.cliDetectionBtn')}
-                  className="shrink-0 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-                >
-                  <StatusBadge
-                    dot
-                    tone={!activeDriverReady ? 'warning' : needsAuth ? 'warning' : 'success'}
+            {initializing ? (
+              <Loader2 className="size-3.5 shrink-0 animate-spin" aria-label={t('common.loading')} />
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => setEnvPanelManualOpen((v) => !v)}
+                    aria-label={t('ai.cliDetectionBtn')}
+                    className="shrink-0 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
                   >
-                    {!activeDriverReady
-                      ? t('ai.driverNotReady')
-                      : needsAuth
-                        ? t('ai.driverNeedsLogin')
-                        : 'ACP'}
-                  </StatusBadge>
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>{t('ai.cliDetectionBtn')}</TooltipContent>
-            </Tooltip>
+                    <StatusBadge
+                      dot
+                      tone={!activeDriverReady ? 'warning' : needsAuth ? 'warning' : 'success'}
+                    >
+                      {!activeDriverReady
+                        ? t('ai.driverNotReady')
+                        : needsAuth
+                          ? t('ai.driverNeedsLogin')
+                          : 'ACP'}
+                    </StatusBadge>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{t('ai.cliDetectionBtn')}</TooltipContent>
+              </Tooltip>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
@@ -996,7 +1004,7 @@ const PiAgentDrawerInner = memo(function PiAgentDrawerInner({ open }: { open: bo
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  disabled={autoDetecting || running}
+                  disabled={initializing || autoDetecting || running}
                   onClick={() => void handleOneClickAutoDetect()}
                   aria-label={t('ai.rescanTools')}
                 >

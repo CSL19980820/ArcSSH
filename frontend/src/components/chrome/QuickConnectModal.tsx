@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 import { Check, Eye, EyeOff, FolderOpen, KeyRound, Lock, Zap } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { useI18n } from '@/lib/i18n'
-import { parseQuickConnect } from '@/lib/quickConnect'
+import { DEFAULT_SSH_PORT, parseQuickConnectDraft, parseQuickConnectPort } from '@/lib/quickConnect'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
@@ -41,49 +41,21 @@ const HOST_COLOR_OPTIONS: Array<{
   { value: 'purple', labelZh: '核心', labelEn: 'Core', dotClass: 'bg-env-purple' }
 ]
 
-interface InitialParsedFields {
-  host: string
-  port: string
-  username: string
-  authMethod: 'password' | 'key'
-  privateKeyPath: string
-}
-
-function parseInitialQuickInput(raw: string): InitialParsedFields {
-  const parsed = parseQuickConnect(raw)
-  if (parsed) {
-    return {
-      host: parsed.host,
-      port: String(parsed.port || 22),
-      username: parsed.username || 'root',
-      authMethod: parsed.identityFile ? 'key' : 'password',
-      privateKeyPath: parsed.identityFile || ''
-    }
-  }
-  return {
-    host: raw.trim(),
-    port: '22',
-    username: 'root',
-    authMethod: 'password',
-    privateKeyPath: ''
-  }
-}
-
 function QuickConnectModalInner() {
   const { t, isZh } = useI18n()
   const initialInput = useUiStore((s) => s.quickConnectInitialInput)
   const closeModal = useUiStore((s) => s.closeQuickConnectModal)
   const groups = useHostsStore((s) => s.groups)
 
-  const [initialSeed] = useState<InitialParsedFields>(() => parseInitialQuickInput(initialInput))
+  const [initialSeed] = useState(() => parseQuickConnectDraft(initialInput))
   const [quickLine, setQuickLine] = useState(initialInput)
-  const [host, setHost] = useState(() => initialSeed.host)
-  const [port, setPort] = useState(() => initialSeed.port)
-  const [username, setUsername] = useState(() => initialSeed.username)
-  const [authMethod, setAuthMethod] = useState<'password' | 'key'>(() => initialSeed.authMethod)
+  const [host, setHost] = useState(initialSeed?.host ?? '')
+  const [port, setPort] = useState(initialSeed?.port ?? String(DEFAULT_SSH_PORT))
+  const [username, setUsername] = useState(initialSeed?.username || 'root')
+  const [authMethod, setAuthMethod] = useState<'password' | 'key'>(initialSeed?.identityFile ? 'key' : 'password')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  const [privateKeyPath, setPrivateKeyPath] = useState(() => initialSeed.privateKeyPath)
+  const [privateKeyPath, setPrivateKeyPath] = useState(initialSeed?.identityFile ?? '')
   const [passphrase, setPassphrase] = useState('')
   const [showPassphrase, setShowPassphrase] = useState(false)
   const [saveHost, setSaveHost] = useState(false)
@@ -93,30 +65,29 @@ function QuickConnectModalInner() {
   const [connecting, setConnecting] = useState(false)
   const prevInitialInputRef = useRef(initialInput)
 
-  useEffect(() => {
-    if (prevInitialInputRef.current === initialInput) return
-    prevInitialInputRef.current = initialInput
-    setQuickLine(initialInput)
-    const parsed = parseInitialQuickInput(initialInput)
-    setHost(parsed.host)
-    setPort(parsed.port)
-    setUsername(parsed.username)
-    setAuthMethod(parsed.authMethod)
-    setPrivateKeyPath(parsed.privateKeyPath)
-  }, [initialInput])
+  const invalidLine = Boolean(quickLine.trim() && !host)
+  const parsedPort = parseQuickConnectPort(port)
+  const invalidPort = parsedPort === null
+  const focusQuickLine = !initialSeed || parseQuickConnectPort(initialSeed.port) === null
 
   const applyQuickLine = (raw: string) => {
     setQuickLine(raw)
-    const parsed = parseQuickConnect(raw)
+    const parsed = parseQuickConnectDraft(raw)
+    setHost(parsed?.host ?? '')
+    setPort(parsed?.port ?? String(DEFAULT_SSH_PORT))
     if (!parsed) return
-    setHost(parsed.host)
-    setPort(String(parsed.port || 22))
     if (parsed.username) setUsername(parsed.username)
     if (parsed.identityFile) {
       setAuthMethod('key')
       setPrivateKeyPath(parsed.identityFile)
     }
   }
+
+  useEffect(() => {
+    if (prevInitialInputRef.current === initialInput) return
+    prevInitialInputRef.current = initialInput
+    applyQuickLine(initialInput)
+  }, [initialInput])
 
   const handlePickKeyFile = async () => {
     try {
@@ -129,11 +100,10 @@ function QuickConnectModalInner() {
 
   const handleSubmit = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (connecting) return
+    if (connecting || invalidLine || invalidPort) return
 
     const trimmedHost = host.trim()
     const trimmedUser = username.trim()
-    const parsedPort = Number.parseInt(port.trim(), 10) || 22
 
     if (!trimmedHost) {
       toast.warning(isZh ? '请填写主机地址' : 'Please enter a host address')
@@ -141,10 +111,6 @@ function QuickConnectModalInner() {
     }
     if (!trimmedUser) {
       toast.warning(isZh ? '请填写用户名' : 'Please enter a username')
-      return
-    }
-    if (parsedPort < 1 || parsedPort > 65535) {
-      toast.warning(isZh ? '端口范围需在 1–65535 之间' : 'Port must be between 1 and 65535')
       return
     }
     if (authMethod === 'key' && !privateKeyPath.trim()) {
@@ -191,7 +157,7 @@ function QuickConnectModalInner() {
           <Button type="button" variant="secondary" size="lg" disabled={connecting} onClick={closeModal}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" form="quick-connect-form" size="lg" disabled={connecting}>
+          <Button type="submit" form="quick-connect-form" size="lg" disabled={connecting || invalidLine || invalidPort}>
             {connecting
               ? isZh
                 ? '连接中…'
@@ -205,37 +171,58 @@ function QuickConnectModalInner() {
     >
       <form id="quick-connect-form" onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         <SectionCard>
-          <SettingRow label={isZh ? '快速解析' : 'Quick Parse'}>
-            <Input
-              value={quickLine}
-              onChange={(e) => applyQuickLine(e.target.value)}
-              placeholder={
-                isZh
-                  ? 'root@10.0.0.12:2222 或 ssh -p 2222 admin@10.0.0.12'
-                  : 'root@10.0.0.12:2222 or ssh -p 2222 admin@10.0.0.12'
-              }
-              className={cn(SETTING_CONTROL_WIDTH.text, 'font-mono')}
-              autoFocus={!initialSeed.host}
-            />
+          <SettingRow label={isZh ? '快速解析' : 'Quick Parse'} htmlFor="quick-connect-line">
+            <div className={cn('space-y-1', SETTING_CONTROL_WIDTH.text)}>
+              <Input
+                id="quick-connect-line"
+                value={quickLine}
+                onChange={(e) => applyQuickLine(e.target.value)}
+                placeholder="root@10.0.0.12:2222"
+                className="font-mono"
+                aria-invalid={invalidLine}
+                aria-describedby={invalidLine ? 'quick-connect-line-error' : undefined}
+                autoFocus={focusQuickLine}
+              />
+              {invalidLine && (
+                <p id="quick-connect-line-error" role="alert" className="text-sm text-danger">
+                  {isZh ? '地址格式有误，可在下方填写' : 'Invalid address. Enter the host below.'}
+                </p>
+              )}
+            </div>
           </SettingRow>
 
           <SettingRow label={isZh ? '地址与端口' : 'Host & Port'}>
-            <div className={cn('flex items-center gap-2', SETTING_CONTROL_WIDTH.text)}>
-              <Input
-                value={host}
-                onChange={(e) => setHost(e.target.value)}
-                placeholder="10.0.0.12"
-                className="min-w-0 flex-1 font-mono"
-              />
-              <Input
-                type="number"
-                min={1}
-                max={65535}
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
-                placeholder="22"
-                className="w-20 shrink-0 font-mono tabular-nums"
-              />
+            <div className={cn('space-y-1', SETTING_CONTROL_WIDTH.text)}>
+              <div className="flex items-center gap-2">
+                <Input
+                  aria-label={isZh ? '主机地址' : 'Host'}
+                  value={host}
+                  onChange={(e) => {
+                    setQuickLine('')
+                    setHost(e.target.value)
+                  }}
+                  placeholder="10.0.0.12"
+                  className="min-w-0 flex-1 font-mono"
+                />
+                <Input
+                  aria-label={isZh ? '端口' : 'Port'}
+                  aria-invalid={invalidPort}
+                  aria-describedby={invalidPort ? 'quick-connect-port-error' : undefined}
+                  inputMode="numeric"
+                  value={port}
+                  onChange={(e) => {
+                    setQuickLine('')
+                    setPort(e.target.value)
+                  }}
+                  placeholder="22"
+                  className="w-20 shrink-0 font-mono tabular-nums"
+                />
+              </div>
+              {invalidPort && (
+                <p id="quick-connect-port-error" role="alert" className="text-sm text-danger">
+                  {isZh ? '端口须为 1–65535 的整数' : 'Enter a port from 1 to 65535.'}
+                </p>
+              )}
             </div>
           </SettingRow>
 
@@ -270,7 +257,7 @@ function QuickConnectModalInner() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={isZh ? '输入登录密码' : 'Enter password'}
-                  autoFocus={Boolean(initialSeed.host)}
+                  autoFocus={!focusQuickLine}
                   className="pr-8 font-mono"
                 />
                 <button
@@ -320,7 +307,7 @@ function QuickConnectModalInner() {
                     value={passphrase}
                     onChange={(e) => setPassphrase(e.target.value)}
                     placeholder={isZh ? '留空无口令' : 'Leave blank if none'}
-                    autoFocus={Boolean(initialSeed.host && initialSeed.privateKeyPath)}
+                    autoFocus={!focusQuickLine && Boolean(initialSeed?.identityFile)}
                     className="pr-8 font-mono"
                   />
                   <button

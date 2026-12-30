@@ -17,7 +17,6 @@ import {
   getCursorLogicalLine,
   inspectIdleShellPrompt,
   isPlainScannableInput,
-  registerTerminalIdleProbe,
   resolveWslDistroFromSession,
   verifyTerminalCommandEcho,
   type InputCompatIssue
@@ -39,10 +38,11 @@ import {
   subscribeTempHighlights,
   TerminalSemanticHighlighter
 } from '@/lib/terminalHighlighter'
-import { registerTerminal, type TerminalHandle } from '@/lib/terminalRegistry'
+import { getTerminal, registerTerminal, type TerminalHandle } from '@/lib/terminalRegistry'
+import { createTerminalOutput } from '@/components/terminal/terminalOutput'
 import { resolveEffectiveTerminalTheme } from '@/lib/themes'
 import { useHostsStore } from '@/stores/hostsStore'
-import { collectLeafPanes, isPendingSessionId, useSessionsStore } from '@/stores/sessionsStore'
+import { collectLeafPanes, isPendingSessionId, isReconnectOwner, useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
 import type {
@@ -127,13 +127,6 @@ const MAX_ASK_AI_LINES = 200
 const EMPTY_HIGHLIGHT_RULES: readonly TerminalHighlightRule[] = []
 const TERMINAL_WORD_SEPARATOR = " ()[]{}'\"`,;<>"
 
-const MAX_FRAME_WRITE_BYTES = 256 * 1024 // 单 rAF 帧写入上限 256 KiB
-const MICRO_DIRECT_WRITE_MAX_BYTES = 256 // 单键输入/短控制包在非大流窗口 0ms 零等帧直写
-const FAST_DIRECT_WRITE_MAX_BYTES = 4096 // 低频直写最大小包 4 KiB
-const FAST_DIRECT_WRITE_IDLE_MS = 8 // 小包空闲直写间隔阈值 8ms
-const BURST_WINDOW_MS = 32 // 大流量突发合批窗口，结束后恢复单键零等帧直写
-const BACKGROUND_THROTTLE_MS = 250 // 不可见标签低频合批消费间隔
-const BACKGROUND_MAX_BUFFER_BYTES = 128 * 1024 // 不可见标签积压上限 128 KiB
 const ACK_THRESHOLD_BYTES = 64 * 1024 // 每消费满 64 KiB 回发二进制流控 ACK
 const PASTE_CHUNK_BYTES = 16 * 1024 // 大粘贴分片大小 16 KiB
 const REMOTE_RESIZE_DEBOUNCE_MS = 70
@@ -223,22 +216,10 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
   const resolvedBindingsRef = useRef(resolvedBindings)
   resolvedBindingsRef.current = resolvedBindings
 
-  const isPrimaryReconnectPane = useSessionsStore((s) => {
-    if (!paneId) return true
-    const boundPaneIds: string[] = []
-    let focusedPaneForSession = ''
-    for (const tab of s.tabs) {
-      for (const leaf of collectLeafPanes(tab.root)) {
-        if (leaf.sessionId !== sessionId) continue
-        boundPaneIds.push(leaf.paneId)
-        if (tab.tabId === s.activeTabId && tab.focusedPaneId === leaf.paneId) {
-          focusedPaneForSession = leaf.paneId
-        }
-      }
-    }
-    if (boundPaneIds.length <= 1) return true
-    return (focusedPaneForSession || boundPaneIds[0]) === paneId
-  })
+  const isSessionDisconnected = sessionStatus === 'disconnected' || sessionStatus === 'error'
+  const isPrimaryReconnectPane = useSessionsStore((s) =>
+    !isSessionDisconnected || isReconnectOwner(s, sessionId, paneId)
+  )
 
   const hostTerminalThemeId = useHostsStore((s) =>
     hostId ? s.hosts.find((h) => h.id === hostId)?.terminalThemeId : undefined
@@ -383,7 +364,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
 
   const sendRawInput = useCallback((text: string) => {
     const sock = wsRef.current
-    if (!sock || sock.readyState !== WebSocket.OPEN || !text) return
+    if (!sock || sock.readyState !== WebSocket.OPEN || !text) return false
     const payload = utf8Encoder.encode(text)
     for (let offset = 0; offset < payload.byteLength; offset += PASTE_CHUNK_BYTES) {
       const chunk =
@@ -396,6 +377,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       sock.send(frame.buffer)
       if (payload.byteLength <= PASTE_CHUNK_BYTES) break
     }
+    return true
   }, [])
 
   const flushRemoteResize = useCallback((cols: number, rows: number) => {
@@ -643,9 +625,13 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     })
   }, [clearGhostSuggestion])
 
-  const broadcastIfNeeded = useCallback((payload: string) => {
+  const sendUserInput = useCallback((payload: string) => {
+    if (!sendRawInput(payload)) {
+      showQuickBadge(isZhRef.current ? '当前终端未就绪' : 'Terminal not ready')
+      return false
+    }
     const { paneId: curPaneId, shellId: curShellId } = latestRef.current
-    if (!payload || !isPaneInBroadcastTargets(curPaneId)) return
+    if (!isPaneInBroadcastTargets(curPaneId)) return true
     // 安全防护：检测到密码提示态时自动暂停实时广播，杜绝将明文密码误播进其他主机命令历史
     if (passwordPromptRef.current) {
       const now = Date.now()
@@ -653,10 +639,11 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         lastPasswordBroadcastToastRef.current = now
         toast.warning('检测到密码提示，已自动暂停本次实时广播输入', { duration: 2200 })
       }
-      return
+      return true
     }
     useSessionsStore.getState().sendBroadcastInput(payload, curShellId)
-  }, [])
+    return true
+  }, [sendRawInput, showQuickBadge])
 
   const commitCompletionItem = useCallback(
     (item: CommandCompletionItem) => {
@@ -702,12 +689,11 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
 
       if (payloadToSend) {
         clearGhostSuggestion()
-        sendRawInput(payloadToSend)
-        broadcastIfNeeded(payloadToSend)
+        if (!sendUserInput(payloadToSend)) inputLineRef.current = ''
       }
       termRef.current?.focus()
     },
-    [broadcastIfNeeded, clearGhostSuggestion, closeCompletionPopup, sendRawInput]
+    [clearGhostSuggestion, closeCompletionPopup, sendUserInput]
   )
 
   const deliverPastePayload = useCallback(
@@ -720,11 +706,10 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       inputLineRef.current = ''
       clearGhostSuggestion()
       closeCompletionPopup()
-      sendRawInput(payload)
-      broadcastIfNeeded(payload)
+      sendUserInput(payload)
       term?.focus()
     },
-    [broadcastIfNeeded, clearGhostSuggestion, closeCompletionPopup, sendRawInput]
+    [clearGhostSuggestion, closeCompletionPopup, sendUserInput]
   )
 
   const deliverSingleOrMultiPasteWithCompatGuard = useCallback(
@@ -1142,10 +1127,8 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           const toInsert = ev.altKey
             ? extractNextWordSegment(ghostSuggestionRef.current)
             : ghostSuggestionRef.current
-          if (toInsert) {
+          if (toInsert && sendUserInput(toInsert)) {
             inputLineRef.current += toInsert
-            sendRawInput(toInsert)
-            broadcastIfNeeded(toInsert)
             updateGhostSuggestion()
           }
           return false
@@ -1232,8 +1215,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         }
       }
 
-      sendRawInput(data)
-      broadcastIfNeeded(data)
+      if (!sendUserInput(data)) return
 
       if (term.buffer.active.type !== 'normal') {
         inputLineRef.current = ''
@@ -1346,7 +1328,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
 
       const sendCd = (targetPath: string) => {
         const cmd = `cd '${targetPath.replace(/'/g, "'\\''")}'\r`
-        // 安全铁律：反向目录同步绝不调用 broadcastIfNeeded，永不群发到广播终端
+        // 反向目录同步只发送给当前终端。
         sendRawInput(cmd)
         termRef.current?.focus()
       }
@@ -1425,8 +1407,6 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     if (!term) return
 
     let closed = false
-    let writeRafId = 0
-    let backgroundTimer: ReturnType<typeof setTimeout> | null = null
     let ackFlushTimer: ReturnType<typeof setTimeout> | null = null
 
     let unregisterHandle = () => {}
@@ -1436,6 +1416,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         fit: () => scheduleRafFit(true, false),
         focus: () => termRef.current?.focus(),
         sendInput: sendRawInput,
+        probeIdle: () => inspectIdleShellPrompt(termRef.current, inputLineRef.current, passwordPromptRef.current),
         clear: () => termRef.current?.clear(),
         openSearch: openSearchOverlay,
         zoomIn,
@@ -1448,14 +1429,6 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         }
       }
       unregisterHandle = registerTerminal(shellId, handle)
-      const unregisterIdleProbe = registerTerminalIdleProbe(shellId, () =>
-        inspectIdleShellPrompt(termRef.current, inputLineRef.current, passwordPromptRef.current)
-      )
-      const prevUnregisterHandle = unregisterHandle
-      unregisterHandle = () => {
-        unregisterIdleProbe()
-        prevUnregisterHandle()
-      }
       if (term.cols > 0 && term.rows > 0) updateTerminalDimensions(shellId, term.cols, term.rows)
     }
 
@@ -1475,13 +1448,8 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     const switchedSession = isReattach && prevAttachedSessionIdRef.current !== latestRef.current.sessionId
     highlighterRef.current?.reset()
 
-    let writeQueue: Uint8Array[] = []
-    let queueHead = 0
-    let queuedBytes = 0
     let pendingAckBytes = 0
     let flowAckActivated = false
-    let lastWriteAt = 0
-    let burstUntil = 0
 
     const ensureHighlighter = () => {
       if (highlighterRef.current) return highlighterRef.current
@@ -1525,7 +1493,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           ackFlushTimer = null
         }
         sendFlowAck(toAck)
-      } else if (flowAckActivated && queuedBytes === 0 && !ackFlushTimer) {
+      } else if (flowAckActivated && output.queuedBytes === 0 && !ackFlushTimer) {
         ackFlushTimer = setTimeout(() => {
           ackFlushTimer = null
           if (!closed && pendingAckBytes > 0) {
@@ -1538,7 +1506,6 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     }
 
     const commitWrite = (payload: Uint8Array, isBackground: boolean) => {
-      lastWriteAt = performance.now()
       if (!isBackground && payload.byteLength <= 512) {
         const tailBytes =
           payload.byteLength > 128 ? payload.subarray(payload.byteLength - 128) : payload
@@ -1562,86 +1529,12 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       term.write(outputPayload, () => onChunkParsed(writtenBytes))
     }
 
-    const scheduleBackgroundFlush = () => {
-      if (closed || backgroundTimer || queueHead >= writeQueue.length) return
-      backgroundTimer = setTimeout(() => {
-        backgroundTimer = null
-        if (!closed) flushWriteQueue(!latestRef.current.visible)
-      }, BACKGROUND_THROTTLE_MS)
-    }
-
-    const flushWriteQueue = (isBackground: boolean) => {
-      if (!isBackground) writeRafId = 0
-      if (closed || queueHead >= writeQueue.length) return
-
-      let payload: Uint8Array
-      const remainingCount = writeQueue.length - queueHead
-
-      if (queuedBytes <= MAX_FRAME_WRITE_BYTES) {
-        if (remainingCount === 1) {
-          payload = writeQueue[queueHead]
-        } else {
-          payload = new Uint8Array(queuedBytes)
-          let offset = 0
-          for (let i = queueHead; i < writeQueue.length; i += 1) {
-            payload.set(writeQueue[i], offset)
-            offset += writeQueue[i].byteLength
-          }
-        }
-        writeQueue.length = 0
-        queueHead = 0
-        queuedBytes = 0
-      } else {
-        payload = new Uint8Array(MAX_FRAME_WRITE_BYTES)
-        let offset = 0
-        let remaining = MAX_FRAME_WRITE_BYTES
-        while (remaining > 0 && queueHead < writeQueue.length) {
-          const head = writeQueue[queueHead]
-          if (head.byteLength <= remaining) {
-            payload.set(head, offset)
-            offset += head.byteLength
-            remaining -= head.byteLength
-            queueHead += 1
-          } else {
-            payload.set(head.subarray(0, remaining), offset)
-            writeQueue[queueHead] = head.subarray(remaining)
-            offset += remaining
-            remaining = 0
-          }
-        }
-        queuedBytes -= MAX_FRAME_WRITE_BYTES
-
-        if (queueHead >= writeQueue.length) {
-          writeQueue.length = 0
-          queueHead = 0
-        } else if (queueHead >= 64 && queueHead * 2 >= writeQueue.length) {
-          writeQueue = writeQueue.slice(queueHead)
-          queueHead = 0
-        }
-
-        if (queueHead < writeQueue.length) {
-          if (latestRef.current.visible) {
-            writeRafId = requestAnimationFrame(() => flushWriteQueue(false))
-          } else {
-            scheduleBackgroundFlush()
-          }
-        }
-      }
-
-      commitWrite(payload, isBackground)
-    }
-
-    flushVisibleRef.current = () => {
-      if (closed) return
-      if (backgroundTimer) {
-        clearTimeout(backgroundTimer)
-        backgroundTimer = null
-      }
-      burstUntil = 0
-      if (queueHead < writeQueue.length && !writeRafId) {
-        flushWriteQueue(false)
-      }
-    }
+    const output = createTerminalOutput({
+      isVisible: () => latestRef.current.visible,
+      write: commitWrite,
+      writeExit: (reason) => term.writeln(`\r\n\x1b[33m[${reason}]\x1b[0m`)
+    })
+    flushVisibleRef.current = output.flushVisible
 
     let activeSock: WebSocket | null = null
     let connectTimer: number | null = null
@@ -1677,9 +1570,12 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           term.write(`\r\n\x1b[32m──────── ${label} (${formatNowTime()}) ────────\x1b[0m\r\n`)
         }
         scheduleRafFit(true, true)
-        if (shellId) {
-          const queuedCmd = useSessionsStore.getState().consumePendingShellCommand(shellId)
-          if (queuedCmd) sendRawInput(queuedCmd)
+        if (shellId && getTerminal(shellId)?.sendInput === sendRawInput) {
+          try {
+            useSessionsStore.getState().flushPendingShellCommands(shellId, sendRawInput)
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err))
+          }
         }
       }
 
@@ -1688,40 +1584,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
         if (ev.data instanceof ArrayBuffer) {
           const view = new Uint8Array(ev.data)
           if (view.byteLength <= 1 || view[0] !== 0x00) return
-          const slice = view.subarray(1)
-
-          if (!latestRef.current.visible) {
-            writeQueue.push(slice)
-            queuedBytes += slice.byteLength
-            if (queuedBytes >= BACKGROUND_MAX_BUFFER_BYTES) {
-              if (backgroundTimer) {
-                clearTimeout(backgroundTimer)
-                backgroundTimer = null
-              }
-              flushWriteQueue(true)
-            } else {
-              scheduleBackgroundFlush()
-            }
-            return
-          }
-
-          const now = performance.now()
-          const queueIdle = queueHead >= writeQueue.length && !writeRafId
-          const canDirectWrite =
-            queueIdle &&
-            now >= burstUntil &&
-            (slice.byteLength <= MICRO_DIRECT_WRITE_MAX_BYTES ||
-              (slice.byteLength <= FAST_DIRECT_WRITE_MAX_BYTES &&
-                now - lastWriteAt > FAST_DIRECT_WRITE_IDLE_MS))
-
-          if (canDirectWrite) return commitWrite(slice, false)
-
-          if (slice.byteLength > FAST_DIRECT_WRITE_MAX_BYTES || !queueIdle) {
-            burstUntil = now + BURST_WINDOW_MS
-          }
-          writeQueue.push(slice)
-          queuedBytes += slice.byteLength
-          if (!writeRafId) writeRafId = requestAnimationFrame(() => flushWriteQueue(false))
+          output.enqueue(view.subarray(1))
           return
         }
 
@@ -1734,7 +1597,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
               setExitCode(typeof ctrl.code === 'number' ? ctrl.code : null)
               const reason = ctrl.reason || `终端已退出（代码 ${ctrl.code ?? 0}）`
               setExitReason(reason)
-              term.writeln(`\r\n\x1b[33m[${reason}]\x1b[0m`)
+              output.finish(reason)
             }
           } catch {
             // 忽略非 JSON 控制消息
@@ -1745,6 +1608,9 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       sock.onclose = () => {
         if (closed || activeSock !== sock) return
         if (wsRef.current === sock) wsRef.current = null
+        if (shellId && getTerminal(shellId)?.sendInput === sendRawInput) {
+          useSessionsStore.getState().cancelPendingServiceCommand(shellId)
+        }
         const sessionStillLive = latestRef.current.sessionStatus === 'connected'
         if (!receivedExitCtrl && ((!openedOnce && retryCount < 2) || (sessionStillLive && retryCount < 2))) {
           retryCount += 1
@@ -1769,12 +1635,11 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       flushVisibleRef.current = null
       if (connectTimer !== null) window.clearTimeout(connectTimer)
       if (retryTimer !== null) window.clearTimeout(retryTimer)
-      if (writeRafId) cancelAnimationFrame(writeRafId)
-      if (backgroundTimer) clearTimeout(backgroundTimer)
+      output.dispose()
       if (ackFlushTimer) clearTimeout(ackFlushTimer)
-      writeQueue.length = 0
-      queueHead = 0
-      queuedBytes = 0
+      if (activeSock && shellId && getTerminal(shellId)?.sendInput === sendRawInput) {
+        useSessionsStore.getState().cancelPendingServiceCommand(shellId)
+      }
       unregisterHandle()
       if (shellId) clearTerminalDimensions(shellId)
       if (activeSock) {
@@ -1899,23 +1764,19 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     performFit(true, false)
   }, [prefs, hostTerminalThemeId, tempHighlightScope, tempHighlightVersion, searchOpen, performFit, clearGhostSuggestion])
 
-  const isRestoredPlaceholder = useSessionsStore((s) => {
-    const sess = s.sessionById[sessionId]
-    return Boolean(sess && sess.status === 'disconnected' && sess.error === '__restored_placeholder__')
-  })
   const isPendingPlaceholder = isPendingSessionId(sessionId)
+  const isRestoredPlaceholder = isPendingPlaceholder && sessionStatus === 'disconnected'
   const isInitialConnecting = sessionStatus === 'connecting' && !wsUrl
   const isPendingFailed = isPendingPlaceholder && sessionStatus === 'error'
   const pendingErrorText = useSessionsStore((s) =>
     isPendingFailed ? s.sessionById[sessionId]?.error || '' : ''
   )
-  const isSessionDisconnected = sessionStatus === 'disconnected' || sessionStatus === 'error'
   const isShellMissingOrExited = !isSessionDisconnected && !isInitialConnecting && (exited || !wsUrl)
   const showDisconnectBanner = !isInitialConnecting && (isSessionDisconnected || exited || !wsUrl)
 
   useEffect(() => {
     // 本地终端、重启恢复占位态与握手失败占位态绝不自动抢跑重连
-    if (!isSessionDisconnected || !isPrimaryReconnectPane || isLocalSession || isRestoredPlaceholder || isPendingFailed) {
+    if (!isSessionDisconnected || !isPrimaryReconnectPane || isLocalSession || isPendingPlaceholder) {
       setAutoReconnectCountdown(null)
       if (sessionStatus === 'connected') {
         setAutoReconnectAttempt(0)
@@ -1971,8 +1832,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
     isPrimaryReconnectPane,
     sessionStatus,
     prefs.autoReconnect,
-    isRestoredPlaceholder,
-    isPendingFailed,
+    isPendingPlaceholder,
     isLocalSession,
     autoReconnectCancelled,
     autoReconnectAttempt,
@@ -2098,8 +1958,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
 
       const insertQuotedPath = (targetPath: string) => {
         const snippet = `${quoteShellPath(targetPath)} `
-        sendRawInput(snippet)
-        broadcastIfNeeded(snippet)
+        sendUserInput(snippet)
         termRef.current?.focus()
       }
 
@@ -2112,7 +1971,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
       }
       insertQuotedPath(remotePath)
     },
-    [broadcastIfNeeded, sendRawInput]
+    [sendUserInput]
   )
 
   const runSplitFromMenu = useCallback(async (direction: 'horizontal' | 'vertical') => {
@@ -2262,7 +2121,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
           autoReconnectCountdown={autoReconnectCountdown}
           exitReason={
             isRestoredPlaceholder
-              ? '已恢复上次会话拓扑（按 Enter 或点击右侧按钮按需连上）'
+              ? isZh ? '已恢复标签，尚未连接' : 'Tab restored. Not connected.'
               : isPendingFailed && pendingErrorText
                 ? pendingErrorText
                 : isLocalSession && !wsUrl
@@ -2444,8 +2303,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
               if (mode === 'paste') {
                 deliverPastePayload(fixedText)
               } else {
-                sendRawInput(fixedText)
-                broadcastIfNeeded(fixedText)
+                if (!sendUserInput(fixedText)) return
                 if (!passwordPromptRef.current && inputLineRef.current.length < 512) {
                   inputLineRef.current += fixedText
                 }
@@ -2458,8 +2316,7 @@ export const TerminalShellInstance = React.memo(function TerminalShellInstance({
               if (mode === 'paste') {
                 deliverPastePayload(rawText)
               } else {
-                sendRawInput(rawText)
-                broadcastIfNeeded(rawText)
+                if (!sendUserInput(rawText)) return
                 if (!passwordPromptRef.current && inputLineRef.current.length < 512) {
                   inputLineRef.current += rawText
                 }

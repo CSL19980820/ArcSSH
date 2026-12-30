@@ -19,6 +19,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { useI18n, type I18nKey } from '@/lib/i18n'
+import { useWorkspaceClose } from '@/lib/workspaceActions'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import {
@@ -29,12 +30,7 @@ import {
   useSessionsStore,
   type WorkspaceTab
 } from '@/stores/sessionsStore'
-import {
-  getDirtyEditorFiles,
-  saveAllDirtyEditors,
-  useUiStore,
-  type DirtyEditorFile
-} from '@/stores/uiStore'
+import { saveAllDirtyEditors, useUiStore } from '@/stores/uiStore'
 import type { HostSummary, SessionInfo } from '@/types/arcssh'
 import { AppModal, PromptDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
@@ -54,13 +50,6 @@ interface HostGroupProjection {
   isLocal: boolean
   osHint?: string
   tabs: Array<{ tab: WorkspaceTab; originalIdx: number }>
-}
-
-interface PendingCloseAction {
-  title: string
-  sessionIds: string[]
-  dirtyFiles: DirtyEditorFile[]
-  execute: () => Promise<void>
 }
 
 function statusDotClass(status?: string): string {
@@ -134,7 +123,7 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
   const [openMenuCount, setOpenMenuCount] = useState(0)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [renameTarget, setRenameTarget] = useState<{ tabId: string; value: string } | null>(null)
-  const [pendingClose, setPendingClose] = useState<PendingCloseAction | null>(null)
+  const { pendingClose, setPendingClose, runWithDirtyCheck } = useWorkspaceClose()
   const [closeBusy, setCloseBusy] = useState(false)
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null)
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null)
@@ -171,22 +160,6 @@ export const VerticalTabRail = memo(function VerticalTabRail() {
     })
     return groups
   }, [groupByHost, tabs, sessionById, hostMetaMap, t])
-
-  const runWithDirtyCheck = useCallback(
-    async (title: string, affectedSessionIds: string[], execute: () => Promise<void>) => {
-      if (affectedSessionIds.length === 0) {
-        await execute()
-        return
-      }
-      const dirtyFiles = getDirtyEditorFiles(affectedSessionIds)
-      if (dirtyFiles.length === 0) {
-        await execute()
-        return
-      }
-      setPendingClose({ title, sessionIds: affectedSessionIds, dirtyFiles, execute })
-    },
-    []
-  )
 
   const handleCloseTab = useCallback(
     async (tab: WorkspaceTab) => {

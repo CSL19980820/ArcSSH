@@ -1,3 +1,5 @@
+import type { IdleProbeResult } from '@/lib/inputCompat'
+
 /**
  * 模块级零重渲染终端实例注册表。
  * 供分屏切换、快捷键、多机广播与底部状态条直接调用，彻底替代全局 layoutTick 与跨组件回调。
@@ -10,8 +12,9 @@ export interface TerminalHandle {
   fit: () => void
   /** 聚焦终端输入 */
   focus: () => void
-  /** 向远端 PTY 发送输入文本 */
-  sendInput: (data: string) => void
+  /** 本地通道已接受输入才返回 true，不代表远端已执行。 */
+  sendInput: (data: string) => boolean
+  probeIdle?: () => IdleProbeResult
   /** 清空终端可视区与滚屏缓冲 */
   clear: () => void
   /** 打开或聚焦终端内查找栏 */
@@ -66,6 +69,19 @@ export function listRegisteredShellIds(): string[] {
   return Array.from(registry.keys())
 }
 
+export function probeTerminalIdleState(shellId: string): IdleProbeResult {
+  const fn = getTerminal(shellId)?.probeIdle
+  if (!fn) {
+    return {
+      ok: false,
+      reasonZh: '当前终端实例尚未就绪',
+      reasonEn: 'Terminal instance is not ready'
+    }
+  }
+  return fn()
+}
+
+
 export function fitTerminal(shellId: string): boolean {
   const handle = registry.get(shellId)
   if (!handle) return false
@@ -118,10 +134,22 @@ export function focusTerminal(shellId: string): boolean {
 
 export function sendInputToTerminal(shellId: string, data: string): boolean {
   if (!shellId || !data) return false
-  const handle = registry.get(shellId)
-  if (!handle) return false
-  handle.sendInput(data)
-  return true
+  return registry.get(shellId)?.sendInput(data) ?? false
+}
+
+export type BroadcastOutcome = 'sent' | 'unavailable' | 'unknown'
+
+/** 通道抛错时可能已经写入部分数据，不能当作明确未发送。 */
+export function deliverBroadcastInput(shellId: string, data: string, sessionId?: string): BroadcastOutcome {
+  const terminal = registry.get(shellId)
+  if (!terminal || !data || (sessionId && terminal.sessionId && sessionId !== terminal.sessionId)) {
+    return 'unavailable'
+  }
+  try {
+    return terminal.sendInput(data) ? 'sent' : 'unavailable'
+  } catch {
+    return 'unknown'
+  }
 }
 
 export function broadcastInputToTerminals(
@@ -135,11 +163,7 @@ export function broadcastInputToTerminals(
   for (const id of shellIds) {
     if (!id || id === excludeShellId || seen.has(id)) continue
     seen.add(id)
-    const handle = registry.get(id)
-    if (handle) {
-      handle.sendInput(data)
-      sent += 1
-    }
+    if (deliverBroadcastInput(id, data) === 'sent') sent += 1
   }
   return sent
 }

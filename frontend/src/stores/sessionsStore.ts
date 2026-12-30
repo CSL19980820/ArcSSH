@@ -11,16 +11,20 @@ import {
   saveWorkspaceTemplateBridge
 } from '@/components/terminal/terminalBackendBridge'
 import {
-  broadcastInputToTerminals,
+  deliverBroadcastInput,
   focusTerminal,
+  getTerminal,
+  probeTerminalIdleState,
   sendInputToTerminal,
   unregisterTerminal,
-  writeLocalToTerminal
+  writeLocalToTerminal,
+  type BroadcastOutcome
 } from '@/lib/terminalRegistry'
 import { useHostsStore } from '@/stores/hostsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore } from '@/stores/uiStore'
 import type {
+  HostSummary,
   LocalShellProfile,
   QuickConnectRequest,
   SessionInfo,
@@ -33,12 +37,13 @@ import type {
 export const MAX_PANES_PER_TAB = 6
 /** 关闭标签后悔栈最大容量 */
 export const MAX_CLOSED_TABS = 20
-/** 重启恢复占位会话的内部状态标记（绝不触发冷启动自动重连风暴） */
-export const RESTORED_PLACEHOLDER_MARKER = '__restored_placeholder__'
-/** 点击即跳标签的临时占位会话前缀（握手期间使用，避免卡住当前视图） */
-export const PENDING_SESSION_PREFIX = 'pending-sess-'
+/** 新连接和重启恢复都只有前端占位编号，连接失败后仍沿用该编号。 */
+const PENDING_SESSION_KIND = 'pending-sess'
+export const PENDING_SESSION_PREFIX = `${PENDING_SESSION_KIND}-`
 /** 错峰批量建连默认步长（毫秒） */
 export const STAGGERED_CONNECT_INTERVAL_MS = 90
+// 主机已连接但本地终端可能一直没有挂载，此时不会收到打开或关闭事件。
+const SERVICE_TERMINAL_READY_TIMEOUT_MS = 10_000
 
 export function isPendingSessionId(sessionId?: string | null): boolean {
   return Boolean(sessionId && sessionId.startsWith(PENDING_SESSION_PREFIX))
@@ -57,11 +62,18 @@ export type ActiveView = 'hosts' | 'session' | 'services'
 export type BroadcastMode = 'tab' | 'custom'
 export type BroadcastInputMode = 'realtime' | 'line'
 
+interface ContainerTarget {
+  runtimeName: string
+  containerId: string
+  preferredShell: string
+}
+
 export interface SplitLeafNode {
   type: 'leaf'
   paneId: string
   sessionId: string
   shellId: string
+  container?: ContainerTarget
 }
 
 export interface SplitBranchNode {
@@ -98,6 +110,7 @@ export type SerializedLayoutNode =
       isLocal?: boolean
       localShellId?: string
       lastCwd?: string
+      container?: ContainerTarget
     }
   | {
       type: 'split'
@@ -134,9 +147,77 @@ export interface SessionPaneState {
 
 export interface BroadcastState {
   enabled: boolean
+  /** 即使关闭和重开在同一次渲染内，也不能沿用上一次广播的内容。 */
+  generation: number
   mode: BroadcastMode
   targetPaneIds: string[]
   inputMode: BroadcastInputMode
+}
+
+export interface BroadcastTarget {
+  paneId: string
+  sessionId: string
+  shellId: string
+  hostName: string
+  key: string
+  isProduction: boolean
+  connected: boolean
+}
+
+export interface BroadcastScope {
+  tabId: string
+  broadcast: BroadcastState
+  targets: readonly BroadcastTarget[]
+}
+
+export type BroadcastReport = ReadonlyMap<string, BroadcastOutcome>
+
+// 重连和更换主机会保留窗格编号，不能沿用上一个终端的生产确认。
+const confirmedProduction = new Map<string, string>()
+
+export function markBroadcastProdPanesConfirmed(targets: readonly BroadcastTarget[]) {
+  for (const target of targets) confirmedProduction.set(target.paneId, target.key)
+}
+
+export function clearBroadcastProdConfirmations() {
+  confirmedProduction.clear()
+}
+
+export function requiresBroadcastConfirmation(target: BroadcastTarget) {
+  return target.isProduction && confirmedProduction.get(target.paneId) !== target.key
+}
+
+export function broadcastTarget(leaf: SplitLeafNode, session: SessionInfo | undefined, isProduction: boolean): BroadcastTarget {
+  return {
+    paneId: leaf.paneId,
+    sessionId: leaf.sessionId,
+    shellId: leaf.shellId,
+    hostName: session?.hostName || session?.host || '未知主机',
+    key: JSON.stringify([session?.hostId, leaf.sessionId, leaf.shellId || leaf.paneId]),
+    isProduction,
+    connected: session?.status === 'connected' && session.shells.some((shell) => shell.shellId === leaf.shellId)
+  }
+}
+
+/** 同一终端可能同时展示在多个窗格，选中任意一个都只投递一次。 */
+export function uniqueBroadcastTargets<T extends BroadcastTarget>(targets: readonly T[]): T[] {
+  const seen = new Set<string>()
+  return targets.filter((target) => {
+    if (seen.has(target.key)) return false
+    seen.add(target.key)
+    return true
+  })
+}
+
+export function broadcastRecipients(
+  targets: readonly BroadcastTarget[],
+  previous?: BroadcastReport
+) {
+  if (!previous) return targets
+  const pending = targets.filter((target) => previous.get(target.key) === 'unavailable')
+  if (pending.length) return pending
+  const unknown = targets.filter((target) => previous.get(target.key) === 'unknown')
+  return unknown.length ? unknown : targets.filter((target) => !previous.has(target.key))
 }
 
 export interface TargetDirNav {
@@ -185,6 +266,34 @@ export function collectLeafPanes(node: SplitNode): SplitLeafNode[] {
     out.push(...collectLeafPanes(child))
   }
   return out
+}
+
+// 同一份不可变布局只遍历一次，避免每个挂载中的终端反复扫描所有标签。
+const reconnectOwners = new WeakMap<WorkspaceTab[], {
+  first: Map<string, string>
+  focused: Map<string, SplitLeafNode>
+}>()
+
+export function isReconnectOwner(
+  { tabs, activeTabId }: Pick<SessionsState, 'tabs' | 'activeTabId'>,
+  sessionId: string,
+  paneId?: string
+): boolean {
+  if (!paneId) return true
+  let index = reconnectOwners.get(tabs)
+  if (!index) {
+    index = { first: new Map(), focused: new Map() }
+    for (const tab of tabs) {
+      for (const leaf of collectLeafPanes(tab.root)) {
+        if (!index.first.has(leaf.sessionId)) index.first.set(leaf.sessionId, leaf.paneId)
+        if (tab.focusedPaneId === leaf.paneId) index.focused.set(tab.tabId, leaf)
+      }
+    }
+    reconnectOwners.set(tabs, index)
+  }
+  const focused = activeTabId && index.focused.get(activeTabId)
+  const owner = focused && focused.sessionId === sessionId ? focused.paneId : index.first.get(sessionId)
+  return !owner || owner === paneId
 }
 
 export function countLeafPanes(node: SplitNode): number {
@@ -320,7 +429,12 @@ function serializeSplitNode(
       username: sess.username,
       isLocal: Boolean(sess.isLocal),
       localShellId: sess.isLocal ? sess.hostId.replace(/^local:/, '') : undefined,
-      lastCwd: trackedCwd || undefined
+      lastCwd: node.container ? undefined : trackedCwd || undefined,
+      container: node.container && {
+        runtimeName: node.container.runtimeName,
+        containerId: node.container.containerId,
+        preferredShell: node.container.preferredShell
+      }
     }
   }
   const children: SerializedLayoutNode[] = []
@@ -346,14 +460,98 @@ function serializeSplitNode(
 
 function collectSerializedLeaves(
   node: SerializedLayoutNode,
-  out: Array<Extract<SerializedLayoutNode, { type: 'leaf' }>> = []
-): Array<Extract<SerializedLayoutNode, { type: 'leaf' }>> {
+  out: Array<SerializedLeaf> = []
+): Array<SerializedLeaf> {
   if (node.type === 'leaf') {
     out.push(node)
     return out
   }
   for (const child of node.children) collectSerializedLeaves(child, out)
   return out
+}
+
+type SerializedLeaf = Extract<SerializedLayoutNode, { type: 'leaf' }>
+
+// 未知运行时在后端会被当作 docker。损坏的定位信息不能降级到另一种运行时或主机。
+function validRestoreTarget(leaf: SerializedLeaf): boolean {
+  const c = leaf.container
+  return c === undefined || Boolean(!leaf.isLocal && c &&
+    ['docker', 'podman', 'nerdctl'].includes(c.runtimeName) &&
+    typeof c.containerId === 'string' && /^[\w.-]{1,128}$/.test(c.containerId) &&
+    typeof c.preferredShell === 'string' && /^[\w./+:-]{0,64}$/.test(c.preferredShell))
+}
+
+function openContainer(sessionId: string, target: ContainerTarget, cols: number, rows: number) {
+  return backendApi.openContainerShell(
+    sessionId, target.runtimeName, target.containerId, target.preferredShell, cols, rows
+  )
+}
+
+// 恢复每个叶子时，后端先建立独立主机会话。容器未成功打开前不能把主终端交给窗格。
+async function attachContainer(session: SessionInfo, target?: ContainerTarget, cols = 100, rows = 30) {
+  if (!target) return session
+  try {
+    const shell = await openContainer(session.sessionId, target, cols, rows)
+    return { ...session, shells: [...session.shells, shell] }
+  } catch (err) {
+    await backendApi.closeSession(session.sessionId)
+    throw err
+  }
+}
+
+function restoredShellId(session: SessionInfo, container?: ContainerTarget) {
+  const shell = container ? session.shells.at(-1) : session.shells[0]
+  return shell?.shellId ?? ''
+}
+
+function hydrateLayout(
+  node: SerializedLayoutNode,
+  lookup: (leaf: SerializedLeaf) => SessionInfo | undefined
+): SplitNode | null {
+  if (node.type === 'leaf') {
+    const session = lookup(node)
+    if (!session) return null
+    return {
+      type: 'leaf',
+      paneId: nextId('pane'),
+      sessionId: session.sessionId,
+      shellId: restoredShellId(session, node.container),
+      ...(node.container && { container: node.container })
+    }
+  }
+  const children: SplitNode[] = []
+  const sizes: number[] = []
+  for (const [i, child] of node.children.entries()) {
+    const restored = hydrateLayout(child, lookup)
+    if (!restored) continue
+    children.push(restored)
+    if (node.sizes) sizes.push(node.sizes[i])
+  }
+  if (children.length < 2) return children[0] ?? null
+  return {
+    type: 'split',
+    splitId: nextId('split'),
+    direction: node.direction,
+    sizes: sizes.length ? normalizeSizes(sizes, children.length) : undefined,
+    children
+  }
+}
+
+function unopenedLayout(
+  node: SerializedLayoutNode,
+  opened: Map<SerializedLeaf, SessionInfo>
+): SerializedLayoutNode | null {
+  if (node.type === 'leaf') return opened.has(node) ? null : node
+  const children: SerializedLayoutNode[] = []
+  const sizes: number[] = []
+  for (const [i, child] of node.children.entries()) {
+    const remaining = unopenedLayout(child, opened)
+    if (!remaining) continue
+    children.push(remaining)
+    if (node.sizes) sizes.push(node.sizes[i])
+  }
+  if (children.length < 2) return children[0] ?? null
+  return { ...node, children, sizes: sizes.length ? normalizeSizes(sizes, children.length) : undefined }
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -630,9 +828,21 @@ function deriveTabSessionId(tab: WorkspaceTab | undefined): string | null {
   return focused?.sessionId ?? tab.primarySessionId ?? null
 }
 
-function deriveActiveSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
-  if (!activeTabId) return null
-  return deriveTabSessionId(tabs.find((t) => t.tabId === activeTabId))
+function activeFocus(
+  tabs: WorkspaceTab[],
+  activeTabId: string | null,
+  activeShellBySession: Record<string, string>
+) {
+  const tab = tabs.find((item) => item.tabId === activeTabId)
+  const leaf = tab && findLeafPane(tab.root, tab.focusedPaneId)
+  // 一个会话可以同时有主终端、容器和分屏，只有当前焦点窗格能决定输入目标。
+  return {
+    activeSessionId: leaf?.sessionId ?? tab?.primarySessionId ?? null,
+    activeShellBySession:
+      leaf && activeShellBySession[leaf.sessionId] !== leaf.shellId
+        ? { ...activeShellBySession, [leaf.sessionId]: leaf.shellId }
+        : activeShellBySession
+  }
 }
 
 function collectReferencedSessionIds(tabs: WorkspaceTab[]): Set<string> {
@@ -736,7 +946,9 @@ function collectAllPaneIds(tabs: WorkspaceTab[]): Set<string> {
   return ids
 }
 
-function createSingleLeafTab(sessionId: string, shellId: string, title?: string): WorkspaceTab {
+function createSingleLeafTab(
+  sessionId: string, shellId: string, title?: string, container?: ContainerTarget
+): WorkspaceTab {
   const paneId = nextId('pane')
   return {
     tabId: nextId('tab'),
@@ -747,7 +959,8 @@ function createSingleLeafTab(sessionId: string, shellId: string, title?: string)
       type: 'leaf',
       paneId,
       sessionId,
-      shellId
+      shellId,
+      ...(container && { container })
     },
     focusedPaneId: paneId,
     maximizedPaneId: null
@@ -786,7 +999,7 @@ export interface SessionsState {
     rows?: number,
     initialCommand?: string
   ) => Promise<SessionInfo>
-  connectHostsStaggered: (hostIds: string[], delayMs?: number) => Promise<void>
+  connectHostsStaggered: (hostIds: string[], options: ConnectHostOptions) => Promise<Map<string, unknown>>
 
   connectHost: (
     hostId: string,
@@ -799,10 +1012,13 @@ export interface SessionsState {
   ) => Promise<SessionInfo>
   duplicateSession: (sessionId: string, cols?: number, rows?: number) => Promise<SessionInfo>
   reconnectSession: (sessionId: string, cols?: number, rows?: number) => Promise<SessionInfo>
-  openSessionAtPath: (hostId: string, workDir?: string, autoCommand?: string) => Promise<void>
+  openSessionAtPath: (hostId: string, workDir?: string, autoCommand?: string) => Promise<string>
   consumePendingShellCommand: (shellId: string) => string | null
+  flushPendingShellCommands: (shellId: string, send: (command: string) => boolean) => void
+  cancelPendingServiceCommand: (shellId: string) => void
 
-  openExtraShell: (sessionId: string, cols?: number, rows?: number) => Promise<ShellInfo>
+  openExtraShell: (sessionId: string, cols?: number, rows?: number, container?: ContainerTarget) => Promise<ShellInfo>
+  reopenPaneShell: (paneId: string, cols?: number, rows?: number) => Promise<void>
   openContainerShellTab: (
     sessionId: string,
     runtimeName: string,
@@ -864,23 +1080,335 @@ export interface SessionsState {
   toggleBroadcastTarget: (paneId: string) => void
   setBroadcastTargets: (paneIds: string[]) => void
   setBroadcastInputMode: (inputMode: BroadcastInputMode) => void
-  sendBroadcastInput: (data: string, sourceShellId?: string) => number
+  sendBroadcastInput: (data: string, sourceShellId: string) => number
+  focusedCommandPane: () => SplitLeafNode | null
+  isCommandTargetOpen: (sessionId: string, shellId: string) => boolean
+  sendBroadcastLine: (data: string, scope: BroadcastScope, previous?: BroadcastReport, confirmed?: boolean) => BroadcastReport | null
 
   togglePane: (sessionId: string, pane: 'showFiles' | 'showMonitor') => void
   setPaneVisibility: (sessionId: string, pane: 'showFiles' | 'showMonitor', visible: boolean) => void
 }
 
-export const useSessionsStore = create<SessionsState>((set, get) => {
-  const cleanupOrphanSessions = async (candidateSessionIds: Iterable<string>) => {
-    const referenced = collectReferencedSessionIds(get().tabs)
-    const orphans: string[] = []
-    const seen = new Set<string>()
-    for (const sid of candidateSessionIds) {
-      if (!sid || seen.has(sid) || referenced.has(sid)) continue
-      seen.add(sid)
-      orphans.push(sid)
+export const useSessionsStore = create<SessionsState>((set, get, store) => {
+  const openingSessions = new Map<string, Promise<SessionInfo>>()
+  // 关闭请求返回前，会话快照和终端句柄可能仍然显示为已连接。
+  const closingSessions = new Set<string>()
+  const closingShells = new Set<string>()
+  // 自动重连、状态栏和窗格操作共用一次完整重连，包括分屏和容器的重新绑定。
+  const shareReconnect = (run: SessionsState['reconnectSession']): SessionsState['reconnectSession'] =>
+    (sessionId, cols, rows) => {
+      const opening = openingSessions.get(sessionId)
+      if (opening) return opening
+      const result = run(sessionId, cols, rows).finally(() => openingSessions.delete(sessionId))
+      openingSessions.set(sessionId, result)
+      return result
     }
-    await Promise.all(orphans.map((sid) => get().closeSession(sid).catch(() => {})))
+  // 连续按键期间复用收件人，终端通道和关闭状态仍在每次投递前读取。
+  let cachedTargets: {
+    tabs: WorkspaceTab[]
+    sessions: SessionsState['sessionById']
+    hosts: HostSummary[]
+    tabId: string | null
+    broadcast: BroadcastState
+    targets: BroadcastTarget[]
+  } | undefined
+  const currentBroadcastTargets = (s: SessionsState) => {
+    const { tabs, activeTabId: tabId, broadcast, sessionById: sessions } = s
+    const hosts = useHostsStore.getState().hosts
+    if (cachedTargets && cachedTargets.tabs === tabs && cachedTargets.sessions === sessions &&
+        cachedTargets.hosts === hosts && cachedTargets.tabId === tabId && cachedTargets.broadcast === broadcast) {
+      return cachedTargets.targets
+    }
+    const prod = new Set(hosts.filter((host) => host.isProduction).map((host) => host.id))
+    const allowed = broadcast.mode === 'custom' ? new Set(broadcast.targetPaneIds) : null
+    const selected: BroadcastTarget[] = []
+    for (const tab of tabs) {
+      if (!allowed && tab.tabId !== tabId) continue
+      for (const leaf of collectLeafPanes(tab.root)) {
+        if (allowed && !allowed.has(leaf.paneId)) continue
+        const session = sessions[leaf.sessionId]
+        selected.push(broadcastTarget(leaf, session, prod.has(session?.hostId)))
+      }
+    }
+    const targets = uniqueBroadcastTargets(selected)
+    cachedTargets = { tabs, sessions, hosts, tabId, broadcast, targets }
+    return targets
+  }
+  const canBroadcast = (target: BroadcastTarget) =>
+    target.connected && !closingSessions.has(target.sessionId) && !closingShells.has(target.shellId)
+  const endBroadcast = () => {
+    clearBroadcastProdConfirmations()
+    cachedTargets = undefined
+  }
+  const pruneBroadcast = (broadcast: BroadcastState, tabs: WorkspaceTab[], valid: Set<string>) => {
+    if (!tabs.length) {
+      endBroadcast()
+      return { ...broadcast, enabled: false, targetPaneIds: [] }
+    }
+    return { ...broadcast, targetPaneIds: broadcast.targetPaneIds.filter((id) => valid.has(id)) }
+  }
+  // 容器与主机共享会话，不能用标签名或排列顺序区分它们。
+  const containerShells = new Map<string, ContainerTarget>()
+  const isHostShell = (session: SessionInfo, shellId: string) => {
+    const owner = getTerminal(shellId)?.sessionId
+    return Boolean(shellId) && !closingShells.has(shellId) && (!owner || owner === session.sessionId) &&
+      !containerShells.has(shellId) && session.shells.some((shell) => shell.shellId === shellId)
+  }
+  let pendingService: {
+    shellId: string
+    deliver: (send: (command: string) => boolean) => void
+    fail: (error: unknown) => void
+  } | null = null
+
+  const beginShellClose = (shellId: string) => {
+    closingShells.add(shellId)
+    if (pendingService?.shellId === shellId) pendingService.fail(new Error('终端正在关闭，命令未发送'))
+  }
+
+  const checkTerminalInput = (shellId: string) => {
+    const probe = probeTerminalIdleState(shellId)
+    if (probe.busy) throw new Error(probe.reasonZh)
+  }
+
+  const activeWorkspacePane = () => {
+    const s = get()
+    const view = useUiStore.getState().activeView
+    if (
+      s.activeView !== 'session' ||
+      view === 'tunnels' || view === 'keychain' || view === 'logs' || view === 'sftp-dual'
+    ) return null
+    const tab = s.tabs.find((item) => item.tabId === s.activeTabId)
+    return tab && findLeafPane(tab.root, tab.focusedPaneId)
+  }
+
+  const watchServiceSelection = (check: () => void) => {
+    const unsubscribeSession = store.subscribe(check)
+    const unsubscribeView = useUiStore.subscribe(check)
+    return () => {
+      unsubscribeSession()
+      unsubscribeView()
+    }
+  }
+
+  // 显式服务命令只等当前前台窗格的首次就绪，不进入可跨标签恢复的启动命令队列。
+  const waitForServicePane = (leaf: SplitLeafNode, command: string) => new Promise<void>((resolve, reject) => {
+    const tabId = get().activeTabId
+    const { sessionId, shellId, paneId } = leaf
+    const hostId = get().sessionById[sessionId].hostId
+    const stillSelected = () => {
+      const selected = activeWorkspacePane()
+      const live = get().sessionById[sessionId]
+      return get().activeTabId === tabId && selected?.paneId === paneId &&
+        selected.sessionId === sessionId && selected.shellId === shellId &&
+        live?.status === 'connected' && live.hostId === hostId &&
+        isHostShell(live, shellId)
+    }
+    const cleanup = () => {
+      clearTimeout(timeout)
+      stopWatching()
+      pendingService = null
+    }
+    const fail = (error: unknown) => {
+      cleanup()
+      reject(error)
+    }
+    const stopWatching = watchServiceSelection(() => {
+      if (!stillSelected()) fail(new Error('目标终端已切换或断开，命令未发送'))
+    })
+    const timeout = setTimeout(
+      () => fail(new Error('终端未就绪，命令未发送')),
+      SERVICE_TERMINAL_READY_TIMEOUT_MS
+    )
+    pendingService = {
+      shellId,
+      fail,
+      deliver: (send) => {
+        if (!stillSelected()) return fail(new Error('目标终端已切换，命令未发送'))
+        // 进入发送后只能以通道返回值为准，切换焦点不能把未知回执改写成“未发送”。
+        cleanup()
+        try {
+          checkTerminalInput(shellId)
+          if (send(command)) resolve()
+          else reject(new Error('终端未就绪，命令未发送'))
+        } catch (error) {
+          reject(error)
+        }
+      }
+    }
+  })
+
+  const releaseShell = (sessionId: string, shellId: string) => {
+    containerShells.delete(shellId)
+    unregisterTerminal(shellId)
+    get().consumePendingShellCommand(shellId)
+    useTelemetryStore.getState().removeShellCwd(sessionId, shellId)
+  }
+
+  const hasSessionPane = (sessionId: string) => {
+    const state = get()
+    return (
+      Boolean(state.sessionById[sessionId]) &&
+      state.tabs.some((tab) =>
+        collectLeafPanes(tab.root).some((leaf) => leaf.sessionId === sessionId)
+      )
+    )
+  }
+
+  const cleanupRemovedPanes = async (removed: SplitLeafNode[]) => {
+    const { tabs, sessionById } = get()
+    const sessionsInUse = collectReferencedSessionIds(tabs)
+    const shellsInUse = collectReferencedShellIds(tabs)
+    const closeSessions = new Set<string>()
+    const closeShells = new Map<string, string>()
+    for (const { sessionId, shellId } of removed) {
+      if (!sessionsInUse.has(sessionId)) {
+        closeSessions.add(sessionId)
+        continue
+      }
+      // 主终端由会话负责，即使只剩容器标签也不能提前关闭。
+      const owner = sessionById[sessionId]
+      if (shellId && !shellsInUse.has(shellId) && owner?.shells.some((sh, i) => i > 0 && sh.shellId === shellId)) {
+        closeShells.set(shellId, sessionId)
+      }
+    }
+    const results = await Promise.allSettled([
+      ...Array.from(closeSessions, (sid) => get().closeSession(sid)),
+      ...Array.from(closeShells, ([shellId, sid]) => get().closeShell(sid, shellId))
+    ])
+    const failures = results.filter((result) => result.status === 'rejected')
+    if (failures.length === 1) throw failures[0].reason
+    if (failures.length > 1) {
+      throw new Error(failures.map(({ reason }) =>
+        reason instanceof Error ? reason.message : String(reason)
+      ).join('\n'))
+    }
+  }
+
+  const closeTabs = async (removed: WorkspaceTab[], fallbackTabId: string | null) => {
+    if (!removed.length) return
+    const state = get()
+    const cwdByShell = useTelemetryStore.getState().cwdByShell
+    const removedIds = new Set(removed.map((tab) => tab.tabId))
+    const tabs = state.tabs.filter((tab) => !removedIds.has(tab.tabId))
+    const activeTabId = state.activeTabId && !removedIds.has(state.activeTabId)
+      ? state.activeTabId
+      : fallbackTabId
+    const closed: ClosedTabSnapshot[] = []
+    for (const tab of removed) {
+      const layout = serializeSplitNode(tab.root, state.sessionById, cwdByShell)
+      if (layout) {
+        closed.unshift({
+          id: nextId('closed'),
+          title: tab.title,
+          pinned: false,
+          viewMode: tab.viewMode,
+          layout,
+          closedAt: Date.now()
+        })
+      }
+    }
+    const validPaneIds = collectAllPaneIds(tabs)
+    set({
+      tabs,
+      activeTabId,
+      ...activeFocus(tabs, activeTabId, state.activeShellBySession),
+      activeView: !activeTabId && state.activeView === 'session' ? 'hosts' : state.activeView,
+      closedTabsStack: [...closed, ...state.closedTabsStack].slice(0, MAX_CLOSED_TABS),
+      broadcast: pruneBroadcast(state.broadcast, tabs, validPaneIds)
+    })
+    await cleanupRemovedPanes(removed.flatMap((tab) => collectLeafPanes(tab.root)))
+  }
+
+  const restoring = new Map<string, Promise<boolean>>()
+
+  const restoreTab = async (snapshot: ClosedTabSnapshot) => {
+    const leaves = collectSerializedLeaves(snapshot.layout)
+    // 按原窗格关联成功的会话，同一主机也可能占用多个不同位置。
+    const opened = new Map<SerializedLeaf, SessionInfo>()
+    let failure: unknown
+    for (const [i, leaf] of leaves.entries()) {
+      if (i > 0) await sleepMs(STAGGERED_CONNECT_INTERVAL_MS)
+      try {
+        if (!validRestoreTarget(leaf)) throw new Error('容器定位信息无效')
+        const session = leaf.isLocal
+          ? await openLocalTerminalBridge(leaf.localShellId || '', leaf.lastCwd || '')
+          : await attachContainer(await backendApi.connectHost(leaf.hostId), leaf.container)
+        opened.set(leaf, session)
+      } catch (err) {
+        failure ??= err
+      }
+    }
+    if (!opened.size) throw failure ?? new Error('工作区没有可恢复的终端')
+
+    const liveRoot = hydrateLayout(snapshot.layout, (leaf) => opened.get(leaf))
+    if (!liveRoot) return false
+    const remaining = opened.size === leaves.length ? null : unopenedLayout(snapshot.layout, opened)
+    const liveLeaves = collectLeafPanes(liveRoot)
+    const restoredTab: WorkspaceTab = {
+      tabId: nextId('tab'),
+      primarySessionId: liveLeaves[0].sessionId,
+      title: snapshot.title,
+      pinned: Boolean(snapshot.pinned),
+      viewMode: snapshot.viewMode ?? 'split',
+      root: liveRoot,
+      focusedPaneId: liveLeaves[0].paneId,
+      maximizedPaneId: null
+    }
+
+    set((s) => {
+      const nextSessions = [...s.sessions]
+      const nextById = { ...s.sessionById }
+      const nextActiveShells = { ...s.activeShellBySession }
+      const nextPanes = { ...s.panesBySession }
+      const nextPending = { ...s.pendingCmdByShell }
+      for (const [leaf, session] of opened) {
+        const shellId = restoredShellId(session, leaf.container)
+        if (leaf.container) containerShells.set(shellId, leaf.container)
+        syncSessionShellCwds(session)
+        nextSessions.push(session)
+        nextById[session.sessionId] = session
+        nextActiveShells[session.sessionId] = shellId
+        nextPanes[session.sessionId] = {
+          showFiles: !session.isLocal,
+          showMonitor: false
+        }
+        const sessionSeedCwd = resolveShellSeedCwd(session)
+        if (
+          !session.isLocal && !leaf.container &&
+          leaf.lastCwd &&
+          leaf.lastCwd.startsWith('/') &&
+          leaf.lastCwd !== sessionSeedCwd &&
+          shellId
+        ) {
+          nextPending[shellId] = `cd '${leaf.lastCwd.replace(/'/g, "'\\''")}'\r`
+        }
+      }
+      const closedTabsStack = s.closedTabsStack.flatMap((item) => {
+        if (item.id !== snapshot.id) return [item]
+        return remaining ? [{ ...item, layout: remaining }] : []
+      })
+      return {
+        closedTabsStack,
+        sessions: nextSessions,
+        sessionById: nextById,
+        tabs: [...s.tabs, restoredTab],
+        activeTabId: restoredTab.tabId,
+        activeSessionId: restoredTab.primarySessionId,
+        activeView: 'session',
+        activeShellBySession: nextActiveShells,
+        panesBySession: nextPanes,
+        pendingCmdByShell: nextPending
+      }
+    })
+    return true
+  }
+
+  const openLayout = (snapshot: ClosedTabSnapshot) => {
+    const pending = restoring.get(snapshot.id)
+    if (pending) return pending
+    const request = restoreTab(snapshot).finally(() => restoring.delete(snapshot.id))
+    restoring.set(snapshot.id, request)
+    return request
   }
 
   return {
@@ -894,6 +1422,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     panesBySession: {},
     broadcast: {
       enabled: false,
+      generation: 0,
       mode: 'tab',
       targetPaneIds: [],
       inputMode: 'realtime'
@@ -945,21 +1474,16 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       return info
     },
 
-    connectHostsStaggered: async (hostIds, delayMs = STAGGERED_CONNECT_INTERVAL_MS) => {
-      const uniqueIds = Array.from(new Set(hostIds.filter(Boolean)))
-      if (uniqueIds.length === 0) return
-      const tasks: Array<Promise<unknown>> = []
-      for (let i = 0; i < uniqueIds.length; i += 1) {
-        if (i > 0 && delayMs > 0) {
-          await sleepMs(delayMs)
-        }
-        tasks.push(
-          get()
-            .connectHost(uniqueIds[i], { reuseExisting: true })
-            .catch(() => {})
-        )
+    connectHostsStaggered: async (hostIds, options) => {
+      // 每次请求发出后立即接管失败，避免等待下一台时出现未处理的拒绝。
+      const failures = new Map<string, unknown>()
+      const tasks: Promise<SessionInfo | void>[] = []
+      for (const id of new Set(hostIds.filter(Boolean))) {
+        if (tasks.length) await sleepMs(STAGGERED_CONNECT_INTERVAL_MS)
+        tasks.push(get().connectHost(id, options).catch(error => { failures.set(id, error) }))
       }
-      await Promise.allSettled(tasks)
+      await Promise.all(tasks)
+      return failures
     },
 
     initEvents: () => {
@@ -1079,7 +1603,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         return info
       }
 
-      const pendingSessionId = nextId('pending-sess')
+      const pendingSessionId = nextId(PENDING_SESSION_KIND)
       const pendingInfo: SessionInfo = {
         sessionId: pendingSessionId,
         hostId,
@@ -1117,16 +1641,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }))
 
       try {
-        const info = await requestConnect()
+        const request = requestConnect()
+        openingSessions.set(pendingSessionId, request)
+        const info = await request
         const primaryShellId = info.shells[0]?.shellId ?? ''
 
-        const curState = get()
-        const stillExists =
-          Boolean(curState.sessionById[pendingSessionId]) &&
-          curState.tabs.some((tab) =>
-            collectLeafPanes(tab.root).some((leaf) => leaf.sessionId === pendingSessionId)
-          )
-        if (!stillExists) {
+        if (!hasSessionPane(pendingSessionId)) {
           // 用户在握手期间主动关闭了占位标签：立即释放刚建好的后端会话，防止连接泄漏
           void backendApi.closeSession(info.sessionId).catch(() => {})
           return info
@@ -1186,6 +1706,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }
         })
         throw err
+      } finally {
+        openingSessions.delete(pendingSessionId)
       }
     },
 
@@ -1237,7 +1759,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       })
     },
 
-    reconnectSession: async (sessionId, cols, rows) => {
+    reconnectSession: shareReconnect(async (sessionId, cols, rows) => {
+      if (closingSessions.has(sessionId)) throw new Error('会话正在关闭')
       const prevSession = get().sessionById[sessionId]
       if (!prevSession) throw new Error('会话不存在')
 
@@ -1254,10 +1777,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         ''
 
       // 分支 A：本地终端、挂起失败占位或重启恢复占位（后端尚无对应 sessionId），原地拉起新会话并无缝替换
-      const isPlaceholder =
-        isPendingSessionId(sessionId) ||
-        (prevSession.status === 'disconnected' && prevSession.error === RESTORED_PLACEHOLDER_MARKER)
-      if (prevSession.isLocal || isPlaceholder) {
+      if (prevSession.isLocal || isPendingSessionId(sessionId)) {
         set((s) => {
           const cur = s.sessionById[sessionId]
           if (!cur) return s
@@ -1268,23 +1788,34 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }
         })
         try {
-          const renewed = prevSession.isLocal
-            ? await openLocalTerminalBridge(
+          const request = prevSession.isLocal
+            ? openLocalTerminalBridge(
                 prevSession.hostId.replace(/^local:/, ''),
                 prevCwd,
                 safeCols,
                 safeRows
               )
-            : await backendApi.connectHostWithSize(prevSession.hostId, safeCols, safeRows)
-          const newPrimaryShellId = renewed.shells[0]?.shellId ?? ''
-          for (const oldShellId of oldShellIds) {
-            unregisterTerminal(oldShellId)
-            useTelemetryStore.getState().removeShellCwd(sessionId, oldShellId)
+            : backendApi.connectHostWithSize(prevSession.hostId, safeCols, safeRows)
+          const container = get().tabs.flatMap((tab) => collectLeafPanes(tab.root))
+            .find((leaf) => leaf.sessionId === sessionId)?.container
+          const connected = await request
+          if (container && !hasSessionPane(sessionId)) {
+            await backendApi.closeSession(connected.sessionId)
+            return connected
           }
+          const renewed = await attachContainer(connected, container, safeCols, safeRows)
+          if (!hasSessionPane(sessionId)) {
+            if (renewed.isLocal) await closeLocalTerminalBridge(renewed.sessionId)
+            else await backendApi.closeSession(renewed.sessionId)
+            return renewed
+          }
+          const newPrimaryShellId = restoredShellId(renewed, container)
+          for (const oldShellId of oldShellIds) releaseShell(sessionId, oldShellId)
+          if (container) containerShells.set(newPrimaryShellId, container)
           syncSessionShellCwds(renewed)
           const renewedSeedCwd = resolveShellSeedCwd(renewed)
           const shouldRestoreDir = Boolean(
-            !renewed.isLocal && prevCwd && prevCwd.startsWith('/') && prevCwd !== renewedSeedCwd
+            !renewed.isLocal && !container && prevCwd && prevCwd.startsWith('/') && prevCwd !== renewedSeedCwd
           )
           set((s) => {
             const nextSessions = s.sessions.map((item) =>
@@ -1323,22 +1854,18 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
               sessions: nextSessions,
               sessionById: nextSessionById,
               tabs: nextTabs,
-              activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId),
-              activeShellBySession: nextActiveShells,
+              ...activeFocus(nextTabs, s.activeTabId, nextActiveShells),
               panesBySession: nextPanes,
-              targetDirBySession: nextTargetDirs
+              targetDirBySession: nextTargetDirs,
+              // 与会话一起登记，在终端通道就绪时消费，避免延时命令打断用户输入。
+              pendingCmdByShell: shouldRestoreDir && newPrimaryShellId
+                ? {
+                    ...s.pendingCmdByShell,
+                    [newPrimaryShellId]: `cd '${prevCwd.replace(/'/g, "'\\''")}'\r`
+                  }
+                : s.pendingCmdByShell
             }
           })
-          if (shouldRestoreDir && newPrimaryShellId) {
-            const cdCmd = `cd '${prevCwd.replace(/'/g, "'\\''")}'\r`
-            window.setTimeout(() => {
-              if (!sendInputToTerminal(newPrimaryShellId, cdCmd)) {
-                set((s) => ({
-                  pendingCmdByShell: { ...s.pendingCmdByShell, [newPrimaryShellId]: cdCmd }
-                }))
-              }
-            }, 320)
-          }
           return renewed
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
@@ -1355,7 +1882,14 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
       }
 
-      for (const oldShellId of oldShellIds) {
+      // 断线快照可能已经移除了旧通道。以发起重连时尚在窗格里的通道一并判断归属。
+      const previous = new Set(oldShellIds)
+      for (const tab of get().tabs) {
+        for (const leaf of collectLeafPanes(tab.root)) {
+          if (leaf.sessionId === sessionId && leaf.shellId) previous.add(leaf.shellId)
+        }
+      }
+      for (const oldShellId of previous) {
         writeLocalToTerminal(
           oldShellId,
           '\r\n\x1b[90m──────── 正在重新连接... ────────\x1b[0m\r\n'
@@ -1373,33 +1907,31 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
       })
 
+      const opened: SplitLeafNode[] = []
+      let finalSession: SessionInfo
       try {
         const renewed = await backendApi.reconnectSession(sessionId, safeCols, safeRows)
+        if (!hasSessionPane(sessionId) || closingSessions.has(sessionId)) return renewed
         const newPrimaryShellId = renewed.shells[0]?.shellId ?? ''
 
-        // 收集所有标签中绑定该 sessionId 的全部叶子窗格，保持各 paneId 稳定不变
-        const boundLeaves: SplitLeafNode[] = []
-        for (const tab of get().tabs) {
-          for (const leaf of collectLeafPanes(tab.root)) {
-            if (leaf.sessionId === sessionId) {
-              boundLeaves.push(leaf)
-            }
-          }
-        }
+        const boundLeaves = get().tabs.flatMap((tab) => collectLeafPanes(tab.root))
+          .filter((leaf) => leaf.sessionId === sessionId && (!leaf.shellId || previous.has(leaf.shellId)))
 
         const mergedShells: ShellInfo[] = [...renewed.shells]
         const paneToShellId = new Map<string, string>()
 
-        if (boundLeaves.length >= 1) {
-          paneToShellId.set(boundLeaves[0].paneId, newPrimaryShellId)
-        }
-
-        // 第 2..N 个绑定同会话的辅助分屏叶子并发创建独立子 shell，彻底避免共享同一 shellId 互抢 DOM
-        if (boundLeaves.length > 1) {
-          const extraLeaves = boundLeaves.slice(1)
+        // 主终端只分配给普通主机窗格，标签排序与容器归属无关。
+        const primary = boundLeaves.find((leaf) => !leaf.container && leaf.shellId === oldShellIds[0])
+          ?? boundLeaves.find((leaf) => !leaf.container)
+        if (primary) paneToShellId.set(primary.paneId, newPrimaryShellId)
+        const extraLeaves = boundLeaves.filter((leaf) => leaf !== primary)
+        if (extraLeaves.length) {
           const extraResults = await Promise.allSettled(
-            extraLeaves.map(() => backendApi.openShellWithSize(sessionId, safeCols, safeRows))
+            extraLeaves.map((leaf) => leaf.container
+              ? openContainer(sessionId, leaf.container, safeCols, safeRows)
+              : backendApi.openShellWithSize(sessionId, safeCols, safeRows))
           )
+          if (!hasSessionPane(sessionId) || closingSessions.has(sessionId)) return renewed
           extraResults.forEach((res, idx) => {
             const leaf = extraLeaves[idx]
             if (res.status === 'fulfilled' && res.value?.shellId) {
@@ -1407,6 +1939,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
               if (!mergedShells.some((sh) => sh.shellId === extraShell.shellId)) {
                 mergedShells.push(extraShell)
               }
+              if (leaf.container) containerShells.set(extraShell.shellId, leaf.container)
+              opened.push({ ...leaf, shellId: extraShell.shellId })
               paneToShellId.set(leaf.paneId, extraShell.shellId)
             } else {
               // 辅助子终端重建失败时优雅降级：保留该窗格（paneId 不变）并置空 shellId，不抢主窗格 DOM
@@ -1427,20 +1961,27 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           })
         }
 
-        const finalSession: SessionInfo = { ...renewed, shells: mergedShells }
+        // 等待辅助终端时用户可能又打开了分屏。保留这段时间已分配的新终端与焦点。
         const liveNewShellIds = new Set(mergedShells.map((sh) => sh.shellId))
+        for (const shell of get().sessionById[sessionId].shells) {
+          if (!previous.has(shell.shellId) && !liveNewShellIds.has(shell.shellId)) {
+            mergedShells.push(shell)
+            liveNewShellIds.add(shell.shellId)
+          }
+        }
+        finalSession = { ...renewed, shells: mergedShells }
 
         // 清理旧 shell 句柄映射与目录记录（新 shellId 由终端组件按需注册）
-        for (const oldShellId of oldShellIds) {
-          if (!liveNewShellIds.has(oldShellId)) {
-            unregisterTerminal(oldShellId)
-            useTelemetryStore.getState().removeShellCwd(sessionId, oldShellId)
-          }
+        for (const oldShellId of previous) {
+          if (!liveNewShellIds.has(oldShellId)) releaseShell(sessionId, oldShellId)
         }
         syncSessionShellCwds(finalSession)
 
         const renewedPrimaryCwd = resolveShellSeedCwd(finalSession)
-        const shouldRestoreDir = Boolean(prevCwd && prevCwd !== renewedPrimaryCwd)
+        const shouldRestoreDir = Boolean(
+          !boundLeaves.some((leaf) => leaf.container && leaf.shellId === oldActiveShellId) &&
+          prevCwd && prevCwd !== renewedPrimaryCwd
+        )
 
         // 原地保留全部标签与分屏窗格 paneId，将各叶子重绑到各自独立的新 shellId
         set((s) => {
@@ -1449,20 +1990,19 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           const nextTabs = s.tabs.map((tab) => {
             const nextRoot = mapLeavesInTree(tab.root, (leaf) => {
               if (leaf.sessionId !== sessionId) return leaf
-              const assignedShellId = paneToShellId.has(leaf.paneId)
-                ? paneToShellId.get(leaf.paneId)!
-                : ''
-              return { ...leaf, shellId: assignedShellId }
+              if (leaf.shellId && !previous.has(leaf.shellId)) return leaf
+              return { ...leaf, shellId: paneToShellId.get(leaf.paneId) ?? '' }
             })
             return nextRoot === tab.root ? tab : { ...tab, root: nextRoot }
           })
 
           const activeTab = nextTabs.find((t) => t.tabId === s.activeTabId)
           const activeLeaf = activeTab ? findLeafPane(activeTab.root, activeTab.focusedPaneId) : null
-          const nextActiveShellId =
-            activeLeaf && activeLeaf.sessionId === sessionId && activeLeaf.shellId
-              ? activeLeaf.shellId
-              : newPrimaryShellId
+          const lastActive = s.activeShellBySession[sessionId]
+          const lastPane = boundLeaves.find((leaf) => leaf.shellId === lastActive)
+          const nextActiveShellId = activeLeaf?.sessionId === sessionId
+            ? activeLeaf.shellId
+            : lastPane ? paneToShellId.get(lastPane.paneId) ?? '' : lastActive
 
           return {
             sessions: s.sessions.map((item) => (item.sessionId === sessionId ? finalSession : item)),
@@ -1490,10 +2030,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }, 260)
         }
 
-        return finalSession
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        for (const oldShellId of oldShellIds) {
+        for (const oldShellId of previous) {
           writeLocalToTerminal(
             oldShellId,
             `\r\n\x1b[31m──────── 重连失败：${msg} ────────\x1b[0m\r\n`
@@ -1510,19 +2049,63 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         })
         throw err
       }
-    },
+      // 等待回执期间已关闭或换绑的窗格不再持有新通道，清理失败也不改变主机的连接状态。
+      if (opened.length) await cleanupRemovedPanes(opened)
+      return get().sessionById[sessionId] ?? finalSession
+    }),
 
     openSessionAtPath: async (hostId, workDir, autoCommand) => {
-      const existing = get().sessions.find((s) => s.hostId === hostId && s.status === 'connected')
-      let targetSession = existing
-      if (!existing) {
-        targetSession = await get().connectHost(hostId, { openFiles: true, openMonitor: false })
+      const state = get()
+      const connected = (session: SessionInfo) =>
+        session.hostId === hostId && session.status === 'connected' && !closingSessions.has(session.sessionId)
+      const candidates = state.tabs.flatMap((tab) =>
+        collectLeafPanes(tab.root).flatMap((leaf) => {
+          const session = state.sessionById[leaf.sessionId]
+          if (!session || !connected(session)) return []
+          if (autoCommand && !isHostShell(session, leaf.shellId)) return []
+          return [{ tab, leaf }]
+        })
+      )
+      const target = candidates.find(({ tab, leaf }) =>
+        tab.tabId === state.activeTabId && leaf.paneId === tab.focusedPaneId
+      ) ?? candidates.find(({ leaf }) => leaf.sessionId === state.activeSessionId) ?? candidates[0]
+      const existing = state.sessions.find(connected)
+      let sid: string
+      if (target) {
+        sid = target.leaf.sessionId
+        state.switchToTab(target.tab.tabId)
+        state.focusPane(target.tab.tabId, target.leaf.paneId)
+      } else if (existing) {
+        if (autoCommand && hasSessionPane(existing.sessionId)) {
+          throw new Error('没有可用的主机终端，命令未发送')
+        }
+        sid = existing.sessionId
+        state.switchToSession(sid)
       } else {
-        get().switchToSession(existing.sessionId)
+        const opening = state.connectHost(hostId, { openFiles: true, openMonitor: false })
+        // 主机连上后占位会话 ID 会替换，窗格 ID 保持不变。切走再回来也不补发旧命令。
+        const openingPaneId = activeWorkspacePane()?.paneId
+        let switched = false
+        const stopWatching = watchServiceSelection(() => {
+          if (activeWorkspacePane()?.paneId !== openingPaneId) switched = true
+        })
+        try {
+          sid = (await opening).sessionId
+          if (switched) throw new Error(autoCommand ? '目标终端已切换，命令未发送' : '目标终端已切换，未打开目录')
+        } finally {
+          stopWatching()
+        }
       }
-      if (!targetSession) return
-
-      const sid = targetSession.sessionId
+      const leaf = activeWorkspacePane()
+      const live = get().sessionById[sid]
+      if (!leaf || leaf.sessionId !== sid || !live || !connected(live)) {
+        throw new Error(autoCommand ? '目标终端已切换，命令未发送' : '目标终端已切换，未打开目录')
+      }
+      if (autoCommand && !isHostShell(live, leaf.shellId)) {
+        throw new Error('没有可用的主机终端，命令未发送')
+      }
+      if (autoCommand && pendingService) throw new Error('已有命令等待终端就绪，本次未发送')
+      if (autoCommand) checkTerminalInput(leaf.shellId)
       if (workDir) {
         set((s) => ({
           panesBySession: {
@@ -1538,17 +2121,10 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }
         }))
       }
-      if (autoCommand) {
-        const shellId =
-          get().activeShellBySession[sid] || targetSession.shells[0]?.shellId || ''
-        if (shellId) {
-          if (!sendInputToTerminal(shellId, autoCommand)) {
-            set((s) => ({
-              pendingCmdByShell: { ...s.pendingCmdByShell, [shellId]: autoCommand }
-            }))
-          }
-        }
+      if (autoCommand && (get().pendingCmdByShell[leaf.shellId] || !sendInputToTerminal(leaf.shellId, autoCommand))) {
+        await waitForServicePane(leaf, autoCommand)
       }
+      return sid
     },
 
     consumePendingShellCommand: (shellId) => {
@@ -1562,11 +2138,44 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       return cmd
     },
 
-    openExtraShell: async (sessionId, cols, rows) => {
-      const shell =
-        cols && rows && cols > 0 && rows > 0
+    flushPendingShellCommands: (shellId, send) => {
+      if (closingShells.has(shellId)) return
+      const startup = get().pendingCmdByShell[shellId]
+      if (startup) {
+        try {
+          checkTerminalInput(shellId)
+          get().consumePendingShellCommand(shellId)
+          if (!send(startup)) {
+            // 只有明确未接收才可重试。发送抛错时保留未知结果，不自动重放。
+            set((s) => s.pendingCmdByShell[shellId] ? s : {
+              pendingCmdByShell: { ...s.pendingCmdByShell, [shellId]: startup }
+            })
+            throw new Error('终端未就绪，启动命令未发送')
+          }
+        } catch (error) {
+          if (pendingService?.shellId !== shellId) throw error
+          const message = error instanceof Error ? error.message : String(error)
+          pendingService.fail(new Error(`${message}，服务命令未发送`))
+          return
+        }
+      }
+      if (pendingService?.shellId === shellId) pendingService.deliver(send)
+    },
+
+    cancelPendingServiceCommand: (shellId) => {
+      if (pendingService?.shellId === shellId) {
+        pendingService.fail(new Error('终端连接已断开，命令未发送'))
+      }
+    },
+
+    openExtraShell: async (sessionId, cols, rows, container) => {
+      const shell = container
+        ? await openContainer(sessionId, container, cols || 100, rows || 30)
+        : cols && rows && cols > 0 && rows > 0
           ? await backendApi.openShellWithSize(sessionId, cols, rows)
           : await backendApi.openShell(sessionId)
+      if (!get().sessionById[sessionId]) return shell
+      if (container) containerShells.set(shell.shellId, container)
 
       syncSingleShellCwd(sessionId, shell, get().sessionById[sessionId]?.initialCwd)
 
@@ -1576,11 +2185,36 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const updated: SessionInfo = { ...existing, shells: [...existing.shells, shell] }
         return {
           sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
-          sessionById: { ...s.sessionById, [sessionId]: updated },
-          activeShellBySession: { ...s.activeShellBySession, [sessionId]: shell.shellId }
+          sessionById: { ...s.sessionById, [sessionId]: updated }
         }
       })
       return shell
+    },
+
+    reopenPaneShell: async (paneId, cols, rows) => {
+      const locate = () => {
+        for (const tab of get().tabs) {
+          const leaf = findLeafPane(tab.root, paneId)
+          if (leaf) return { tab, leaf }
+        }
+      }
+      const original = locate()?.leaf
+      if (!original) return
+      const { sessionId, shellId, container } = original
+      const session = get().sessionById[sessionId]
+      if (!session || session.status !== 'connected') {
+        await get().reconnectSession(sessionId, cols, rows)
+        return
+      }
+      const shell = await get().openExtraShell(sessionId, cols, rows, container)
+      if (!get().sessionById[sessionId]) return
+      const current = locate()
+      if (current?.leaf.sessionId !== sessionId || current.leaf.shellId !== shellId) {
+        await cleanupRemovedPanes([{ ...original, shellId: shell.shellId }])
+        return
+      }
+      get().replacePaneSession(current.tab.tabId, paneId, sessionId, shell.shellId)
+      await cleanupRemovedPanes([original])
     },
 
     openContainerShellTab: async (
@@ -1592,22 +2226,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       cols = 100,
       rows = 30
     ) => {
-      const shell = await backendApi.openContainerShell(
-        sessionId,
-        runtimeName,
-        containerId,
-        preferredShell,
-        cols,
-        rows
-      )
+      const container = { runtimeName, containerId, preferredShell }
+      const shell = await openContainer(sessionId, container, cols, rows)
       const label = containerName.trim()
         ? `容器:${containerName.trim()}`
         : shell.title || `容器:${containerId.slice(0, 12)}`
-      const tab = createSingleLeafTab(sessionId, shell.shellId, label)
+      const tab = createSingleLeafTab(sessionId, shell.shellId, label, container)
 
       set((s) => {
         const existing = s.sessionById[sessionId]
         if (!existing) return s
+        containerShells.set(shell.shellId, container)
         const updated: SessionInfo = { ...existing, shells: [...existing.shells, shell] }
         return {
           sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
@@ -1623,23 +2252,30 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     },
 
     closeShell: async (sessionId, shellId) => {
-      await backendApi.closeShell(sessionId, shellId)
-      unregisterTerminal(shellId)
-      useTelemetryStore.getState().removeShellCwd(sessionId, shellId)
+      const wasContainer = containerShells.has(shellId)
+      beginShellClose(shellId)
+      try {
+        await backendApi.closeShell(sessionId, shellId)
+        releaseShell(sessionId, shellId)
+      } finally {
+        closingShells.delete(shellId)
+      }
 
       set((s) => {
         const existing = s.sessionById[sessionId]
         if (!existing) return s
         const remainingShells = existing.shells.filter((sh) => sh.shellId !== shellId)
         const updated: SessionInfo = { ...existing, shells: remainingShells }
-        const fallbackShellId = remainingShells[0]?.shellId ?? ''
+        const fallbackShellId = wasContainer
+          ? ''
+          : remainingShells.find((shell) => !containerShells.has(shell.shellId))?.shellId ?? ''
         const curActive = s.activeShellBySession[sessionId]
         const nextActive = curActive === shellId ? fallbackShellId : curActive
 
         const nextTabs = s.tabs.map((tab) => {
           const nextRoot = mapLeavesInTree(tab.root, (leaf) => {
             if (leaf.sessionId === sessionId && leaf.shellId === shellId) {
-              return { ...leaf, shellId: fallbackShellId }
+              return { ...leaf, shellId: leaf.container ? '' : fallbackShellId }
             }
             return leaf
           })
@@ -1650,7 +2286,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           sessions: s.sessions.map((item) => (item.sessionId === sessionId ? updated : item)),
           sessionById: { ...s.sessionById, [sessionId]: updated },
           tabs: nextTabs,
-          activeShellBySession: { ...s.activeShellBySession, [sessionId]: nextActive }
+          ...activeFocus(nextTabs, s.activeTabId, { ...s.activeShellBySession, [sessionId]: nextActive })
         }
       })
     },
@@ -1664,18 +2300,20 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
     closeSession: async (sessionId) => {
       const target = get().sessionById[sessionId]
-      const isPlaceholder =
-        isPendingSessionId(sessionId) ||
-        (target?.status === 'disconnected' && target?.error === RESTORED_PLACEHOLDER_MARKER)
+      closingSessions.add(sessionId)
+      for (const shell of target?.shells ?? []) beginShellClose(shell.shellId)
       try {
-        if (target?.isLocal) {
-          await closeLocalTerminalBridge(sessionId)
-        } else if (!isPlaceholder) {
-          await backendApi.closeSession(sessionId)
+        if (!isPendingSessionId(sessionId)) {
+          if (target?.isLocal) await closeLocalTerminalBridge(sessionId)
+          else await backendApi.closeSession(sessionId)
         }
       } finally {
         if (target) {
-          for (const sh of target.shells) unregisterTerminal(sh.shellId)
+          for (const sh of target.shells) {
+            closingShells.delete(sh.shellId)
+            containerShells.delete(sh.shellId)
+            unregisterTerminal(sh.shellId)
+          }
         }
         useTelemetryStore.getState().clearSessionTelemetry(sessionId)
         useUiStore.getState().clearSessionEditors(sessionId)
@@ -1686,6 +2324,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           const nextActiveShells = { ...s.activeShellBySession }
           const nextPanes = { ...s.panesBySession }
           const nextDirs = { ...s.targetDirBySession }
+          const nextPending = { ...s.pendingCmdByShell }
+          for (const shell of target?.shells ?? []) delete nextPending[shell.shellId]
           delete nextActiveShells[sessionId]
           delete nextPanes[sessionId]
           delete nextDirs[sessionId]
@@ -1726,82 +2366,61 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }
 
           const validPaneIds = collectAllPaneIds(nextTabs)
-          const nextTargets = s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
 
           return {
             sessions: remainingSessions,
             sessionById: nextSessionById,
             tabs: nextTabs,
             activeTabId: nextActiveTabId,
-            activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
+            ...activeFocus(nextTabs, nextActiveTabId, nextActiveShells),
             activeView: nextView,
-            activeShellBySession: nextActiveShells,
             panesBySession: nextPanes,
             targetDirBySession: nextDirs,
-            broadcast: { ...s.broadcast, targetPaneIds: nextTargets }
+            pendingCmdByShell: nextPending,
+            broadcast: pruneBroadcast(s.broadcast, nextTabs, validPaneIds)
           }
         })
+        closingSessions.delete(sessionId)
       }
     },
 
     switchToTab: (tabId) =>
       set((s) => {
-        const tab = s.tabs.find((t) => t.tabId === tabId)
-        if (!tab) return s
-        const activeSessionId = deriveTabSessionId(tab)
+        if (!s.tabs.some((tab) => tab.tabId === tabId)) return s
+        const focus = activeFocus(s.tabs, tabId, s.activeShellBySession)
         if (
           s.activeTabId === tabId &&
-          s.activeSessionId === activeSessionId &&
+          s.activeSessionId === focus.activeSessionId &&
+          s.activeShellBySession === focus.activeShellBySession &&
           s.activeView === 'session'
-        ) {
-          return s
-        }
-        return {
-          activeTabId: tabId,
-          activeSessionId,
-          activeView: 'session'
-        }
+        ) return s
+        return { activeTabId: tabId, ...focus, activeView: 'session' }
       }),
 
     switchToSession: (sessionId) =>
       set((s) => {
-        const existingTab = s.tabs.find((tab) =>
-          collectLeafPanes(tab.root).some((leaf) => leaf.sessionId === sessionId)
-        )
-        if (existingTab) {
-          const hitLeaf = collectLeafPanes(existingTab.root).find(
-            (leaf) => leaf.sessionId === sessionId
-          )
-          const nextTabs =
-            hitLeaf && hitLeaf.paneId !== existingTab.focusedPaneId
-              ? s.tabs.map((t) =>
-                  t.tabId === existingTab.tabId ? { ...t, focusedPaneId: hitLeaf.paneId } : t
-                )
-              : s.tabs
-          if (
-            nextTabs === s.tabs &&
-            s.activeTabId === existingTab.tabId &&
-            s.activeSessionId === sessionId &&
-            s.activeView === 'session'
-          ) {
-            return s
-          }
-          return {
-            tabs: nextTabs,
-            activeTabId: existingTab.tabId,
-            activeSessionId: sessionId,
-            activeView: 'session'
-          }
-        }
-
         const session = s.sessionById[sessionId]
         if (!session) return s
-        const shellId = s.activeShellBySession[sessionId] || session.shells[0]?.shellId || ''
-        const createdTab = createSingleLeafTab(sessionId, shellId)
+        let tabs = s.tabs
+        let target = tabs.find((tab) =>
+          collectLeafPanes(tab.root).some((leaf) => leaf.sessionId === sessionId)
+        )
+        if (target) {
+          const focused = findLeafPane(target.root, target.focusedPaneId)
+          if (focused?.sessionId !== sessionId) {
+            const leaf = collectLeafPanes(target.root).find((item) => item.sessionId === sessionId)!
+            const updated = { ...target, focusedPaneId: leaf.paneId, maximizedPaneId: null }
+            tabs = tabs.map((tab) => tab === target ? updated : tab)
+          }
+        } else {
+          const shellId = s.activeShellBySession[sessionId] || session.shells[0]?.shellId || ''
+          target = createSingleLeafTab(sessionId, shellId)
+          tabs = [...tabs, target]
+        }
         return {
-          tabs: [...s.tabs, createdTab],
-          activeTabId: createdTab.tabId,
-          activeSessionId: sessionId,
+          tabs,
+          activeTabId: target.tabId,
+          ...activeFocus(tabs, target.tabId, s.activeShellBySession),
           activeView: 'session'
         }
       }),
@@ -1843,153 +2462,24 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }),
 
     closeTab: async (tabId, options) => {
-      const state = get()
-      const idx = state.tabs.findIndex((t) => t.tabId === tabId)
-      if (idx < 0) return false
-      const targetTab = state.tabs[idx]
-      if (targetTab.pinned && !options?.force) return false
-
-      const cwdByShell = useTelemetryStore.getState().cwdByShell
-      const closedLayout = serializeSplitNode(targetTab.root, state.sessionById, cwdByShell)
-      const closedEntry: ClosedTabSnapshot | null = closedLayout
-        ? {
-            id: nextId('closed'),
-            title: targetTab.title,
-            pinned: false,
-            viewMode: targetTab.viewMode,
-            layout: closedLayout,
-            closedAt: Date.now()
-          }
-        : null
-
-      const candidateSessions = collectLeafPanes(targetTab.root).map((l) => l.sessionId)
-
-      set((s) => {
-        const nextTabs = s.tabs.filter((t) => t.tabId !== tabId)
-        let nextActiveTabId = s.activeTabId
-        let nextView = s.activeView
-        if (s.activeTabId === tabId) {
-          const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null
-          nextActiveTabId = fallback?.tabId ?? null
-          if (!nextActiveTabId && nextView === 'session') {
-            nextView = 'hosts'
-          }
-        }
-        const validPaneIds = collectAllPaneIds(nextTabs)
-        const nextClosed = closedEntry
-          ? [closedEntry, ...s.closedTabsStack].slice(0, MAX_CLOSED_TABS)
-          : s.closedTabsStack
-        return {
-          tabs: nextTabs,
-          activeTabId: nextActiveTabId,
-          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
-          activeView: nextView,
-          closedTabsStack: nextClosed,
-          broadcast: {
-            ...s.broadcast,
-            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
-          }
-        }
-      })
-
-      await cleanupOrphanSessions(candidateSessions)
+      const { tabs } = get()
+      const idx = tabs.findIndex((t) => t.tabId === tabId)
+      if (idx < 0 || (tabs[idx].pinned && !options?.force)) return false
+      await closeTabs([tabs[idx]], tabs[idx + 1]?.tabId ?? tabs[idx - 1]?.tabId ?? null)
       return true
     },
 
     closeOtherTabs: async (tabId) => {
-      const state = get()
-      if (!state.tabs.some((t) => t.tabId === tabId)) return
-      const removedTabs = state.tabs.filter((t) => t.tabId !== tabId && !t.pinned)
-      if (removedTabs.length === 0) return
-
-      const cwdByShell = useTelemetryStore.getState().cwdByShell
-      const newClosed: ClosedTabSnapshot[] = []
-      const candidateSessions: string[] = []
-      for (const tab of removedTabs) {
-        const layout = serializeSplitNode(tab.root, state.sessionById, cwdByShell)
-        if (layout) {
-          newClosed.unshift({
-            id: nextId('closed'),
-            title: tab.title,
-            pinned: false,
-            viewMode: tab.viewMode,
-            layout,
-            closedAt: Date.now()
-          })
-        }
-        for (const leaf of collectLeafPanes(tab.root)) {
-          candidateSessions.push(leaf.sessionId)
-        }
-      }
-
-      set((s) => {
-        const nextTabs = s.tabs.filter((t) => t.tabId === tabId || t.pinned)
-        const nextActiveTabId = nextTabs.some((t) => t.tabId === s.activeTabId)
-          ? s.activeTabId
-          : tabId
-        const validPaneIds = collectAllPaneIds(nextTabs)
-        return {
-          tabs: nextTabs,
-          activeTabId: nextActiveTabId,
-          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
-          closedTabsStack: [...newClosed, ...s.closedTabsStack].slice(0, MAX_CLOSED_TABS),
-          broadcast: {
-            ...s.broadcast,
-            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
-          }
-        }
-      })
-
-      await cleanupOrphanSessions(candidateSessions)
+      const { tabs } = get()
+      if (!tabs.some((tab) => tab.tabId === tabId)) return
+      await closeTabs(tabs.filter((tab) => tab.tabId !== tabId && !tab.pinned), tabId)
     },
 
     closeTabsToRight: async (tabId) => {
-      const state = get()
-      const idx = state.tabs.findIndex((t) => t.tabId === tabId)
-      if (idx < 0 || idx >= state.tabs.length - 1) return
-
-      const removedTabs = state.tabs.slice(idx + 1).filter((t) => !t.pinned)
-      if (removedTabs.length === 0) return
-
-      const cwdByShell = useTelemetryStore.getState().cwdByShell
-      const newClosed: ClosedTabSnapshot[] = []
-      const removedIds = new Set(removedTabs.map((t) => t.tabId))
-      const candidateSessions: string[] = []
-      for (const tab of removedTabs) {
-        const layout = serializeSplitNode(tab.root, state.sessionById, cwdByShell)
-        if (layout) {
-          newClosed.unshift({
-            id: nextId('closed'),
-            title: tab.title,
-            pinned: false,
-            viewMode: tab.viewMode,
-            layout,
-            closedAt: Date.now()
-          })
-        }
-        for (const leaf of collectLeafPanes(tab.root)) {
-          candidateSessions.push(leaf.sessionId)
-        }
-      }
-
-      set((s) => {
-        const nextTabs = s.tabs.filter((t) => !removedIds.has(t.tabId))
-        const nextActiveTabId =
-          s.activeTabId && !removedIds.has(s.activeTabId) ? s.activeTabId : tabId
-        const validPaneIds = collectAllPaneIds(nextTabs)
-        return {
-          tabs: nextTabs,
-          activeTabId: nextActiveTabId,
-          activeSessionId: deriveActiveSessionId(nextTabs, nextActiveTabId),
-          closedTabsStack: [...newClosed, ...s.closedTabsStack].slice(0, MAX_CLOSED_TABS),
-          broadcast: {
-            ...s.broadcast,
-            targetPaneIds: s.broadcast.targetPaneIds.filter((id) => validPaneIds.has(id))
-          }
-        }
-      })
-
-      await cleanupOrphanSessions(candidateSessions)
+      const { tabs } = get()
+      const idx = tabs.findIndex((tab) => tab.tabId === tabId)
+      if (idx < 0) return
+      await closeTabs(tabs.slice(idx + 1).filter((tab) => !tab.pinned), tabId)
     },
 
     splitPane: async (tabId, paneId, direction, target) => {
@@ -2053,15 +2543,25 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         type: 'leaf',
         paneId: newPaneId,
         sessionId: newSessionId,
-        shellId: newShellId
+        shellId: newShellId,
+        container: containerShells.get(newShellId)
+      }
+
+      // 等待建连期间目标可能被关闭或达到分屏上限，只回收这次新建的资源。
+      const current = get().tabs.find((item) => item.tabId === tabId)
+      const nextRoot = current && countLeafPanes(current.root) < MAX_PANES_PER_TAB
+        ? splitLeafInTree(current.root, paneId, direction, newLeaf)
+        : null
+      if (!current || !nextRoot || nextRoot === current.root) {
+        if ((createdSession || createdShell) && get().sessionById[newSessionId]) {
+          await cleanupRemovedPanes([newLeaf])
+        }
+        throw new Error('目标窗格已关闭或分屏已满')
       }
 
       set((s) => {
         const nextTabs = s.tabs.map((item) => {
           if (item.tabId !== tabId) return item
-          if (countLeafPanes(item.root) >= MAX_PANES_PER_TAB) return item
-          const nextRoot = splitLeafInTree(item.root, paneId, direction, newLeaf)
-          if (nextRoot === item.root) return item
           return {
             ...item,
             root: nextRoot,
@@ -2071,7 +2571,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         })
         return {
           tabs: nextTabs,
-          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId)
+          ...activeFocus(nextTabs, s.activeTabId, s.activeShellBySession)
         }
       })
 
@@ -2084,14 +2584,13 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!tab) return
 
       const leaves = collectLeafPanes(tab.root)
+      const closingIdx = leaves.findIndex((l) => l.paneId === paneId)
+      if (closingIdx < 0) return
       if (leaves.length <= 1) {
         await get().closeTab(tabId)
         return
       }
-
-      const closingLeaf = leaves.find((l) => l.paneId === paneId)
-      if (!closingLeaf) return
-      const closingIdx = leaves.findIndex((l) => l.paneId === paneId)
+      const closingLeaf = leaves[closingIdx]
 
       set((s) => {
         const nextTabs = s.tabs.map((item) => {
@@ -2119,7 +2618,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
 
         return {
           tabs: nextTabs,
-          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId),
+          ...activeFocus(nextTabs, s.activeTabId, s.activeShellBySession),
           broadcast: {
             ...s.broadcast,
             targetPaneIds: s.broadcast.targetPaneIds.filter((id) => id !== paneId)
@@ -2127,59 +2626,25 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         }
       })
 
-      // 若原会话不再被任何窗格引用，则关闭该会话；否则若该子终端不再被引用且会话有多个子终端，则关闭孤儿子终端
-      const postState = get()
-      const referencedSessions = collectReferencedSessionIds(postState.tabs)
-      if (!referencedSessions.has(closingLeaf.sessionId)) {
-        await get().closeSession(closingLeaf.sessionId).catch(() => {})
-        return
-      }
-
-      const referencedShells = collectReferencedShellIds(postState.tabs)
-      const ownerSession = postState.sessionById[closingLeaf.sessionId]
-      if (
-        closingLeaf.shellId &&
-        ownerSession &&
-        ownerSession.shells.length > 1 &&
-        !referencedShells.has(closingLeaf.shellId)
-      ) {
-        await get().closeShell(closingLeaf.sessionId, closingLeaf.shellId).catch(() => {})
-      }
+      await cleanupRemovedPanes([closingLeaf])
     },
 
     focusPane: (tabId, paneId) =>
       set((s) => {
-        const tab = s.tabs.find((t) => t.tabId === tabId)
-        if (!tab) return s
-        const targetLeaf = findLeafPane(tab.root, paneId)
-        if (!targetLeaf) return s
-        const nextActiveSessionId =
-          s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId
-        const shellUnchanged =
-          !targetLeaf.shellId || s.activeShellBySession[targetLeaf.sessionId] === targetLeaf.shellId
+        const tab = s.tabs.find((item) => item.tabId === tabId)
+        if (!tab || !findLeafPane(tab.root, paneId)) return s
+        const tabs = tab.focusedPaneId === paneId
+          ? s.tabs
+          : s.tabs.map((item) =>
+              item === tab ? { ...item, focusedPaneId: paneId, maximizedPaneId: null } : item
+            )
+        const focus = activeFocus(tabs, s.activeTabId, s.activeShellBySession)
         if (
-          tab.focusedPaneId === paneId &&
-          s.activeSessionId === nextActiveSessionId &&
-          shellUnchanged
-        ) {
-          return s
-        }
-        const nextTabs =
-          tab.focusedPaneId === paneId
-            ? s.tabs
-            : s.tabs.map((item) =>
-                item.tabId === tabId ? { ...item, focusedPaneId: paneId } : item
-              )
-        return {
-          tabs: nextTabs,
-          activeSessionId: nextActiveSessionId,
-          activeShellBySession: shellUnchanged
-            ? s.activeShellBySession
-            : {
-                ...s.activeShellBySession,
-                [targetLeaf.sessionId]: targetLeaf.shellId
-              }
-        }
+          tabs === s.tabs &&
+          focus.activeSessionId === s.activeSessionId &&
+          focus.activeShellBySession === s.activeShellBySession
+        ) return s
+        return { tabs, ...focus }
       }),
 
     focusPaneDirection: (tabId, dir) => {
@@ -2207,8 +2672,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         )
         return {
           tabs: nextTabs,
-          activeSessionId:
-            s.activeTabId === tabId ? targetLeaf.sessionId : s.activeSessionId
+          ...activeFocus(nextTabs, s.activeTabId, s.activeShellBySession)
         }
       }),
 
@@ -2217,7 +2681,9 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const tab = s.tabs.find((t) => t.tabId === tabId)
         if (!tab) return s
         const nextRoot = mapLeavesInTree(tab.root, (leaf) =>
-          leaf.paneId === paneId ? { ...leaf, sessionId, shellId } : leaf
+          leaf.paneId === paneId
+            ? { ...leaf, sessionId, shellId, container: containerShells.get(shellId) }
+            : leaf
         )
         if (nextRoot === tab.root) return s
         const nextTabs = s.tabs.map((item) =>
@@ -2225,11 +2691,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         )
         return {
           tabs: nextTabs,
-          activeSessionId: deriveActiveSessionId(nextTabs, s.activeTabId),
-          activeShellBySession: {
-            ...s.activeShellBySession,
-            [sessionId]: shellId
-          }
+          ...activeFocus(nextTabs, s.activeTabId, s.activeShellBySession)
         }
       }),
 
@@ -2252,13 +2714,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         const nextRoot = moveLeafInTree(tab.root, sourcePaneId, targetPaneId, side)
         if (nextRoot === tab.root) return s
         moved = true
-        return {
-          tabs: s.tabs.map((item) =>
-            item.tabId === tabId
-              ? { ...item, root: nextRoot, focusedPaneId: sourcePaneId, maximizedPaneId: null }
-              : item
-          )
-        }
+        const tabs = s.tabs.map((item) =>
+          item === tab
+            ? { ...item, root: nextRoot, focusedPaneId: sourcePaneId, maximizedPaneId: null }
+            : item
+        )
+        return { tabs, ...activeFocus(tabs, s.activeTabId, s.activeShellBySession) }
       })
       return moved
     },
@@ -2272,7 +2733,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
         return {
           tabs: res.tabs,
           activeTabId: res.detachedTabId,
-          activeSessionId: deriveActiveSessionId(res.tabs, res.detachedTabId),
+          ...activeFocus(res.tabs, res.detachedTabId, s.activeShellBySession),
           activeView: 'session'
         }
       })
@@ -2296,121 +2757,8 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       })),
 
     reopenLastClosedTab: async () => {
-      const stack = get().closedTabsStack
-      if (stack.length === 0) return false
-      const [latest, ...rest] = stack
-      set({ closedTabsStack: rest })
-
-      const serializedLeaves = collectSerializedLeaves(latest.layout)
-      if (serializedLeaves.length === 0) return false
-
-      // 按 90ms 错峰顺序重建被关闭标签里的所有叶子会话
-      const createdSessions: Array<{
-        leaf: Extract<SerializedLayoutNode, { type: 'leaf' }>
-        session: SessionInfo
-        shellId: string
-      }> = []
-
-      for (let i = 0; i < serializedLeaves.length; i += 1) {
-        const leaf = serializedLeaves[i]
-        if (i > 0) await sleepMs(STAGGERED_CONNECT_INTERVAL_MS)
-        try {
-          const sess = leaf.isLocal
-            ? await openLocalTerminalBridge(leaf.localShellId || '', leaf.lastCwd || '')
-            : await backendApi.connectHost(leaf.hostId)
-          const shId = sess.shells[0]?.shellId ?? ''
-          createdSessions.push({ leaf, session: sess, shellId: shId })
-        } catch {
-          // 单台失败继续恢复其余窗格
-        }
-      }
-      if (createdSessions.length === 0) return false
-
-      let leafCursor = 0
-      const buildLiveNode = (node: SerializedLayoutNode): SplitNode | null => {
-        if (node.type === 'leaf') {
-          const item = createdSessions[leafCursor]
-          leafCursor += 1
-          if (!item) return null
-          return {
-            type: 'leaf',
-            paneId: nextId('pane'),
-            sessionId: item.session.sessionId,
-            shellId: item.shellId
-          }
-        }
-        const children: SplitNode[] = []
-        for (const child of node.children) {
-          const built = buildLiveNode(child)
-          if (built) children.push(built)
-        }
-        if (children.length === 0) return null
-        if (children.length === 1) return children[0]
-        return {
-          type: 'split',
-          splitId: nextId('split'),
-          direction: node.direction,
-          sizes:
-            node.sizes && node.sizes.length === children.length
-              ? normalizeSizes(node.sizes, children.length)
-              : undefined,
-          children
-        }
-      }
-
-      const liveRoot = buildLiveNode(latest.layout)
-      if (!liveRoot) return false
-      const liveLeaves = collectLeafPanes(liveRoot)
-      const restoredTab: WorkspaceTab = {
-        tabId: nextId('tab'),
-        primarySessionId: liveLeaves[0].sessionId,
-        title: latest.title,
-        pinned: Boolean(latest.pinned),
-        viewMode: latest.viewMode ?? 'split',
-        root: liveRoot,
-        focusedPaneId: liveLeaves[0].paneId,
-        maximizedPaneId: null
-      }
-
-      set((s) => {
-        const nextSessions = [...s.sessions]
-        const nextById = { ...s.sessionById }
-        const nextActiveShells = { ...s.activeShellBySession }
-        const nextPanes = { ...s.panesBySession }
-        const nextPending = { ...s.pendingCmdByShell }
-        for (const item of createdSessions) {
-          syncSessionShellCwds(item.session)
-          nextSessions.push(item.session)
-          nextById[item.session.sessionId] = item.session
-          nextActiveShells[item.session.sessionId] = item.shellId
-          nextPanes[item.session.sessionId] = {
-            showFiles: !item.session.isLocal,
-            showMonitor: false
-          }
-          const sessionSeedCwd = resolveShellSeedCwd(item.session)
-          if (
-            !item.session.isLocal &&
-            item.leaf.lastCwd &&
-            item.leaf.lastCwd.startsWith('/') &&
-            item.leaf.lastCwd !== sessionSeedCwd &&
-            item.shellId
-          ) {
-            nextPending[item.shellId] = `cd '${item.leaf.lastCwd.replace(/'/g, "'\\''")}'\r`
-          }
-        }
-        return {
-          sessions: nextSessions,
-          sessionById: nextById,
-          tabs: [...s.tabs, restoredTab],
-          activeTabId: restoredTab.tabId,
-          activeSessionId: restoredTab.primarySessionId,
-          activeView: 'session',
-          activeShellBySession: nextActiveShells,
-          panesBySession: nextPanes,
-          pendingCmdByShell: nextPending
-        }
-      })
-      return true
+      const latest = get().closedTabsStack[0]
+      return latest ? openLayout(latest) : false
     },
 
     persistWorkspaceSnapshot: async () => {
@@ -2445,7 +2793,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
     restoreWorkspaceSnapshot: async () => {
       if (get().tabs.length > 0) return 0
       const raw = await loadSessionRestoreSnapshotBridge()
-      if (!raw || !raw.trim()) return 0
+      if (get().tabs.length > 0 || !raw || !raw.trim()) return 0
       let parsed: WorkspaceRestoreSnapshot | null = null
       try {
         parsed = JSON.parse(raw) as WorkspaceRestoreSnapshot
@@ -2458,60 +2806,39 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       const placeholderSessions: SessionInfo[] = []
       const restoredTabs: WorkspaceTab[] = []
 
-      const hydratePlaceholderNode = (node: SerializedLayoutNode): SplitNode | null => {
-        if (node.type === 'leaf') {
-          if (!node.isLocal && (!node.hostId || (hostsById.size > 0 && !hostsById.has(node.hostId)))) {
-            return null
-          }
-          const hostSummary = !node.isLocal ? hostsById.get(node.hostId) : undefined
-          const placeholderSessionId = nextId('restored')
-          const placeholder: SessionInfo = {
-            sessionId: placeholderSessionId,
-            hostId: node.hostId,
-            hostName: hostSummary?.name || node.hostName || '终端',
-            host: hostSummary?.host || node.host || (node.isLocal ? 'localhost' : ''),
-            port: hostSummary?.port || node.port || 22,
-            username: hostSummary?.username || node.username || (node.isLocal ? 'local' : ''),
-            status: 'disconnected',
-            error: RESTORED_PLACEHOLDER_MARKER,
-            osName: hostSummary?.osHint || '',
-            osVersion: '',
-            initialCwd: node.lastCwd || '',
-            isLocal: Boolean(node.isLocal),
-            localShell: node.isLocal ? node.hostName : undefined,
-            shells: [],
-            wsBaseUrl: '',
-            wsToken: ''
-          }
-          placeholderSessions.push(placeholder)
-          return {
-            type: 'leaf',
-            paneId: nextId('pane'),
-            sessionId: placeholderSessionId,
-            shellId: ''
-          }
+      const placeholderFor = (node: SerializedLeaf) => {
+        if (!validRestoreTarget(node)) return undefined
+        if (!node.isLocal && (!node.hostId || (hostsById.size > 0 && !hostsById.has(node.hostId)))) {
+          return undefined
         }
-        const children: SplitNode[] = []
-        for (const child of node.children) {
-          const built = hydratePlaceholderNode(child)
-          if (built) children.push(built)
+        const hostSummary = !node.isLocal ? hostsById.get(node.hostId) : undefined
+        const placeholderSessionId = nextId(PENDING_SESSION_KIND)
+        const placeholder: SessionInfo = {
+          sessionId: placeholderSessionId,
+          hostId: node.hostId,
+          hostName: hostSummary?.name || node.hostName || '终端',
+          host: hostSummary?.host || node.host || (node.isLocal ? 'localhost' : ''),
+          port: hostSummary?.port || node.port || 22,
+          username: hostSummary?.username || node.username || (node.isLocal ? 'local' : ''),
+          status: 'disconnected',
+          error: '',
+          osName: hostSummary?.osHint || '',
+          osVersion: '',
+          initialCwd: node.container ? '' : node.lastCwd || '',
+          isLocal: Boolean(node.isLocal),
+          localShell: node.isLocal ? node.hostName : undefined,
+          shells: [],
+          wsBaseUrl: '',
+          wsToken: ''
         }
-        if (children.length === 0) return null
-        if (children.length === 1) return children[0]
-        return {
-          type: 'split',
-          splitId: nextId('split'),
-          direction: node.direction,
-          sizes:
-            node.sizes && node.sizes.length === children.length
-              ? normalizeSizes(node.sizes, children.length)
-              : undefined,
-          children
-        }
+        placeholderSessions.push(placeholder)
+        return placeholder
       }
 
-      for (const tabSpec of parsed.tabs) {
-        const root = hydratePlaceholderNode(tabSpec.layout)
+      let activeIdx = 0
+      for (const [index, tabSpec] of parsed.tabs.entries()) {
+        if (index === parsed.activeTabIndex) activeIdx = restoredTabs.length
+        const root = hydrateLayout(tabSpec.layout, placeholderFor)
         if (!root) continue
         const leaves = collectLeafPanes(root)
         restoredTabs.push({
@@ -2527,9 +2854,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       }
 
       if (restoredTabs.length === 0) return 0
-      const activeTab =
-        restoredTabs[Math.max(0, Math.min(parsed.activeTabIndex || 0, restoredTabs.length - 1))] ??
-        restoredTabs[0]
+      const activeTab = restoredTabs[Math.min(activeIdx, restoredTabs.length - 1)]
 
       set((s) => {
         const nextPanes = { ...s.panesBySession }
@@ -2611,25 +2936,26 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
       if (!parsedLayout) {
         const validIds = tpl.hostIds.filter(Boolean).slice(0, MAX_PANES_PER_TAB)
         if (validIds.length === 0) throw new Error('模板中未配置主机')
-        await get().connectHostsStaggered(validIds, STAGGERED_CONNECT_INTERVAL_MS)
+        const failures = await get().connectHostsStaggered(validIds, { reuseExisting: true })
+        if (validIds.every(id => failures.has(id))) throw failures.get(validIds[0])
         return
       }
 
       const snapshot: ClosedTabSnapshot = {
-        id: nextId('tpl-open'),
+        id: `template-${templateId}`,
         title: tpl.name,
         pinned: false,
         viewMode: tpl.viewMode === 'focus' ? 'focus' : 'split',
         layout: parsedLayout,
         closedAt: Date.now()
       }
-      set((s) => ({ closedTabsStack: [snapshot, ...s.closedTabsStack] }))
-      await get().reopenLastClosedTab()
+      await openLayout(snapshot)
     },
 
     toggleBroadcast: () =>
       set((s) => {
         const nextEnabled = !s.broadcast.enabled
+        if (!nextEnabled) endBroadcast()
         let nextTargets = s.broadcast.targetPaneIds
         if (nextEnabled && s.broadcast.mode === 'custom' && nextTargets.length === 0) {
           const activeTab = s.tabs.find((t) => t.tabId === s.activeTabId)
@@ -2638,16 +2964,21 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           }
         }
         return {
-          broadcast: { ...s.broadcast, enabled: nextEnabled, targetPaneIds: nextTargets }
+          broadcast: {
+            ...s.broadcast, enabled: nextEnabled, targetPaneIds: nextTargets,
+            generation: s.broadcast.generation + (nextEnabled ? 1 : 0)
+          }
         }
       }),
 
-    setBroadcastEnabled: (enabled) =>
+    setBroadcastEnabled: (enabled) => {
+      if (!enabled) endBroadcast()
       set((s) =>
         s.broadcast.enabled === enabled
           ? s
-          : { broadcast: { ...s.broadcast, enabled } }
-      ),
+          : { broadcast: { ...s.broadcast, enabled, generation: s.broadcast.generation + (enabled ? 1 : 0) } }
+      )
+    },
 
     setBroadcastMode: (mode) =>
       set((s) => {
@@ -2696,31 +3027,50 @@ export const useSessionsStore = create<SessionsState>((set, get) => {
           : { broadcast: { ...s.broadcast, inputMode } }
       ),
 
+    focusedCommandPane: () => activeWorkspacePane() ?? null,
+    isCommandTargetOpen: (sessionId, shellId) => {
+      const session = get().sessionById[sessionId]
+      return session?.status === 'connected' && !closingSessions.has(sessionId) && !closingShells.has(shellId) &&
+        session.shells.some(shell => shell.shellId === shellId)
+    },
+
     sendBroadcastInput: (data, sourceShellId) => {
-      if (!data) return 0
       const state = get()
-      if (!state.broadcast.enabled) return 0
-
-      const targetShellIds: string[] = []
-      if (state.broadcast.mode === 'tab') {
-        const activeTab = state.tabs.find((t) => t.tabId === state.activeTabId)
-        if (!activeTab) return 0
-        for (const leaf of collectLeafPanes(activeTab.root)) {
-          targetShellIds.push(leaf.shellId)
-        }
-      } else {
-        const allowed = new Set(state.broadcast.targetPaneIds)
-        if (allowed.size === 0) return 0
-        for (const tab of state.tabs) {
-          for (const leaf of collectLeafPanes(tab.root)) {
-            if (allowed.has(leaf.paneId)) {
-              targetShellIds.push(leaf.shellId)
-            }
-          }
-        }
+      if (!data || !sourceShellId || !state.broadcast.enabled || state.broadcast.inputMode !== 'realtime') return 0
+      if (activeWorkspacePane()?.shellId !== sourceShellId) return 0
+      const targets = currentBroadcastTargets(state)
+      const source = targets.find((target) => target.shellId === sourceShellId)
+      const handle = getTerminal(sourceShellId)
+      if (!source || !handle || !canBroadcast(source) || (handle.sessionId && source.sessionId !== handle.sessionId) ||
+          targets.some(requiresBroadcastConfirmation)) return 0
+      let sent = 0
+      for (const target of targets) {
+        if (target.shellId === sourceShellId || !canBroadcast(target)) continue
+        if (deliverBroadcastInput(target.shellId, data, target.sessionId) === 'sent') sent++
       }
+      return sent
+    },
 
-      return broadcastInputToTerminals(targetShellIds, data, sourceShellId)
+    sendBroadcastLine: (data, scope, previous, confirmed = false) => {
+      const state = get()
+      if (!data || !state.broadcast.enabled || state.broadcast.inputMode !== 'line' ||
+          state.broadcast !== scope.broadcast || !activeWorkspacePane() || state.activeTabId !== scope.tabId) return null
+      const targets = currentBroadcastTargets(state)
+      const expected = new Map(scope.targets.map((target) => [target.key, target]))
+      if (targets.length !== expected.size || targets.some((target) => {
+        const original = expected.get(target.key)
+        return !original || original.paneId !== target.paneId || original.isProduction !== target.isProduction ||
+          original.connected !== target.connected || requiresBroadcastConfirmation(target)
+      })) return null
+      const result = new Map(previous)
+      for (const target of broadcastRecipients(targets, previous)) {
+        if (previous && previous.get(target.key) !== 'unavailable' && !confirmed) continue
+        const outcome = canBroadcast(target)
+          ? deliverBroadcastInput(target.shellId, data, target.sessionId)
+          : 'unavailable'
+        result.set(target.key, outcome)
+      }
+      return result
     },
 
     togglePane: (sessionId, pane) =>

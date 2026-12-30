@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,9 +111,7 @@ type sample struct {
 	cpuTotal      counters
 	cpuCores      []counters
 	cpuExtras     map[string]counters
-	network       bool
-	rx            uint64
-	tx            uint64
+	network       []nicCounters
 	diskIO        bool
 	diskReadSect  uint64
 	diskWriteSect uint64
@@ -429,7 +428,9 @@ func parseFromParts(parts map[string]string, now time.Time, previous sample) (mo
 
 	parseCPU(parts["cpu"], &result, &next, previous)
 	parseMemory(parts["mem"], &result)
-	parseLoad(parts["load"], &result)
+	load, ok := parseLoad(parts["load"])
+	result.LoadUnavailable = !ok
+	result.Load1, result.Load5, result.Load15 = load[0], load[1], load[2]
 	parseNetwork(parts["net"], &result, &next, previous)
 	if dioText, ok := parts["diskio"]; ok && dioText != "" {
 		parseDiskIO(dioText, &result, &next, previous)
@@ -448,7 +449,7 @@ func parseFromParts(parts map[string]string, now time.Time, previous sample) (mo
 		parseProcs(procsText, &result)
 	}
 
-	if !valid && !next.hasTotal && len(next.cpuCores) == 0 && len(next.cpuExtras) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && !next.network {
+	if !valid && !next.hasTotal && len(next.cpuCores) == 0 && len(next.cpuExtras) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && len(next.network) == 0 {
 		return result, next, hasStatic, hasDisk, fmt.Errorf("no usable monitor counters")
 	}
 	return result, next, hasStatic, hasDisk, nil
@@ -486,6 +487,7 @@ func parseUintASCII(s string) (uint64, bool) {
 }
 
 func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
+	result.CPUTotalPercent = math.NaN()
 	s := input
 	for len(s) > 0 {
 		var line string
@@ -554,15 +556,31 @@ func parseCPU(input string, result *model.MonitorSnapshot, next *sample, previou
 		prev, hasPrev := previous.cpuExtras[key]
 		result.CPUCores = append(result.CPUCores, cpuDeltaPercent(current, prev, hasPrev))
 	}
+	normalizeCPU(result)
 }
 
 func cpuDeltaPercent(current, prev counters, hasPrev bool) float64 {
 	if hasPrev && current.total > prev.total && current.idle >= prev.idle {
 		total := current.total - prev.total
-		idle := min(total, current.idle-prev.idle)
-		return 100 * float64(total-idle) / float64(total)
+		if idle := current.idle - prev.idle; idle <= total {
+			return 100 * float64(total-idle) / float64(total)
+		}
 	}
-	return 0
+	return math.NaN()
+}
+
+// JSON 数值沿用原字段，缺测单独标记，保留真实的空闲读数。
+func normalizeCPU(result *model.MonitorSnapshot) {
+	if !validPercent(result.CPUTotalPercent) {
+		result.CPUUnavailable = true
+		result.CPUTotalPercent = 0
+	}
+	for i, value := range result.CPUCores {
+		if !validPercent(value) {
+			result.UnavailableCores = append(result.UnavailableCores, i)
+			result.CPUCores[i] = 0
+		}
+	}
 }
 
 func parseMemory(input string, result *model.MonitorSnapshot) {
@@ -641,22 +659,18 @@ func parseMemory(input string, result *model.MonitorSnapshot) {
 	result.SwapUsedBytes = swapTotal - min(swapTotal, swapFree)
 }
 
-func parseLoad(input string, result *model.MonitorSnapshot) {
-	if input == "" {
-		return
+func parseLoad(input string) ([3]float64, bool) {
+	var load [3]float64
+	for i := range load {
+		var field string
+		field, input = nextField(input)
+		v, err := strconv.ParseFloat(field, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return [3]float64{}, false
+		}
+		load[i] = v
 	}
-	f1, rest := nextField(input)
-	f5, rest := nextField(rest)
-	f15, _ := nextField(rest)
-	if v, err := strconv.ParseFloat(f1, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
-		result.Load1 = v
-	}
-	if v, err := strconv.ParseFloat(f5, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
-		result.Load5 = v
-	}
-	if v, err := strconv.ParseFloat(f15, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
-		result.Load15 = v
-	}
+	return load, true
 }
 
 func isVirtualInterface(name string) bool {
@@ -675,6 +689,7 @@ func isVirtualInterface(name string) bool {
 
 func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, previous sample) {
 	if strings.IndexByte(input, '|') < 0 {
+		updateNetwork(result, next, previous)
 		return
 	}
 	s := input
@@ -726,18 +741,81 @@ func parseNetwork(input string, result *model.MonitorSnapshot, next *sample, pre
 		if !ok {
 			continue
 		}
-		next.network = true
-		next.rx += rx
-		next.tx += tx
+		next.network = append(next.network, nicCounters{strings.Clone(iface), rx, tx})
 	}
-	result.NetRxTotalBytes, result.NetTxTotalBytes = next.rx, next.tx
-	if seconds := next.at.Sub(previous.at).Seconds(); previous.network && next.network && seconds > 0 {
-		if next.rx >= previous.rx {
-			result.NetRxBytesPerSec = float64(next.rx-previous.rx) / seconds
+	updateNetwork(result, next, previous)
+}
+
+type nicCounters struct {
+	name   string
+	rx, tx uint64
+}
+
+func sortNetwork(nics []nicCounters) {
+	slices.SortFunc(nics, func(a, b nicCounters) int { return strings.Compare(a.name, b.name) })
+}
+
+func networkName(nics []nicCounters) string {
+	if len(nics) == 0 {
+		return ""
+	}
+	if len(nics) == 1 {
+		return nics[0].name
+	}
+	var name strings.Builder
+	for i, nic := range nics {
+		if i > 0 {
+			name.WriteString(", ")
 		}
-		if next.tx >= previous.tx {
-			result.NetTxBytesPerSec = float64(next.tx-previous.tx) / seconds
+		name.WriteString(nic.name)
+	}
+	return name.String()
+}
+
+// 同一组网卡逐卡比较。先合计会让一张网卡的增长掩盖另一张的计数回退。
+func networkRates(prev, next []nicCounters, seconds float64) (rx, tx float64) {
+	if seconds <= 0 || len(next) == 0 || len(prev) != len(next) {
+		return math.NaN(), math.NaN()
+	}
+	for i, cur := range next {
+		old := prev[i]
+		if cur.name != old.name {
+			return math.NaN(), math.NaN()
 		}
+		if cur.rx < old.rx {
+			rx = math.NaN()
+		} else {
+			rx += float64(cur.rx - old.rx)
+		}
+		if cur.tx < old.tx {
+			tx = math.NaN()
+		} else {
+			tx += float64(cur.tx - old.tx)
+		}
+	}
+	return rx / seconds, tx / seconds
+}
+
+func updateNetwork(result *model.MonitorSnapshot, next *sample, previous sample) {
+	sortNetwork(next.network)
+	result.NetworkInterface = networkName(next.network)
+	result.NetworkTotalsUnavailable = len(next.network) == 0
+	for _, nic := range next.network {
+		result.NetRxTotalBytes += nic.rx
+		result.NetTxTotalBytes += nic.tx
+	}
+	rx, tx := networkRates(previous.network, next.network, next.at.Sub(previous.at).Seconds())
+	setNetworkRates(result, rx, tx)
+}
+
+func setNetworkRates(result *model.MonitorSnapshot, rx, tx float64) {
+	result.NetRxUnavailable = math.IsNaN(rx) || math.IsInf(rx, 0) || rx < 0
+	result.NetTxUnavailable = math.IsNaN(tx) || math.IsInf(tx, 0) || tx < 0
+	if !result.NetRxUnavailable {
+		result.NetRxBytesPerSec = rx
+	}
+	if !result.NetTxUnavailable {
+		result.NetTxBytesPerSec = tx
 	}
 }
 

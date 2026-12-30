@@ -166,6 +166,9 @@ func TestEndToEndNoGoroutineLeak(t *testing.T) {
 				t.Fatalf("shell exit: %+v", frame)
 			}
 			live := must(h.app.ListSessions())(t)
+			if len(live) != 1 || live[0].Encoding != cfg.Prefs.Encoding {
+				t.Fatal("saved session lost its configured encoding")
+			}
 			if len(live) != 1 || live[0].OSName != "Rocky Linux" || live[0].InitialCwd != demo.Home || len(live[0].Shells) != 1 || live[0].Shells[0].ShellID != info.Shells[0].ShellID {
 				t.Fatal("exited shell is still listed")
 			}

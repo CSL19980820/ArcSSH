@@ -3,9 +3,11 @@
 package main
 
 import (
+	"arcssh/internal/paths"
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	goruntime "runtime"
 	"sync/atomic"
 	"unsafe"
@@ -184,7 +186,7 @@ func isSystemLightTheme() (bool, bool) {
 	return val != 0, true
 }
 
-func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, _ []byte) {
+func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, _ []byte, data paths.Resolution) {
 	theme := windows.Dark
 	if appearance.isLight {
 		theme = windows.Light
@@ -194,6 +196,10 @@ func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, _ []b
 		Theme:                             theme,
 		DisableFramelessWindowDecorations: false,
 		ResizeDebounceMS:                  6,
+	}
+	// WebView2 默认按可执行文件名共用本地存储，便携副本应各自恢复界面状态。
+	if data.Mode == paths.ModePortable {
+		appOpts.Windows.WebviewUserDataPath = filepath.Join(data.Dir, "webview2")
 	}
 }
 

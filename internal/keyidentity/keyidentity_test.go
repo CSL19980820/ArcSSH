@@ -259,6 +259,17 @@ func TestEncryptedPKCS8PBES2PBES1PKCS12AndConstantTimeBounds(t *testing.T) {
 	}
 }
 
+func TestLegacyKeyPayloadErrors(t *testing.T) {
+	for _, kind := range []string{"RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY"} {
+		if signer, err := parseLegacyKey(kind, []byte("invalid")); signer != nil || !errors.Is(err, x509.IncorrectPasswordError) {
+			t.Errorf("%s 无效内容的错误分类不一致: %v", kind, err)
+		}
+	}
+	if _, err := parseLegacyKey("UNKNOWN", nil); err == nil || errors.Is(err, x509.IncorrectPasswordError) {
+		t.Fatalf("不支持的类型应单独提示: %v", err)
+	}
+}
+
 func TestLegacyEncryptedPEM(t *testing.T) {
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

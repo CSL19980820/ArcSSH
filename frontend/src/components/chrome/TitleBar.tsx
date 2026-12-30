@@ -9,6 +9,7 @@ import {
   CopyPlus,
   Edit3,
   FileCode2,
+  History,
   Home,
   Leaf,
   Lock,
@@ -39,13 +40,16 @@ import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { useI18n } from '@/lib/i18n'
 import { buildEyeCareTogglePatch, useEffectiveShellTheme } from '@/lib/themes'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
+import { REOPEN_CLOSED_TAB_SHORTCUT, reopenClosedTab, useWorkspaceClose } from '@/lib/workspaceActions'
 import { isDesktopShell, isLinux, isMacOS, useIsMobileViewport } from '@/lib/platform'
 import { cn } from '@/lib/utils'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { useHostsStore } from '@/stores/hostsStore'
 import { preloadPiAgentDrawer } from '@/components/pi/preloadDrawer'
 import {
   countLeafPanes,
+  findLeafPane,
   getSessionsClosedByOtherTabs,
   getSessionsClosedByPane,
   getSessionsClosedByTab,
@@ -58,7 +62,6 @@ import {
   getDirtyEditorFiles,
   saveAllDirtyEditors,
   useUiStore,
-  type DirtyEditorFile,
   type GlobalActiveView
 } from '@/stores/uiStore'
 import type { HostSummary } from '@/types/arcssh'
@@ -77,6 +80,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -106,13 +110,6 @@ function statusDotClass(status?: string): string {
   if (status === 'connected') return 'bg-success'
   if (status === 'connecting') return 'arc-status-pulse bg-warning text-warning'
   return 'bg-danger'
-}
-
-interface PendingCloseAction {
-  title: string
-  sessionIds: string[]
-  dirtyFiles: DirtyEditorFile[]
-  execute: () => Promise<void>
 }
 
 /** 独立极轻修饰键订阅：仅由标签图标槽订阅，按住 Ctrl/⌘ 时原地切换 1–9 数字角标，零顶栏重渲染 */
@@ -365,8 +362,8 @@ const AiAssistantButton = memo(function AiAssistantButton({ label }: { label: st
           aria-label={label}
           aria-pressed={piDrawerOpen}
           className={cn(piDrawerOpen && 'bg-selected text-foreground')}
-          onMouseEnter={() => void preloadPiAgentDrawer()}
-          onFocus={() => void preloadPiAgentDrawer()}
+          onMouseEnter={() => void preloadPiAgentDrawer().catch(() => {})}
+          onFocus={() => void preloadPiAgentDrawer().catch(() => {})}
           onClick={() => useUiStore.getState().setPiDrawerOpen(!piDrawerOpen)}
         >
           <Bot className={cn('size-4', piDrawerOpen && 'text-brand')} />
@@ -390,20 +387,22 @@ export interface TitleBarProps {
 
 export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
   const { t, isZh } = useI18n()
-  const { hosts, customKeybindings, verticalTabs } = useHostsStore(
+  const { hosts, customKeybindings, verticalTabs, privacyMask } = useHostsStore(
     useShallow((s) => ({
       hosts: s.hosts,
       customKeybindings: s.prefs.keybindings,
+      privacyMask: s.prefs.privacyMask,
       verticalTabs: s.prefs.verticalTabs
     }))
   )
 
-  const { tabs, activeTabId, sessionActiveView, sessionById } = useSessionsStore(
+  const { tabs, activeTabId, sessionActiveView, sessionById, hasClosedTabs } = useSessionsStore(
     useShallow((s) => ({
       tabs: s.tabs,
       activeTabId: s.activeTabId,
       sessionActiveView: s.activeView,
-      sessionById: s.sessionById
+      sessionById: s.sessionById,
+      hasClosedTabs: s.closedTabsStack.length > 0
     }))
   )
 
@@ -454,7 +453,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null)
   const [renameTarget, setRenameTarget] = useState<{ tabId: string; value: string } | null>(null)
   const [inlineRename, setInlineRename] = useState<{ tabId: string; value: string } | null>(null)
-  const [pendingClose, setPendingClose] = useState<PendingCloseAction | null>(null)
+  const { pendingClose, setPendingClose, runWithDirtyCheck } = useWorkspaceClose()
   const [closeBusy, setCloseBusy] = useState(false)
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -552,27 +551,6 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
     }
   }, [wails, macOS, desktopShell])
 
-  const runWithDirtyCheck = useCallback(
-    async (title: string, affectedSessionIds: string[], execute: () => Promise<void>) => {
-      if (affectedSessionIds.length === 0) {
-        await execute()
-        return
-      }
-      const dirtyFiles = getDirtyEditorFiles(affectedSessionIds)
-      if (dirtyFiles.length === 0) {
-        await execute()
-        return
-      }
-      setPendingClose({
-        title,
-        sessionIds: affectedSessionIds,
-        dirtyFiles,
-        execute
-      })
-    },
-    []
-  )
-
   const handleCloseTab = useCallback(
     async (tab: WorkspaceTab) => {
       if (tab.pinned) {
@@ -621,14 +599,14 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
     [runWithDirtyCheck, isZh]
   )
 
-  // 响应 App.tsx 快捷键 pane.close，统一走未保存编辑器文件检查
+  // 快捷键、终端和焦点模式侧栏共用此入口。迟到的关闭事件不能关掉剩下的窗格。
   useEffect(() => {
     const onRequestClosePane = (ev: Event) => {
       const detail = (ev as CustomEvent<{ tabId: string; paneId: string }>).detail
       if (!detail?.tabId) return
       const state = useSessionsStore.getState()
       const tab = state.tabs.find((t) => t.tabId === detail.tabId)
-      if (!tab) return
+      if (!tab || !findLeafPane(tab.root, detail.paneId)) return
       const isSinglePane = countLeafPanes(tab.root) <= 1
       if (isSinglePane) {
         void handleCloseTab(tab)
@@ -659,7 +637,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
             ? '部分文件保存失败或存在冲突，请处理后再关闭'
             : 'Some files failed to save or have conflicts. Resolve them before closing.'
         )
-        if (remaining[0]?.sessionId) {
+        if (remaining[0]?.sessionId && !remaining[0].modal) {
           useSessionsStore.getState().switchToSession(remaining[0].sessionId)
           useUiStore.getState().setActiveEditorTab(remaining[0].sessionId, remaining[0].remotePath)
         }
@@ -878,7 +856,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
                 primarySession
                   ? primarySession.isLocal
                     ? `${label} (${primarySession.localShell || 'Local Shell'})`
-                    : `${label} (${primarySession.username}@${primarySession.host}:${primarySession.port})`
+                    : `${label} (${primarySession.username}@${formatHostAddress(primarySession.host, primarySession.port, privacyMask)})`
                   : label,
                 isProduction
                   ? isZh
@@ -1211,7 +1189,10 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
                 </TooltipTrigger>
                 <TooltipContent>{t('nav.quickConnect')}</TooltipContent>
               </Tooltip>
-              <DropdownMenuContent align="start" className="w-60">
+              <DropdownMenuContent
+                align="start"
+                className={hasClosedTabs ? 'w-72 max-w-[calc(100vw-1rem)]' : 'w-60'}
+              >
                 <DropdownMenuItem
                   onClick={() => useUiStore.getState().openQuickConnectModal('')}
                 >
@@ -1222,6 +1203,15 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
                   <DropdownMenuItem onClick={openLocalTerminal}>
                     <TerminalSquare className="size-3.5 text-info" />
                     <span>{t('nav.localTerminal')}</span>
+                  </DropdownMenuItem>
+                )}
+                {hasClosedTabs && (
+                  <DropdownMenuItem onSelect={() => void reopenClosedTab()}>
+                    <History className="size-3.5" />
+                    <span>{t('nav.reopenClosedTab')}</span>
+                    <DropdownMenuShortcut className="shrink-0 pl-1">
+                      {formatShortcutDisplay(REOPEN_CLOSED_TAB_SHORTCUT)}
+                    </DropdownMenuShortcut>
                   </DropdownMenuItem>
                 )}
                 {quickHosts.length > 0 && <DropdownMenuSeparator />}
@@ -1242,7 +1232,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
                       )}
                       <span className="min-w-0 flex-1 truncate">{h.name}</span>
                       <span className="max-w-28 shrink-0 truncate font-mono text-sm text-subtle-foreground tabular-nums">
-                        {h.host}
+                        {formatHostAddress(h.host, undefined, privacyMask)}
                       </span>
                     </DropdownMenuItem>
                   )
@@ -1445,7 +1435,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
               const hostName = sess?.hostName || (isZh ? 'SSH 会话' : 'SSH Session')
               return (
                 <div
-                  key={`${file.sessionId}::${file.remotePath}`}
+                  key={`${file.sessionId}::${file.remotePath}::${file.modal ? 'modal' : 'inline'}`}
                   className="flex items-center justify-between gap-3 px-3.5 py-2"
                   title={`${hostName}:${file.remotePath}`}
                 >
@@ -1454,7 +1444,7 @@ export function TitleBar({ className, onNavigateHosts }: TitleBarProps = {}) {
                     <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
                     <div className="min-w-0">
                       <div className="truncate text-base font-medium text-foreground">
-                        {file.fileName}
+                        {file.fileName}{file.modal && (isZh ? '（弹窗）' : ' (Window)')}
                       </div>
                       <div className="truncate font-mono text-xs text-muted-foreground">
                         {file.remotePath}

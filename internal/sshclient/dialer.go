@@ -105,6 +105,7 @@ type Dialer struct {
 
 type Connection struct {
 	binding          string
+	transferPeer     string
 	Client           *ssh.Client
 	jumps            []*ssh.Client
 	rootConn         net.Conn
@@ -311,6 +312,7 @@ func (d *Dialer) connectBound(ctx context.Context, h model.HostConfig, prompt, w
 			result.jumps = append(result.jumps, client)
 		}
 	}
+	result.transferPeer = transferPeerID(chain, result.fileAuth.hostKey)
 	return result, nil
 }
 

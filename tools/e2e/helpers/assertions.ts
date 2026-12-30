@@ -182,12 +182,11 @@ export async function ensureDemoHostConnected(page: Page): Promise<void> {
     .filter({ hasText: /确认主机指纹|Verify Host Key/ })
     .first();
   const trustBtn = hostKeyDialog.getByRole('button', { name: /信任并保存|Trust & Save/ });
-  const appeared = await trustBtn.waitFor({ state: 'visible', timeout: 5_000 }).then(() => true).catch(() => false);
-  if (appeared) {
-    await trustBtn.click();
-  }
+  // 已信任的演示主机直接进入终端，不必每次空等 5 秒。首次连接仍需处理指纹弹窗。
+  const terminalView = page.locator('.xterm-screen:visible').first();
+  await expect(trustBtn.or(terminalView).first()).toBeVisible({ timeout: 15_000 });
+  if (await trustBtn.isVisible()) await trustBtn.click();
 
-  const terminalView = page.locator('.xterm-screen, .xterm').first();
   await expect(terminalView).toBeVisible({ timeout: 15_000 });
   // Wait for demo shell prompt / initial SFTP workspace to settle.
   await page.waitForTimeout(900);
@@ -210,4 +209,16 @@ export async function ensureSftpPaneVisible(page: Page): Promise<Locator> {
     await expect(dropDir).toBeVisible({ timeout: 10_000 });
   }
   return dropDir;
+}
+
+export async function resizeFileSidebar(page: Page, pane: Locator, width: number): Promise<void> {
+  // 恢复的后台标签也有分隔条，只拖动当前可见的文件栏。
+  const resize = page.locator('[role="separator"][aria-controls="sftp-left"]:visible');
+  await expect(resize).toBeVisible();
+  const box = (await resize.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(width, box.y + 80, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(async () => Math.abs((await pane.boundingBox())!.width - width)).toBeLessThan(8);
 }

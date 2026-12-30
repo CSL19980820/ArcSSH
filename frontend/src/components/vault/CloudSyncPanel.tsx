@@ -182,7 +182,7 @@ export function CloudSyncPanel() {
       await vaultOpsApi.saveSyncConfig(cfg, masterPassword)
       const st = await vaultOpsApi.runCloudSync(masterPassword, forcePushShrink, pullOnly)
       setStatus(st)
-      await refreshList()
+      await refreshList('afterWrite')
       const baks = await vaultOpsApi.listLocalBackups()
       setBackups(baks ?? [])
       toast.success(pullOnly ? '已从云端拉取并更新本地资产' : '加密云同步完成')
@@ -210,7 +210,7 @@ export function CloudSyncPanel() {
     if (!restoreTarget) return
     try {
       await vaultOpsApi.restoreLocalBackup(restoreTarget.id)
-      await refreshList()
+      await refreshList('afterWrite')
       const baks = await vaultOpsApi.listLocalBackups()
       setBackups(baks ?? [])
       toast.success('已回滚至所选加密快照（回滚前已自动保留当前护盾快照）')

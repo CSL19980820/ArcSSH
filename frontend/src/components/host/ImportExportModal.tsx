@@ -475,7 +475,7 @@ function ImportExportModalContent() {
       const res = cleanPath
         ? await backendApi.importThirdPartyHostsFromFile(tpFormat, cleanPath, targetGroupId)
         : await backendApi.importThirdPartyHosts(tpFormat, tpContent, tpFileName, targetGroupId)
-      await refreshList()
+      await refreshList('afterWrite')
       const msg =
         res.imported > 0
           ? isZh

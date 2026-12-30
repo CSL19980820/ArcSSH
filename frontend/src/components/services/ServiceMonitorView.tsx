@@ -304,13 +304,11 @@ export function ServiceMonitorView({ visible = true }: { visible?: boolean } = {
       return
     }
     try {
-      await openSessionAtPath(svc.hostId, targetDir || '/')
-      const sid =
-        useSessionsStore.getState().activeSessionId ||
-        useSessionsStore
-          .getState()
-          .sessions.find((s) => s.hostId === svc.hostId && s.status === 'connected')?.sessionId
-      if (!sid) return
+      const sid = await openSessionAtPath(svc.hostId, targetDir || '/')
+      const current = useSessionsStore.getState()
+      if (current.activeView !== 'session' || current.activeSessionId !== sid) {
+        throw new Error('目标会话已切换，文件未打开')
+      }
       if (fileToOpen) {
         useUiStore.getState().openFileEditor(sid, fileToOpen)
       } else {

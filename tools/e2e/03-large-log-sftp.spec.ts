@@ -47,28 +47,36 @@ test('03 - 打开 SFTP 大日志阅读器并执行全文件检索', async ({ pag
 
     const largeViewer = page.locator('[data-large-file-viewer="true"]').first();
     await expect(largeViewer).toBeVisible({ timeout: 12_000 });
-    await expect(largeViewer).not.toHaveText('', { timeout: 10_000 });
-    await page.waitForTimeout(300);
+    // 工具栏先于文件内容挂载，等待演示日志的真实数据行，避免把编码名当成关键字。
+    const queryToken = 'INFO';
+    await expect(largeViewer.locator('[data-index]').filter({ hasText: '[INFO] API gateway started' }).first())
+      .toBeVisible({ timeout: 10_000 });
 
-    // Extract a real token from the loaded log preview so full-file search matches reliably.
-    const queryToken = await largeViewer.evaluate((el) => {
-      const text = (el.textContent || '').trim();
-      const preferred = ['INFO', 'WARN', 'ERROR', 'demo', 'started', 'request', 'service', 'health'];
-      for (const word of preferred) {
-        if (text.includes(word)) return word;
-      }
-      const match = text.match(/[A-Za-z0-9_-]{4,}/);
-      return match ? match[0] : 'demo';
-    });
-
-    // Open find bar via Ctrl+F or toolbar button.
-    const findBtn = largeViewer.locator('button[title*="查找"], button:has-text("查找")').first();
-    if (await findBtn.isVisible().catch(() => false)) {
-      await findBtn.click();
-    } else {
-      await largeViewer.click();
-      await page.keyboard.press('Control+f');
+    const pane = page.locator('[data-inline-editor-session]:visible');
+    const actions = pane.getByRole('group', { name: '文件操作' });
+    await expect(actions.getByRole('button')).toHaveCount(3);
+    const find = pane.getByRole('button', { name: '查找', exact: true });
+    const jump = pane.getByRole('button', { name: '跳行', exact: true });
+    const refresh = pane.getByRole('button', { name: /重新加载/ });
+    const edit = pane.getByRole('button', { name: '切换编辑', exact: true });
+    for (const button of [find, jump, refresh, edit]) {
+      await expect(button).toHaveCount(1);
+      await expect(button).toBeInViewport({ ratio: 1 });
     }
+    await saveMilestoneScreenshot(page, '03-log-toolbar');
+    await actions.getByRole('button', { name: '更多操作' }).click();
+    const menu = page.getByRole('menu');
+    await expect(menu.getByRole('menuitem', { name: '下载文件' })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: /替换|跳行|重新加载|切换编辑|撤销|复原/ })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await jump.click();
+    const line = largeViewer.getByRole('textbox', { name: '输入目标行号' });
+    await expect(line).toBeFocused();
+    await line.press('Escape');
+    const refreshed = page.waitForResponse('**/api/SftpReadFileChunk*');
+    await refresh.click();
+    expect((await refreshed).ok()).toBeTruthy();
+    await find.click();
 
     const findInput = largeViewer.locator('input[placeholder*="搜当前窗口"], input[aria-label="查找内容"]').first();
     await expect(findInput).toBeVisible({ timeout: 5_000 });
@@ -80,10 +88,14 @@ test('03 - 打开 SFTP 大日志阅读器并执行全文件检索', async ({ pag
     await fullSearchBtn.click();
 
     // Wait for remote full-file search summary ("全文件 N 项").
-    await expect(largeViewer.getByText(/全文件 \d+\+? 项/)).toBeVisible({ timeout: 12_000 });
+    await expect(largeViewer.getByText(/全文件 [1-9]\d*\+? 项/)).toBeVisible({ timeout: 12_000 });
 
     await assertNoHorizontalOverflowAndTruncation(page, 'large-log-sftp-search');
     await saveMilestoneScreenshot(page, '03-large-log-full-search');
+    // 演示日志只有一行，在编辑上限内，可以直接切回普通模式。
+    await edit.click();
+    await expect(pane.locator('.cm-content:visible')).toContainText('[INFO] API gateway started');
+    await expect(actions.getByRole('button')).toHaveCount(5);
     errors.assertZeroErrors();
   } finally {
     errors.detach();

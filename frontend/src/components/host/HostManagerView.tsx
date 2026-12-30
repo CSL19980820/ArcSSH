@@ -1,4 +1,4 @@
-import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useShallow } from 'zustand/react/shallow'
@@ -13,10 +13,11 @@ import { backendApi } from '@/api/backend'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { moveHostsToGroupShared, VAULT_HOST_DRAG_MIME } from '@/components/vault/VaultNavSidebar'
 import { useI18n } from '@/lib/i18n'
-import { matchPinyinFields } from '@/lib/pinyin'
+import { createHostMatcher } from '@/lib/hostSearch'
 import { copyTextCrossPlatform, triggerHapticTick, useIsMobileViewport } from '@/lib/platform'
 import { formatQuickConnectTarget, parseQuickConnect } from '@/lib/quickConnect'
 import { cn } from '@/lib/utils'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { buildGroupTree, collectDescendantGroupIds, useHostsStore, type GroupTreeNode } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
@@ -111,16 +112,6 @@ function buildSshCommand(
   return parts.join(' ')
 }
 
-function maskAddress(host: string, port: number, masked: boolean): string {
-  if (!masked) return `${host}:${port}`
-  const portStr = String(port)
-  const maskedPort = portStr.length > 1 ? `${portStr[0]}***` : portStr
-  const parts = host.split('.')
-  if (parts.length === 4) return `${parts[0]}.${parts[1]}.${parts[2]}.***:${maskedPort}`
-  if (host.length > 6) return `${host.slice(0, 4)}***:${maskedPort}`
-  return `${host}:${maskedPort}`
-}
-
 function fmtBytesShort(bytes: number): string {
   if (!bytes || bytes <= 0) return '0G'
   const gb = bytes / (1024 * 1024 * 1024)
@@ -152,15 +143,22 @@ function resolveMetricBarClass(label: string): string {
   return 'bg-metric-cpu'
 }
 
-function hostOnlineTitle(probe: HostProbeResult | undefined, activeSessionCount = 0): string {
+// 系统返回的连接错误可能含明文主机、端口及代理地址。
+function visibleProbeError(probe: HostProbeResult, privacyMask: boolean): string {
+  return privacyMask ? '' : probe.error
+}
+
+function hostOnlineTitle(probe: HostProbeResult | undefined, privacyMask: boolean, isZh: boolean, activeSessionCount = 0): string {
+  const error = probe && visibleProbeError(probe, privacyMask)
   const base = !probe
-    ? '等待状态探测'
+    ? isZh ? '等待状态探测' : 'Waiting for probe'
     : probe.reachable
-      ? `在线 ${probe.latencyMs} ms`
-      : probe.error
-        ? `离线：${probe.error}`
-        : '主机离线或超时'
-  return activeSessionCount > 0 ? `${base}（已开 ${activeSessionCount} 个会话）` : base
+      ? (isZh ? '在线 ' : 'Online ') + probe.latencyMs + ' ms'
+      : error
+        ? (isZh ? '离线：' : 'Offline: ') + error
+        : isZh ? '主机离线或超时' : 'Host offline or timed out'
+  if (!activeSessionCount) return base
+  return isZh ? `${base}（已开 ${activeSessionCount} 个会话）` : `${base} (sessions: ${activeSessionCount})`
 }
 
 function detectQuickConnect(rawInput: string) {
@@ -179,19 +177,6 @@ function detectQuickConnect(rawInput: string) {
   return { rawInput: trimmed, target: parsed, label: formatQuickConnectTarget(parsed) }
 }
 
-function getNavHostIds(hosts: HostSummary[], groups: Group[], selectedNav: string): string[] {
-  if (selectedNav === 'all') return hosts.map((h) => h.id)
-  if (selectedNav === 'favorites') return hosts.filter((h) => h.favorite).map((h) => h.id)
-  if (selectedNav === 'recent') {
-    return [...hosts].filter((h) => h.lastConnectedAt > 0).sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).slice(0, 15).map((h) => h.id)
-  }
-  if (selectedNav === 'frequent') {
-    return [...hosts].filter((h) => h.useCount > 0).sort((a, b) => b.useCount - a.useCount).slice(0, 15).map((h) => h.id)
-  }
-  const desc = collectDescendantGroupIds(groups, selectedNav)
-  return hosts.filter((h) => desc.has(h.groupId)).map((h) => h.id)
-}
-
 interface FlatGroupOption {
   id: string
   name: string
@@ -200,24 +185,27 @@ interface FlatGroupOption {
 
 function flattenGroupTree(nodes: GroupTreeNode[]): FlatGroupOption[] {
   const out: FlatGroupOption[] = []
-  for (const n of nodes) {
+  const stack = [...nodes].reverse()
+  while (stack.length) {
+    const n = stack.pop()!
     out.push({ id: n.group.id, name: n.group.name, depth: n.depth })
-    if (n.children.length > 0) out.push(...flattenGroupTree(n.children))
+    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i])
   }
   return out
 }
 
 function LatencyCell({ probe }: { probe: HostProbeResult | undefined }) {
-  if (!probe || !probe.reachable) {
-    return (
-      <span title={probe ? probe.error || '离线' : '等待探测'} className="text-base text-subtle-foreground tabular-nums">
-        —
-      </span>
-    )
+  const { isZh } = useI18n()
+  if (!probe) return <span className="text-sm text-muted-foreground">{isZh ? '待检测' : 'Pending'}</span>
+  if (!probe.reachable) {
+    return <span className="text-sm font-medium text-danger">{isZh ? '离线' : 'Offline'}</span>
   }
   const ms = probe.latencyMs
-  const textCls = ms < 150 ? 'text-success' : ms <= 400 ? 'text-warning' : 'text-danger'
-  return <span className={cn('text-base tabular-nums whitespace-nowrap', textCls)}>{ms} ms</span>
+  return (
+    <span className={cn('font-mono text-sm whitespace-nowrap tabular-nums', ms < 150 ? 'text-success' : ms <= 400 ? 'text-warning' : 'text-danger')}>
+      {ms} ms
+    </span>
+  )
 }
 
 function HostGuardBadges({ host, isZh = true }: { host: HostSummary; isZh?: boolean }) {
@@ -312,6 +300,7 @@ const MobileHostCard = React.memo(function MobileHostCard({
   onConnect: (host: HostSummary) => void
   onOpenHostMenu: (host: HostSummary, x: number, y: number) => void
 }) {
+  const { isZh } = useI18n()
   const probe = useHostProbesStore((s) => s.probes[host.id])
   const wrapperStyle = useMemo<React.CSSProperties | undefined>(
     () => (offsetY !== undefined ? { position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${offsetY}px)` } : undefined),
@@ -340,7 +329,7 @@ const MobileHostCard = React.memo(function MobileHostCard({
               showTitle={false}
             />
             <span
-              title={hostOnlineTitle(probe)}
+              title={hostOnlineTitle(probe, privacyMask, isZh)}
               className={cn('size-1.5 shrink-0 rounded-full', !probe ? 'bg-subtle-foreground/45' : probe.reachable ? 'bg-success' : 'bg-danger')}
             />
             <span className="truncate text-base font-medium text-foreground">{host.name}</span>
@@ -352,7 +341,7 @@ const MobileHostCard = React.memo(function MobileHostCard({
           </div>
           <div className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
             <span className="truncate font-mono tabular-nums">
-              {host.username}@{maskAddress(host.host, host.port, privacyMask)}
+              {host.username}@{formatHostAddress(host.host, host.port, privacyMask)}
             </span>
             {host.note && <span className="truncate text-xs text-subtle-foreground">{host.note}</span>}
           </div>
@@ -386,6 +375,10 @@ function readCssRowHeightPx(el: HTMLElement | null, fallbackPx: number): number 
 }
 
 type MetricsTier = 'wide' | 'medium' | 'compact'
+
+type TreeRow =
+  | { id: string; title: string; indent: number; collapsed: boolean; count: number }
+  | { host: HostSummary; indent: number; layout: TableLayoutConfig; last: boolean }
 
 interface TableLayoutConfig {
   gridTemplateColumns: string
@@ -538,8 +531,8 @@ const HostRow = React.memo(function HostRow({
     : !probe
       ? isZh ? '探测实时资源中' : 'Collecting metrics…'
       : !probe.reachable
-        ? probe.error || (isZh ? '主机离线' : 'Host offline')
-        : probe.error || (isZh ? '不支持实时资源采集' : 'Metrics unavailable')
+        ? visibleProbeError(probe, privacyMask) || (isZh ? '主机离线' : 'Host offline')
+        : visibleProbeError(probe, privacyMask) || (isZh ? '不支持实时资源采集' : 'Metrics unavailable')
 
   const renderCopyBtn = (cls: string) => (
     <button
@@ -610,7 +603,7 @@ const HostRow = React.memo(function HostRow({
               size={24}
             />
             <span
-              title={hostOnlineTitle(probe, activeSessionCount)}
+              title={hostOnlineTitle(probe, privacyMask, isZh, activeSessionCount)}
               className={cn(
                 'absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2',
                 stickyBgClass === 'bg-surface-1' ? 'ring-surface-1' : 'ring-surface-2',
@@ -637,8 +630,8 @@ const HostRow = React.memo(function HostRow({
 
         {layout.stackAddress && (
           <div className="mt-0.5 flex max-w-full min-w-0 items-center justify-start gap-1.5 pl-7">
-            <span className="truncate font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${host.host}:${host.port}`}>
-              {maskAddress(host.host, host.port, privacyMask)}
+            <span className="truncate font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${formatHostAddress(host.host, host.port, privacyMask)}`}>
+              {formatHostAddress(host.host, host.port, privacyMask)}
             </span>
             {renderCopyBtn('inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-125 hover:bg-hover hover:text-foreground')}
           </div>
@@ -647,8 +640,8 @@ const HostRow = React.memo(function HostRow({
 
       {layout.showAddressCol && (
         <div className="flex min-w-0 items-center justify-start gap-1.5 overflow-hidden px-2.5">
-          <span className="selectable min-w-0 flex-1 truncate text-left font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${host.host}:${host.port}`}>
-            {host.username}@{maskAddress(host.host, host.port, privacyMask)}
+          <span className="selectable min-w-0 flex-1 truncate text-left font-mono text-sm text-muted-foreground tabular-nums" title={`${host.username}@${formatHostAddress(host.host, host.port, privacyMask)}`}>
+            {host.username}@{formatHostAddress(host.host, host.port, privacyMask)}
           </span>
           {renderCopyBtn('inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-125 hover:bg-hover hover:text-foreground')}
         </div>
@@ -849,6 +842,9 @@ const HostGridCard = React.memo(function HostGridCard({
   const probe = useHostProbesStore((s) => s.probes[host.id])
   const metrics = probe?.metrics
   const tags = host.tags ?? []
+  const action = activeSessionCount > 0
+    ? isZh ? '返回会话' : 'Resume'
+    : isZh ? '连接主机' : 'Connect host'
 
   return (
     <div
@@ -865,9 +861,9 @@ const HostGridCard = React.memo(function HostGridCard({
         onOpenHostMenu(host, e.clientX, e.clientY)
       }}
       className={cn(
-        'group/card relative flex min-h-[110px] flex-col gap-2 overflow-hidden rounded-xl border p-3.5 cursor-pointer select-none transition-[transform,border-color,background-color,box-shadow] duration-150 ease-[var(--ease-out)] hover:-translate-y-0.5 hover:shadow-[0_8px_20px_-8px_rgba(15,23,42,0.18)]',
+        'group/card relative flex min-h-[124px] flex-col gap-3 overflow-hidden rounded-xl border p-3.5 cursor-pointer select-none transition-[border-color,background-color,box-shadow] motion-reduce:transition-none duration-150 focus-within:border-brand/60 hover:shadow-[var(--shadow-card)]',
         isSelected
-          ? 'border-brand/70 bg-selected shadow-[var(--shadow-card)]'
+          ? 'border-brand bg-selected ring-1 ring-inset ring-brand/30'
           : isChecked
             ? 'border-brand/50 bg-surface-3 shadow-[var(--shadow-card)]'
             : host.isProduction
@@ -886,7 +882,7 @@ const HostGridCard = React.memo(function HostGridCard({
             size={38}
           />
           <span
-            title={hostOnlineTitle(probe, activeSessionCount)}
+            title={hostOnlineTitle(probe, privacyMask, isZh, activeSessionCount)}
             className={cn(
               'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-surface-3',
               !probe ? 'bg-subtle-foreground/50' : probe.reachable ? 'bg-success' : 'bg-danger'
@@ -896,7 +892,7 @@ const HostGridCard = React.memo(function HostGridCard({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <span className="truncate text-base font-semibold text-foreground" title={host.name}>
+            <span className="truncate text-md font-semibold text-foreground" title={host.name}>
               {host.name}
             </span>
             <HostGuardBadges host={host} isZh={isZh} />
@@ -918,9 +914,9 @@ const HostGridCard = React.memo(function HostGridCard({
               <Star className={cn('size-3.5', host.favorite && 'fill-warning text-warning')} />
             </button>
           </div>
-          <div className="mt-0.5 flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums">
-            <span className="truncate" title={`${host.username}@${host.host}:${host.port}`}>
-              {host.username}@{maskAddress(host.host, host.port, privacyMask)}
+          <div className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground tabular-nums">
+            <span className="truncate" title={`${host.username}@${formatHostAddress(host.host, host.port, privacyMask)}`}>
+              {host.username}@{formatHostAddress(host.host, host.port, privacyMask)}
             </span>
             <button
               type="button"
@@ -930,7 +926,8 @@ const HostGridCard = React.memo(function HostGridCard({
                 e.stopPropagation()
                 onCopyAddress(host)
               }}
-              className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-foreground"
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand"
             >
               <Copy className="size-3" />
             </button>
@@ -938,7 +935,12 @@ const HostGridCard = React.memo(function HostGridCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 pt-0.5" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-          <div className="text-right font-mono text-xs tabular-nums">
+          <div className={cn(
+            'rounded-md px-1.5 py-0.5',
+            !probe ? 'bg-hover' : !probe.reachable || probe.latencyMs > 400
+              ? 'bg-[var(--status-danger-bg)]'
+              : probe.latencyMs < 150 ? 'bg-[var(--status-success-bg)]' : 'bg-[var(--status-warning-bg)]'
+          )}>
             <LatencyCell probe={probe} />
           </div>
           <div>
@@ -956,8 +958,8 @@ const HostGridCard = React.memo(function HostGridCard({
       ) : null}
 
       {/* 底部：标签/备注与操作组 */}
-      <div className="mt-auto flex items-center justify-between gap-2 pt-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs whitespace-nowrap">
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line-subtle pt-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-sm whitespace-nowrap">
           {tags.slice(0, 2).map((tag) => (
             <span key={tag} title={tag} className="max-w-20 shrink-0 truncate rounded-sm bg-hover px-1.5 py-0.5 text-muted-foreground">
               {tag}
@@ -982,13 +984,15 @@ const HostGridCard = React.memo(function HostGridCard({
         >
           <Button
             variant="ghost"
-            size="icon-sm"
+            size="sm"
+            className="mr-1 bg-selected font-medium text-foreground hover:bg-brand/15 hover:text-foreground"
             disabled={isConnecting}
-            title={activeSessionCount > 0 ? (isZh ? '切换到活跃会话' : 'Switch to active session') : isZh ? '连接主机' : 'Connect host'}
-            aria-label={isZh ? '连接主机' : 'Connect host'}
+            title={action}
+            aria-label={action}
             onClick={(e) => onConnect(host, { forceNew: e.ctrlKey || e.metaKey })}
           >
-            {isConnecting ? <Loader2 className="size-3.5 animate-spin text-brand" /> : <Terminal className="size-3.5" />}
+            {isConnecting ? <Loader2 className="size-3.5 animate-spin" /> : <Terminal className="size-3.5" />}
+            {activeSessionCount > 0 ? (isZh ? '返回' : 'Resume') : isZh ? '连接' : 'Connect'}
           </Button>
           <Button variant="ghost" size="icon-sm" disabled={isConnecting} title={isZh ? '分屏打开' : 'Open in split'} aria-label={isZh ? '分屏打开' : 'Open in split'} onClick={() => onOpenInSplit(host)}>
             <Columns2 className="size-3.5" />
@@ -1124,7 +1128,7 @@ const HostMonitorBoardCard = React.memo(function HostMonitorBoardCard({
             <HostGuardBadges host={host} isZh={isZh} />
           </div>
           <div className="truncate font-mono text-xs text-subtle-foreground tabular-nums">
-            {maskAddress(host.host, host.port, privacyMask)}
+            {formatHostAddress(host.host, host.port, privacyMask)}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
@@ -1180,7 +1184,7 @@ const HostMonitorBoardCard = React.memo(function HostMonitorBoardCard({
                 ? isZh ? '等待探针采集…' : 'Sampling…'
                 : probe.reachable
                   ? isZh ? '采集中…' : 'Sampling…'
-                  : probe.error || (isZh ? '离线' : 'Offline')}
+                  : visibleProbeError(probe, privacyMask) || (isZh ? '离线' : 'Offline')}
             </span>
           </div>
         )}
@@ -1577,16 +1581,46 @@ function SharedContextMenu({
   )
 }
 
+function DeleteHostList({ hosts, mask, hiddenCount }: { hosts: HostSummary[]; mask: boolean; hiddenCount: number }) {
+  const { isZh } = useI18n()
+  const ref = useRef<HTMLDivElement>(null)
+  const rows = useVirtualizer({
+    count: hosts.length,
+    getScrollElement: () => ref.current,
+    estimateSize: () => 32,
+    overscan: 3
+  })
+  return (
+    <div ref={ref} tabIndex={0} className="max-h-48 overflow-y-auto rounded-md border border-line-subtle">
+      <div role="list" className="relative" style={{ height: rows.getTotalSize() }}>
+        {rows.getVirtualItems().map(({ index, start }) => {
+          const host = hosts[index]
+          const address = formatHostAddress(host.host, host.port, mask)
+          return (
+            <div role="listitem" key={host.id} aria-posinset={index + 1} aria-setsize={hosts.length}
+              style={{ transform: `translateY(${start}px)` }}
+              className="absolute inset-x-0 top-0 flex h-8 items-center gap-2 px-3 text-sm even:bg-surface-3">
+              <span className="min-w-0 truncate font-medium" title={host.name}>{host.name}</span>
+              {index < hiddenCount && <span className="shrink-0 text-warning">{isZh ? '已隐藏' : 'Hidden'}</span>}
+              <span className="ml-auto max-w-1/2 truncate font-mono text-muted-foreground" title={address}>{address}</span>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 export const HostManagerView = React.memo(function HostManagerView({ visible }: { visible: boolean }) {
   const { t, isZh } = useI18n()
   const {
-    groups, hosts, prefs, loading, hasLoaded, selectedNav, searchQuery, searchScope, setSelectedNav, setSearchQuery, setSearchScope,
-    refreshList, saveGroup, deleteGroup, deleteHost, duplicateHost, toggleFavorite, updatePrefs, probeHosts, syncProbingLoop, stopProbingLoop
+    groups, hosts, prefs, loading, hasLoaded, loadFailed, selectedNav, searchQuery, searchScope, setSelectedNav, setSearchQuery, setSearchScope,
+    refreshList, saveGroup, deleteGroup, deleteHost, deleteHosts, duplicateHost, toggleFavorite, updatePrefs, probeHosts, syncProbingLoop, stopProbingLoop
   } = useHostsStore(
     useShallow((s) => ({
-      groups: s.groups, hosts: s.hosts, prefs: s.prefs, loading: s.loading, hasLoaded: s.hasLoaded, selectedNav: s.selectedNav, searchQuery: s.searchQuery,
+      groups: s.groups, hosts: s.hosts, prefs: s.prefs, loading: s.loading, hasLoaded: s.hasLoaded, loadFailed: s.loadFailed, selectedNav: s.selectedNav, searchQuery: s.searchQuery,
       searchScope: s.searchScope, setSelectedNav: s.setSelectedNav, setSearchQuery: s.setSearchQuery, setSearchScope: s.setSearchScope,
-      refreshList: s.refreshList, saveGroup: s.saveGroup, deleteGroup: s.deleteGroup, deleteHost: s.deleteHost,
+      refreshList: s.refreshList, saveGroup: s.saveGroup, deleteGroup: s.deleteGroup, deleteHost: s.deleteHost, deleteHosts: s.deleteHosts,
       duplicateHost: s.duplicateHost, toggleFavorite: s.toggleFavorite, updatePrefs: s.updatePrefs, probeHosts: s.probeHosts,
       syncProbingLoop: s.syncProbingLoop, stopProbingLoop: s.stopProbingLoop
     }))
@@ -1646,15 +1680,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     if (!isMobile && mobileDrawerOpen) setMobileDrawerOpen(false)
   }, [isMobile, mobileDrawerOpen])
 
-  const [searchInput, setSearchInput] = useState(searchQuery)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
-
-  useEffect(() => { setSearchInput(searchQuery) }, [searchQuery])
-  useEffect(() => {
-    if (searchInput === searchQuery) return
-    const timer = window.setTimeout(() => setSearchQuery(searchInput), 120)
-    return () => window.clearTimeout(timer)
-  }, [searchInput, searchQuery, setSearchQuery])
 
   const [pageVisible, setPageVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
@@ -1671,52 +1697,37 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     return map
   }, [groups])
 
-  // 支持中文全拼与首字母免切输入法搜索，同时完整保留原有分组/收藏/最近/常用过滤规则
-  const filteredHosts = useMemo(() => {
-    const q = searchQuery.trim()
-    let base: HostSummary[]
-    if (q && searchScope === 'all') {
-      base = hosts
-    } else if (selectedNav === 'all') {
-      base = hosts
-    } else if (selectedNav === 'favorites') {
-      base = hosts.filter((h) => h.favorite)
-    } else if (selectedNav === 'recent') {
-      base = [...hosts]
-        .filter((h) => h.lastConnectedAt > 0)
-        .sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
-        .slice(0, 15)
-    } else if (selectedNav === 'frequent') {
-      base = [...hosts]
-        .filter((h) => h.useCount > 0)
-        .sort((a, b) => b.useCount - a.useCount)
-        .slice(0, 15)
-    } else {
-      const desc = collectDescendantGroupIds(groups, selectedNav)
-      base = hosts.filter((h) => desc.has(h.groupId))
-    }
+  const favoriteHosts = useMemo(() => hosts.filter((h) => h.favorite), [hosts])
+  const recentHosts = useMemo(
+    () => hosts.filter((h) => h.lastConnectedAt > 0).sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).slice(0, 15),
+    [hosts]
+  )
+  const frequentHosts = useMemo(
+    () => hosts.filter((h) => h.useCount > 0).sort((a, b) => b.useCount - a.useCount).slice(0, 15),
+    [hosts]
+  )
 
-    if (!q) return base
-    return base.filter((h) =>
-      matchPinyinFields(
-        [
-          h.name,
-          h.host,
-          String(h.port),
-          h.username,
-          h.note,
-          h.osHint,
-          groupNameById[h.groupId],
-          ...(h.tags ?? [])
-        ],
-        q
-      )
-    )
-  }, [groups, hosts, selectedNav, searchQuery, searchScope, groupNameById])
+  const navHosts = useMemo(() => {
+    switch (selectedNav) {
+      case 'all': return hosts
+      case 'favorites': return favoriteHosts
+      case 'recent': return recentHosts
+      case 'frequent': return frequentHosts
+      default: {
+        const groupIds = collectDescendantGroupIds(groups, selectedNav)
+        return hosts.filter((host) => groupIds.has(host.groupId))
+      }
+    }
+  }, [selectedNav, hosts, favoriteHosts, recentHosts, frequentHosts, groups])
+
+  const filteredHosts = useMemo(() => {
+    if (!searchQuery.trim()) return navHosts
+    const matches = createHostMatcher(searchQuery)
+    const base = searchScope === 'all' ? hosts : navHosts
+    return base.filter((host) => matches(host, groupNameById[host.groupId]))
+  }, [navHosts, hosts, searchQuery, searchScope, groupNameById])
 
   const hostViewMode: HostViewMode = prefs.hostViewMode || 'grid'
-  const deferredHosts = useDeferredValue(filteredHosts)
-  const deferredViewMode = useDeferredValue(hostViewMode)
   const [treeCollapsedGroups, setTreeCollapsedGroups] = useState<Record<string, boolean>>({})
 
   // 空白区鼠标拖拽框选多选（Marquee）
@@ -1803,20 +1814,12 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       window.removeEventListener('pointercancel', onUp)
     }
   }, [])
-  const quickConnect = useMemo(() => detectQuickConnect(searchInput), [searchInput])
+  const quickConnect = useMemo(() => detectQuickConnect(searchQuery), [searchQuery])
   const groupTree = useMemo(() => buildGroupTree(groups, hosts), [groups, hosts])
   const flatGroups = useMemo(() => flattenGroupTree(groupTree), [groupTree])
-  const favoriteHosts = useMemo(() => hosts.filter((h) => h.favorite), [hosts])
-  const recentHosts = useMemo(
-    () => [...hosts].filter((h) => h.lastConnectedAt > 0).sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).slice(0, 15),
-    [hosts]
-  )
-  const frequentHosts = useMemo(
-    () => [...hosts].filter((h) => h.useCount > 0).sort((a, b) => b.useCount - a.useCount).slice(0, 15),
-    [hosts]
-  )
-
+  const searchingEverywhere = Boolean(searchQuery.trim()) && searchScope === 'all'
   const currentNavTitle = useMemo(() => {
+    if (searchingEverywhere) return t('hosts.allHosts')
     const staticNames: Record<string, string> = {
       all: t('hosts.allHosts'),
       favorites: t('hosts.favorites'),
@@ -1824,9 +1827,9 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       frequent: t('hosts.frequent')
     }
     return staticNames[selectedNav] ?? groups.find((g) => g.id === selectedNav)?.name ?? t('hosts.allHosts')
-  }, [selectedNav, groups, t])
+  }, [selectedNav, groups, t, searchingEverywhere])
 
-  const probeTargetIds = useMemo(() => getNavHostIds(hosts, groups, selectedNav), [hosts, groups, selectedNav])
+  const probeTargetIds = useMemo(() => navHosts.map((h) => h.id), [navHosts])
   const probeTargetKey = useMemo(() => probeTargetIds.join(','), [probeTargetIds])
   const probeTargetIdsRef = useRef<string[]>(probeTargetIds)
   probeTargetIdsRef.current = probeTargetIds
@@ -1837,7 +1840,11 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   checkedSetRef.current = checkedSet
 
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null)
-  const [quickConnectFocused, setQuickConnectFocused] = useState(false)
+  const quickConnectFocused = Boolean(quickConnect && !selectedHostId)
+  const changeSearch = (value: string) => {
+    setSelectedHostId(null)
+    setSearchQuery(value)
+  }
   const [probingNow, setProbingNow] = useState(false)
   const [connectingIds, setConnectingIds] = useState<Set<string>>(() => new Set())
   const [batchBusy, setBatchBusy] = useState(false)
@@ -1857,15 +1864,17 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   const [confirmTarget, setConfirmTarget] = useState<
     | { kind: 'host'; host: HostSummary }
     | { kind: 'group'; group: Group }
-    | { kind: 'batch'; ids: string[] }
+    | { kind: 'batch'; hosts: HostSummary[]; hiddenCount: number }
     | null
   >(null)
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null)
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
-  const pendingScrollHostIdRef = useRef<string | null>(null)
+  const searchBoxRef = useRef<HTMLInputElement | null>(null)
+  const [connectionDraft, setConnectionDraft] = useState('')
 
-  useEffect(() => { setQuickConnectFocused(Boolean(quickConnect)) }, [quickConnect?.rawInput])
+  useLayoutEffect(() => {
+    if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0
+  }, [selectedNav, searchQuery, searchScope, hostViewMode])
   useEffect(() => {
     if (checkedIds.length === 0) return
     const valid = new Set(hosts.map((h) => h.id))
@@ -1873,14 +1882,20 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     if (pruned.length !== checkedIds.length) setCheckedIds(pruned)
   }, [hosts, checkedIds])
 
+  const reloadHosts = useCallback(() => {
+    void refreshList().catch((err) => {
+      if (useHostsStore.getState().hasLoaded) toast.error(err instanceof Error ? err.message : String(err))
+    })
+  }, [refreshList])
+
   useEffect(() => {
     useHostsStore.getState().initEvents()
     useHostProbesStore.getState().initEvents()
     const st = useHostsStore.getState()
     if (!st.hasLoaded && !st.loading) {
-      void refreshList().catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+      reloadHosts()
     }
-  }, [refreshList])
+  }, [reloadHosts])
 
   useEffect(() => {
     const ids = probeTargetIdsRef.current
@@ -1898,21 +1913,52 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   }, [visible, pageVisible, probeTargetKey, prefs.showHostMetrics, syncProbingLoop, stopProbingLoop])
 
   const colVisibleSet = useMemo(() => new Set(prefs.visibleColumns), [prefs.visibleColumns])
-  const tableLayout = useMemo(
-    () =>
-      buildTableLayout(
-        {
-          address: colVisibleSet.has('address'),
-          latency: colVisibleSet.has('latency'),
-          metrics: colVisibleSet.has('metrics'),
-          note: colVisibleSet.has('note')
-        },
-        mainWidth
-      ),
-    [colVisibleSet, mainWidth]
-  )
+  const columns = useMemo(() => ({
+    address: colVisibleSet.has('address'),
+    latency: colVisibleSet.has('latency'),
+    metrics: colVisibleSet.has('metrics'),
+    note: colVisibleSet.has('note')
+  }), [colVisibleSet])
+  const tableLayout = useMemo(() => buildTableLayout(columns, mainWidth), [columns, mainWidth])
 
-  const useVirtual = deferredHosts.length > VIRTUALIZE_THRESHOLD
+  // 组标题和主机共用一个滚动窗口，方向键只遍历实际展开的主机。
+  const tree = useMemo(() => {
+    if (isMobile || hostViewMode !== 'tree') return null
+    const buckets = new Map<string, HostSummary[]>()
+    for (const host of filteredHosts) {
+      const id = host.groupId || ''
+      const list = buckets.get(id)
+      if (list) list.push(host)
+      else buckets.set(id, [host])
+    }
+    const rows: TreeRow[] = []
+    const visibleHosts: HostSummary[] = []
+    const rowIndices: number[] = []
+    const addGroup = (id: string, title: string, depth: number) => {
+      const list = buckets.get(id)
+      if (!list) return
+      buckets.delete(id)
+      const indent = Math.min(depth, 4) * 14
+      const collapsed = Boolean(treeCollapsedGroups[id])
+      rows.push({ id, title, indent, collapsed, count: list.length })
+      if (collapsed) return
+      const layout = buildTableLayout(columns, mainWidth ? Math.max(360, mainWidth - 46 - indent) : 0)
+      for (const host of list) {
+        rowIndices.push(rows.length)
+        visibleHosts.push(host)
+        rows.push({ host, indent, layout, last: host === list[list.length - 1] })
+      }
+    }
+    for (const g of flatGroups) addGroup(g.id, g.name, g.depth)
+    addGroup('', t('hosts.ungrouped'), 0)
+    for (const id of buckets.keys()) addGroup(id, t('hosts.ungrouped'), 0)
+    return { rows, visibleHosts, rowIndices }
+  }, [isMobile, hostViewMode, filteredHosts, flatGroups, treeCollapsedGroups, mainWidth, columns, t])
+  const navigableHosts = tree?.visibleHosts ?? filteredHosts
+  const highlightedId = selectedHostId ?? (!quickConnect && searchQuery.trim() ? navigableHosts[0]?.id : null)
+  const isGridOrMonitor = !isMobile && (hostViewMode === 'grid' || hostViewMode === 'monitor')
+  const rowCount = tree?.rows.length ?? filteredHosts.length
+  const useVirtual = !isGridOrMonitor && rowCount > VIRTUALIZE_THRESHOLD
   const fallbackRowPx = DENSITY_ROW_PX[prefs.uiDensity] ?? 36
   const [cssRowHeightPx, setCssRowHeightPx] = useState(() => fallbackRowPx)
 
@@ -1930,74 +1976,56 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     const uiScale = Math.min(1.25, Math.max(0.85, (prefs.uiFontSize || 13) / 13))
     if (isMobile) return Math.ceil(MOBILE_CARD_SLOT_PX * uiScale)
     const needsTall = tableLayout.stackAddress
-    const base = needsTall ? Math.max(cssRowHeightPx, 48) : cssRowHeightPx
+    const base = Math.max(cssRowHeightPx, needsTall ? 50 : 40)
     return Math.ceil(base * Math.max(1, uiScale))
   }, [isMobile, cssRowHeightPx, tableLayout.stackAddress, prefs.uiFontSize])
 
   const rowVirtualizer = useVirtualizer({
-    count: useVirtual ? deferredHosts.length : 0,
+    count: useVirtual ? rowCount : 0,
     getScrollElement: () => tableScrollRef.current,
-    estimateSize: () => estimatedRowPx,
+    estimateSize: (index) => {
+      const row = tree?.rows[index]
+      if (!row) return estimatedRowPx
+      if (!('host' in row)) return 48
+      return Math.max(estimatedRowPx, row.layout.stackAddress ? 50 : 40) + (row.last ? 5 : 0)
+    },
+    scrollPaddingStart: !isMobile && hostViewMode === 'list' ? 34 : 0,
     measureElement: (el) => Math.ceil(el.getBoundingClientRect().height),
     overscan: 10
   })
 
   useEffect(() => {
     if (useVirtual) rowVirtualizer.measure()
-  }, [useVirtual, estimatedRowPx, rowVirtualizer])
+  }, [useVirtual, estimatedRowPx, hostViewMode, rowVirtualizer, tree])
 
-  const isGridOrMonitor = !isMobile && (deferredViewMode === 'grid' || deferredViewMode === 'monitor')
-  const minCardWidth = deferredViewMode === 'monitor' ? 296 : 276
-  const gridCols = useMemo(() => {
-    const contentW = Math.max(0, mainWidth - 32)
-    return contentW > 0 ? Math.max(1, Math.floor((contentW + 12) / (minCardWidth + 12))) : 0
-  }, [mainWidth, minCardWidth])
-  const useGridVirtual = isGridOrMonitor && deferredHosts.length > GRID_VIRTUALIZE_THRESHOLD && gridCols > 0
-  const gridRows = useMemo(() => {
-    if (!useGridVirtual || gridCols <= 0) return [] as HostSummary[][]
-    const rows: HostSummary[][] = []
-    for (let i = 0; i < deferredHosts.length; i += gridCols) {
-      rows.push(deferredHosts.slice(i, i + gridCols))
-    }
-    return rows
-  }, [useGridVirtual, gridCols, deferredHosts])
-
+  const minCardWidth = hostViewMode === 'monitor' ? 296 : 276
+  // 未测宽和切到后台时仍走虚拟列表，避免瞬间挂载全部卡片。
+  const gridCols = Math.max(1, Math.floor((mainWidth - 32 + 12) / (minCardWidth + 12)))
+  const useGridVirtual = isGridOrMonitor && filteredHosts.length > GRID_VIRTUALIZE_THRESHOLD
   const gridRowVirtualizer = useVirtualizer({
-    count: useGridVirtual ? gridRows.length : 0,
+    count: useGridVirtual ? Math.ceil(filteredHosts.length / gridCols) : 0,
     getScrollElement: () => tableScrollRef.current,
-    estimateSize: () => (deferredViewMode === 'monitor' ? 212 : 168),
+    estimateSize: () => (hostViewMode === 'monitor' ? 212 : 168),
     measureElement: (el) => Math.ceil(el.getBoundingClientRect().height),
     overscan: 4
   })
 
   useEffect(() => {
     if (useGridVirtual) gridRowVirtualizer.measure()
-  }, [useGridVirtual, gridCols, deferredViewMode, prefs.showHostMetrics, gridRowVirtualizer])
+  }, [useGridVirtual, gridCols, hostViewMode, prefs.showHostMetrics, gridRowVirtualizer])
 
   const scrollHostIntoView = useCallback(
-    (hostId: string, indexHint?: number) => {
-      const idx = typeof indexHint === 'number' ? indexHint : deferredHosts.findIndex((h) => h.id === hostId)
-      if (idx < 0) return
-      if (useGridVirtual && gridCols > 0) {
+    (hostId: string, idx: number) => {
+      if (useGridVirtual) {
         gridRowVirtualizer.scrollToIndex(Math.floor(idx / gridCols), { align: 'auto' })
-      } else if (useVirtual && (isMobile || deferredViewMode === 'list')) {
-        rowVirtualizer.scrollToIndex(idx, { align: 'auto' })
+      } else if (useVirtual) {
+        rowVirtualizer.scrollToIndex(tree?.rowIndices[idx] ?? idx, { align: 'auto' })
       } else {
         tableScrollRef.current?.querySelector<HTMLElement>(`[data-host-id="${CSS.escape(hostId)}"]`)?.scrollIntoView({ block: 'nearest' })
       }
     },
-    [deferredHosts, deferredViewMode, isMobile, useGridVirtual, gridCols, gridRowVirtualizer, useVirtual, rowVirtualizer]
+    [tree, useGridVirtual, gridCols, gridRowVirtualizer, useVirtual, rowVirtualizer]
   )
-
-  useEffect(() => {
-    const pendingId = pendingScrollHostIdRef.current
-    if (!pendingId) return
-    const idx = filteredHosts.findIndex((h) => h.id === pendingId)
-    if (idx >= 0) {
-      pendingScrollHostIdRef.current = null
-      scrollHostIntoView(pendingId, idx)
-    }
-  }, [filteredHosts, scrollHostIntoView])
 
   const activeGroupForCreate =
     selectedNav !== 'all' && selectedNav !== 'favorites' && selectedNav !== 'recent' && selectedNav !== 'frequent'
@@ -2015,7 +2043,20 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   )
 
   const allChecked = filteredHosts.length > 0 && filteredHosts.every((h) => checkedSet.has(h.id))
-  const someChecked = checkedIds.length > 0 && !allChecked
+  const visibleChecked = useMemo(
+    () => checkedSet.size > 0 ? navigableHosts.filter((host) => checkedSet.has(host.id)) : [],
+    [navigableHosts, checkedSet]
+  )
+  const outside = checkedIds.length - visibleChecked.length
+  const someChecked = visibleChecked.length > 0 && !allChecked
+  const checkFiltered = (checked: boolean) => {
+    const next = new Set(checkedIds)
+    for (const host of filteredHosts) {
+      if (checked) next.add(host.id)
+      else next.delete(host.id)
+    }
+    setCheckedIds(Array.from(next))
+  }
 
   const setConnecting = (ids: string[], busy: boolean) => {
     setConnectingIds((prev) => {
@@ -2054,9 +2095,9 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
         })
         const afterLeft = useSessionsStore.getState()
         const tab = afterLeft.tabs.find(
-          (t) => t.tabId === afterLeft.activeTabId || collectLeafPanes(t.root).some((l) => l.sessionId === leftSession.sessionId)
+          (t) => collectLeafPanes(t.root).some((l) => l.sessionId === leftSession.sessionId)
         )
-        const leftLeaf = tab ? collectLeafPanes(tab.root)[0] : null
+        const leftLeaf = tab && collectLeafPanes(tab.root).find((l) => l.sessionId === leftSession.sessionId)
         if (tab && leftLeaf) {
           useSessionsStore.getState().setPaneVisibility(leftSession.sessionId, 'showFiles', true)
           const rightPaneId = await useSessionsStore.getState().splitPane(tab.tabId, leftLeaf.paneId, 'horizontal', { hostId: rightHost.id })
@@ -2079,12 +2120,27 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   )
 
   const checkedHosts = useMemo(() => {
-    if (checkedSet.size === 0) return []
-    const ordered = filteredHosts.filter((h) => checkedSet.has(h.id))
-    const seen = new Set(ordered.map((h) => h.id))
-    for (const h of hosts) if (checkedSet.has(h.id) && !seen.has(h.id)) ordered.push(h)
-    return ordered
-  }, [filteredHosts, hosts, checkedSet])
+    if (outside <= 0) return visibleChecked
+    const seen = new Set(visibleChecked.map((h) => h.id))
+    return visibleChecked.concat(hosts.filter((h) => checkedSet.has(h.id) && !seen.has(h.id)))
+  }, [visibleChecked, hosts, checkedSet, outside])
+
+  const reviewDeletion = () => {
+    // 把当前列表外仍选中的主机排到最前，确认期间保持名单及顺序不变。
+    const hidden = checkedHosts.slice(visibleChecked.length)
+    setConfirmTarget({ kind: 'batch', hosts: hidden.concat(visibleChecked), hiddenCount: hidden.length })
+  }
+
+  const moveSelected = async (groupId: string) => {
+    setBatchBusy(true)
+    try {
+      if (await moveHostsToGroupShared(checkedIds, groupId, isZh)) {
+        setCheckedIds((current) => current.filter((id) => !checkedSet.has(id)))
+      }
+    } finally {
+      setBatchBusy(false)
+    }
+  }
 
   const handleBatchConnect = useCallback(async () => {
     if (checkedHosts.length === 0 || batchBusy) return
@@ -2092,33 +2148,24 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     const ids = checkedHosts.map((h) => h.id)
     setConnecting(ids, true)
     try {
-      // 90ms 错峰步进建连，防止批量建连风暴导致主线程掉帧
-      const promises: Array<Promise<unknown>> = []
-      for (let i = 0; i < checkedHosts.length; i++) {
-        const row = checkedHosts[i]
-        if (i > 0) {
-          await new Promise((resolve) => window.setTimeout(resolve, 90))
-        }
-        promises.push(
-          useSessionsStore.getState().connectHost(row.id, {
-            openFiles: row.openFilesByDefault,
-            openMonitor: row.openMonitorByDefault,
-            immediateNavigate: false
-          })
-        )
+      const failures = await useSessionsStore.getState().connectHostsStaggered(ids, { immediateNavigate: false })
+      const okCount = ids.length - failures.size
+      if (!failures.size) {
+        toast.success(isZh ? `已连接 ${okCount} 台主机` : `Connected to ${okCount} hosts`)
+      } else {
+        const message = isZh
+          ? `已连接 ${okCount} 台，保留 ${failures.size} 台失败主机供重试`
+          : `Connected to ${okCount}. Kept ${failures.size} failed hosts selected for retry.`
+        if (okCount) toast.warning(message)
+        else toast.error(message)
       }
-      const results = await Promise.allSettled(promises)
-      const okCount = results.filter((r) => r.status === 'fulfilled').length
-      const failCount = results.length - okCount
-      if (okCount > 0 && failCount === 0) toast.success(`已连接 ${okCount} 台主机`)
-      else if (okCount > 0) toast.warning(`已连接 ${okCount} 台，${failCount} 台失败`)
-      else toast.error('批量连接失败，请检查网络或凭据')
-      setCheckedIds([])
+      const succeeded = new Set(ids.filter(id => !failures.has(id)))
+      setCheckedIds(current => current.filter(id => !succeeded.has(id)))
     } finally {
       setConnecting(ids, false)
       setBatchBusy(false)
     }
-  }, [checkedHosts, batchBusy])
+  }, [checkedHosts, batchBusy, isZh])
 
   const handleBatchSplitOpen = useCallback(async () => {
     if (checkedHosts.length === 0 || batchBusy) return
@@ -2133,11 +2180,10 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
     setConnecting(ids, true)
     try {
       const first = targets[0]
-      await useSessionsStore.getState().connectHost(first.id, { openFiles: first.openFilesByDefault, openMonitor: first.openMonitorByDefault })
-      const afterFirst = useSessionsStore.getState()
-      const tabId = afterFirst.activeTabId
-      const tab = afterFirst.tabs.find((t) => t.tabId === tabId)
-      const pane1 = tab ? collectLeafPanes(tab.root)[0]?.paneId : undefined
+      const firstSession = await useSessionsStore.getState().connectHost(first.id)
+      const tab = useSessionsStore.getState().tabs.find(t => t.primarySessionId === firstSession.sessionId)
+      const tabId = tab?.tabId
+      const pane1 = tab && collectLeafPanes(tab.root).find(l => l.sessionId === firstSession.sessionId)?.paneId
       if (!tabId || !pane1) return
 
       let pane2: string | null = null
@@ -2282,101 +2328,69 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
   }
 
   const executeConfirm = async () => {
-    if (!confirmTarget) return
+    if (!confirmTarget || batchBusy) return
+    setBatchBusy(true)
     try {
       if (confirmTarget.kind === 'host') {
         await deleteHost(confirmTarget.host.id)
         setCheckedIds((prev) => prev.filter((id) => id !== confirmTarget.host.id))
-        toast.success('已删除主机')
+        toast.success(isZh ? '已删除主机' : 'Host deleted')
       } else if (confirmTarget.kind === 'group') {
         await deleteGroup(confirmTarget.group.id)
-        toast.success('已删除分组')
+        toast.success(isZh ? '已删除分组' : 'Group deleted')
       } else if (confirmTarget.kind === 'batch') {
-        for (const id of confirmTarget.ids) await deleteHost(id)
-        setCheckedIds([])
-        toast.success(`已删除 ${confirmTarget.ids.length} 台主机`)
+        const ids = confirmTarget.hosts.map((h) => h.id)
+        await deleteHosts(ids)
+        toast.success(isZh ? `已删除 ${ids.length} 台主机` : `Deleted ${ids.length} hosts`)
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
+      setBatchBusy(false)
       setConfirmTarget(null)
     }
   }
 
-  const handleKeyboardNavigation = useCallback(
-    (e: KeyboardEvent<HTMLElement>) => {
-      if (e.nativeEvent.isComposing) return
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        if (filteredHosts.length === 0) return
-        if (quickConnectFocused) {
-          setQuickConnectFocused(false)
-          setSelectedHostId(filteredHosts[0].id)
-          scrollHostIntoView(filteredHosts[0].id, 0)
-          return
-        }
-        const curIdx = filteredHosts.findIndex((h) => h.id === selectedHostId)
-        const nextIdx = curIdx < 0 ? 0 : Math.min(filteredHosts.length - 1, curIdx + 1)
-        setSelectedHostId(filteredHosts[nextIdx].id)
-        scrollHostIntoView(filteredHosts[nextIdx].id, nextIdx)
+  const handleKeyboardNavigation = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.nativeEvent.isComposing || e.target !== e.currentTarget) return
+    if (e.key === 'Escape' && e.currentTarget === searchBoxRef.current) {
+      if (!searchQuery) return searchBoxRef.current.blur()
+      e.preventDefault()
+      changeSearch('')
+      return
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (!navigableHosts.length) return
+      const current = navigableHosts.findIndex(h => h.id === highlightedId)
+      if (e.key === 'ArrowUp' && current <= 0 && quickConnect) {
+        setSelectedHostId(null)
         return
       }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        if (quickConnectFocused || filteredHosts.length === 0) return
-        const curIdx = filteredHosts.findIndex((h) => h.id === selectedHostId)
-        if (curIdx <= 0) {
-          if (quickConnect) {
-            setQuickConnectFocused(true)
-            setSelectedHostId(null)
-            return
-          }
-          const lastIdx = filteredHosts.length - 1
-          setSelectedHostId(filteredHosts[lastIdx].id)
-          scrollHostIntoView(filteredHosts[lastIdx].id, lastIdx)
-          return
-        }
-        const prevIdx = curIdx - 1
-        setSelectedHostId(filteredHosts[prevIdx].id)
-        scrollHostIntoView(filteredHosts[prevIdx].id, prevIdx)
-        return
-      }
-      if (e.key === 'Escape' && e.currentTarget === searchInputRef.current) {
-        if (searchInput) {
-          e.preventDefault()
-          setSearchInput('')
-          setSearchQuery('')
-        } else {
-          searchInputRef.current?.blur()
-        }
-        return
-      }
-      if (e.key === 'Enter') {
-        if (quickConnect && quickConnectFocused) {
-          e.preventDefault()
-          useUiStore.getState().openQuickConnectModal(quickConnect.rawInput)
-          return
-        }
-        const target = filteredHosts.find((h) => h.id === selectedHostId) ?? (searchInput.trim() && filteredHosts.length > 0 ? filteredHosts[0] : null)
-        if (!target) {
-          if (quickConnect) {
-            e.preventDefault()
-            useUiStore.getState().openQuickConnectModal(quickConnect.rawInput)
-          }
-          return
-        }
-        e.preventDefault()
-        if (e.shiftKey) setSplitPickerSource(target)
-        else void handleConnect(target, { forceNew: e.ctrlKey || e.metaKey })
-      }
-    },
-    [filteredHosts, quickConnect, quickConnectFocused, selectedHostId, searchInput, scrollHostIntoView, handleConnect, setSearchQuery]
-  )
+      const last = navigableHosts.length - 1
+      const index = e.key === 'ArrowDown' ? Math.min(last, current + 1) : current <= 0 ? last : current - 1
+      const host = navigableHosts[index]
+      setSelectedHostId(host.id)
+      scrollHostIntoView(host.id, index)
+      return
+    }
+    if (e.key !== 'Enter' || e.repeat) return
+    if (quickConnectFocused && quickConnect) {
+      e.preventDefault()
+      useUiStore.getState().openQuickConnectModal(quickConnect.rawInput)
+      return
+    }
+    const target = navigableHosts.find(h => h.id === highlightedId)
+    if (!target) return
+    e.preventDefault()
+    if (e.shiftKey) setSplitPickerSource(target)
+    else void handleConnect(target, { forceNew: e.ctrlKey || e.metaKey })
+  }
 
   useEffect(() => {
     if (!visible) return
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.isComposing || groupDialogOpen || confirmTarget !== null) return
+      if (e.isComposing || groupDialogOpen || splitPickerSource || confirmTarget !== null) return
       const ui = useUiStore.getState()
       if (ui.commandPaletteOpen || ui.settingsModalOpen || ui.editModalOpen || ui.quickConnectOpen || ui.importExportModalOpen || ui.quitConfirmOpen || ui.authPromptQueue.length > 0) return
       const target = e.target as HTMLElement | null
@@ -2386,26 +2400,27 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       if (isModF || isSlash) {
         e.preventDefault()
         e.stopPropagation()
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
+        searchBoxRef.current?.focus()
+        searchBoxRef.current?.select()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [visible, groupDialogOpen, confirmTarget])
+  }, [visible, groupDialogOpen, splitPickerSource, confirmTarget])
 
   const hasSearchFilter = Boolean(searchQuery.trim())
+  const firstConnection = !isMobile && hasLoaded && hosts.length === 0 && selectedNav === 'all' && !hasSearchFilter
   const isCustomGroupNav = Boolean(activeGroupForCreate)
   const compactToolbarActions = mainWidth > 0 && mainWidth < 860
+  const stackedToolbar = mainWidth > 0 && mainWidth < 710
   const clearFilters = useCallback(() => {
-    setSearchInput('')
+    setSelectedHostId(null)
     setSearchQuery('')
     if (selectedNav !== 'all') setSelectedNav('all')
-    searchInputRef.current?.focus()
+    searchBoxRef.current?.focus()
   }, [selectedNav, setSearchQuery, setSelectedNav])
 
   const handleSelectRow = useCallback((hostId: string) => {
-    setQuickConnectFocused(false)
     setSelectedHostId(hostId)
   }, [])
   const toggleRowChecked = useCallback((id: string, checked: boolean) => {
@@ -2627,7 +2642,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       rowIndex={opts?.rowIndex}
       measureRef={opts?.measureRef}
       isChecked={checkedSet.has(row.id)}
-      isSelected={selectedHostId === row.id}
+      isSelected={highlightedId === row.id}
       isConnecting={connectingIds.has(row.id)}
       activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
       metricsEnabled={prefs.showHostMetrics}
@@ -2648,6 +2663,41 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       onClickHostMenu={handleClickHostMenu}
       onDragStartHost={handleDragStartHost}
     />
+  )
+
+  const renderTreeRow = (row: TreeRow, index: number, offset?: number) => (
+    <div
+      key={'host' in row ? row.host.id : 'group-' + row.id}
+      ref={useVirtual ? rowVirtualizer.measureElement : undefined}
+      data-index={index}
+      style={{
+        paddingLeft: row.indent,
+        ...(offset === undefined ? {} : { position: 'absolute', top: offset, width: '100%' })
+      }}
+    >
+      {'host' in row ? (
+        <div className={cn('border-x border-line-subtle bg-surface-3 px-1', row.last && 'rounded-b-xl border-b pb-1')}>
+          {renderDesktopRow(row.host, { layout: row.layout, stickyBgClass: 'bg-surface-3' })}
+        </div>
+      ) : (
+        <div className="pt-3">
+          <button
+            type="button"
+            aria-expanded={!row.collapsed}
+            onClick={() => setTreeCollapsedGroups(prev => ({ ...prev, [row.id]: !row.collapsed }))}
+            className={cn(
+              'flex h-9 w-full items-center gap-2 border border-line-subtle bg-surface-3 px-3 text-left text-base font-medium text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/60',
+              row.collapsed ? 'rounded-xl' : 'rounded-t-xl'
+            )}
+          >
+            {row.collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            <FolderOpen className="size-4 text-info" />
+            <span className="min-w-0 flex-1 truncate">{row.title}</span>
+            <span className="font-mono text-sm text-muted-foreground tabular-nums">{row.count}</span>
+          </button>
+        </div>
+      )}
+    </div>
   )
 
   return (
@@ -2737,7 +2787,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
       )}
 
       <section ref={mainSectionRef} className="@container flex min-w-0 flex-1 flex-col bg-surface-2">
-        {isMobile ? (
+        {firstConnection ? null : isMobile ? (
           <header className="shrink-0 bg-surface-2">
             <div className="flex h-11 items-center justify-between gap-2 px-3">
               <button type="button" onClick={() => setMobileDrawerOpen(true)} className="inline-flex min-w-0 items-center gap-1.5 rounded-md py-1 pr-2 text-md font-semibold text-foreground active:bg-hover">
@@ -2762,19 +2812,19 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               <div className="relative">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <input
-                  ref={searchInputRef}
+                  ref={searchBoxRef}
                   type="text"
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
+                  value={searchQuery}
+                  onChange={(e) => changeSearch(e.target.value)}
                   onKeyDown={handleKeyboardNavigation}
                   placeholder="搜索主机或输入 user@host:port 直连"
                   className="h-9 w-full rounded-md border border-line bg-[var(--control-bg)] pl-8 pr-8 text-base text-foreground placeholder:text-subtle-foreground outline-none focus:border-brand/80"
                 />
-                {searchInput && (
+                {searchQuery && (
                   <button
                     type="button"
                     aria-label="清空搜索"
-                    onClick={() => { setSearchInput(''); setSearchQuery(''); searchInputRef.current?.focus() }}
+                    onClick={() => { changeSearch(''); searchBoxRef.current?.focus() }}
                     className="absolute right-2 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
                   >
                     <X className="size-3.5" />
@@ -2807,30 +2857,33 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
             </div>
           </header>
         ) : (
-          <header className="flex h-11 shrink-0 items-center justify-between gap-3 bg-surface-2 px-4">
-            <div className="flex min-w-0 flex-1 items-center gap-3">
-              <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+          <header className={cn(
+            'flex shrink-0 justify-between border-b border-line-subtle bg-surface-2',
+            stackedToolbar ? 'flex-col gap-2 px-3 py-2' : 'h-14 items-center gap-3 px-4'
+          )}>
+            <div className={cn('flex min-w-0 items-center gap-3', !stackedToolbar && 'flex-1')}>
+              <div className="flex min-w-0 items-center gap-1.5">
                 <h2 title={currentNavTitle} className="max-w-44 truncate text-md font-semibold tracking-[-0.01em] text-foreground">{currentNavTitle}</h2>
-                <span className="font-mono text-sm text-subtle-foreground tabular-nums">{filteredHosts.length}</span>
+                <span role="status" className="rounded-md bg-hover px-1.5 py-0.5 font-mono text-sm text-muted-foreground tabular-nums">{filteredHosts.length}</span>
               </div>
 
-              <div className="flex h-7 min-w-40 flex-1 max-w-90 items-center rounded-md border border-line bg-[var(--control-bg)] shadow-[var(--btn-secondary-shadow)] transition-[border-color,background-color,box-shadow] duration-130 ease-[var(--ease-out)] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-within:border-brand/80 focus-within:bg-[var(--control-bg-focus)] focus-within:ring-2 focus-within:ring-brand/25">
+              <div className="flex h-8 min-w-36 flex-1 max-w-100 items-center rounded-md border border-line bg-[var(--control-bg)] shadow-[var(--btn-secondary-shadow)] transition-[border-color,background-color,box-shadow] duration-130 ease-[var(--ease-out)] hover:border-line-strong hover:bg-[var(--control-bg-hover)] focus-within:border-brand/80 focus-within:bg-[var(--control-bg-focus)] focus-within:ring-2 focus-within:ring-brand/25">
                 <Search className="ml-2.5 size-3.5 shrink-0 text-subtle-foreground" />
                 <input
-                  ref={searchInputRef}
+                  ref={searchBoxRef}
                   type="text"
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
+                  value={searchQuery}
+                  onChange={(e) => changeSearch(e.target.value)}
                   onKeyDown={handleKeyboardNavigation}
-                  placeholder={t('hosts.searchPlaceholder')}
+                  placeholder={stackedToolbar ? (isZh ? '搜索主机' : 'Search hosts') : t('hosts.searchPlaceholder')}
                   aria-label={t('hosts.searchPlaceholder')}
                   className="min-w-0 flex-1 bg-transparent px-2 text-base text-foreground placeholder:text-subtle-foreground outline-none"
                 />
-                {searchInput && (
+                {searchQuery && (
                   <button
                     type="button"
                     aria-label={isZh ? '清空搜索' : 'Clear search'}
-                    onClick={() => { setSearchInput(''); setSearchQuery(''); searchInputRef.current?.focus() }}
+                    onClick={() => { changeSearch(''); searchBoxRef.current?.focus() }}
                     className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-hover hover:text-foreground"
                   >
                     <X className="size-3" />
@@ -2857,7 +2910,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               <div
                 role="tablist"
                 aria-label={isZh ? '切换主机视图' : 'Switch host view'}
-                className="flex h-7 items-center rounded-md border border-line-subtle bg-surface-1 p-0.5"
+                className={cn('flex h-7 items-center rounded-md border border-line-subtle bg-surface-1 p-0.5', stackedToolbar && 'mr-auto')}
               >
                 {(
                   [
@@ -2964,7 +3017,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   {[
                     { key: 'ie', icon: ArrowUpDown, label: t('hosts.importExport'), onClick: () => useUiStore.getState().openImportExportModal('ssh-config') },
                     { key: 'probe', icon: RefreshCw, iconCls: probingNow ? 'animate-spin' : undefined, label: t('hosts.probeAll'), onClick: () => void handleProbeNow() },
-                    { key: 'list', icon: Server, iconCls: loading ? 'opacity-60' : undefined, label: isZh ? '刷新主机列表' : 'Refresh Host List', onClick: () => void refreshList() }
+                    { key: 'list', icon: Server, iconCls: loading ? 'opacity-60' : undefined, label: isZh ? '刷新主机列表' : 'Refresh Host List', onClick: reloadHosts }
                   ].map(({ key, icon: ItemIcon, iconCls, label, onClick }) => (
                     <DropdownMenuItem key={key} onClick={onClick}>
                       <ItemIcon className={cn('size-3.5', iconCls)} /><span>{label}</span>
@@ -3014,6 +3067,12 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               <span className="font-medium whitespace-nowrap text-foreground tabular-nums">
                 {t('hosts.selectedCount', { count: checkedIds.length })}
               </span>
+              {outside > 0 && (
+                <button type="button" disabled={batchBusy} className="text-sm text-warning hover:underline"
+                  onClick={() => setCheckedIds(visibleChecked.map((h) => h.id))}>
+                  {isZh ? `取消选中隐藏的 ${outside} 台` : `Deselect ${outside} hidden`}
+                </button>
+              )}
               <Button variant="secondary" size="sm" disabled={batchBusy} onClick={() => void handleBatchConnect()}>
                 <Play className="size-3.5" />
                 <span>{isZh ? '连接选中' : 'Connect Selected'}</span>
@@ -3035,12 +3094,12 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="max-h-64 w-48 overflow-y-auto">
-                  <DropdownMenuItem onClick={() => void moveHostsToGroupShared([...checkedIds], '').then(() => setCheckedIds([]))}>
+                  <DropdownMenuItem onClick={() => void moveSelected('')}>
                     <span>{t('hosts.ungrouped')}</span>
                   </DropdownMenuItem>
                   {flatGroups.length > 0 && <DropdownMenuSeparator />}
                   {flatGroups.map((g) => (
-                    <DropdownMenuItem key={g.id} onClick={() => void moveHostsToGroupShared([...checkedIds], g.id).then(() => setCheckedIds([]))}>
+                    <DropdownMenuItem key={g.id} onClick={() => void moveSelected(g.id)}>
                       <span style={{ paddingLeft: `${g.depth * 12}px` }} className="inline-flex min-w-0 items-center gap-1 truncate">
                         {g.depth > 0 && <span className="text-subtle-foreground">└</span>}
                         <span className="truncate">{g.name}</span>
@@ -3049,7 +3108,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <Button variant="destructive-outline" size="sm" disabled={batchBusy} onClick={() => setConfirmTarget({ kind: 'batch', ids: checkedIds })}>
+              <Button variant="destructive-outline" size="sm" disabled={batchBusy} onClick={reviewDeletion}>
                 <Trash2 className="size-3.5" />
                 <span>{isZh ? '删除选中' : 'Delete Selected'}</span>
               </Button>
@@ -3066,7 +3125,8 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
           onKeyDown={handleKeyboardNavigation}
           onPointerDown={handleMarqueePointerDown}
           data-section="host-list"
-          className="relative min-h-0 flex-1 overflow-auto outline-none arc-list-contain"
+          data-host-view={hostViewMode}
+          className="relative min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/50 arc-list-contain"
         >
           {marqueeRect && (
             <div
@@ -3080,101 +3140,132 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
             />
           )}
           {filteredHosts.length === 0 ? (
-            !hasLoaded && loading ? (
-              <div className="flex h-full items-center justify-center">
-                <Loader2 className="size-5 animate-spin text-muted-foreground" />
+            !hasLoaded ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 px-4">
+                {loadFailed ? (
+                  <>
+                    <p role="alert" className="text-md font-medium">{isZh ? '主机列表加载失败' : 'Could not load hosts'}</p>
+                    <Button variant="secondary" onClick={reloadHosts}>
+                      <RefreshCw className="size-4" />{isZh ? '重试' : 'Retry'}
+                    </Button>
+                  </>
+                ) : <Loader2 className="size-5 animate-spin text-muted-foreground" />}
+              </div>
+            ) : firstConnection ? (
+              <div className="mx-auto flex min-h-full max-w-[520px] flex-col items-center justify-center px-5 py-8">
+                <div className="mb-5 flex items-center gap-2 text-brand" aria-hidden="true">
+                  <Terminal className="size-7" />
+                  <span className="w-10 border-t border-dashed border-brand/60" />
+                  <Server className="size-6" />
+                </div>
+                <h2 className="mb-5 text-xl font-semibold text-foreground">
+                  {isZh ? '连接到服务器' : 'Connect to a server'}
+                </h2>
+                <form
+                  className="flex w-full items-center gap-2 rounded-lg border border-line bg-[var(--control-bg)] p-1.5 pl-3 shadow-[var(--btn-secondary-shadow)] focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/20"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    useUiStore.getState().openQuickConnectModal(connectionDraft.trim())
+                  }}
+                >
+                  <input
+                    ref={searchBoxRef}
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label={isZh ? '主机地址' : 'Host address'}
+                    placeholder="user@host:port"
+                    value={connectionDraft}
+                    onChange={(event) => setConnectionDraft(event.target.value)}
+                    className="h-8 min-w-0 flex-1 bg-transparent font-mono text-base text-foreground outline-none placeholder:text-subtle-foreground"
+                  />
+                  <Button type="submit" size="lg">
+                    <Zap className="size-3.5" />{t('nav.quickConnect')}
+                  </Button>
+                </form>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <Button variant="ghost" size="lg" onClick={() => useUiStore.getState().openNewHostModal('')}>
+                    <Plus className="size-4" />{t('hosts.newHost')}
+                  </Button>
+                  <Button variant="ghost" size="lg" onClick={() => useUiStore.getState().openImportExportModal('ssh-config')}>
+                    <ArrowUpDown className="size-4" />{t('hosts.importExport')}
+                  </Button>
+                </div>
               </div>
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-muted-foreground">
-              <Server className="size-8 text-subtle-foreground" />
-              <p className="text-base text-muted-foreground">
-                {hasSearchFilter
-                  ? isZh ? '没有匹配的主机' : 'No matching hosts'
-                  : isCustomGroupNav
-                    ? isZh ? '该分组暂无主机' : 'No hosts in this group'
-                    : selectedNav === 'favorites'
-                      ? isZh ? '暂无收藏主机' : 'No favorite hosts'
-                      : selectedNav === 'recent'
-                        ? isZh ? '暂无最近连接' : 'No recent connections'
-                        : selectedNav === 'frequent'
-                          ? isZh ? '暂无高频主机' : 'No frequently used hosts'
-                          : isZh ? '暂无主机' : 'No hosts yet'}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {quickConnect && (
-                  <Button size="md" onClick={() => useUiStore.getState().openQuickConnectModal(quickConnect.rawInput)}>
-                    <Zap className="size-4" />
-                    <span>{isZh ? `直连 ${quickConnect.label}` : `Connect ${quickConnect.label}`}</span>
-                  </Button>
-                )}
-                {hasSearchFilter ? (
-                  <Button variant="secondary" size="md" onClick={clearFilters}>
-                    <X className="size-4" />
-                    <span>{isZh ? '清空筛选' : 'Clear Filter'}</span>
-                  </Button>
-                ) : isCustomGroupNav ? (
-                  <>
-                    <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}>
-                      <Plus className="size-4" />
-                      <span>{t('hosts.newHost')}</span>
-                    </Button>
-                    {hosts.length > 0 && (
-                      <Button variant="secondary" size="md" onClick={clearFilters}>
-                        <span>{t('hosts.allHosts')}</span>
-                      </Button>
-                    )}
-                  </>
-                ) : selectedNav !== 'all' ? (
-                  <>
-                    <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal('')}>
-                      <Plus className="size-4" />
-                      <span>{t('hosts.newHost')}</span>
-                    </Button>
-                    {hosts.length > 0 && (
-                      <Button variant="secondary" size="md" onClick={clearFilters}>
-                        <span>{t('hosts.allHosts')}</span>
-                      </Button>
-                    )}
-                  </>
-                ) : (
-                  !quickConnect && (
+                <div className="grid size-12 place-items-center rounded-xl bg-surface-3 text-muted-foreground">
+                  {hasSearchFilter ? <Search className="size-6" /> : <Server className="size-6" />}
+                </div>
+                <p className="text-md font-medium text-foreground">
+                  {hasSearchFilter
+                    ? isZh ? '没有匹配的主机' : 'No matching hosts'
+                    : isCustomGroupNav
+                      ? isZh ? '该分组暂无主机' : 'No hosts in this group'
+                      : selectedNav === 'favorites'
+                        ? isZh ? '暂无收藏主机' : 'No favorite hosts'
+                        : selectedNav === 'recent'
+                          ? isZh ? '暂无最近连接' : 'No recent connections'
+                          : selectedNav === 'frequent'
+                            ? isZh ? '暂无高频主机' : 'No frequently used hosts'
+                            : isZh ? '暂无主机' : 'No hosts yet'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {hasSearchFilter ? (
                     <>
-                      <Button variant="default" size="md" onClick={() => useUiStore.getState().openNewHostModal('')}>
-                        <Plus className="size-4" />
-                        <span>{t('hosts.newHost')}</span>
-                      </Button>
-                      <Button variant="secondary" size="md" onClick={() => useUiStore.getState().openImportExportModal('ssh-config')}>
-                        <ArrowUpDown className="size-4" />
-                        <span>{t('hosts.importExport')}</span>
+                      {!searchingEverywhere && selectedNav !== 'all' && (
+                        <Button size="md" onClick={() => { setSearchScope('all'); searchBoxRef.current?.focus() }}>
+                          <Search className="size-4" />
+                          {isZh ? '搜索全部主机' : 'Search all hosts'}
+                        </Button>
+                      )}
+                      <Button variant="secondary" size="md" onClick={() => { changeSearch(''); searchBoxRef.current?.focus() }}>
+                        <X className="size-4" />
+                        {isZh ? '清空搜索' : 'Clear search'}
                       </Button>
                     </>
-                  )
-                )}
+                  ) : (
+                    <>
+                      <Button size="md" onClick={() => useUiStore.getState().openNewHostModal(activeGroupForCreate)}>
+                        <Plus className="size-4" />
+                        {t('hosts.newHost')}
+                      </Button>
+                      {selectedNav === 'all' ? (
+                        <Button variant="secondary" size="md" onClick={() => useUiStore.getState().openImportExportModal('ssh-config')}>
+                          <ArrowUpDown className="size-4" />
+                          {t('hosts.importExport')}
+                        </Button>
+                      ) : hosts.length > 0 && (
+                        <Button variant="secondary" size="md" onClick={clearFilters}>
+                          {t('hosts.allHosts')}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
             )
           ) : isMobile ? (
             <div className="pt-2 pb-safe arc-touch-scroll">
               {useVirtual ? (
                 <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
                   {rowVirtualizer.getVirtualItems().map((vRow) => {
-                    const row = deferredHosts[vRow.index]
+                    const row = filteredHosts[vRow.index]
                     return row ? renderMobileCard(row, vRow.start, vRow.index, rowVirtualizer.measureElement) : null
                   })}
                 </div>
               ) : (
-                deferredHosts.map((row) => renderMobileCard(row))
+                filteredHosts.map((row) => renderMobileCard(row))
               )}
             </div>
-          ) : deferredViewMode === 'grid' || deferredViewMode === 'monitor' ? (
+          ) : hostViewMode === 'grid' || hostViewMode === 'monitor' ? (
             (() => {
               const renderCard = (row: HostSummary) =>
-                deferredViewMode === 'monitor' ? (
+                hostViewMode === 'monitor' ? (
                   <HostMonitorBoardCard
                     key={row.id}
                     host={row}
                     isChecked={checkedSet.has(row.id)}
-                    isSelected={selectedHostId === row.id}
+                    isSelected={highlightedId === row.id}
                     isConnecting={connectingIds.has(row.id)}
                     metricsEnabled={prefs.showHostMetrics}
                     privacyMask={prefs.privacyMask}
@@ -3196,7 +3287,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                     key={row.id}
                     host={row}
                     isChecked={checkedSet.has(row.id)}
-                    isSelected={selectedHostId === row.id}
+                    isSelected={highlightedId === row.id}
                     isConnecting={connectingIds.has(row.id)}
                     activeSessionCount={activeSessionCountByHost[row.id] ?? 0}
                     metricsEnabled={prefs.showHostMetrics}
@@ -3224,8 +3315,8 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   <div className="p-4">
                     <div style={{ height: `${gridRowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
                       {gridRowVirtualizer.getVirtualItems().map((vRow) => {
-                        const rowItems = gridRows[vRow.index]
-                        if (!rowItems) return null
+                        const first = vRow.index * gridCols
+                        const rowItems = filteredHosts.slice(first, first + gridCols)
                         return (
                           <div
                             key={vRow.key}
@@ -3253,102 +3344,24 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               return (
                 <div
                   className={
-                    deferredViewMode === 'monitor'
+                    hostViewMode === 'monitor'
                       ? 'grid grid-cols-[repeat(auto-fill,minmax(296px,1fr))] gap-3 p-4'
                       : 'grid grid-cols-[repeat(auto-fill,minmax(276px,1fr))] gap-3 p-4'
                   }
                 >
-                  {deferredHosts.map(renderCard)}
+                  {filteredHosts.map(renderCard)}
                 </div>
               )
             })()
-          ) : deferredViewMode === 'tree' ? (
-            <div className="space-y-3 p-4">
-              {(() => {
-                const buckets = new Map<string, HostSummary[]>()
-                for (const h of deferredHosts) {
-                  const key = h.groupId || '__ungrouped__'
-                  const arr = buckets.get(key)
-                  if (arr) arr.push(h)
-                  else buckets.set(key, [h])
-                }
-                const sections: Array<{ id: string; title: string; depth: number; list: HostSummary[] }> = []
-                for (const g of flatGroups) {
-                  const list = buckets.get(g.id)
-                  if (list && list.length > 0) {
-                    sections.push({ id: g.id, title: g.name, depth: g.depth, list })
-                    buckets.delete(g.id)
-                  }
-                }
-                const ungrouped = buckets.get('__ungrouped__')
-                if (ungrouped && ungrouped.length > 0) {
-                  sections.push({ id: '__ungrouped__', title: t('hosts.ungrouped'), depth: 0, list: ungrouped })
-                  buckets.delete('__ungrouped__')
-                }
-                for (const [orphanId, list] of buckets.entries()) {
-                  sections.push({ id: orphanId, title: groupNameById[orphanId] || t('hosts.ungrouped'), depth: 0, list })
-                }
-
-                const colFlags = {
-                  address: colVisibleSet.has('address'),
-                  latency: colVisibleSet.has('latency'),
-                  metrics: colVisibleSet.has('metrics'),
-                  note: colVisibleSet.has('note')
-                }
-
-                return sections.map((sec) => {
-                  const collapsed = Boolean(treeCollapsedGroups[sec.id])
-                  const indentPx = Math.min(sec.depth, 4) * 14
-                  const effectiveTreeWidth =
-                    mainWidth > 0 ? Math.max(360, mainWidth - 46 - indentPx) : 0
-                  const sectionLayout = buildTableLayout(colFlags, effectiveTreeWidth)
-                  return (
-                    <div
-                      key={sec.id}
-                      style={{ marginLeft: `${indentPx}px` }}
-                      className="overflow-hidden rounded-xl border border-line-subtle bg-surface-3 shadow-[var(--shadow-card)]"
-                    >
-                      <button
-                        type="button"
-                        aria-expanded={!collapsed}
-                        onClick={() =>
-                          setTreeCollapsedGroups((prev) => ({ ...prev, [sec.id]: !prev[sec.id] }))
-                        }
-                        className={cn(
-                          'flex h-9 w-full items-center gap-2 px-3 text-left text-sm font-medium text-foreground transition-colors outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/40',
-                          collapsed ? 'rounded-xl' : 'rounded-t-xl'
-                        )}
-                      >
-                        {collapsed ? (
-                          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                        )}
-                        <FolderOpen className="size-4 shrink-0 text-info/80" />
-                        <span className="min-w-0 flex-1 truncate">{sec.title}</span>
-                        <span className="shrink-0 rounded-sm bg-hover px-1.5 font-mono text-xs tabular-nums text-subtle-foreground">
-                          {sec.list.length}
-                        </span>
-                      </button>
-                      {!collapsed && (
-                        <div className="overflow-x-auto border-t border-line-subtle">
-                          <div
-                            style={{ minWidth: `${sectionLayout.minWidthPx}px` }}
-                            className="p-1"
-                          >
-                            {sec.list.map((row) =>
-                              renderDesktopRow(row, {
-                                layout: sectionLayout,
-                                stickyBgClass: 'bg-surface-3'
-                              })
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )
-                })
-              })()}
+          ) : tree ? (
+            <div className="px-4 pb-4">
+              {useVirtual ? (
+                <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+                  {rowVirtualizer.getVirtualItems().map((vRow) =>
+                    renderTreeRow(tree.rows[vRow.index], vRow.index, vRow.start)
+                  )}
+                </div>
+              ) : tree.rows.map((row, index) => renderTreeRow(row, index))}
             </div>
           ) : (
             <div style={{ minWidth: `${tableLayout.minWidthPx}px` }} className="w-full px-3 pb-3">
@@ -3359,7 +3372,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
               >
                 <div className="flex items-center justify-center px-1.5">
                   <div className="flex items-center justify-center">
-                    <Checkbox checked={allChecked ? true : someChecked ? 'indeterminate' : false} aria-label={isZh ? '全选主机' : 'Select all hosts'} onCheckedChange={(v) => setCheckedIds(v ? filteredHosts.map((h) => h.id) : [])} />
+                    <Checkbox checked={allChecked ? true : someChecked ? 'indeterminate' : false} aria-label={isZh ? '全选主机' : 'Select all hosts'} onCheckedChange={(v) => checkFiltered(v === true)} />
                   </div>
                 </div>
                 <div className="px-2.5 text-left">{isZh ? '名称' : 'Name'}</div>
@@ -3381,7 +3394,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                 {useVirtual ? (
                   <div role="rowgroup" style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
                     {rowVirtualizer.getVirtualItems().map((vRow) => {
-                      const row = deferredHosts[vRow.index]
+                      const row = filteredHosts[vRow.index]
                       return row
                         ? renderDesktopRow(row, {
                             offsetY: vRow.start,
@@ -3393,7 +3406,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
                   </div>
                 ) : (
                   <div role="rowgroup">
-                    {deferredHosts.map((row) => renderDesktopRow(row))}
+                    {filteredHosts.map((row) => renderDesktopRow(row))}
                   </div>
                 )}
               </div>
@@ -3418,7 +3431,7 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
         onCopyAddress={handleCopyAddress}
         onCopySshCommand={handleCopySshCommand}
         onCopyConnInfo={handleCopyConnInfo}
-        onMoveHostToGroup={(ids, groupId) => void moveHostsToGroupShared(ids, groupId)}
+        onMoveHostToGroup={(ids, groupId) => void moveHostsToGroupShared(ids, groupId, isZh)}
         onDeleteHost={(host) => setConfirmTarget({ kind: 'host', host })}
         onNewHostInGroup={(groupId) => useUiStore.getState().openNewHostModal(groupId)}
         onNewSubGroup={openCreateGroupDialog}
@@ -3464,13 +3477,18 @@ export const HostManagerView = React.memo(function HostManagerView({ visible }: 
             : confirmTarget?.kind === 'group'
               ? isZh ? `删除分组「${confirmTarget.group.name}」，主机将移至顶级。` : `Delete group "${confirmTarget.group.name}"? Its hosts will become ungrouped.`
               : confirmTarget?.kind === 'batch'
-                ? isZh ? `永久删除选中的 ${confirmTarget.ids.length} 台主机？` : `Permanently delete ${confirmTarget.ids.length} selected hosts?`
+                ? isZh ? `永久删除选中的 ${confirmTarget.hosts.length} 台主机？` : `Permanently delete ${confirmTarget.hosts.length} selected hosts?`
                 : undefined
         }
         confirmText={t('common.delete')}
         cancelText={t('common.cancel')}
+        loading={batchBusy}
         onConfirm={executeConfirm}
-      />
+      >
+        {confirmTarget?.kind === 'batch' && (
+          <DeleteHostList hosts={confirmTarget.hosts} mask={prefs.privacyMask} hiddenCount={confirmTarget.hiddenCount} />
+        )}
+      </ConfirmDialog>
     </div>
   )
 })

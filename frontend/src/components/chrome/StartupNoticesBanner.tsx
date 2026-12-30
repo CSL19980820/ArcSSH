@@ -65,7 +65,7 @@ export function StartupNoticesBanner() {
     try {
       const res = await backendApi.importFromReleaseData(devImportStatus.releaseDataDir || '')
       setDevImportStatus(null)
-      await useHostsStore.getState().refreshList().catch(() => {})
+      await useHostsStore.getState().refreshList('afterWrite').catch(() => {})
       const [keys, ids, proxies] = await Promise.all([
         backendApi.listCredentialKeys().catch(() => null),
         backendApi.listIdentities().catch(() => null),

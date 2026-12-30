@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { toast } from 'sonner'
 import {
   Activity,
@@ -20,6 +20,8 @@ import {
 } from '@/components/icons'
 import { backendApi } from '@/api/backend'
 import { useI18n } from '@/lib/i18n'
+import { monitorControl } from '@/lib/monitorControl'
+import { buildMonitorCharts, nearestTick, readMonitorMetrics, tickLabel } from '@/lib/monitorChart'
 import { copyTextCrossPlatform } from '@/lib/platform'
 import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
@@ -47,53 +49,7 @@ import {
   MonitorServiceContainerTab
 } from '@/components/monitor/MonitorOpsTabs'
 
-const EMPTY_SERIES: number[] = []
 const PRESET_INTERVALS = [1000, 2000, 5000, 10000] as const
-
-interface ChartPoint {
-  x: number
-  y: number
-  value: number
-}
-
-function buildChartCoords(
-  series: number[],
-  width: number,
-  height: number,
-  maxVal?: number
-): ChartPoint[] {
-  if (series.length === 0) return []
-  const peak = Math.max(1, maxVal ?? Math.max(10, ...series))
-  const padY = 4
-  const usableH = Math.max(1, height - padY * 2)
-  const step = series.length > 1 ? width / (series.length - 1) : width
-  return series.map((value, i) => ({
-    x: series.length === 1 ? width : i * step,
-    y: height - padY - (Math.min(Math.max(0, value), peak) / peak) * usableH,
-    value
-  }))
-}
-
-function buildSmoothPath(pts: ChartPoint[]): string {
-  if (pts.length === 0) return ''
-  if (pts.length === 1) return `M 0,${pts[0].y.toFixed(1)} L ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
-  let d = `M ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[i]
-    const p1 = pts[i + 1]
-    const cx = ((p0.x + p1.x) / 2).toFixed(1)
-    d += ` C ${cx},${p0.y.toFixed(1)} ${cx},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`
-  }
-  return d
-}
-
-function buildAreaPath(pts: ChartPoint[], height: number): string {
-  if (pts.length === 0) return ''
-  const line = buildSmoothPath(pts)
-  const firstX = pts.length === 1 ? 0 : pts[0].x
-  const lastX = pts[pts.length - 1].x
-  return `${line} L ${lastX.toFixed(1)},${height} L ${firstX.toFixed(1)},${height} Z`
-}
 
 function fmtBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -115,7 +71,8 @@ function fmtBytesCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(0)}M`
 }
 
-function fmtSpeed(bps: number): string {
+function fmtSpeed(bps: number | null | undefined): string {
+  if (bps == null) return '--'
   if (!bps || bps <= 0) return '0 B/s'
   if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
   if (bps >= 1024) return `${(bps / 1024).toFixed(1)} KB/s`
@@ -132,19 +89,10 @@ function fmtUptime(sec: number): string {
   return `${mins}分钟`
 }
 
-function fmtAgo(stepsFromEnd: number, intervalMs: number): string {
-  if (stepsFromEnd <= 0) return '当前'
-  const sec = Math.round((stepsFromEnd * intervalMs) / 1000)
-  if (sec < 60) return `${sec}秒前`
-  const m = Math.floor(sec / 60)
-  const s = sec % 60
-  return s > 0 ? `${m}分${s}秒前` : `${m}分钟前`
-}
-
 function loadLevelClass(load: number, cores: number): string {
-  const safeCores = Math.max(1, cores)
-  if (load >= safeCores) return 'text-danger font-semibold'
-  if (load >= safeCores * 0.7) return 'text-warning font-medium'
+  if (cores < 1) return 'text-foreground'
+  if (load >= cores) return 'text-danger font-semibold'
+  if (load >= cores * 0.7) return 'text-warning font-medium'
   return 'text-foreground'
 }
 
@@ -237,6 +185,7 @@ export const MonitorPane = React.memo(function MonitorPane({
   if (!visible) return null
   return (
     <MonitorPaneContent
+      key={sessionId}
       sessionId={sessionId}
       intervalMs={intervalMs}
       onClose={onClose}
@@ -251,20 +200,24 @@ function MonitorPaneContent({
   intervalMs,
   onClose
 }: Omit<MonitorPaneProps, 'visible'>) {
-  const { t } = useI18n()
+  const { t, isZh } = useI18n()
   const uid = useId().replace(/:/g, '')
   const currentSession = useSessionsStore((s) => s.sessionById[sessionId])
   const isLocalSession = Boolean(currentSession?.isLocal)
 
-  const [streamActive, setStreamActive] = useState(false)
-  const [streamBusy, setStreamBusy] = useState(false)
   const [wslDistros, setWslDistros] = useState<string[]>([])
   const [selectedDistro, setSelectedDistro] = useState('')
-  const [wslMonitorId, setWslMonitorId] = useState('')
-
-  const effectiveTelemetryKey = isLocalSession && wslMonitorId ? wslMonitorId : sessionId
+  const [distroError, setDistroError] = useState('')
+  const [distroRetry, setDistroRetry] = useState(0)
+  const [activeLayer, setActiveLayer] = useState<'overview' | 'proc-port' | 'svc-ctr'>('overview')
+  const monitorKey = isLocalSession ? (selectedDistro ? 'wsl:' + selectedDistro : '') : sessionId
+  const control = useSyncExternalStore(monitorControl.subscribe, () => monitorControl.status(monitorKey))
+  const streamActive = control.streaming
+  const streamBusy = control.switching
+  const wslMonitorId = isLocalSession && streamActive ? monitorKey : ''
+  const effectiveTelemetryKey = wslMonitorId || sessionId
   const snap = useTelemetryStore((s) => s.monitorsBySession[effectiveTelemetryKey])
-  const history = useTelemetryStore((s) => s.historyBySession[effectiveTelemetryKey])
+  const history = useTelemetryStore((s) => activeLayer === 'overview' ? s.historyBySession[effectiveTelemetryKey] : undefined)
   const paused = useTelemetryStore((s) => Boolean(s.monitorPausedBySession[sessionId]))
   const overrideIntervalMs = useTelemetryStore((s) => s.monitorIntervalOverrideBySession[sessionId])
 
@@ -282,25 +235,19 @@ function MonitorPaneContent({
       .then((list) => {
         if (!alive || !Array.isArray(list)) return
         setWslDistros(list)
-        if (list.length > 0 && !selectedDistro) {
-          setSelectedDistro(list[0])
-        }
+        setSelectedDistro(current => list.includes(current) ? current : list[0] ?? '')
+        setDistroError(list.length ? '' : (isZh ? '未找到 WSL 发行版' : 'No WSL distributions found'))
       })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [isLocalSession])
+      .catch(err => {
+        if (alive) setDistroError(err instanceof Error ? err.message : String(err))
+      })
+    return () => { alive = false }
+  }, [isLocalSession, distroRetry, isZh])
 
   useEffect(() => {
-    return () => {
-      if (isLocalSession) {
-        if (wslMonitorId) void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
-      } else if (streamActive) {
-        void backendApi.stopStreamMonitor(sessionId).catch(() => {})
-      }
-    }
-  }, [isLocalSession, sessionId, streamActive, wslMonitorId])
+    if (!isLocalSession || !monitorKey || paused) return
+    return () => { void monitorControl.stream(monitorKey, false) }
+  }, [isLocalSession, monitorKey, paused])
 
   const activeIntervalMs =
     overrideIntervalMs && overrideIntervalMs > 0
@@ -310,8 +257,12 @@ function MonitorPaneContent({
         : 2000
 
   const [refreshing, setRefreshing] = useState(false)
-  const [monitorError, setMonitorError] = useState<string | null>(null)
-  const [activeLayer, setActiveLayer] = useState<'overview' | 'proc-port' | 'svc-ctr'>('overview')
+  const refreshToken = useRef<symbol | null>(null)
+  const [refreshError, setRefreshError] = useState('')
+  const monitorError = control.error || distroError || refreshError
+  const windows = /windows/i.test(snap?.osName ?? '')
+  const hasLoad = !windows && !snap?.loadUnavailable
+  const showMemoryCache = !windows && !snap?.streamed
   const [procsExpanded, setProcsExpanded] = useState(true)
   const [procSortBy, setProcSortBy] = useState<'cpu' | 'mem'>('cpu')
   const [virtualDisksExpanded, setVirtualDisksExpanded] = useState(false)
@@ -325,10 +276,10 @@ function MonitorPaneContent({
   const [procHover, setProcHover] = useState<NonNullable<MonitorSnapshot['topProcs']>[number] | null>(null)
 
   useEffect(() => {
-    if (snap && monitorError) {
-      setMonitorError(null)
-    }
-  }, [snap, monitorError])
+    setRefreshError('')
+  }, [snap])
+
+  useEffect(() => () => { refreshToken.current = null }, [])
 
   const intervalOptions = useMemo(() => {
     const set = new Set<number>(PRESET_INTERVALS)
@@ -336,41 +287,18 @@ function MonitorPaneContent({
     return Array.from(set).sort((a, b) => a - b)
   }, [activeIntervalMs])
 
-  const cpuHistory = history?.cpu ?? EMPTY_SERIES
-  const netTxHistory = history?.netTx ?? EMPTY_SERIES
-  const netRxHistory = history?.netRx ?? EMPTY_SERIES
-
   const chartW = 240
   const cpuChartH = 52
   const netChartH = 46
-
-  const cpuCoords = useMemo(
-    () => buildChartCoords(cpuHistory, chartW, cpuChartH, 100),
-    [cpuHistory]
+  const { cpu, tx, rx, ticks, netPeak } = useMemo(
+    () => buildMonitorCharts(history, chartW, cpuChartH, netChartH), [history]
   )
-  const cpuLinePath = useMemo(() => buildSmoothPath(cpuCoords), [cpuCoords])
-  const cpuAreaPath = useMemo(() => buildAreaPath(cpuCoords, cpuChartH), [cpuCoords])
-
-  const netPeak = useMemo(
-    () => Math.max(1024, ...netTxHistory, ...netRxHistory),
-    [netTxHistory, netRxHistory]
-  )
-  const netTxCoords = useMemo(
-    () => buildChartCoords(netTxHistory, chartW, netChartH, netPeak),
-    [netTxHistory, netPeak]
-  )
-  const netRxCoords = useMemo(
-    () => buildChartCoords(netRxHistory, chartW, netChartH, netPeak),
-    [netRxHistory, netPeak]
-  )
-  const netTxLine = useMemo(() => buildSmoothPath(netTxCoords), [netTxCoords])
-  const netTxArea = useMemo(() => buildAreaPath(netTxCoords, netChartH), [netTxCoords])
-  const netRxLine = useMemo(() => buildSmoothPath(netRxCoords), [netRxCoords])
-  const netRxArea = useMemo(() => buildAreaPath(netRxCoords, netChartH), [netRxCoords])
+  const metrics = snap ? readMonitorMetrics(snap) : null
+  const hasMemory = metrics?.mem != null
 
   const memStats = useMemo(() => {
     if (!snap || snap.memTotalBytes <= 0) {
-      return { usedPct: 0, cachedPct: 0, freePct: 100 }
+      return { usedPct: 0, cachedPct: 0, freePct: 0 }
     }
     const usedPct = Math.min(100, Math.max(0, (snap.memUsedBytes / snap.memTotalBytes) * 100))
     const cachedPct = Math.min(
@@ -417,69 +345,40 @@ function MonitorPaneContent({
   }, [snap?.disks])
 
   const refreshOnce = async () => {
-    if (isLocalSession) {
-      toast.info(t('monitor.localUseWslStream'))
-      return
-    }
+    if (refreshToken.current || isLocalSession) return
+    const token = refreshToken.current = Symbol()
     setRefreshing(true)
     try {
       const sample = await backendApi.getMonitorSnapshot(sessionId)
-      setMonitorError(null)
+      if (refreshToken.current !== token) return
+      if (sample.sessionId && sample.sessionId !== sessionId) {
+        throw new Error(isZh ? '采样结果与当前会话不符' : 'Snapshot belongs to a different session')
+      }
       useTelemetryStore.getState().setMonitorSnapshot(sessionId, sample)
+      setRefreshError('')
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setMonitorError(msg)
-      toast.error(msg)
+      if (refreshToken.current === token && useTelemetryStore.getState().monitorsBySession[sessionId] === snap) {
+        setRefreshError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setRefreshing(false)
+      if (refreshToken.current === token) {
+        refreshToken.current = null
+        setRefreshing(false)
+      }
     }
   }
 
-  const toggleStreamMonitor = async () => {
-    if (streamBusy) return
-    setStreamBusy(true)
-    try {
-      if (isLocalSession) {
-        if (wslMonitorId) {
-          await backendApi.stopWslStreamMonitor(wslMonitorId)
-          setWslMonitorId('')
-          toast.info(t('monitor.wslStreamStopped'))
-        } else {
-          const monitorId = await backendApi.startWslStreamMonitor(selectedDistro)
-          setWslMonitorId(monitorId)
-          setMonitorError(null)
-          toast.success(t('monitor.wslStreamStarted', { id: monitorId }))
-        }
-      } else if (streamActive) {
-        await backendApi.stopStreamMonitor(sessionId)
-        setStreamActive(false)
-        toast.info(t('monitor.switchedToPolling'))
-      } else {
-        await backendApi.startStreamMonitor(sessionId)
-        setStreamActive(true)
-        setMonitorError(null)
-        toast.success(t('monitor.streamStarted'))
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setMonitorError(msg)
-      toast.error(msg)
-    } finally {
-      setStreamBusy(false)
-    }
+  const retryMonitor = () => {
+    if (control.error) void monitorControl.retry(monitorKey)
+    else if (distroError) {
+      setDistroError('')
+      setDistroRetry(n => n + 1)
+    } else void refreshOnce()
   }
 
   const togglePause = () => {
-    const nextPaused = !paused
-    if (nextPaused && streamActive && !isLocalSession) {
-      void backendApi.stopStreamMonitor(sessionId).catch(() => {})
-      setStreamActive(false)
-    }
-    if (nextPaused && wslMonitorId && isLocalSession) {
-      void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
-      setWslMonitorId('')
-    }
-    useTelemetryStore.getState().setMonitorPaused(sessionId, nextPaused)
+    useTelemetryStore.getState().setMonitorPaused(sessionId, !paused)
+    if (paused && isLocalSession && monitorKey) void monitorControl.stream(monitorKey, true)
   }
 
   const handleIntervalChange = (val: string) => {
@@ -510,7 +409,7 @@ function MonitorPaneContent({
     const swapLine =
       snap.swapTotalBytes > 0
         ? `${fmtBytesCompact(snap.swapUsedBytes)} / ${fmtBytesCompact(snap.swapTotalBytes)} (${swapPct.toFixed(0)}%)`
-        : '未启用'
+        : snap.streamed ? '未采集' : '未启用'
     const diskLine =
       snap.disks.length > 0
         ? snap.disks
@@ -519,7 +418,7 @@ function MonitorPaneContent({
                 `${d.mountPoint} ${fmtBytesCompact(d.usedBytes)}/${fmtBytesCompact(d.totalBytes)} (${d.percent.toFixed(1)}%)`
             )
             .join('；')
-        : `${fmtBytesCompact(snap.diskUsedBytes)} / ${fmtBytesCompact(snap.diskTotalBytes)}`
+        : !snap.diskTotalBytes ? '未采集' : `${fmtBytesCompact(snap.diskUsedBytes)} / ${fmtBytesCompact(snap.diskTotalBytes)}`
     const top3 = sortedProcs.slice(0, 3)
     const procLine =
       top3.length > 0
@@ -529,29 +428,43 @@ function MonitorPaneContent({
                 `${i + 1}. ${p.command} (PID ${p.pid}) CPU ${p.cpuPercent.toFixed(1)}% MEM ${p.memPercent.toFixed(1)}%`
             )
             .join('；')
-        : '无'
+        : snap.streamed ? '未采集' : '无'
 
     const lines = [
       `【巡检摘要】${hostTitle}`,
       `系统：${osLine} | 运行：${fmtUptime(snap.uptimeSeconds)}`,
-      `负载：${snap.load1.toFixed(2)} / ${snap.load5.toFixed(2)} / ${snap.load15.toFixed(2)}${cpuCoresCount > 0 ? ` (${cpuCoresCount} 核)` : ''}`,
-      `CPU：${snap.cpuTotalPercent.toFixed(1)}%`,
-      `内存：${fmtBytesCompact(snap.memUsedBytes)} / ${fmtBytesCompact(snap.memTotalBytes)} (${memStats.usedPct.toFixed(1)}%) | Swap：${swapLine}`,
-      `网络：上传 ${fmtSpeed(snap.netTxBytesPerSec)} (累计 ${fmtBytes(snap.netTxTotalBytes)}) | 下载 ${fmtSpeed(snap.netRxBytesPerSec)} (累计 ${fmtBytes(snap.netRxTotalBytes)})`,
+      !hasLoad ? '' : `负载：${snap.load1.toFixed(2)} / ${snap.load5.toFixed(2)} / ${snap.load15.toFixed(2)}${cpuCoresCount > 0 ? ` (${cpuCoresCount} 核)` : ''}`,
+      metrics?.cpu == null ? 'CPU：未采集' : `CPU：${metrics.cpu.toFixed(1)}%`,
+      hasMemory ? `内存：${fmtBytesCompact(snap.memUsedBytes)} / ${fmtBytesCompact(snap.memTotalBytes)} (${memStats.usedPct.toFixed(1)}%) | Swap：${swapLine}` : '内存：未采集',
+      `网络${snap.networkInterface ? ' ' + snap.networkInterface : ''}：上传 ${fmtSpeed(metrics?.netTx)}` +
+        (metrics?.txTotal != null ? ` (累计 ${fmtBytes(metrics.txTotal)})` : '') +
+        ` | 下载 ${fmtSpeed(metrics?.netRx)}` + (metrics?.rxTotal != null ? ` (累计 ${fmtBytes(metrics.rxTotal)})` : ''),
       `磁盘：${diskLine}`,
       `热门进程：${procLine}`
     ]
-    void copyTextCrossPlatform(lines.join('\n'))
-    toast.success('已复制巡检摘要')
+    void copyTextCrossPlatform(lines.filter(Boolean).join('\n')).then(copied => {
+      if (copied) toast.success(isZh ? '已复制巡检摘要' : 'Summary copied')
+      else toast.error(isZh ? '复制失败，请重试' : 'Copy failed. Try again.')
+    })
   }
 
   const displayIp = snap?.ip || sessionHost
   const cpuCoresCount = snap?.cpuCores?.length ?? 0
+  const missingCores = useMemo(() => new Set(snap?.unavailableCores), [snap?.unavailableCores])
+  const hasCores = cpuCoresCount > missingCores.size
   const cpuPeakCore = useMemo(
     () => (snap?.cpuCores?.length ? Math.max(...snap.cpuCores) : 0),
     [snap?.cpuCores]
   )
-  const cpuPct = snap?.cpuTotalPercent ?? 0
+  const cpuTick = cpuHoverIdx !== null ? ticks[cpuHoverIdx] : null
+  const netTick = netHoverIdx !== null ? ticks[netHoverIdx] : null
+  const activeCpuPoint = cpuHoverIdx !== null ? cpu.points[cpuHoverIdx] : null
+  const activeNetTx = netHoverIdx !== null ? tx.points[netHoverIdx] : null
+  const activeNetRx = netHoverIdx !== null ? rx.points[netHoverIdx] : null
+  const network = netTick ? (netTick.gapMs ? '' : netTick.frame.network) : snap?.networkInterface
+  const totals = netTick ? (netTick.gapMs ? null : netTick.frame) : metrics
+  const shownCPU = cpuTick ? activeCpuPoint?.value : metrics?.cpu
+  const cpuPct = shownCPU ?? 0
   const cpuColorClass =
     cpuPct >= 90 ? 'text-danger' : cpuPct >= 70 ? 'text-warning' : 'text-foreground'
   const memAlertClass =
@@ -562,33 +475,32 @@ function MonitorPaneContent({
         : 'text-foreground'
   const osFullLabel = [snap?.osName || 'Linux', snap?.osVersion].filter(Boolean).join(' ')
 
-  const activeCpuPoint =
-    cpuHoverIdx !== null && cpuCoords[cpuHoverIdx] ? cpuCoords[cpuHoverIdx] : null
-  const activeNetIdx =
-    netHoverIdx !== null && netHoverIdx >= 0 && netHoverIdx < netRxCoords.length
-      ? netHoverIdx
-      : null
-  const activeNetTx = activeNetIdx !== null ? netTxCoords[activeNetIdx] : null
-  const activeNetRx = activeNetIdx !== null ? netRxCoords[activeNetIdx] : null
-
-  const resolveHoverIndex = (e: React.MouseEvent<SVGSVGElement>, len: number): number | null => {
-    if (len <= 0) return null
-    const rect = e.currentTarget.getBoundingClientRect()
-    if (rect.width <= 0) return null
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
-    return len === 1 ? 0 : Math.round(ratio * (len - 1))
-  }
+  const chartEvents = (setIndex: (index: number | null) => void, index: number | null) => ({
+    tabIndex: 0,
+    onMouseMove: (e: React.MouseEvent<SVGSVGElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect()
+      if (rect.width) setIndex(nearestTick(ticks, (e.clientX - rect.left) * chartW / rect.width))
+    },
+    onMouseLeave: () => setIndex(null),
+    onBlur: () => setIndex(null),
+    onKeyDown: (e: React.KeyboardEvent<SVGSVGElement>) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return
+      e.preventDefault()
+      const last = ticks.length - 1
+      const next = (index ?? last) + (e.key === 'ArrowLeft' ? -1 : 1)
+      setIndex(e.key === 'Home' ? 0 : e.key === 'End' ? last : Math.min(last, Math.max(0, next)))
+    }
+  })
 
   const loadHealthSummary = useMemo(() => {
     if (!snap) return ''
-    const cores = Math.max(1, cpuCoresCount)
-    const ratio = (snap.load1 / cores) * 100
-    const status = ratio >= 100 ? '高负荷排队' : ratio >= 70 ? '负载偏高' : '负载充裕'
-    return `${cores} 核  1m 利用率 ${ratio.toFixed(0)}%  ${status}`
+    const periods = '近 1、5、15 分钟平均负载'
+    if (!cpuCoresCount) return periods
+    return periods + ' · ' + cpuCoresCount + ' 核 · 每核 1 分钟负载 ' + (snap.load1 / cpuCoresCount).toFixed(2)
   }, [snap, cpuCoresCount])
 
   const memDetail = useMemo(() => {
-    if (!snap || !memHoverSeg) return null
+    if (!snap || !hasMemory || !memHoverSeg) return null
     if (memHoverSeg === 'used') {
       return {
         label: '活跃已用',
@@ -597,6 +509,7 @@ function MonitorPaneContent({
       }
     }
     if (memHoverSeg === 'cached') {
+      if (!showMemoryCache) return null
       return {
         label: '系统缓存',
         value: `${fmtBytes(snap.memCachedBytes)} (${memStats.cachedPct.toFixed(1)}%)`,
@@ -606,19 +519,19 @@ function MonitorPaneContent({
     return {
       label: '完全空闲',
       value: `${fmtBytes(snap.memFreeBytes)} (${memStats.freePct.toFixed(1)}%)`,
-      note: '可直接分配空闲'
+      note: showMemoryCache ? '可直接分配空闲' : '可用内存'
     }
-  }, [snap, memHoverSeg, memStats])
+  }, [snap, hasMemory, memHoverSeg, memStats, showMemoryCache])
 
   return (
-    <div className="@container arc-slide-in-right flex h-full w-full flex-col overflow-hidden bg-surface-1">
+    <div data-monitor-session={sessionId} className="@container arc-slide-in-right flex h-full w-full flex-col overflow-hidden bg-surface-1">
       {/* 顶栏 36px：适配 220–280px 窄宽，低频动作收纳进更多菜单 */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-line-subtle px-2.5 @[260px]:px-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <span
             className={cn(
               'size-2 shrink-0 rounded-full',
-              paused
+              monitorError ? 'bg-danger' : paused
                 ? 'bg-warning'
                 : snap
                   ? 'arc-status-pulse bg-success text-success'
@@ -640,16 +553,18 @@ function MonitorPaneContent({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
-                variant={streamActive || wslMonitorId ? 'secondary' : 'ghost'}
+                variant={streamActive ? 'secondary' : 'ghost'}
                 size="icon-xs"
-                disabled={streamBusy}
+                disabled={streamBusy || paused || !monitorKey || refreshing}
+                aria-pressed={streamActive}
+                aria-busy={streamBusy}
                 aria-label={t('monitor.toggleStreamAria')}
-                onClick={() => void toggleStreamMonitor()}
+                onClick={() => void monitorControl.stream(monitorKey, !streamActive)}
               >
                 <Zap
                   className={cn(
                     'size-3.5',
-                    (streamActive || wslMonitorId) && 'text-brand'
+                    streamActive && 'text-brand'
                   )}
                 />
               </Button>
@@ -665,8 +580,10 @@ function MonitorPaneContent({
             </TooltipContent>
           </Tooltip>
 
-          {!isLocalSession && (
-            <Select value={String(activeIntervalMs)} onValueChange={handleIntervalChange}>
+          {!isLocalSession && (streamActive ? (
+            <span className="px-1 font-mono text-xs text-brand">{isZh ? '实时' : 'Live'}</span>
+          ) : (
+            <Select disabled={streamBusy} value={String(activeIntervalMs)} onValueChange={handleIntervalChange}>
             <SelectTrigger
               size="xs"
               aria-label="采样频率"
@@ -682,18 +599,13 @@ function MonitorPaneContent({
               ))}
             </SelectContent>
           </Select>
-          )}
+          ))}
 
           {isLocalSession && wslDistros.length > 0 && (
             <Select
               value={selectedDistro}
-              onValueChange={(val) => {
-                if (wslMonitorId) {
-                  void backendApi.stopWslStreamMonitor(wslMonitorId).catch(() => {})
-                  setWslMonitorId('')
-                }
-                setSelectedDistro(val)
-              }}
+              disabled={streamBusy}
+              onValueChange={setSelectedDistro}
             >
               <SelectTrigger
                 size="xs"
@@ -712,11 +624,13 @@ function MonitorPaneContent({
             </Select>
           )}
 
+          {!isLocalSession && !streamActive && activeLayer === 'overview' && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon-xs"
+                disabled={refreshing || streamBusy}
                 aria-label="立即刷新"
                 onClick={() => void refreshOnce()}
               >
@@ -725,6 +639,7 @@ function MonitorPaneContent({
             </TooltipTrigger>
             <TooltipContent>立即刷新</TooltipContent>
           </Tooltip>
+          )}
 
           <DropdownMenu openOnHover>
             <DropdownMenuTrigger asChild>
@@ -778,11 +693,25 @@ function MonitorPaneContent({
       /* 连贯指标流（发丝分隔、无硬割裂盒框、滑过呈现深层指标） */
       <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
         {monitorError && (
-          <div className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-xs text-danger break-all">
-            采集异常：{monitorError}
+          <div role="alert" className="flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2 py-1.5 text-xs text-danger">
+            <span className="min-w-0 flex-1 break-words">{monitorError}</span>
+            <Button size="xs" variant="ghost" disabled={streamBusy || refreshing} onClick={retryMonitor}>
+              {isZh ? '重试' : 'Retry'}
+            </Button>
           </div>
         )}
 
+        {!snap ? (
+          !monitorError && <div className="flex min-h-32 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            {paused ? (isZh ? '已暂停采集' : 'Monitoring paused')
+              : isLocalSession && monitorKey && !streamActive && !streamBusy ? (
+                <Button size="sm" variant="secondary" onClick={() => void monitorControl.stream(monitorKey, true)}>
+                  <Zap className="size-3.5" />
+                  {isZh ? '开启 WSL 监控' : 'Start WSL monitoring'}
+                </Button>
+              ) : (isZh ? '正在等待首次采样…' : 'Waiting for the first sample…')}
+          </div>
+        ) : <>
         {/* 1. 精简主机概览（系统 + 运行时长 + 一键复制 IP + 负载评估） */}
         <section className={cn(MONITOR_CARD_CLS, 'space-y-1.5')}>
           <div className="flex items-center justify-between gap-2">
@@ -799,8 +728,10 @@ function MonitorPaneContent({
                 type="button"
                 title="点击复制 IP 地址"
                 onClick={() => {
-                  void copyTextCrossPlatform(displayIp)
-                  toast.success(`已复制 ${displayIp}`)
+                  void copyTextCrossPlatform(displayIp).then(copied => {
+                    if (copied) toast.success((isZh ? '已复制 ' : 'Copied ') + displayIp)
+                    else toast.error(isZh ? '复制失败，请重试' : 'Copy failed. Try again.')
+                  })
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-surface-1 px-1.5 py-0.5 font-mono text-xs text-muted-foreground tabular-nums transition-[color,background-color,transform] duration-150 active:scale-95 hover:bg-selected hover:text-foreground"
               >
@@ -814,7 +745,7 @@ function MonitorPaneContent({
             <span className="whitespace-nowrap text-muted-foreground">
               运行 <span className="text-foreground">{fmtUptime(snap?.uptimeSeconds ?? 0)}</span>
             </span>
-            <Tooltip>
+            {hasLoad && <Tooltip>
               <TooltipTrigger asChild>
                 <div className="inline-flex cursor-default items-center gap-1 whitespace-nowrap rounded-sm px-1 py-0.5 transition-colors hover:bg-hover">
                   <span className="text-muted-foreground">负载</span>
@@ -832,7 +763,7 @@ function MonitorPaneContent({
                 </div>
               </TooltipTrigger>
               {loadHealthSummary && <TooltipContent>{loadHealthSummary}</TooltipContent>}
-            </Tooltip>
+            </Tooltip>}
           </div>
         </section>
 
@@ -845,33 +776,30 @@ function MonitorPaneContent({
               </SectionIcon>
               <span>CPU</span>
               <span className={cn('font-mono text-md font-semibold tabular-nums transition-colors duration-200', cpuColorClass)}>
-                {activeCpuPoint
-                  ? `${activeCpuPoint.value.toFixed(1)}%`
-                  : snap
-                    ? `${cpuPct.toFixed(1)}%`
-                    : '--'}
+                {shownCPU != null ? `${shownCPU.toFixed(1)}%` : '--'}
               </span>
             </span>
             <span className="truncate text-xs text-muted-foreground tabular-nums">
-              {activeCpuPoint && cpuHoverIdx !== null
-                ? fmtAgo(cpuCoords.length - 1 - cpuHoverIdx, activeIntervalMs)
+              {cpuTick
+                ? tickLabel(cpuTick)
                 : coreHoverIdx !== null && snap?.cpuCores[coreHoverIdx] !== undefined
-                  ? `核 #${coreHoverIdx} ${snap.cpuCores[coreHoverIdx].toFixed(1)}%`
-                  : cpuCoresCount > 0
+                  ? `核 #${coreHoverIdx} ${missingCores.has(coreHoverIdx) ? '--' : snap.cpuCores[coreHoverIdx].toFixed(1) + '%'}`
+                  : hasCores
                     ? `${cpuCoresCount} 核 峰值 ${cpuPeakCore.toFixed(0)}%`
-                    : '采样中'}
+                    : cpuCoresCount ? `${cpuCoresCount} 核` : snap ? '' : '采样中'}
             </span>
           </div>
 
           {/* 交互面积波形图：鼠标滑过显示十字准线与历史采样点 */}
           <div className="relative overflow-hidden rounded-md bg-surface-1/85 dark:bg-surface-1/75">
-            {cpuCoords.length > 0 ? (
+            {ticks.length > 0 ? (
               <svg
-                className="block h-[52px] w-full cursor-crosshair select-none"
+                className="block h-[52px] w-full cursor-crosshair select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand"
                 viewBox={`0 0 ${chartW} ${cpuChartH}`}
                 preserveAspectRatio="none"
-                onMouseMove={(e) => setCpuHoverIdx(resolveHoverIndex(e, cpuCoords.length))}
-                onMouseLeave={() => setCpuHoverIdx(null)}
+                role="img"
+                aria-label="CPU 使用率趋势"
+                {...chartEvents(setCpuHoverIdx, cpuHoverIdx)}
               >
                 <defs>
                   <linearGradient id={`cpu-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -888,35 +816,26 @@ function MonitorPaneContent({
                   strokeDasharray="3 3"
                   strokeWidth="1"
                 />
-                <path d={cpuAreaPath} fill={`url(#cpu-fill-${uid})`} />
+                <path d={cpu.area} fill={`url(#cpu-fill-${uid})`} />
+                {cpu.singles.map(p => <circle key={p.x} cx={p.x} cy={p.y} r="2.2" fill={usageColorVar(p.value, 70, 90, 'var(--metric-cpu)')} />)}
                 <path
-                  d={cpuLinePath}
+                  d={cpu.line}
                   fill="none"
                   stroke={usageColorVar(cpuPct, 70, 90, 'var(--metric-cpu)')}
                   strokeWidth="1.65"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
+                {cpuTick && <line x1={cpuTick.x} x2={cpuTick.x} y1={0} y2={cpuChartH} stroke="var(--line-strong)" strokeDasharray="2 2" />}
                 {activeCpuPoint && (
-                  <>
-                    <line
-                      x1={activeCpuPoint.x}
-                      y1={0}
-                      x2={activeCpuPoint.x}
-                      y2={cpuChartH}
-                      stroke="var(--line-strong)"
-                      strokeDasharray="2 2"
-                      strokeWidth="1"
-                    />
-                    <circle
-                      cx={activeCpuPoint.x}
-                      cy={activeCpuPoint.y}
-                      r="3.2"
-                      fill={usageColorVar(activeCpuPoint.value, 70, 90, 'var(--metric-cpu)')}
-                      stroke="var(--surface-3)"
-                      strokeWidth="1.5"
-                    />
-                  </>
+                  <circle
+                    cx={activeCpuPoint.x}
+                    cy={activeCpuPoint.y}
+                    r="3.2"
+                    fill={usageColorVar(activeCpuPoint.value, 70, 90, 'var(--metric-cpu)')}
+                    stroke="var(--surface-3)"
+                    strokeWidth="1.5"
+                  />
                 )}
               </svg>
             ) : (
@@ -927,7 +846,7 @@ function MonitorPaneContent({
           </div>
 
           {/* 紧凑核心热力带：多核不再刷屏，滑过单核即显精确使用率 */}
-          {snap && snap.cpuCores.length > 0 && (
+          {snap && hasCores && (
             <div
               className="grid gap-1"
               style={{
@@ -943,7 +862,7 @@ function MonitorPaneContent({
                     onMouseEnter={() => setCoreHoverIdx(idx)}
                     className={cn(
                       'relative h-4 cursor-default overflow-hidden rounded-[3px] transition-[transform,box-shadow,opacity] duration-150 ease-[var(--ease-spring)]',
-                      coreTileStyle(pct),
+                      missingCores.has(idx) ? 'bg-meter-track text-muted-foreground' : coreTileStyle(pct),
                       isHovered
                         ? 'z-10 scale-[1.08] ring-1 ring-foreground/50'
                         : coreHoverIdx !== null
@@ -952,7 +871,7 @@ function MonitorPaneContent({
                     )}
                   >
                     <span className="flex h-full items-center justify-center font-mono text-[10px] font-medium leading-none tabular-nums">
-                      {snap.cpuCores.length <= 8 ? `${Math.round(pct)}` : idx}
+                      {missingCores.has(idx) ? '--' : snap.cpuCores.length <= 8 ? Math.round(pct) : idx}
                     </span>
                   </div>
                 )
@@ -976,14 +895,14 @@ function MonitorPaneContent({
               )}
             </span>
             <span className="font-mono text-xs text-muted-foreground">
-              {snap
+              {snap && hasMemory
                 ? `${fmtBytesCompact(snap.memUsedBytes)} / ${fmtBytesCompact(snap.memTotalBytes)}`
                 : '--'}
             </span>
           </div>
 
-          {/* 交互三段占比条 */}
-          <div
+          {/* 流式和 Windows 采样只提供已用、可用内存。 */}
+          {hasMemory && <div
             className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-meter-track p-0.5"
             onMouseLeave={() => setMemHoverSeg(null)}
           >
@@ -996,14 +915,14 @@ function MonitorPaneContent({
                 memHoverSeg && memHoverSeg !== 'used' ? 'opacity-35' : 'opacity-100'
               )}
             />
-            <div
+            {showMemoryCache && <div
               onMouseEnter={() => setMemHoverSeg('cached')}
               style={{ width: `${memStats.cachedPct}%` }}
               className={cn(
                 'h-full rounded-full bg-metric-cache/65 transition-[width,opacity] duration-300 ease-[var(--ease-spring)]',
                 memHoverSeg && memHoverSeg !== 'cached' ? 'opacity-35' : 'opacity-100'
               )}
-            />
+            />}
             <div
               onMouseEnter={() => setMemHoverSeg('free')}
               style={{ width: `${memStats.freePct}%` }}
@@ -1012,11 +931,11 @@ function MonitorPaneContent({
                 memHoverSeg && memHoverSeg !== 'free' ? 'opacity-35' : 'opacity-100'
               )}
             />
-          </div>
+          </div>}
 
           {/* 紧凑图例行（同样可滑过联动高亮） */}
-          <div
-            className="grid grid-cols-3 gap-1 text-xs tabular-nums"
+          {hasMemory && <div
+            className={cn('grid gap-1 text-xs tabular-nums', showMemoryCache ? 'grid-cols-3' : 'grid-cols-2')}
             onMouseLeave={() => setMemHoverSeg(null)}
           >
             {(
@@ -1035,12 +954,12 @@ function MonitorPaneContent({
                 },
                 {
                   key: 'free' as const,
-                  label: '空闲',
+                  label: showMemoryCache ? '空闲' : '可用',
                   dotCls: 'bg-metric-net-up/75',
                   val: snap ? fmtBytesCompact(snap.memFreeBytes) : '--'
                 }
               ] as const
-            ).map((seg) => (
+            ).filter(seg => showMemoryCache || seg.key !== 'cached').map((seg) => (
               <div
                 key={seg.key}
                 onMouseEnter={() => setMemHoverSeg(seg.key)}
@@ -1058,7 +977,7 @@ function MonitorPaneContent({
                 </span>
               </div>
             ))}
-          </div>
+          </div>}
 
           {/* 滑过内存分段时平滑展开精确明细 */}
           <div className="arc-collapsible" data-open={memDetail ? 'true' : 'false'}>
@@ -1109,16 +1028,15 @@ function MonitorPaneContent({
         {/* 4. 网络：实时双速 + 全宽可交互双轨面积图（滑过即查瞬时速率） */}
         <section className={cn(MONITOR_CARD_CLS, 'space-y-2')}>
           <div className="flex items-center justify-between gap-2 tabular-nums">
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-foreground">
               <SectionIcon colorVar="var(--metric-net-down)">
                 <Globe className="size-3.5" />
               </SectionIcon>
-              <span>网络</span>
+              <span className="shrink-0">网络</span>
+              {network && <span title={network} className="truncate font-mono text-xs text-muted-foreground">{network}</span>}
             </span>
-            <span className="text-xs text-muted-foreground">
-              {activeNetIdx !== null
-                ? fmtAgo(netRxCoords.length - 1 - activeNetIdx, activeIntervalMs)
-                : `峰值 ${fmtSpeed(netPeak)}`}
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {netTick ? tickLabel(netTick) : netPeak == null ? '' : `峰值 ${fmtSpeed(netPeak)}`}
             </span>
           </div>
 
@@ -1129,11 +1047,7 @@ function MonitorPaneContent({
                 <span>上传</span>
               </span>
               <span className="font-mono text-xs font-semibold whitespace-nowrap text-foreground">
-                {activeNetTx
-                  ? fmtSpeed(activeNetTx.value)
-                  : snap
-                    ? fmtSpeed(snap.netTxBytesPerSec)
-                    : '--'}
+                {fmtSpeed(netTick ? activeNetTx?.value : metrics?.netTx)}
               </span>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded-md bg-surface-1/85 px-2 py-1 dark:bg-surface-1/75">
@@ -1142,23 +1056,20 @@ function MonitorPaneContent({
                 <span>下载</span>
               </span>
               <span className="font-mono text-xs font-semibold whitespace-nowrap text-foreground">
-                {activeNetRx
-                  ? fmtSpeed(activeNetRx.value)
-                  : snap
-                    ? fmtSpeed(snap.netRxBytesPerSec)
-                    : '--'}
+                {fmtSpeed(netTick ? activeNetRx?.value : metrics?.netRx)}
               </span>
             </div>
           </div>
 
           <div className="relative overflow-hidden rounded-md bg-surface-1/85 dark:bg-surface-1/75">
-            {netRxCoords.length > 0 ? (
+            {ticks.length > 0 ? (
               <svg
-                className="block h-[46px] w-full cursor-crosshair select-none"
+                className="block h-[46px] w-full cursor-crosshair select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand"
                 viewBox={`0 0 ${chartW} ${netChartH}`}
                 preserveAspectRatio="none"
-                onMouseMove={(e) => setNetHoverIdx(resolveHoverIndex(e, netRxCoords.length))}
-                onMouseLeave={() => setNetHoverIdx(null)}
+                role="img"
+                aria-label="网络速率趋势"
+                {...chartEvents(setNetHoverIdx, netHoverIdx)}
               >
                 <defs>
                   <linearGradient id={`net-tx-${uid}`} x1="0" y1="0" x2="0" y2="1">
@@ -1170,10 +1081,12 @@ function MonitorPaneContent({
                     <stop offset="100%" stopColor="var(--metric-net-down)" stopOpacity="0.01" />
                   </linearGradient>
                 </defs>
-                <path d={netRxArea} fill={`url(#net-rx-${uid})`} />
-                <path d={netTxArea} fill={`url(#net-tx-${uid})`} />
+                <path d={rx.area} fill={`url(#net-rx-${uid})`} />
+                <path d={tx.area} fill={`url(#net-tx-${uid})`} />
+                {rx.singles.map(p => <circle key={p.x} cx={p.x} cy={p.y} r="2.2" fill="var(--metric-net-down)" />)}
+                {tx.singles.map(p => <circle key={p.x} cx={p.x} cy={p.y} r="2.2" fill="var(--metric-net-up)" />)}
                 <path
-                  d={netRxLine}
+                  d={rx.line}
                   fill="none"
                   stroke="var(--metric-net-down)"
                   strokeWidth="1.55"
@@ -1181,41 +1094,19 @@ function MonitorPaneContent({
                   strokeLinejoin="round"
                 />
                 <path
-                  d={netTxLine}
+                  d={tx.line}
                   fill="none"
                   stroke="var(--metric-net-up)"
                   strokeWidth="1.55"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
-                {activeNetRx && activeNetTx && (
-                  <>
-                    <line
-                      x1={activeNetRx.x}
-                      y1={0}
-                      x2={activeNetRx.x}
-                      y2={netChartH}
-                      stroke="var(--line-strong)"
-                      strokeDasharray="2 2"
-                      strokeWidth="1"
-                    />
-                    <circle
-                      cx={activeNetRx.x}
-                      cy={activeNetRx.y}
-                      r="3"
-                      fill="var(--metric-net-down)"
-                      stroke="var(--surface-3)"
-                      strokeWidth="1.4"
-                    />
-                    <circle
-                      cx={activeNetTx.x}
-                      cy={activeNetTx.y}
-                      r="3"
-                      fill="var(--metric-net-up)"
-                      stroke="var(--surface-3)"
-                      strokeWidth="1.4"
-                    />
-                  </>
+                {netTick && <line x1={netTick.x} x2={netTick.x} y1={0} y2={netChartH} stroke="var(--line-strong)" strokeDasharray="2 2" />}
+                {activeNetRx && (
+                  <circle cx={activeNetRx.x} cy={activeNetRx.y} r="3" fill="var(--metric-net-down)" stroke="var(--surface-3)" strokeWidth="1.4" />
+                )}
+                {activeNetTx && (
+                  <circle cx={activeNetTx.x} cy={activeNetTx.y} r="3" fill="var(--metric-net-up)" stroke="var(--surface-3)" strokeWidth="1.4" />
                 )}
               </svg>
             ) : (
@@ -1225,13 +1116,13 @@ function MonitorPaneContent({
             )}
           </div>
 
-          {snap && (
+          {totals?.txTotal != null && totals.rxTotal != null && (
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-subtle-foreground tabular-nums">
               <span className="whitespace-nowrap">
-                累计 <span className="text-metric-net-up">↑</span> {fmtBytes(snap.netTxTotalBytes)}
+                累计 <span className="text-metric-net-up">↑</span> {fmtBytes(totals.txTotal)}
               </span>
               <span className="whitespace-nowrap">
-                <span className="text-metric-net-down">↓</span> {fmtBytes(snap.netRxTotalBytes)}
+                <span className="text-metric-net-down">↓</span> {fmtBytes(totals.rxTotal)}
               </span>
             </div>
           )}
@@ -1247,7 +1138,7 @@ function MonitorPaneContent({
               <span>磁盘</span>
             </span>
             <span className="font-mono text-xs text-muted-foreground">
-              {snap
+              {snap && snap.diskTotalBytes > 0
                 ? `${fmtBytesCompact(snap.diskUsedBytes)} / ${fmtBytesCompact(snap.diskTotalBytes)}`
                 : '--'}
             </span>
@@ -1371,7 +1262,7 @@ function MonitorPaneContent({
               )}
             </div>
           ) : (
-            <div className="text-xs text-subtle-foreground">等待磁盘采样...</div>
+            <div className="text-xs text-subtle-foreground">{snap?.streamed ? (isZh ? '当前流未提供分区数据' : 'No partitions in this stream') : '等待磁盘采样...'}</div>
           )}
         </section>
 
@@ -1590,11 +1481,16 @@ function MonitorPaneContent({
                   </div>
                 </div>
               ) : (
-                <div className="text-xs text-subtle-foreground">等待进程采样</div>
+                snap?.streamed ? (
+                  <Button variant="ghost" size="xs" onClick={() => setActiveLayer('proc-port')}>
+                    {isZh ? '查看进程列表' : 'View processes'}
+                  </Button>
+                ) : <div className="text-xs text-subtle-foreground">等待进程采样</div>
               )}
             </div>
           </div>
         </section>
+        </>}
       </div>
       )}
     </div>

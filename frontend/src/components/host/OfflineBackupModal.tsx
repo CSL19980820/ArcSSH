@@ -60,7 +60,7 @@ export function OfflineBackupPane() {
     setImportSuccess(false)
     try {
       await backendApi.importOfflineBackup(importPath.trim(), importPassword)
-      await refreshList()
+      await refreshList('afterWrite')
       const [keys, ids, proxies] = await Promise.all([
         backendApi.listCredentialKeys().catch(() => null),
         backendApi.listIdentities().catch(() => null),

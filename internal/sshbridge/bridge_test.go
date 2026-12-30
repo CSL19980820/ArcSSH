@@ -179,7 +179,12 @@ func dialThroughProxy(t *testing.T, dataDir, alias string) (*ssh.Client, func())
 	})
 	if err != nil {
 		_ = conn.Close()
-		t.Fatalf("SSH handshake through RunProxy failed: %v", err)
+		select {
+		case proxyErr := <-proxyDone:
+			t.Fatalf("SSH handshake through RunProxy failed: %v (proxy: %v)", err, proxyErr)
+		default:
+			t.Fatalf("SSH handshake through RunProxy failed: %v", err)
+		}
 	}
 	client := ssh.NewClient(c, chans, reqs)
 	return client, func() {

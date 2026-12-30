@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { createMonitorList, type MonitorList } from '@/lib/monitorControl'
 import { toast } from 'sonner'
 import {
   Network,
@@ -9,8 +10,7 @@ import {
   Search,
   ShieldAlert,
   Square,
-  Terminal,
-  X
+  Terminal
 } from '@/components/icons'
 import { useI18n } from '@/lib/i18n'
 import { copyTextCrossPlatform } from '@/lib/platform'
@@ -78,33 +78,49 @@ function useSessionHostSafety(sessionId: string) {
   }
 }
 
-export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
-  const { hostId, readOnly, isProduction } = useSessionHostSafety(sessionId)
-  const [procs, setProcs] = useState<SysProcess[]>([])
-  const [ports, setPorts] = useState<ListeningPort[]>([])
-  const [query, setQuery] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
-
-  const refresh = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [pList, portList] = await Promise.all([
-        vaultOpsApi.listSessionProcesses(sessionId, 100),
-        vaultOpsApi.listSessionListeningPorts(sessionId)
-      ])
-      setProcs(pList ?? [])
-      setPorts(portList ?? [])
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [sessionId])
-
+function useMonitorList<T>(sessionId: string, read: (id: string) => Promise<T[]>) {
+  const [list, setList] = useState<MonitorList<T>>({ rows: [], loading: true, error: '' })
+  const reader = useRef<ReturnType<typeof createMonitorList<T>> | null>(null)
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    const current = createMonitorList(() => read(sessionId), setList)
+    reader.current = current
+    void current.refresh()
+    return () => {
+      current.close()
+      reader.current = null
+    }
+  }, [sessionId, read])
+  return { ...list, refresh: () => reader.current?.refresh() }
+}
+
+function ListError({ error, retry }: { error: string; retry: () => void }) {
+  const { isZh } = useI18n()
+  return (
+    <div role="alert" className="flex items-center gap-2 rounded-md bg-[var(--status-danger-bg)] px-2 py-1 text-xs text-danger">
+      <span className="min-w-0 flex-1 break-words">{error}</span>
+      <Button size="xs" variant="ghost" onClick={retry}>{isZh ? '重试' : 'Retry'}</Button>
+    </div>
+  )
+}
+
+function listCount(list: MonitorList<unknown>, visible: number) {
+  if (list.loading || list.error) return ''
+  return visible === list.rows.length ? ` (${visible})` : ` (${visible}/${list.rows.length})`
+}
+
+const readProcesses = (sessionId: string) => vaultOpsApi.listSessionProcesses(sessionId, 100)
+
+export const MonitorProcPortTab = memo(function MonitorProcPortTab({ sessionId }: OpsTabProps) {
+  const { isZh } = useI18n()
+  const { hostId, readOnly, isProduction } = useSessionHostSafety(sessionId)
+  const processes = useMonitorList(sessionId, readProcesses)
+  const listeners = useMonitorList(sessionId, vaultOpsApi.listSessionListeningPorts)
+  const procs = processes.rows
+  const ports = listeners.rows
+  const [query, setQuery] = useState('')
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
+  const loading = processes.loading || listeners.loading
+  const refresh = () => Promise.all([processes.refresh(), listeners.refresh()])
 
   const filteredProcs = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -211,10 +227,14 @@ export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
         {/* 监听端口 + 一键本地 -L 隧道 */}
         <section className="space-y-1.5 px-2.5 py-2">
           <div className="text-xs font-medium text-muted-foreground">
-            监听端口 ({filteredPorts.length})
+            监听端口{listCount(listeners, filteredPorts.length)}
           </div>
-          {filteredPorts.length === 0 ? (
-            <div className="py-2 text-xs text-subtle-foreground">暂无监听端口</div>
+          {listeners.error ? (
+            <ListError error={listeners.error} retry={listeners.refresh} />
+          ) : filteredPorts.length === 0 ? (
+            <div className="py-2 text-xs text-subtle-foreground">
+              {listeners.loading ? '正在加载端口…' : query.trim() ? '暂无匹配端口' : '暂无监听端口'}
+            </div>
           ) : (
             <div className="space-y-1">
               {filteredPorts.map((lp, idx) => (
@@ -257,53 +277,56 @@ export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
         {/* 全量进程 + 受控 TERM / KILL */}
         <section className="space-y-1.5 px-2.5 py-2">
           <div className="text-xs font-medium text-muted-foreground">
-            系统进程 ({filteredProcs.length})
+            系统进程{listCount(processes, filteredProcs.length)}
           </div>
-          {filteredProcs.length === 0 ? (
+          {processes.error ? (
+            <ListError error={processes.error} retry={processes.refresh} />
+          ) : filteredProcs.length === 0 ? (
             <div className="py-2 text-xs text-subtle-foreground">
-              {query.trim() ? '暂无匹配进程' : loading ? '正在加载进程...' : '暂无运行进程'}
+              {processes.loading ? '正在加载进程…' : query.trim() ? '暂无匹配进程' : '暂无运行进程'}
             </div>
           ) : (
             <div className="space-y-0.5">
               {filteredProcs.map((proc) => {
-                const metaText = `PID ${proc.pid} · ${proc.user} · CPU ${proc.cpuPercent.toFixed(1)}% · MEM ${proc.memPercent.toFixed(1)}%`
+                const end = isZh ? '结束' : 'End'
+                const force = isZh ? '强制结束' : 'Force stop'
                 return (
                   <div
                     key={proc.pid}
-                    title={`${proc.command}\n${metaText}`}
-                    className="flex items-center justify-between gap-1.5 rounded-md px-1.5 py-1 text-xs hover:bg-hover"
+                    className="flex items-center gap-1.5 rounded-md px-1 py-1 text-xs hover:bg-hover"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5 font-mono">
-                      <span className="shrink-0 text-[11px] text-subtle-foreground tabular-nums">
-                        {proc.pid}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-foreground">
-                        {proc.command}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-                        {proc.cpuPercent.toFixed(1)}%/{proc.memPercent.toFixed(1)}%
-                      </span>
+                    <div className="min-w-0 flex-1 space-y-1 tabular-nums" title={`${proc.command}\nPID ${proc.pid}  ${proc.user}`}>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-mono text-sm font-medium text-foreground">{proc.command}</span>
+                        <span className="shrink-0 text-muted-foreground">PID {proc.pid}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2 text-muted-foreground">
+                        <span className="whitespace-nowrap">CPU <span className="text-foreground">{proc.cpuPercent.toFixed(1)}%</span></span>
+                        <span className="whitespace-nowrap">{isZh ? '内存' : 'RAM'} <span className="text-foreground">{proc.memPercent.toFixed(1)}%</span></span>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="grid shrink-0">
                       <Button
                         size="xs"
                         variant="ghost"
                         disabled={readOnly}
-                        title="发送 SIGTERM 优雅结束"
-                        aria-label={`向 PID ${proc.pid} 发送 SIGTERM`}
+                        className="px-1 text-xs"
+                        title={isZh ? '请求进程正常退出（SIGTERM）' : 'Request exit (SIGTERM)'}
+                        aria-label={`${end} PID ${proc.pid} (SIGTERM)`}
                         onClick={() => requestSignal(proc, 'TERM')}
                       >
-                        TERM
+                        {end}
                       </Button>
                       <Button
                         size="xs"
                         variant="destructive-ghost"
                         disabled={readOnly}
-                        title="发送 SIGKILL 强制终止"
-                        aria-label={`向 PID ${proc.pid} 发送 SIGKILL`}
+                        className="px-1 text-xs"
+                        title={isZh ? '强制结束进程（SIGKILL）' : 'Force stop (SIGKILL)'}
+                        aria-label={`${force} PID ${proc.pid} (SIGKILL)`}
                         onClick={() => requestSignal(proc, 'KILL')}
                       >
-                        <X className="size-3" />
+                        {force}
                       </Button>
                     </div>
                   </div>
@@ -331,38 +354,21 @@ export function MonitorProcPortTab({ sessionId }: OpsTabProps) {
       />
     </div>
   )
-}
+})
 
-export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
+export const MonitorServiceContainerTab = memo(function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
   const { t } = useI18n()
   const { readOnly, isProduction } = useSessionHostSafety(sessionId)
-  const [units, setUnits] = useState<SystemdUnit[]>([])
-  const [containers, setContainers] = useState<ContainerInfo[]>([])
+  const services = useMonitorList(sessionId, vaultOpsApi.listSessionSystemdUnits)
+  const runtime = useMonitorList(sessionId, vaultOpsApi.listSessionContainers)
+  const units = services.rows
+  const containers = runtime.rows
   const [query, setQuery] = useState('')
-  const [loading, setLoading] = useState(false)
   const [openingShellId, setOpeningShellId] = useState<string | null>(null)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
   const [logsModal, setLogsModal] = useState<{ title: string; content: string } | null>(null)
-
-  const refresh = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [uList, cList] = await Promise.all([
-        vaultOpsApi.listSessionSystemdUnits(sessionId),
-        vaultOpsApi.listSessionContainers(sessionId)
-      ])
-      setUnits(uList ?? [])
-      setContainers(cList ?? [])
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [sessionId])
-
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+  const loading = services.loading || runtime.loading
+  const refresh = () => Promise.all([services.refresh(), runtime.refresh()])
 
   const filteredUnits = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -489,7 +495,7 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
       {readOnly && (
         <div className="flex shrink-0 items-center gap-1.5 bg-[var(--status-warning-bg)] px-2.5 py-1.5 text-xs text-warning">
           <ShieldAlert className="size-3.5 shrink-0" />
-          <span>只读保护主机：服务与容器控制已锁死</span>
+          <span>只读主机，已禁用服务与容器控制</span>
         </div>
       )}
 
@@ -497,10 +503,14 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
         {/* Docker / Podman 容器 */}
         <section className="space-y-1.5 px-2.5 py-2">
           <div className="text-xs font-medium text-muted-foreground">
-            Docker / Podman 容器 ({filteredContainers.length})
+            Docker / Podman 容器{listCount(runtime, filteredContainers.length)}
           </div>
-          {filteredContainers.length === 0 ? (
-            <div className="py-1.5 text-xs text-subtle-foreground">未检测到运行或停止的容器</div>
+          {runtime.error ? (
+            <ListError error={runtime.error} retry={runtime.refresh} />
+          ) : filteredContainers.length === 0 ? (
+            <div className="py-1.5 text-xs text-subtle-foreground">
+              {runtime.loading ? '正在加载容器…' : query.trim() ? '暂无匹配容器' : '未检测到容器'}
+            </div>
           ) : (
             <div className="space-y-1.5">
               {filteredContainers.map((c) => {
@@ -566,10 +576,14 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
         {/* Systemd 服务 */}
         <section className="space-y-1.5 px-2.5 py-2">
           <div className="text-xs font-medium text-muted-foreground">
-            Systemd 服务 ({filteredUnits.length})
+            Systemd 服务{listCount(services, filteredUnits.length)}
           </div>
-          {filteredUnits.length === 0 ? (
-            <div className="py-1.5 text-xs text-subtle-foreground">未检测到 systemd 服务</div>
+          {services.error ? (
+            <ListError error={services.error} retry={services.refresh} />
+          ) : filteredUnits.length === 0 ? (
+            <div className="py-1.5 text-xs text-subtle-foreground">
+              {services.loading ? '正在加载服务…' : query.trim() ? '暂无匹配服务' : '未检测到 systemd 服务'}
+            </div>
           ) : (
             <div className="space-y-1">
               {filteredUnits.map((u) => {
@@ -657,4 +671,4 @@ export function MonitorServiceContainerTab({ sessionId }: OpsTabProps) {
       </AppModal>
     </div>
   )
-}
+})

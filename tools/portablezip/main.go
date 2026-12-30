@@ -34,6 +34,9 @@ Presence of portable.arcssh alongside ArcSSH.exe activates Portable Mode:
 ArcSSH stores all hosts, encrypted credentials, known_hosts, and preferences
 inside the adjacent "data" directory instead of %APPDATA%\ArcSSH.
 
+- Each portable copy uses its own WebView2 profile in "data\webview2". It does
+  not import browser-only settings from older shared profiles. Close ArcSSH
+  before copying the folder.
 - Move or copy ArcSSH.exe, arcssh-mcp.exe, portable.arcssh, and the "data"
   folder together to carry your complete environment across machines.
 - Keep this folder in a trusted location: portable credentials use a local
@@ -52,6 +55,8 @@ ArcSSH 便携版说明
 自动启用便携模式：所有主机清单、加密凭据、known_hosts 与偏好设置均保存在
 同级 "data" 目录中，不会写入系统盘 %APPDATA%\ArcSSH。
 
+- 每份便携版的界面缓存保存在 "data\webview2"。旧版仅保存在共享浏览器里的
+  显示设置不会自动迁移。复制前请先退出程序。
 - 复制或迁移时，请将 ArcSSH.exe、arcssh-mcp.exe、portable.arcssh 与
   "data" 文件夹一并打包带走。
 - 请将便携目录存放在可信位置：为保证跨主机便携可用，凭据密钥随便携目录

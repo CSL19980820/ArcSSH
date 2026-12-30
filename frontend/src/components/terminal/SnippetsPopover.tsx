@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
@@ -19,8 +20,9 @@ import {
 } from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { modKeyLabel } from '@/lib/platform'
-import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
-import { collectLeafPanes, useSessionsStore } from '@/stores/sessionsStore'
+import { focusTerminal } from '@/lib/terminalRegistry'
+import { commandPayload, dispatchCommand, resolveActiveShellTarget, sendToSession, stillFocused } from './commandTarget'
+import { useSessionsStore } from '@/stores/sessionsStore'
 import { selectFilteredSnippets, useSnippetsStore } from '@/stores/snippetsStore'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useUiStore } from '@/stores/uiStore'
@@ -179,32 +181,6 @@ export function renderTemplateCommand(body: string, values: Record<string, strin
   })
 }
 
-export function resolveActiveShellTarget(
-  sessionId?: string,
-  shellId?: string
-): { sessionId: string; shellId: string; targetLabel: string } {
-  const state = useSessionsStore.getState()
-  let sid = sessionId || state.activeSessionId || ''
-  let shId = shellId || ''
-
-  if (!shId && sid) {
-    shId = state.activeShellBySession[sid] || state.sessionById[sid]?.shells[0]?.shellId || ''
-  }
-  if (!shId && state.activeTabId) {
-    const tab = state.tabs.find((t) => t.tabId === state.activeTabId)
-    if (tab) {
-      const leaves = collectLeafPanes(tab.root)
-      const focusedLeaf = leaves.find((l) => l.paneId === tab.focusedPaneId) ?? leaves[0]
-      if (focusedLeaf) {
-        sid = focusedLeaf.sessionId
-        shId = focusedLeaf.shellId
-      }
-    }
-  }
-  const sess = sid ? state.sessionById[sid] : undefined
-  const targetLabel = sess ? sess.hostName || sess.host : '当前终端'
-  return { sessionId: sid, shellId: shId, targetLabel }
-}
 
 /**
  * 统一执行/填入快捷命令（自动处理高危命令二次确认、广播同步与终端焦点归还）。
@@ -216,69 +192,13 @@ export function dispatchSnippetCommand(options: {
   sessionId?: string
   shellId?: string
   onSendCommand?: (command: string, execute: boolean) => void
-}): void {
+}) {
   const { snippet, command, execute, sessionId, shellId, onSendCommand } = options
-  const target = resolveActiveShellTarget(sessionId, shellId)
-
-  const performSend = () => {
-    if (onSendCommand) {
-      onSendCommand(command, execute)
-      return
-    }
-    if (!target.shellId) {
-      toast.warning('当前没有活动的终端')
-      return
-    }
-    const delayMs = Number(snippet.lineDelayMs) || 0
-    const lines = command.split(/\r?\n/)
-    if (delayMs > 0 && lines.length > 1) {
-      lines.forEach((line, idx) => {
-        window.setTimeout(() => {
-          const isLast = idx === lines.length - 1
-          const chunk = isLast ? (execute ? `${line}\r` : line) : `${line}\r`
-          if (sendInputToTerminal(target.shellId, chunk)) {
-            const state = useSessionsStore.getState()
-            if (state.broadcast.enabled && state.broadcast.inputMode === 'realtime') {
-              state.sendBroadcastInput(chunk, target.shellId)
-            }
-          }
-          if (isLast) focusTerminal(target.shellId)
-        }, idx * delayMs)
-      })
-      return
-    }
-    const payload =
-      execute && !command.endsWith('\r') && !command.endsWith('\n') ? `${command}\r` : command
-    if (!sendInputToTerminal(target.shellId, payload)) {
-      toast.warning('当前终端未就绪')
-      return
-    }
-    const state = useSessionsStore.getState()
-    if (state.broadcast.enabled && state.broadcast.inputMode === 'realtime') {
-      state.sendBroadcastInput(payload, target.shellId)
-    }
-    focusTerminal(target.shellId)
-  }
-
-  if (execute && snippet.dangerous) {
-    const sess = target.sessionId ? useSessionsStore.getState().sessionById[target.sessionId] : undefined
-    const isProd = Boolean(
-      sess?.hostId && useHostsStore.getState().hosts.find((h) => h.id === sess.hostId)?.isProduction
-    )
-    useUiStore.getState().requestDangerousCommandConfirm({
-      title: `确认执行高危片段「${snippet.name}」`,
-      command,
-      targetLabel: target.targetLabel,
-      isProduction: isProd,
-      onConfirm: performSend,
-      onCancel: () => {
-        if (target.shellId) focusTerminal(target.shellId)
-      }
-    })
-    return
-  }
-
-  performSend()
+  return dispatchCommand(resolveActiveShellTarget(sessionId, shellId), command, execute, {
+    dangerTitle: snippet.dangerous ? `确认执行高危片段「${snippet.name}」` : undefined,
+    delayMs: snippet.lineDelayMs,
+    onSendCommand
+  })
 }
 
 // ============================================================================
@@ -289,7 +209,7 @@ export interface SnippetVariablesDialogProps {
   snippet: Snippet | null
   initialExecute: boolean
   onClose: () => void
-  onSubmit: (renderedCommand: string, execute: boolean) => void
+  onSubmit: (renderedCommand: string, execute: boolean) => boolean
   onOpenBatch?: (renderedCommand: string) => void
 }
 
@@ -357,8 +277,7 @@ function SnippetVariablesDialogBody({
   const handleConfirm = (execute: boolean) => {
     if (!validateRequired()) return
     rememberVarValues(values)
-    onSubmit(renderedCommand, execute)
-    onClose()
+    if (onSubmit(renderedCommand, execute)) onClose()
   }
 
   const handleBatch = () => {
@@ -388,6 +307,7 @@ function SnippetVariablesDialogBody({
         </span>
       }
       size="md"
+      onEscapeKeyDown={e => { if (e.isComposing || e.keyCode === 229) e.preventDefault() }}
       footerLeft={
         onOpenBatch ? (
           <Button variant="secondary" size="lg" onClick={handleBatch}>
@@ -439,6 +359,7 @@ function SnippetVariablesDialogBody({
                   }))
                 }
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.repeat) return
                   if (e.key === 'Enter') {
                     e.preventDefault()
                     handleConfirm(e.ctrlKey || e.metaKey || initialExecute)
@@ -512,8 +433,8 @@ function BatchSendModalBody({
     connectedSessions.map((s) => s.sessionId)
   )
 
-  const allSelected =
-    connectedSessions.length > 0 && selectedIds.length === connectedSessions.length
+  const selected = connectedSessions.filter(s => selectedIds.includes(s.sessionId))
+  const allSelected = connectedSessions.length > 0 && selected.length === connectedSessions.length
 
   const toggleAll = () => {
     if (allSelected) setSelectedIds([])
@@ -527,46 +448,62 @@ function BatchSendModalBody({
   }
 
   const executeBatch = (execute: boolean) => {
-    const targets = connectedSessions.filter((s) => selectedIds.includes(s.sessionId))
-    if (targets.length === 0) {
-      toast.warning('请至少选择一台已连会话')
-      return
-    }
-
-    const doSend = () => {
-      const state = useSessionsStore.getState()
-      const payload =
-        execute && !command.endsWith('\r') && !command.endsWith('\n') ? `${command}\r` : command
-      let sent = 0
-      for (const sess of targets) {
-        const shId = state.activeShellBySession[sess.sessionId] || sess.shells[0]?.shellId
-        if (shId && sendInputToTerminal(shId, payload)) {
-          sent += 1
+    const state = useSessionsStore.getState()
+    const focused = state.focusedCommandPane()
+    const targets = selected.map(session => ({
+      sessionId: session.sessionId,
+      hostId: session.hostId,
+      shellId: (focused?.sessionId === session.sessionId ? focused.shellId : state.activeShellBySession[session.sessionId]) ??
+        session.shells[0]?.shellId
+    }))
+    if (!targets.length) return
+    const payload = commandPayload(command, execute)
+    const multiline = !execute && /[\r\n]/.test(payload)
+    const confirm = execute && snippet.dangerous
+    const stopped = new Set<string>()
+    const doSend = (text: string) => {
+      const current = useSessionsStore.getState()
+      const pending: string[] = []
+      let sent = 0, unknown = 0
+      for (const { sessionId, hostId, shellId } of targets) {
+        if (stopped.has(sessionId)) continue
+        const result = current.sessionById[sessionId]?.hostId === hostId
+          ? sendToSession(sessionId, shellId, text) : 'unavailable'
+        if (result === 'sent') sent++
+        else {
+          stopped.add(sessionId)
+          if (result === 'unknown') unknown++
+          else pending.push(sessionId)
         }
       }
-      if (sent > 0) {
-        toast.success(`已${execute ? '执行' : '填入'}到 ${sent} 台会话`)
-      } else {
-        toast.warning('目标会话终端尚未就绪')
+      if (pending.length || unknown) {
+        toast.warning(`已发送 ${sent} 台，未发送 ${pending.length} 台` +
+          (unknown ? `，${unknown} 台结果未知，请先核对` : ''))
+        if (!confirm && !multiline) setSelectedIds(pending)
+      } else if (sent && !multiline) {
+        toast.success(`已发送到 ${sent} 台会话`)
+        if (!confirm) onClose()
       }
-      onClose()
     }
 
-    if (execute && snippet.dangerous) {
-      const prodIds = new Set(hosts.filter((h) => h.isProduction).map((h) => h.id))
-      const hasProdTarget = targets.some((t) => Boolean(t.hostId && prodIds.has(t.hostId)))
+    if (confirm || multiline) {
+      const prodIds = new Set(hosts.filter(h => h.isProduction).map(h => h.id))
+      const isProduction = targets.some(t => prodIds.has(t.hostId))
+      const targetLabel = `${targets.length} 台会话，${selected.map(s => s.hostName || s.host).join('、')}`
       onClose()
-      useUiStore.getState().requestDangerousCommandConfirm({
-        title: `确认批量执行「${snippet.name}」`,
-        command,
-        targetLabel: `${targets.length} 台会话`,
-        isProduction: hasProdTarget,
-        onConfirm: doSend
-      })
+      if (multiline) {
+        useUiStore.getState().requestPasteConfirm({
+          text: payload, lineCount: payload.split(/\r\n?|\n/).length, targetLabel, isProduction, onConfirm: doSend
+        })
+      } else {
+        useUiStore.getState().requestDangerousCommandConfirm({
+          title: `确认批量执行「${snippet.name}」`, command, targetLabel, isProduction,
+          onConfirm: () => doSend(payload)
+        })
+      }
       return
     }
-
-    doSend()
+    doSend(payload)
   }
 
   return (
@@ -579,7 +516,7 @@ function BatchSendModalBody({
       size="md"
       footerLeft={
         <span className="text-sm text-muted-foreground tabular-nums">
-          已选 {selectedIds.length} / {connectedSessions.length} 台
+          已选 {selected.length} / {connectedSessions.length} 台
         </span>
       }
       footerRight={
@@ -590,7 +527,7 @@ function BatchSendModalBody({
           <Button
             variant="secondary"
             size="lg"
-            disabled={selectedIds.length === 0}
+            disabled={selected.length === 0}
             onClick={() => executeBatch(false)}
           >
             <Send className="size-4" />
@@ -599,7 +536,7 @@ function BatchSendModalBody({
           <Button
             variant={snippet.dangerous ? 'destructive' : 'default'}
             size="lg"
-            disabled={selectedIds.length === 0}
+            disabled={selected.length === 0}
             onClick={() => executeBatch(true)}
           >
             <Play className="size-4" />
@@ -737,11 +674,12 @@ export function SnippetsPopover({
   const [query, setQuery] = useState('')
   const [selectedTag, setSelectedTag] = useState('全部')
   const [selectedFolder, setSelectedFolder] = useState('全部')
+  const [onlyPinned, setOnlyPinned] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const importFileRef = useRef<HTMLInputElement | null>(null)
-  const itemRefs = useRef<Array<HTMLDivElement | null>>([])
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
 
   // 片段编辑弹窗状态
   const [editOpen, setEditOpen] = useState(false)
@@ -756,6 +694,8 @@ export function SnippetsPopover({
   const [draftPinned, setDraftPinned] = useState(false)
   const [draftDangerous, setDraftDangerous] = useState(false)
   const [saving, setSaving] = useState(false)
+  const saveRequest = useRef<symbol | null>(null)
+  const editVersion = useRef(0)
 
   // 变量填参与批量下发弹窗状态
   const [varPrompt, setVarPrompt] = useState<{
@@ -775,12 +715,7 @@ export function SnippetsPopover({
     const matchesTarget = (targetSessionId?: string, targetShellId?: string): boolean => {
       if (targetShellId && shellId && targetShellId !== shellId) return false
       if (targetSessionId && sessionId && targetSessionId !== sessionId) return false
-      // 仅当前活跃会话对应的实例响应，避免多开标签同时弹出多个弹窗
-      if (sessionId) {
-        const activeSid = useSessionsStore.getState().activeSessionId
-        if (activeSid && activeSid !== sessionId) return false
-      }
-      return true
+      return Boolean(resolveActiveShellTarget(sessionId, shellId))
     }
 
     const onGlobalOpen = (ev: Event) => {
@@ -843,26 +778,37 @@ export function SnippetsPopover({
 
   const allFolders = useMemo(() => {
     const set = new Set<string>(['全部'])
+    if (!open) return []
     for (const s of snippets) {
       const f = (s.folder ?? '').trim()
       if (f) set.add(f)
     }
     return Array.from(set)
-  }, [snippets])
+  }, [snippets, open])
 
   const allTags = useMemo(() => {
     const set = new Set<string>(['全部'])
+    if (!open) return []
     for (const s of snippets) {
       for (const t of s.tags ?? []) {
         if (t.trim()) set.add(t.trim())
       }
     }
     return Array.from(set)
-  }, [snippets])
+  }, [snippets, open])
+
+  // 最后一条带标签或分组的片段被编辑、删除后，筛选栏可能随之消失。
+  useEffect(() => {
+    if (!open || !loaded) return
+    if (!allTags.includes(selectedTag)) setSelectedTag('全部')
+    if (!allFolders.includes(selectedFolder)) setSelectedFolder('全部')
+  }, [open, loaded, allTags, allFolders, selectedTag, selectedFolder])
 
   const filtered = useMemo(() => {
+    if (!open) return []
     const base = selectFilteredSnippets(snippets, {
       query,
+      onlyPinned,
       tag: selectedTag === '全部' ? '' : selectedTag
     })
     if (selectedFolder === '全部') return base
@@ -870,7 +816,15 @@ export function SnippetsPopover({
       const f = (s.folder ?? '').trim()
       return f === selectedFolder || f.startsWith(`${selectedFolder}/`)
     })
-  }, [snippets, query, selectedTag, selectedFolder])
+  }, [snippets, query, selectedTag, selectedFolder, onlyPinned, open])
+
+  const virtualizer = useVirtualizer({
+    count: filtered.length,
+    enabled: open,
+    getScrollElement: () => scrollEl,
+    estimateSize: () => 108,
+    overscan: 4
+  })
 
   useEffect(() => {
     setActiveIndex((prev) => {
@@ -880,20 +834,18 @@ export function SnippetsPopover({
   }, [filtered.length])
 
   useEffect(() => {
-    if (!open) return
-    const node = itemRefs.current[activeIndex]
-    node?.scrollIntoView({ block: 'nearest' })
-  }, [activeIndex, open])
+    if (open && scrollEl && filtered.length) virtualizer.scrollToIndex(activeIndex, { align: 'auto' })
+  }, [activeIndex, open, scrollEl, filtered, virtualizer])
 
   const triggerSnippet = useCallback(
     (item: Snippet, execute: boolean) => {
-      setOpen(false)
       const vars = extractTemplateVars(item.body)
       if (vars.length > 0) {
-        setVarPrompt({ snippet: item, execute })
+        setOpen(false)
+        setVarPrompt({ snippet: item, execute, sessionId, shellId })
         return
       }
-      dispatchSnippetCommand({
+      const accepted = dispatchSnippetCommand({
         snippet: item,
         command: item.body,
         execute,
@@ -901,6 +853,7 @@ export function SnippetsPopover({
         shellId,
         onSendCommand
       })
+      if (accepted) setOpen(false)
     },
     [onSendCommand, sessionId, setOpen, shellId]
   )
@@ -910,15 +863,17 @@ export function SnippetsPopover({
       setOpen(false)
       const vars = extractTemplateVars(item.body)
       if (vars.length > 0) {
-        setVarPrompt({ snippet: item, execute: false })
+        setVarPrompt({ snippet: item, execute: false, sessionId, shellId })
         return
       }
       setBatchPrompt({ snippet: item, command: item.body })
     },
-    [setOpen]
+    [setOpen, sessionId, shellId]
   )
 
   const openEditor = (item?: Snippet) => {
+    saveRequest.current = null
+    setSaving(false)
     setDraftId(item?.id ?? '')
     setDraftName(item?.name ?? '')
     setDraftShell(item?.shell ?? 'linux')
@@ -989,13 +944,17 @@ export function SnippetsPopover({
   }
 
   const handleSave = async () => {
+    if (saveRequest.current) return
     if (!draftName.trim() || !draftBody.trim()) {
       toast.warning('请填写片段名称和命令内容')
       return
     }
+    const request = Symbol()
+    const version = editVersion.current
+    saveRequest.current = request
     setSaving(true)
     try {
-      await saveSnippet({
+      const saved = await saveSnippet({
         id: draftId,
         name: draftName.trim(),
         body: draftBody,
@@ -1012,12 +971,21 @@ export function SnippetsPopover({
         createdAt: 0,
         updatedAt: 0
       })
+      if (saveRequest.current !== request) return
+      if (editVersion.current !== version) {
+        setDraftId(saved.id)
+        toast.info('前一版已保存，当前修改尚未保存')
+        return
+      }
       setEditOpen(false)
       toast.success(draftId ? '片段已更新' : '片段已保存')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
-      setSaving(false)
+      if (saveRequest.current === request) {
+        saveRequest.current = null
+        setSaving(false)
+      }
     }
   }
 
@@ -1039,6 +1007,7 @@ export function SnippetsPopover({
   }
 
   const handleListKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (filtered.length > 0) setActiveIndex((i) => (i + 1) % filtered.length)
@@ -1053,14 +1022,14 @@ export function SnippetsPopover({
       const current = filtered[activeIndex]
       if (!current) return
       e.preventDefault()
-      triggerSnippet(current, e.ctrlKey || e.metaKey)
+      if (!e.repeat) triggerSnippet(current, e.ctrlKey || e.metaKey)
       return
     }
     if (e.key === 'Escape') {
       e.preventDefault()
       setOpen(false)
       const target = resolveActiveShellTarget(sessionId, shellId)
-      if (target.shellId) focusTerminal(target.shellId)
+      if (target) focusTerminal(target.shellId)
     }
   }
 
@@ -1072,8 +1041,8 @@ export function SnippetsPopover({
           setOpen(next)
           if (!next) {
             const target = resolveActiveShellTarget(sessionId, shellId)
-            if (target.shellId) {
-              requestAnimationFrame(() => focusTerminal(target.shellId))
+            if (target) {
+              requestAnimationFrame(() => { if (stillFocused(target)) focusTerminal(target.shellId) })
             }
           }
         }}
@@ -1097,7 +1066,7 @@ export function SnippetsPopover({
           sideOffset={6}
           collisionPadding={12}
           className="flex h-[min(520px,72vh)] w-[496px] max-w-[92vw] flex-col overflow-hidden rounded-lg border border-line bg-surface-3 p-0 shadow-[var(--shadow-popover)]"
-          onKeyDown={handleListKeyDown}
+          onEscapeKeyDown={e => { if (e.isComposing || e.keyCode === 229) e.preventDefault() }}
         >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3 py-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -1105,7 +1074,7 @@ export function SnippetsPopover({
                 快捷命令
               </span>
               {snippetsShortcutLabel && (
-                <span className="shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
+                <span className="hidden shrink-0 whitespace-nowrap rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground sm:inline">
                   {snippetsShortcutLabel}
                 </span>
               )}
@@ -1144,15 +1113,18 @@ export function SnippetsPopover({
           </div>
 
           <div className="shrink-0 space-y-2 p-2.5 pb-2">
-            <div className="relative flex items-center">
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex min-w-0 flex-1 items-center">
               <Input
                 ref={searchInputRef}
+                aria-label="搜索快捷命令"
+                onKeyDown={handleListKeyDown}
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value)
                   setActiveIndex(0)
                 }}
-                placeholder="搜索命令名称、文件夹、标签或内容..."
+                placeholder="搜索名称、文件夹、标签或内容"
                 className={cn(query && 'pr-7')}
               />
               {query && (
@@ -1170,6 +1142,16 @@ export function SnippetsPopover({
                   <X className="size-3.5" />
                 </button>
               )}
+              </div>
+              <Button size="xs" variant={onlyPinned ? 'default' : 'secondary'}
+                aria-pressed={onlyPinned} onClick={() => {
+                  setOnlyPinned(prev => !prev)
+                  setActiveIndex(0)
+                  searchInputRef.current?.focus()
+                }}>
+                <Pin className="size-3.5" />
+                仅置顶
+              </Button>
             </div>
             {allFolders.length > 1 && (
               <div className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto">
@@ -1218,23 +1200,27 @@ export function SnippetsPopover({
             )}
           </div>
 
-          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-1.5 pb-1.5">
+          <div ref={setScrollEl} className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
             {filtered.length === 0 ? (
               <div className="flex h-full items-center justify-center text-sm text-muted-foreground">暂无匹配片段</div>
             ) : (
-              filtered.map((item, idx) => {
+              <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
+              {virtualizer.getVirtualItems().map(row => {
+                const idx = row.index
+                const item = filtered[idx]
                 const isSelected = idx === activeIndex
                 const hasVars = extractTemplateVars(item.body).length > 0
                 const previewLine = item.body.replace(/\s*\r?\n\s*/g, ' ↵ ')
                 return (
                   <div
                     key={item.id}
-                    ref={(el) => {
-                      itemRefs.current[idx] = el
-                    }}
-                    onMouseEnter={() => setActiveIndex(idx)}
+                    data-index={idx}
+                    data-snippet-row=""
+                    ref={virtualizer.measureElement}
+                    style={{ transform: `translateY(${row.start}px)` }}
+                    onMouseMove={() => setActiveIndex(idx)}
                     className={cn(
-                      'space-y-1.5 rounded-md px-2.5 py-2 transition-colors',
+                      'absolute inset-x-0 top-0 space-y-1.5 rounded-md px-2.5 py-2 transition-colors',
                       isSelected ? 'bg-selected' : 'hover:bg-hover'
                     )}
                   >
@@ -1299,11 +1285,12 @@ export function SnippetsPopover({
                       {previewLine}
                     </div>
 
-                    <div className="flex flex-nowrap items-center justify-end gap-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
                       <Button
                         variant="ghost"
                         size="xs"
                         title={item.pinned ? '取消置顶快捷栏' : '置顶到底部快捷栏'}
+                        aria-pressed={Boolean(item.pinned)}
                         onClick={() => void handleTogglePin(item)}
                       >
                         {item.pinned ? (
@@ -1370,7 +1357,8 @@ export function SnippetsPopover({
                     </div>
                   </div>
                 )
-              })
+              })}
+              </div>
             )}
           </div>
         </PopoverContent>
@@ -1394,11 +1382,12 @@ export function SnippetsPopover({
             </>
           }
         >
-          <div className="space-y-4">
+          <div className="space-y-4" onInputCapture={() => { editVersion.current++ }}>
             <SectionCard padding="none">
               <SettingRow label="名称">
                 <Input
                   value={draftName}
+                  aria-label="片段名称"
                   onChange={(e) => setDraftName(e.target.value)}
                   placeholder="例如：查看监听端口"
                   className="w-full max-w-60"
@@ -1407,7 +1396,7 @@ export function SnippetsPopover({
               <SettingRow label="目标环境">
                 <Select
                   value={draftShell}
-                  onValueChange={(v) => setDraftShell(v as 'linux' | 'powershell')}
+                  onValueChange={(v) => { editVersion.current++; setDraftShell(v as 'linux' | 'powershell') }}
                 >
                   <SelectTrigger className="w-full max-w-60">
                     <SelectValue />
@@ -1448,6 +1437,7 @@ export function SnippetsPopover({
               <SettingRow label="标签">
                 <Input
                   value={draftTags}
+                  aria-label="片段标签"
                   onChange={(e) => setDraftTags(e.target.value)}
                   placeholder="端口, 日志, 排查（逗号分隔）"
                   className="w-full max-w-60"
@@ -1458,15 +1448,16 @@ export function SnippetsPopover({
                   rows={4}
                   className="font-mono text-sm"
                   value={draftBody}
+                  aria-label="片段内容"
                   onChange={(e) => setDraftBody(e.target.value)}
                   placeholder="ss -tlpn | grep {{端口:8080}}"
                 />
               </SettingRow>
               <SettingRow label="置顶到底部快捷栏">
-                <Switch checked={draftPinned} onCheckedChange={setDraftPinned} />
+                <Switch checked={draftPinned} onCheckedChange={v => { editVersion.current++; setDraftPinned(v) }} />
               </SettingRow>
               <SettingRow label="高危命令（执行前确认）">
-                <Switch checked={draftDangerous} onCheckedChange={setDraftDangerous} />
+                <Switch checked={draftDangerous} onCheckedChange={v => { editVersion.current++; setDraftDangerous(v) }} />
               </SettingRow>
             </SectionCard>
           </div>
@@ -1479,8 +1470,8 @@ export function SnippetsPopover({
         initialExecute={varPrompt?.execute ?? false}
         onClose={() => setVarPrompt(null)}
         onSubmit={(rendered, execute) => {
-          if (!varPrompt) return
-          dispatchSnippetCommand({
+          if (!varPrompt) return false
+          return dispatchSnippetCommand({
             snippet: varPrompt.snippet,
             command: rendered,
             execute,

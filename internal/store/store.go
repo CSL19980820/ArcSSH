@@ -33,6 +33,8 @@ func defaultAuthOrder() []string {
 type vault struct {
 	Groups []model.Group      `json:"groups"`
 	Hosts  []model.HostConfig `json:"hosts"`
+	// 和删除同次保存，防止主库写入成功后、同步标记落盘前退出。
+	PendingDeletes map[string]int64 `json:"pendingVaultDeletes,omitempty"`
 }
 
 type Store struct {
@@ -50,6 +52,7 @@ type Store struct {
 	tunnels        []model.TunnelRule
 	syncConfig     model.SyncConfig
 	tombstones     map[string]int64
+	tombUnread     bool
 	dirtyVault     bool
 	flushTimer     *time.Timer
 	flushWg        sync.WaitGroup
@@ -249,10 +252,10 @@ func (s *Store) scheduleVaultFlushLocked() {
 }
 
 func (s *Store) change(fn func(*vault) error) error {
-	return s.changeWithPost(fn, nil)
+	return s.changeWithDeletes(fn, "")
 }
 
-func (s *Store) changeWithPost(fn func(*vault) error, postLocked func()) error {
+func (s *Store) changeWithDeletes(fn func(*vault) error, kind string, ids ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkWritableLocked(); err != nil {
@@ -262,6 +265,18 @@ func (s *Store) changeWithPost(fn func(*vault) error, postLocked func()) error {
 	if err := fn(&next); err != nil {
 		return err
 	}
+	next.PendingDeletes = s.vault.PendingDeletes
+	if len(ids) > 0 {
+		pending := make(map[string]int64, len(next.PendingDeletes)+len(ids))
+		maps.Copy(pending, next.PendingDeletes)
+		now := time.Now().UnixMilli()
+		for _, id := range ids {
+			if id != "" {
+				pending[kind+":"+id] = now
+			}
+		}
+		next.PendingDeletes = pending
+	}
 	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), next, []string{"groups", "hosts"}); err != nil {
 		return err
 	}
@@ -269,8 +284,11 @@ func (s *Store) changeWithPost(fn func(*vault) error, postLocked func()) error {
 	s.dirtyVault = false
 	s.cancelFlushTimerLocked()
 	s.rebuildHostIndexLocked()
-	if postLocked != nil {
-		postLocked()
+	if len(next.PendingDeletes) > 0 {
+		for key, deletedAt := range next.PendingDeletes {
+			s.tombstones[key] = max(s.tombstones[key], deletedAt)
+		}
+		s.saveTombstonesLocked()
 	}
 	return nil
 }
@@ -314,6 +332,54 @@ func (s *Store) ListHosts() model.HostListPayload {
 		return 0
 	})
 	return model.HostListPayload{Groups: groups, Hosts: hosts, Prefs: clonePrefs(s.prefs)}
+}
+
+// QuickConnectHosts 只对候选主机排序，避免打开托盘时复制整库的标签和书签。
+// 同名、同一时间的主机按原有顺序展示。
+func (s *Store) QuickConnectHosts() []model.HostSummary {
+	const limit = 8
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	best := make([]*model.HostConfig, 0, min(limit, len(s.vault.Hosts)))
+	for i := range s.vault.Hosts {
+		h := &s.vault.Hosts[i]
+		j := len(best)
+		for j > 0 && quickConnectBefore(h, best[j-1]) {
+			j--
+		}
+		if j == limit {
+			continue
+		}
+		if len(best) < limit {
+			best = append(best, nil)
+		}
+		copy(best[j+1:], best[j:])
+		best[j] = h
+	}
+	result := make([]model.HostSummary, len(best))
+	for i, h := range best {
+		result[i] = summary(*h)
+	}
+	return result
+}
+
+func quickConnectBefore(a, b *model.HostConfig) bool {
+	if a.Favorite != b.Favorite {
+		return a.Favorite
+	}
+	if a.LastConnectedAt != b.LastConnectedAt {
+		return a.LastConnectedAt > b.LastConnectedAt
+	}
+	return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+}
+
+func (s *Store) HostEncoding(id string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if i, ok := s.hostByID[id]; ok {
+		return s.vault.Hosts[i].Prefs.Encoding
+	}
+	return ""
 }
 
 func normalizeFontWeight(raw, fallback string) string {
@@ -487,26 +553,23 @@ func (s *Store) SaveGroup(g model.Group) (model.Group, error) {
 			if g.ID != "" && g.ParentID == g.ID {
 				return errors.New("group cannot be its own parent")
 			}
-			byID := make(map[string]model.Group, len(v.Groups))
+			parents := make(map[string]string, len(v.Groups))
 			for _, existing := range v.Groups {
-				byID[existing.ID] = existing
+				parents[existing.ID] = existing.ParentID
 			}
-			if _, ok := byID[g.ParentID]; !ok {
+			if _, ok := parents[g.ParentID]; !ok {
 				return fmt.Errorf("parent group %q not found", g.ParentID)
 			}
-			// Check parent chain for cycles when editing an existing group.
-			if g.ID != "" {
-				cur := g.ParentID
-				for cur != "" {
-					if cur == g.ID {
-						return errors.New("group parent cycle detected")
-					}
-					parent, ok := byID[cur]
-					if !ok {
-						break
-					}
-					cur = parent.ParentID
+			// 历史库中的环可能不经过当前组。新建和移动都不能走过比组数更多的祖先。
+			for cur, hops := g.ParentID, 0; cur != ""; hops++ {
+				parent, ok := parents[cur]
+				if !ok {
+					break
 				}
+				if cur == g.ID || hops >= len(parents) {
+					return errors.New("group parent cycle detected")
+				}
+				cur = parent
 			}
 		}
 		if g.ID == "" {
@@ -528,7 +591,7 @@ func (s *Store) SaveGroup(g model.Group) (model.Group, error) {
 }
 
 func (s *Store) DeleteGroup(id string) error {
-	return s.changeWithPost(func(v *vault) error {
+	return s.changeWithDeletes(func(v *vault) error {
 		index := slices.IndexFunc(v.Groups, func(g model.Group) bool { return g.ID == id })
 		if index < 0 {
 			return fmt.Errorf("group %q not found", id)
@@ -547,9 +610,7 @@ func (s *Store) DeleteGroup(id string) error {
 			}
 		}
 		return nil
-	}, func() {
-		s.recordTombstoneLocked("group", id)
-	})
+	}, "group", id)
 }
 
 func cloneHostSlices(h *model.HostConfig) {
@@ -710,16 +771,43 @@ func (s *Store) GetHostForEdit(id string) (model.HostConfig, error) {
 }
 
 func (s *Store) DeleteHost(id string) error {
-	return s.changeWithPost(func(v *vault) error {
+	return s.changeWithDeletes(func(v *vault) error {
 		i, err := hostIndex(v.Hosts, id)
 		if err != nil {
 			return err
 		}
 		v.Hosts = slices.Delete(v.Hosts, i, i+1)
 		return nil
-	}, func() {
-		s.recordTombstoneLocked("host", id)
-	})
+	}, "host", id)
+}
+
+func (s *Store) DeleteHosts(ids []string) error {
+	switch len(ids) {
+	case 0:
+		return nil
+	case 1:
+		return s.DeleteHost(ids[0])
+	}
+	return s.changeWithDeletes(func(v *vault) error {
+		// 同一把写锁下先核对整批，重复编号只标记一次。按原顺序压缩，避免反复搬移后面的记录。
+		remove := make([]bool, len(v.Hosts))
+		for _, id := range ids {
+			i, err := s.hostIndexLocked(id)
+			if err != nil {
+				return err
+			}
+			remove[i] = true
+		}
+		kept := v.Hosts[:0]
+		for i := range v.Hosts {
+			if !remove[i] {
+				kept = append(kept, v.Hosts[i])
+			}
+		}
+		clear(v.Hosts[len(kept):])
+		v.Hosts = kept
+		return nil
+	}, "host", ids...)
 }
 
 func (s *Store) DuplicateHost(id string) (model.HostSummary, error) {

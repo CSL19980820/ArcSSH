@@ -1,11 +1,15 @@
+import { invertedEffects, isolateHistory } from '@codemirror/commands'
 import {
   EditorSelection,
   RangeSetBuilder,
   StateEffect,
   StateField,
-  type Extension
+  type ChangeDesc,
+  type EditorState,
+  type Extension,
+  type TransactionSpec
 } from '@codemirror/state'
-import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 
 /** 查找结果默认最大收集条数，超出后截断计数并标记 truncated */
 export const DEFAULT_MAX_SEARCH_MATCHES = 5000
@@ -24,6 +28,19 @@ export interface EditorSearchOptions {
   preserveCase?: boolean
   inSelectionOnly?: boolean
 }
+
+// 同一份不可变文档上连续输入查询时，只在首次需要忽略大小写时转换全文。
+export function indexEditorText(text: string) {
+  let lower: string | undefined
+  return {
+    text,
+    get lowerText() {
+      return lower ??= text.toLowerCase()
+    }
+  }
+}
+
+type SearchInput = string | ReturnType<typeof indexEditorText>
 
 export interface SearchTextRange {
   from: number
@@ -87,13 +104,15 @@ export interface HighlightTextSegment {
   matchIndex: number
 }
 
-const ASCII_WORD_CHAR_RE = /[A-Za-z0-9_]/
 const LETTER_UPPER_RE = /[A-Z]/
 const LETTER_LOWER_RE = /[a-z]/
 const FIRST_LETTER_RE = /[A-Za-z]/
+// 纯中文、数字、表情等无需转换全文。单独的代理项仍可能匹配到有大小写的字符的一半。
+const NEEDS_CASE_FOLD = /[\p{Cased}\p{Surrogate}]/u
 
-function isWordChar(ch: string | undefined): boolean {
-  return Boolean(ch && ASCII_WORD_CHAR_RE.test(ch))
+function isWordChar(code: number): boolean {
+  // 全词沿用 [A-Za-z0-9_] 边界，避免对每个匹配的四个字符各执行一次正则。
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95
 }
 
 function escapeRegExp(literal: string): string {
@@ -129,15 +148,8 @@ export function compileSearchRegex(
  */
 export function isWordBoundaryMatch(text: string, from: number, to: number): boolean {
   if (from >= to) return false
-  const firstCh = text[from]
-  const lastCh = text[to - 1]
-  if (isWordChar(firstCh) && from > 0 && isWordChar(text[from - 1])) {
-    return false
-  }
-  if (isWordChar(lastCh) && to < text.length && isWordChar(text[to])) {
-    return false
-  }
-  return true
+  return !(from > 0 && isWordChar(text.charCodeAt(from - 1)) && isWordChar(text.charCodeAt(from)))
+    && !(to < text.length && isWordChar(text.charCodeAt(to)) && isWordChar(text.charCodeAt(to - 1)))
 }
 
 /**
@@ -199,159 +211,228 @@ function resolveSearchRanges(
   return normalizeSelectionRanges(selection, textLength)
 }
 
-function collectLiteralMatches(
-  text: string,
-  query: string,
-  ranges: readonly SearchTextRange[],
-  caseSensitive: boolean,
-  wholeWord: boolean,
-  maxMatches: number
-): EditorSearchResult {
-  const matches: EditorSearchMatch[] = []
-  let truncated = false
+const MATCH_PAGE_SIZE = 512
+const RUN_PROBE_INTERVAL = 128
+type MatchVisitor = (from: number, to: number, raw?: RegExpExecArray) => boolean
+// 计数时直接写页索引，只有预览、替换及页内取值才逐项回调。
+interface MatchIndex {
+  total: number
+  starts: number[]
+  first: EditorSearchMatch[]
+}
+type MatchScanner = (start: number, target: MatchVisitor | MatchIndex) => void
+
+function recordMatch(target: MatchVisitor | MatchIndex, from: number, to: number, raw?: RegExpExecArray): boolean {
+  if (typeof target === 'function') return target(from, to, raw)
+  const index = target.total++
+  if (index % MATCH_PAGE_SIZE === 0) target.starts.push(from)
+  if (index < MATCH_PAGE_SIZE) target.first.push(collectMatch(from, to, raw))
+  return true
+}
+
+function recordRun(index: MatchIndex, from: number, stride: number, count: number, length: number) {
+  const firstPageStart = (MATCH_PAGE_SIZE - index.total % MATCH_PAGE_SIZE) % MATCH_PAGE_SIZE
+  for (let i = firstPageStart; i < count; i += MATCH_PAGE_SIZE) index.starts.push(from + i * stride)
+  for (let i = 0; i < count && index.first.length < MATCH_PAGE_SIZE; i++) {
+    const start = from + i * stride
+    index.first.push({ from: start, to: start + length })
+  }
+  index.total += count
+}
+
+// 搜索、跳转和替换共用相同的扫描顺序。恢复扫描时只改变起点，正则前后文仍为原文。
+function createMatchScanner(
+  input: SearchInput,
+  options: EditorSearchOptions,
+  selection?: SearchExecutionOptions['selection']
+): { scan: MatchScanner; error: string | null } {
+  const text = typeof input === 'string' ? input : input.text
+  const { query, caseSensitive, wholeWord } = options
+  const empty = () => {}
+  if (!query) return { scan: empty, error: null }
+  const ranges = resolveSearchRanges(text.length, options, selection)
+  if (!ranges.length && !options.isRegex) return { scan: empty, error: null }
   let haystack = text
   let needle = query
-
-  if (!caseSensitive) {
-    const lowerText = text.toLowerCase()
-    const lowerQuery = query.toLowerCase()
-    // 极个别 Unicode 字符大小写转换后码元长度变化时，安全降级为转义正则路径
-    if (lowerText.length !== text.length || lowerQuery.length !== query.length) {
-      const { regex } = compileSearchRegex(escapeRegExp(query), false)
-      if (!regex) {
-        return { matches: [], total: 0, truncated: false, error: null }
-      }
-      return collectRegexMatches(text, regex, ranges, wholeWord, maxMatches)
-    }
-    haystack = lowerText
-    needle = lowerQuery
+  if (!options.isRegex && !caseSensitive && NEEDS_CASE_FOLD.test(query)) {
+    haystack = typeof input === 'string' ? text.toLowerCase() : input.lowerText
+    needle = query.toLowerCase()
   }
-
-  const needleLen = needle.length
-  for (const range of ranges) {
-    let pos = range.from
-    while (pos + needleLen <= range.to) {
-      const found = haystack.indexOf(needle, pos)
-      if (found === -1 || found + needleLen > range.to) break
-      const to = found + needleLen
-      pos = to
-      if (wholeWord && !isWordBoundaryMatch(text, found, to)) {
-        continue
-      }
-      if (matches.length >= maxMatches) {
-        truncated = true
-        return { matches, total: matches.length, truncated, error: null }
-      }
-      matches.push({ from: found, to })
-    }
-  }
-
-  return { matches, total: matches.length, truncated, error: null }
-}
-
-function collectRegexMatches(
-  text: string,
-  regex: RegExp,
-  ranges: readonly SearchTextRange[],
-  wholeWord: boolean,
-  maxMatches: number
-): EditorSearchResult {
-  const matches: EditorSearchMatch[] = []
-  let truncated = false
-
-  for (const range of ranges) {
-    regex.lastIndex = range.from
-    while (regex.lastIndex <= range.to) {
-      const execRes = regex.exec(text)
-      if (!execRes) break
-
-      const from = execRes.index
-      const matchedStr = execRes[0]
-      const to = from + matchedStr.length
-
-      if (from > range.to) break
-
-      if (matchedStr.length === 0) {
-        const nextIdx = advancePastZeroLength(text, regex.lastIndex)
-        regex.lastIndex = nextIdx
-        if (to > range.to || wholeWord) {
-          continue
+  // 个别字符转为小写后长度改变，必须在原文中确定偏移。
+  if (options.isRegex || haystack.length !== text.length || needle.length !== query.length) {
+    const { regex, error } = compileSearchRegex(options.isRegex ? query : escapeRegExp(query), caseSensitive)
+    if (!regex) return { scan: empty, error }
+    const scan: MatchScanner = (start, target) => {
+      for (const range of ranges) {
+        if (range.to < start) continue
+        regex.lastIndex = Math.max(start, range.from)
+        while (regex.lastIndex <= range.to) {
+          const raw = regex.exec(text)
+          // 正则必须在原文中执行以保留断言。已确认没有匹配的后续选区无需再扫。
+          if (!raw) return
+          if (raw.index > range.to) {
+            start = raw.index
+            break
+          }
+          const from = raw.index
+          const to = regex.lastIndex
+          if (from === to) {
+            regex.lastIndex = advancePastZeroLength(text, from)
+          } else if (to > range.to) {
+            regex.lastIndex = advancePastZeroLength(text, from)
+            continue
+          }
+          if (wholeWord && !isWordBoundaryMatch(text, from, to)) continue
+          if (!recordMatch(target, from, to, raw)) return
         }
-      } else if (to > range.to) {
-        // 跨越选区末端：继续从下一字符探测或终止当前区间
-        regex.lastIndex = advancePastZeroLength(text, from)
-        continue
       }
-
-      if (wholeWord && !isWordBoundaryMatch(text, from, to)) {
-        continue
-      }
-
-      if (matches.length >= maxMatches) {
-        truncated = true
-        return { matches, total: matches.length, truncated, error: null }
-      }
-
-      const item: EditorSearchMatch = { from, to }
-      if (execRes.length > 1) {
-        item.groups = execRes.slice(1)
-      }
-      if (execRes.groups) {
-        item.namedGroups = { ...execRes.groups }
-      }
-      matches.push(item)
     }
+    return { scan, error: null }
   }
 
-  return { matches, total: matches.length, truncated, error: null }
+  if (options.inSelectionOnly) haystack = haystack.slice(0, ranges[ranges.length - 1].to)
+  const scan: MatchScanner = (start, target) => {
+    for (const range of ranges) {
+      let pos = Math.max(start, range.from)
+      let untilProbe = RUN_PROBE_INTERVAL
+      while (pos + needle.length <= range.to) {
+        const found = haystack.indexOf(needle, pos)
+        if (found === -1) return
+        if (found + needle.length > range.to) {
+          start = found
+          break
+        }
+        const stride = found + needle.length - pos
+        pos = found + needle.length
+        if (wholeWord && !isWordBoundaryMatch(text, found, pos)) continue
+        // 普通日志每扫描 128 项才试一次。已证实为长重复段时，下一项就检查余下的尾段。
+        // 从上次扫描的起点到这次命中的末尾（含间隔）完整重复，才能跳过同样多的
+        // 非重叠命中。全词需查相邻字符，预览和页内取值需逐项返回，均不跳过。
+        if (typeof target !== 'function' && !wholeWord && --untilProbe === 0) {
+          let count = 1
+          for (let size = stride; pos + size <= range.to; size *= 2) {
+            if (haystack.slice(pos - size, pos) !== haystack.slice(pos, pos + size)) break
+            pos += size
+            count *= 2
+          }
+          untilProbe = count >= RUN_PROBE_INTERVAL ? 1 : RUN_PROBE_INTERVAL
+          if (count > 1) {
+            recordRun(target, found, stride, count, needle.length)
+            continue
+          }
+        }
+        if (!recordMatch(target, found, pos)) return
+      }
+    }
+  }
+  return { scan, error: null }
 }
 
-/**
- * 纯函数极速文本匹配引擎。
- * - 默认最多收集 5000 个匹配项，超过时截断计数并标记 truncated: true；
- * - 正则非法时返回 error 字段而不抛出异常。
- */
+function collectMatch(from: number, to: number, raw?: RegExpExecArray): EditorSearchMatch {
+  const match: EditorSearchMatch = { from, to }
+  if (raw && raw.length > 1) match.groups = raw.slice(1)
+  if (raw?.groups) match.namedGroups = { ...raw.groups }
+  return match
+}
+
+/** 供结果预览和整批替换使用。到达调用方的收集上限时明确报告截断。 */
 export function findSearchMatches(
-  text: string,
+  input: SearchInput,
   options: EditorSearchOptions,
   execOptions: SearchExecutionOptions = {}
 ): EditorSearchResult {
-  const query = options.query ?? ''
-  if (!query) {
-    return { matches: [], total: 0, truncated: false, error: null }
-  }
-
-  const maxMatches =
-    typeof execOptions.maxMatches === 'number' && execOptions.maxMatches > 0
-      ? execOptions.maxMatches
-      : DEFAULT_MAX_SEARCH_MATCHES
-
-  const ranges = resolveSearchRanges(text.length, options, execOptions.selection)
-
-  if (options.isRegex) {
-    const { regex, error } = compileSearchRegex(query, Boolean(options.caseSensitive))
-    if (!regex) {
-      return { matches: [], total: 0, truncated: false, error }
+  const max = execOptions.maxMatches && execOptions.maxMatches > 0 ? execOptions.maxMatches : DEFAULT_MAX_SEARCH_MATCHES
+  const { scan, error } = createMatchScanner(input, options, execOptions.selection)
+  const matches: EditorSearchMatch[] = []
+  let truncated = false
+  scan(0, (from, to, raw) => {
+    if (matches.length >= max) {
+      truncated = true
+      return false
     }
-    if (ranges.length === 0) {
-      return { matches: [], total: 0, truncated: false, error: null }
-    }
-    return collectRegexMatches(text, regex, ranges, Boolean(options.wholeWord), maxMatches)
-  }
-
-  if (ranges.length === 0) {
-    return { matches: [], total: 0, truncated: false, error: null }
-  }
-
-  return collectLiteralMatches(
-    text,
-    query,
-    ranges,
-    Boolean(options.caseSensitive),
-    Boolean(options.wholeWord),
-    maxMatches
-  )
+    matches.push(collectMatch(from, to, raw))
+    return true
+  })
+  return { matches, total: matches.length, truncated, error }
 }
+
+// 每页只记住首个匹配的位置，保留最近两页供跨页滚动、首尾回绕。
+// 从页首重新扫描能保留非重叠匹配、前后断言和选区语义。
+export function createSearchNavigation(
+  input: SearchInput,
+  options: EditorSearchOptions,
+  selection?: SearchExecutionOptions['selection']
+) {
+  const { scan, error } = createMatchScanner(input, options, selection)
+  const pages: MatchIndex = { total: 0, starts: [], first: [] }
+  scan(0, pages)
+  const { starts, total } = pages
+  let cached = { index: 0, items: pages.first }
+  let previous: typeof cached | undefined
+
+  function pageAt(offset: number) {
+    let lo = 0, hi = starts.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (starts[mid] <= offset) lo = mid + 1
+      else hi = mid
+    }
+    return Math.max(0, lo - 1)
+  }
+
+  function readPage(index: number) {
+    // 末页已知条数，收齐即停，避免再次扫过最后一项之后的大段正文。
+    const count = Math.min(MATCH_PAGE_SIZE, total - index * MATCH_PAGE_SIZE)
+    const items: EditorSearchMatch[] = []
+    scan(starts[index], (from, to, raw) => {
+      items.push(collectMatch(from, to, raw))
+      return items.length < count
+    })
+    return { index, items }
+  }
+
+  function page(index: number) {
+    if (index !== cached.index) {
+      const next = previous && previous.index === index ? previous : readPage(index)
+      previous = cached
+      cached = next
+    }
+    return cached.items
+  }
+
+  function at(index: number) {
+    return page(Math.floor(index / MATCH_PAGE_SIZE))[index % MATCH_PAGE_SIZE]
+  }
+
+  function locate(from: number, to: number, direction: 'next' | 'prev' | 'initial') {
+    if (!total) return -1
+    const next = direction !== 'prev'
+    let offset = next ? Math.max(from, to) : Math.min(from, to)
+    // 首次定位允许保留已选中的匹配。若它紧挨下一页，末端偏移已属下一页。
+    if (direction === 'initial' && from !== to) offset--
+    const index = pageAt(offset)
+    const items = page(index)
+    const hit = findNextMatchIndex(items, from, to, direction === 'initial' ? 'next' : direction, direction === 'initial')
+    const base = index * MATCH_PAGE_SIZE
+    if (!hit.wrapped) return base + hit.index
+    return next ? (base + items.length) % total : (base + total - 1) % total
+  }
+
+  function visible(from: number, to: number) {
+    const matches: EditorSearchMatch[] = []
+    for (let n = pageAt(from); n < starts.length && starts[n] < to; n++) {
+      for (const match of page(n)) {
+        if (match.from >= to) return matches
+        if (match.to > from && match.to > match.from) matches.push(match)
+      }
+    }
+    return matches
+  }
+
+  return { total, error, at, locate, visible }
+}
+
+export type EditorSearchNavigation = ReturnType<typeof createSearchNavigation>
 
 /**
  * 展开正则替换模板，完整支持 $$、$&、$`、$'、$1..$99 以及具名捕获组 $<name>。
@@ -526,17 +607,21 @@ export function replaceSingleMatch(
  * 批量计算全部替换后的新文本及变更列表（不受 5000 展示截断上限限制）。
  */
 export function replaceAllMatches(
-  text: string,
+  input: SearchInput,
   options: EditorSearchOptions,
   replaceTemplate: string,
   selection?: SearchTextRange | readonly SearchTextRange[] | null
 ): EditorReplaceAllResult {
-  const res = findSearchMatches(text, options, {
+  const text = typeof input === 'string' ? input : input.text
+  const res = findSearchMatches(input, options, {
     selection,
     maxMatches: MAX_REPLACE_ALL_MATCHES
   })
   if (res.error) {
     return { text, replacedCount: 0, changes: [], error: res.error }
+  }
+  if (res.truncated) {
+    return { text, replacedCount: 0, changes: [], error: '超过 50 万处，未替换。请缩小选区' }
   }
   if (res.matches.length === 0) {
     return { text, replacedCount: 0, changes: [], error: null }
@@ -570,7 +655,8 @@ export function findNextMatchIndex(
   matches: readonly EditorSearchMatch[],
   cursorFrom: number,
   cursorTo: number,
-  direction: 'next' | 'prev'
+  direction: 'next' | 'prev',
+  includeCurrent = false
 ): { index: number; wrapped: boolean } {
   const len = matches.length
   if (len === 0) return { index: -1, wrapped: false }
@@ -587,6 +673,7 @@ export function findNextMatchIndex(
     else hi = mid
   }
   if (lo < len && matches[lo].from === normFrom && matches[lo].to === normTo) {
+    if (includeCurrent) return { index: lo, wrapped: false }
     if (direction === 'next') {
       const next = (lo + 1) % len
       return { index: next, wrapped: lo + 1 >= len }
@@ -761,6 +848,7 @@ export function splitTextHighlightSegments(
 // ============================================================================
 
 export interface EditorSearchHighlightState {
+  navigation?: EditorSearchNavigation
   matches: readonly SearchTextRange[]
   activeIndex: number
 }
@@ -831,6 +919,13 @@ export const editorSearchHighlightField = StateField.define<InternalHighlightFie
       }
       if (effect.is(setEditorSearchHighlightEffect)) {
         const next = effect.value
+        if (next.navigation) {
+          const match = next.navigation.at(next.activeIndex)
+          const decorations = match.to > match.from
+            ? Decoration.set(activeSearchMatchMark.range(match.from, match.to))
+            : Decoration.none
+          return { ...next, decorations }
+        }
         return {
           matches: next.matches,
           activeIndex: next.activeIndex,
@@ -842,26 +937,9 @@ export const editorSearchHighlightField = StateField.define<InternalHighlightFie
         }
       }
     }
-    if (tr.docChanged && value.decorations !== Decoration.none) {
-      const mapped = value.decorations.map(tr.changes)
-      const mappedMatches: SearchTextRange[] = []
-      let nextActiveIndex = -1
-      for (let i = 0; i < value.matches.length; i += 1) {
-        const m = value.matches[i]
-        const from = tr.changes.mapPos(m.from, 1)
-        const to = tr.changes.mapPos(m.to, -1)
-        if (to > from) {
-          if (i === value.activeIndex) {
-            nextActiveIndex = mappedMatches.length
-          }
-          mappedMatches.push({ from, to })
-        }
-      }
-      return {
-        matches: mappedMatches,
-        activeIndex: nextActiveIndex,
-        decorations: mapped
-      }
+    if (tr.docChanged && (value.matches.length || value.navigation)) {
+      // 文档变化后编辑器会立刻重查。逐个映射旧高亮会让替换和撤销消耗匹配数 × 改动数的时间。
+      return { matches: [], activeIndex: -1, decorations: Decoration.none }
     }
     return value
   },
@@ -882,23 +960,47 @@ export const editorSearchHighlightTheme = EditorView.baseTheme({
   }
 })
 
-/**
- * 组合好的 CodeMirror 6 高亮扩展，挂载后即可通过 dispatchEditorSearchHighlight 驱动全篇检索高亮。
- */
+// 普通高亮只跟随屏幕和查询变化。前后跳转通常只需移动一个活动标记。
+const visibleHighlights = ViewPlugin.fromClass(class {
+  decorations: DecorationSet = Decoration.none
+  constructor(view: EditorView) {
+    this.draw(view)
+  }
+  update(update: ViewUpdate) {
+    if (update.viewportChanged || update.startState.field(editorSearchHighlightField).navigation !==
+        update.state.field(editorSearchHighlightField).navigation) this.draw(update.view)
+  }
+  draw(view: EditorView) {
+    const nav = view.state.field(editorSearchHighlightField).navigation
+    if (!nav) {
+      this.decorations = Decoration.none
+      return
+    }
+    const matches = view.visibleRanges.flatMap(({ from, to }) => nav.visible(from, to))
+    this.decorations = buildSearchDecorations(matches, -1, view.state.doc.length)
+  }
+}, { decorations: plugin => plugin.decorations })
+
 export function editorSearchHighlightExtension(): Extension {
-  return [editorSearchHighlightField, editorSearchHighlightTheme]
+  return [editorSearchHighlightField, visibleHighlights, editorSearchHighlightTheme, searchSelectionField]
 }
 
-/**
- * 向 CodeMirror 6 编辑器视图派发最新匹配高亮集合与当前激活索引。
- */
 export function dispatchEditorSearchHighlight(
   view: EditorView,
-  matches: readonly SearchTextRange[],
-  activeIndex: number
-): void {
+  navigation: EditorSearchNavigation,
+  activeIndex: number,
+  move: 'none' | 'scroll' | 'select' = 'none'
+) {
+  const effect = setEditorSearchHighlightEffect.of({ navigation, matches: [], activeIndex })
+  if (move === 'none') {
+    view.dispatch({ effects: effect })
+    return
+  }
+  const match = navigation.at(activeIndex)
+  const sel = EditorSelection.range(match.from, match.to)
   view.dispatch({
-    effects: setEditorSearchHighlightEffect.of({ matches, activeIndex })
+    selection: move === 'select' ? sel : undefined,
+    effects: [effect, EditorView.scrollIntoView(sel, { y: 'center' })]
   })
 }
 
@@ -911,35 +1013,122 @@ export function clearEditorSearchHighlight(view: EditorView): void {
   })
 }
 
-/**
- * 滚动 CodeMirror 6 编辑器视图到目标匹配范围（居中对齐），可选同步选中该匹配文本。
- */
-export function scrollEditorToMatch(
-  view: EditorView,
-  match: SearchTextRange,
-  options?: { selectMatch?: boolean }
-): void {
-  const docLen = view.state.doc.length
-  const from = Math.max(0, Math.min(docLen, match.from))
-  const to = Math.max(from, Math.min(docLen, match.to))
-  const sel = EditorSelection.range(from, to)
-  view.dispatch({
-    selection: options?.selectMatch ? sel : undefined,
-    effects: EditorView.scrollIntoView(sel, { y: 'center' })
+// 边界上的普通插入属于选区外。查找栏主动替换零宽匹配时，插入内容仍属于本次选区。
+export function mapSearchSelection(
+  ranges: readonly SearchTextRange[],
+  changes: ChangeDesc,
+  replacing = false
+): SearchTextRange[] {
+  return ranges.map(({ from, to }) => {
+    const start = changes.mapPos(from, replacing ? -1 : 1)
+    const end = changes.mapPos(to, replacing ? 1 : -1)
+    return { from: start, to: Math.max(start, end) }
   })
 }
 
-/**
- * 在 CodeMirror 6 编辑器中执行单次或全部替换（通过单次事务提交，支持一次 Ctrl+Z 完整撤销）。
- */
+interface SearchSelection {
+  id: symbol
+  ranges: SearchTextRange[]
+}
+
+const setSearchSelection = StateEffect.define<SearchTextRange[] | null>()
+// 合并连续输入时保留整组修改前的范围，丢掉中间步骤的坐标。
+const restoreSearchSelection = StateEffect.define<SearchSelection>({
+  map: (selection, changes) => changes.empty ? selection : undefined
+})
+
+const searchSelectionField = StateField.define<SearchSelection | null>({
+  create: () => null,
+  update(scope, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setSearchSelection)) {
+        return effect.value ? { id: Symbol(), ranges: effect.value } : null
+      }
+      // 关闭查找或重新选择范围后，旧撤销记录不能重新启用之前的范围。
+      if (effect.is(restoreSearchSelection) && scope?.id === effect.value.id) return effect.value
+    }
+    if (!scope || !tr.docChanged) return scope
+    return {
+      id: scope.id,
+      ranges: mapSearchSelection(scope.ranges, tr.changes, tr.isUserEvent('input.replace'))
+    }
+  },
+  provide: (field) => invertedEffects.of((tr) => {
+    if (!tr.docChanged) return []
+    // 删除选区本身后两个端点重合，仅反向映射无法还原被删掉的范围。
+    const scope = tr.startState.field(field)
+    return scope ? [restoreSearchSelection.of(scope)] : []
+  })
+})
+
+export function getEditorSearchSelection(state: EditorState): SearchTextRange[] | null {
+  return state.field(searchSelectionField)?.ranges ?? null
+}
+
+export function setEditorSearchSelection(
+  view: { dispatch(spec: TransactionSpec): void },
+  ranges: SearchTextRange[] | null
+) {
+  view.dispatch({ effects: setSearchSelection.of(ranges), annotations: isolateHistory.of('full') })
+}
+
+// CodeMirror 会逐项修改文档并逐项生成撤销内容。密集替换时直接取已算好的目标片段，
+// 但不跨越光标、搜索范围边界或未修改的整行，避免把这些位置映射到大段文字的两端。
+export function groupEditorReplacements(
+  result: EditorReplaceAllResult,
+  state: EditorState,
+  viewportLines: readonly { from: number }[]
+): EditorSearchChange[] {
+  const { changes, text } = result
+  const maxGap = 64
+  let pair = 1
+  while (pair < changes.length && changes[pair].from - changes[pair - 1].to > maxGap) pair++
+  if (pair >= changes.length || text.includes('\r')) return changes
+
+  const boundaries = [...state.selection.ranges, ...(getEditorSearchSelection(state) ?? [])]
+    .flatMap(range => [range.from, range.to])
+    // 编辑器以视口中某一行的行首保持滚动位置，不能把它折入跨行替换。
+    .concat(viewportLines.map(line => line.from))
+    .sort((a, b) => a - b)
+  const groups: EditorSearchChange[] = []
+  let offset = 0
+  let boundary = 0
+  for (let i = 0; i < changes.length; i++) {
+    const first = changes[i]
+    while (boundaries[boundary] < first.from) boundary++
+    const limit = boundaries[boundary] ?? Infinity
+    const start = first.from + offset
+    let last = first
+    offset += first.insert.length - (first.to - first.from)
+    while (i + 1 < changes.length) {
+      const next = changes[i + 1]
+      // 间隔较长时保留原片段，避免为几次稀疏操作重写大段正文。
+      if (next.to >= limit || next.from - last.to > maxGap) break
+      const gap = text.slice(last.to + offset, next.from + offset)
+      const newline = gap.indexOf('\n')
+      if (newline >= 0 && (newline !== gap.lastIndexOf('\n') || state.doc.lineAt(last.to).from === last.to)) break
+      offset += next.insert.length - (next.to - next.from)
+      last = next
+      i++
+    }
+    groups.push(first === last ? first : {
+      from: first.from, to: last.to, insert: text.slice(start, last.to + offset)
+    })
+  }
+  return groups
+}
+
+/** 单次事务提交替换，支持一次 Ctrl+Z 完整撤销。 */
 export function applyEditorViewChanges(
-  view: EditorView,
+  view: { dispatch(spec: TransactionSpec): void },
   changes: readonly EditorSearchChange[],
   nextSelection?: SearchTextRange | null
 ): void {
   if (changes.length === 0) return
   view.dispatch({
-    changes: changes.map((c) => ({ from: c.from, to: c.to, insert: c.insert })),
+    changes,
+    userEvent: 'input.replace',
+    annotations: isolateHistory.of('full'),
     selection: nextSelection
       ? EditorSelection.range(nextSelection.from, nextSelection.to)
       : undefined,

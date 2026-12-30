@@ -1,4 +1,4 @@
-import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Group,
@@ -24,14 +24,9 @@ import { useUiStore } from '@/stores/uiStore'
 import type { SftpEntry } from '@/types/arcssh'
 import { SftpPane, type SftpRelayAction } from '@/components/sftp/SftpPane'
 import { PANE_DRAG_MIME } from '@/components/terminal/TerminalPane'
+import { EditorSlot } from '@/components/sftp/EditorPortalHost'
 import { TerminalPaneSlot } from '@/components/terminal/TerminalPortalHost'
 import { cn } from '@/lib/utils'
-
-const LazyInlineFileEditorPane = lazy(() =>
-  import('@/components/sftp/InlineFileEditorPane').then((m) => ({
-    default: m.InlineFileEditorPane
-  }))
-)
 
 export interface SplitPaneTreeProps {
   tabId: string
@@ -147,7 +142,11 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
   const showFiles = showFilesPref
   const terminalMinHeight = useHostsStore((s) => s.prefs.terminalMinHeight) || 160
   const sessionEditor = useUiStore((s) => s.editorBySession[leaf.sessionId])
-  const showInlineEditor = Boolean(sessionEditor?.open && (sessionEditor?.tabs.length ?? 0) > 0)
+  const activeShell = useSessionsStore((s) => s.activeShellBySession[leaf.sessionId])
+  const editorPane = allLeaves.find((item) => item.sessionId === leaf.sessionId && item.shellId === activeShell)
+    ?? allLeaves.find((item) => item.sessionId === leaf.sessionId)
+  const showInlineEditor = Boolean(sessionEditor?.open && sessionEditor.tabs.length &&
+    (isMaximized || editorPane === leaf) && !(isFocused && sessionEditor.maximized))
   const [dropSide, setDropSide] = useState<PaneDropSide | null>(null)
   const paneContainerRef = useRef<HTMLDivElement | null>(null)
   const [paneWidth, setPaneWidth] = useState<number>(0)
@@ -279,9 +278,12 @@ const MultiPaneLeafWorkspace = memo(function MultiPaneLeafWorkspace({
       className="h-full w-full"
     >
       <Panel id={`pane-editor-${leaf.paneId}`} defaultSize="52%" minSize={safeLeafEdMinH}>
-        <Suspense fallback={null}>
-          <LazyInlineFileEditorPane sessionId={leaf.sessionId} shellId={leaf.shellId} />
-        </Suspense>
+        <EditorSlot
+          visible={tabVisible}
+          sessionId={leaf.sessionId}
+          shellId={leaf.shellId}
+          onPaneFocus={() => useSessionsStore.getState().focusPane(tabId, leaf.paneId)}
+        />
       </Panel>
       <Separator className="arc-split-handle-h" />
       <Panel id={`pane-term-${leaf.paneId}`} minSize={safeLeafTermMinH}>

@@ -22,6 +22,7 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 		return
 	}
 	behavior := os.Getenv("MOCK_ACP_SEC_BEHAVIOR")
+	served := false
 	scanner := bufio.NewScanner(os.Stdin)
 	write := func(v any) {
 		b, _ := json.Marshal(v)
@@ -45,6 +46,15 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 				"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "mock-sec-acp"}},
 			})
 		case "session/new":
+			if served {
+				switch behavior {
+				case "exit_before_next_session":
+					os.Exit(0)
+				case "reject_next_session":
+					write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "session rejected"}})
+					continue
+				}
+			}
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -373,7 +383,10 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 				os.Exit(0)
 
-			case "echo_prompt_scope":
+			case "echo_prompt_scope", "exit_before_next_session", "reject_next_session", "exit_after_next_prompt":
+				if served && behavior == "exit_after_next_prompt" {
+					os.Exit(0)
+				}
 				var promptParams struct {
 					Prompt []struct {
 						Text string `json:"text"`
@@ -395,6 +408,10 @@ func TestMockACPSecurityAndEventsHelper(t *testing.T) {
 					},
 				})
 				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				if behavior != "echo_prompt_scope" {
+					served = true
+					continue
+				}
 				os.Exit(0)
 
 			case "lifecycle_with_usage":
@@ -777,19 +794,19 @@ func TestACPPermissionReadOnlyArcSSHToolsAndTrustedReads(t *testing.T) {
 
 func TestRuntimeStrictZeroHostScopeWhenHostIDsEmpty(t *testing.T) {
 	rt, _, _, _, doneCh := setupSecTestRuntime(t, "echo_prompt_scope", false, 5*time.Second)
-	if _, err := rt.Start(
+	firstID, err := rt.Start(
 		model.PiRunRequest{Prompt: "inspect servers", HostIDs: []string{}, ActiveHostID: "h2", DriverID: "sec-acp"},
 		[]model.HostSummary{
 			{ID: "h1", Name: "alpha"},
 			{ID: "h2", Name: "beta"},
 		},
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-doneCh:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for echo_prompt_scope run")
+	first := waitForEcho(t, rt, doneCh, firstID)
+	if !strings.Contains(first, "No SSH host is currently attached") || strings.Contains(first, "alpha") || strings.Contains(first, "beta") {
+		t.Fatalf("unexpected prompt for empty host list: %q", first)
 	}
 	// Run with single explicit host keeps only h1.
 	runID2, err := rt.Start(
@@ -802,20 +819,12 @@ func TestRuntimeStrictZeroHostScopeWhenHostIDsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-doneCh:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for explicit single-host run")
+	second := waitForEcho(t, rt, doneCh, runID2)
+	if !strings.Contains(second, `"ID":"h1"`) || strings.Contains(second, `"ID":"h2"`) || strings.Contains(second, "beta") {
+		t.Fatalf("expected strict single host h1 without injecting activeHost h2, got %q", second)
 	}
-	view2, err := rt.Get(runID2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(view2.Text, `"ID":"h1"`) || strings.Contains(view2.Text, `"ID":"h2"`) || strings.Contains(view2.Text, "beta") {
-		t.Fatalf("expected strict single host h1 without injecting activeHost h2, got %q", view2.Text)
-	}
-	if !strings.Contains(view2.Text, "arcssh_ask_user") {
-		t.Fatalf("expected prompt to guide arcssh_ask_user usage, got %q", view2.Text)
+	if !strings.Contains(second, "arcssh_ask_user") {
+		t.Fatalf("expected prompt to guide arcssh_ask_user usage, got %q", second)
 	}
 
 	// Verify 0-host run prompt never injects saved hosts.
@@ -829,17 +838,70 @@ func TestRuntimeStrictZeroHostScopeWhenHostIDsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	third := waitForEcho(t, rt, doneCh, runID1)
+	if !strings.Contains(third, "No SSH host is currently attached") || strings.Contains(third, "alpha") || strings.Contains(third, "beta") {
+		t.Fatalf("expected zero-host prompt without expanding saved hosts, got %q", third)
+	}
+}
+
+func waitForEcho(t *testing.T, rt *Runtime, done <-chan string, runID string) string {
+	t.Helper()
 	select {
-	case <-doneCh:
+	case status := <-done:
+		view, err := rt.Get(runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != RunStatusCompleted || view.Status != "completed" {
+			t.Fatalf("echo run %s finished with %s/%s: %s", runID, status, view.Status, view.Error)
+		}
+		return view.Text
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for 0-host run")
+		t.Fatalf("timed out waiting for echo run %s", runID)
+		return ""
 	}
-	view1, err := rt.Get(runID1)
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestRuntimeCachedWorkerExitsBeforeNewSession(t *testing.T) {
+	rt, _, _, _, done := setupSecTestRuntime(t, "exit_before_next_session", false, 5*time.Second)
+	for _, prompt := range []string{"first echo", "next echo"} {
+		runID, err := rt.Start(model.PiRunRequest{Prompt: prompt, DriverID: "sec-acp"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := waitForEcho(t, rt, done, runID); !strings.Contains(text, prompt) {
+			t.Fatalf("missing echo of %q", prompt)
+		}
 	}
-	if !strings.Contains(view1.Text, "No SSH host is currently attached") || strings.Contains(view1.Text, "alpha") || strings.Contains(view1.Text, "beta") {
-		t.Fatalf("expected zero-host prompt without expanding saved hosts, got %q", view1.Text)
+}
+
+func TestRuntimeCachedWorkerDoesNotReplay(t *testing.T) {
+	for _, tc := range []struct{ behavior, want string }{
+		{"reject_next_session", "session rejected"},
+		{"exit_after_next_prompt", "ACP 代理进程意外退出"},
+	} {
+		t.Run(tc.behavior, func(t *testing.T) {
+			rt, _, _, _, done := setupSecTestRuntime(t, tc.behavior, false, 5*time.Second)
+			start := func(prompt string) string {
+				t.Helper()
+				id, err := rt.Start(model.PiRunRequest{Prompt: prompt, DriverID: "sec-acp"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			waitForEcho(t, rt, done, start("first echo"))
+			id := start("do not replay")
+			select {
+			case status := <-done:
+				view, err := rt.Get(id)
+				if err != nil || status != RunStatusFailed || !strings.Contains(view.Error, tc.want) || view.Text != "" {
+					t.Fatalf("unexpected retry or lost error: status=%s, error=%q, lookup=%v", status, view.Error, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("failed run did not finish")
+			}
+		})
 	}
 }
 

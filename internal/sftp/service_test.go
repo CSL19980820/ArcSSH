@@ -311,6 +311,79 @@ func TestBatchDirectoryTransferAndOpenSSH(t *testing.T) {
 			t.Logf("OpenSSH %s: %d bytes, %.1f MiB/s", p.Direction, p.BytesDone, float64(p.BytesPerSec)/(1<<20))
 		}
 	}
+
+	t.Run("protect files created or changed during upload", func(t *testing.T) {
+		for _, name := range []string{"arrived", "changed", "approved"} {
+			local := filepath.Join(t.TempDir(), name)
+			remote := filepath.Join(serverDir, name)
+			require(t, os.WriteFile(local, body, 0600))
+			if name != "arrived" {
+				require(t, os.WriteFile(remote, []byte("original"), 0600))
+			}
+			var once sync.Once
+			transfer := New(func(event string, v any) {
+				p, ok := v.(model.TransferProgress)
+				if ok && p.Status == "running" && p.BytesDone > 0 && name != "approved" {
+					once.Do(func() {
+						if err := os.WriteFile(remote, []byte("later"), 0600); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			})
+			_, err := transfer.UploadPathsWithPolicy(testTransferSession(ctx, "test", "peer"), open, cleanup, "test", ".", []string{local}, ConflictOverwrite)
+			data, readErr := os.ReadFile(remote)
+			require(t, readErr)
+			if name == "approved" {
+				require(t, err)
+				if !bytes.Equal(data, body) {
+					t.Fatal("approved replacement failed")
+				}
+			} else if err == nil || string(data) != "later" {
+				t.Fatalf("%s: lost concurrent destination, got %d bytes, err=%v", name, len(data), err)
+			}
+		}
+	})
+
+	t.Run("replace existing directories", func(t *testing.T) {
+		// Exercise real SFTP directory renames and a local directory replacement.
+		src := filepath.Join(t.TempDir(), "release")
+		remote := filepath.Join(serverDir, "release")
+		dst := filepath.Join(t.TempDir(), "release")
+		require(t, os.MkdirAll(filepath.Join(src, "sub"), 0700))
+		require(t, os.MkdirAll(filepath.Join(src, "empty"), 0700))
+		require(t, os.WriteFile(filepath.Join(src, "sub", "new"), []byte("ready"), 0600))
+		for _, root := range []string{remote, dst} {
+			require(t, os.Mkdir(root, 0700))
+			require(t, os.WriteFile(filepath.Join(root, "old"), []byte("old"), 0600))
+		}
+		paths, err := s.UploadDirectoryWithPolicy(ctx, open, cleanup, "test", ".", src, ConflictOverwrite)
+		require(t, err)
+		if len(paths) != 1 || paths[0] != "release/sub/new" {
+			t.Fatalf("published paths: %v", paths)
+		}
+		require(t, s.DownloadPathsWithPolicy(ctx, open, "test", []string{"release"}, filepath.Dir(dst), ConflictOverwrite))
+		for _, root := range []string{remote, dst} {
+			got, err := os.ReadFile(filepath.Join(root, "sub", "new"))
+			require(t, err)
+			if string(got) != "ready" {
+				t.Fatalf("wrong content: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(root, "old")); !os.IsNotExist(err) {
+				t.Fatalf("old file survived: %v", err)
+			}
+			st, err := os.Stat(filepath.Join(root, "empty"))
+			require(t, err)
+			if !st.IsDir() {
+				t.Fatalf("missing empty directory: %s", root)
+			}
+			items, err := filepath.Glob(filepath.Join(filepath.Dir(root), ".arcssh-dir-*"))
+			require(t, err)
+			if len(items) > 0 {
+				t.Fatalf("staging directories remain: %v", items)
+			}
+		}
+	})
 }
 
 // Hold the first READ or WRITE on the server until a second request arrives.

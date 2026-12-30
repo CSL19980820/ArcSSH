@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { ClipboardPaste, KeyboardOff } from '@/components/icons'
+import { toast } from 'sonner'
 import {
   isAndroidApp,
   isDesktopShell,
@@ -185,8 +186,11 @@ export const MobileKeyBar = React.memo(function MobileKeyBar({
   const sendSequence = useCallback(
     (seq: string) => {
       if (!shellId || !seq) return
+      if (!sendInputToTerminal(shellId, seq)) {
+        toast.warning('当前终端未就绪', { id: 'mobile-terminal-not-ready' })
+        return
+      }
       triggerHapticTick()
-      sendInputToTerminal(shellId, seq)
       const state = useSessionsStore.getState()
       if (state.broadcast.enabled && state.broadcast.inputMode === 'realtime') {
         state.sendBroadcastInput(seq, shellId)

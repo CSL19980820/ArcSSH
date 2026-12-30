@@ -318,6 +318,9 @@ export const backendApi = {
   saveHost: (cfg: HostConfig) => callBackend<HostSummary>('SaveHost', cfg),
   getHostForEdit: (hostId: string) => callBackend<HostConfig>('GetHostForEdit', hostId),
   deleteHost: (hostId: string) => callBackend<void>('DeleteHost', hostId),
+  deleteHosts: (hostIds: string[]) => callBackend<void>('DeleteHosts', hostIds),
+  moveHostsToGroup: (hostIds: string[], groupId: string) =>
+    callBackend<HostSummary[]>('MoveHostsToGroup', hostIds, groupId),
   duplicateHost: (hostId: string) => callBackend<HostSummary>('DuplicateHost', hostId),
   toggleFavorite: (hostId: string, favorite: boolean) =>
     callBackend<void>('ToggleFavorite', hostId, favorite),

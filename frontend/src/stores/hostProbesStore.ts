@@ -8,7 +8,7 @@ interface HostProbesState {
   disposeEvents: () => void
   applyOne: (res: HostProbeResult) => void
   applyBatch: (list: HostProbeResult[]) => void
-  removeProbe: (hostId: string) => void
+  removeProbes: (hostIds: string[]) => void
   clearProbes: () => void
 }
 
@@ -98,15 +98,17 @@ export const useHostProbesStore = create<HostProbesState>((set, get) => ({
     })
   },
 
-  removeProbe: (hostId) => {
-    if (!hostId || !(hostId in get().probes)) return
-    metricsMissRounds.delete(hostId)
-    offlineMissRounds.delete(hostId)
-    set((s) => {
-      const next = { ...s.probes }
-      delete next[hostId]
-      return { probes: next }
-    })
+  removeProbes: (hostIds) => {
+    const { probes } = get()
+    let next: typeof probes | undefined
+    for (const id of hostIds) {
+      metricsMissRounds.delete(id)
+      offlineMissRounds.delete(id)
+      if (!(id in probes)) continue
+      next ??= { ...probes }
+      delete next[id]
+    }
+    if (next) set({ probes: next })
   },
 
   clearProbes: () => {

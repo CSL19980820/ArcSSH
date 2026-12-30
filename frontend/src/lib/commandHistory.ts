@@ -22,6 +22,7 @@ export interface CommandHistoryEntry {
 
 export interface HistoryQueryOptions {
   hostId?: string
+  hostOnly?: boolean
   limit?: number
 }
 
@@ -66,6 +67,10 @@ function ensureLoaded(): void {
   loaded = true
   const storage = getStorage()
   if (!storage) return
+  if (!unloadBound) {
+    unloadBound = true
+    window.addEventListener('beforeunload', flushCommandHistory)
+  }
   try {
     const raw = storage.getItem(STORAGE_KEY)
     if (!raw) return
@@ -96,10 +101,6 @@ function ensureLoaded(): void {
     entriesCache = []
   }
 
-  if (!unloadBound && typeof window !== 'undefined') {
-    unloadBound = true
-    window.addEventListener('beforeunload', flushCommandHistory)
-  }
 }
 
 export function flushCommandHistory(): void {
@@ -114,10 +115,10 @@ export function flushCommandHistory(): void {
   } catch {
     // 存储配额不足时保留较新的一半记录后重试一次
     try {
-      entriesCache = entriesCache
+      const recent = [...entriesCache]
         .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
         .slice(0, Math.floor(MAX_ENTRIES / 2))
-      storage.setItem(STORAGE_KEY, JSON.stringify(entriesCache))
+      storage.setItem(STORAGE_KEY, JSON.stringify(recent))
     } catch {
       // 忽略只读或受限存储环境错误
     }
@@ -222,28 +223,58 @@ export function recordCommand(
   return true
 }
 
-/**
- * 根据输入前缀给出高相关度补全建议（按当前主机 + 全局权重降序）。
- */
+const normalizedCommands = new WeakMap<CommandHistoryEntry, string>()
+
+// 每条候选只计算一次分数。只保留需要展示的前几项，同分维持原顺序。
+function rankedHistory(query: string, options: HistoryQueryOptions, prefixOnly: boolean) {
+  ensureLoaded()
+  const limit = Math.max(1, options.limit ?? (prefixOnly ? 8 : 30))
+  const now = Date.now()
+  const terms = query && !prefixOnly ? query.split(/\s+/) : []
+  const matches: CommandHistoryEntry[] = []
+  const scores: number[] = []
+  for (const entry of entriesCache) {
+    if (options.hostOnly && (!options.hostId || !entry.hosts[options.hostId])) continue
+    let bonus = 0
+    if (query) {
+      let lower = normalizedCommands.get(entry)
+      if (lower === undefined) {
+        lower = entry.command.toLowerCase()
+        normalizedCommands.set(entry, lower)
+      }
+      if (prefixOnly) {
+        if (!lower.startsWith(query) || lower === query) continue
+      } else {
+        if (!terms.every(term => lower.includes(term))) continue
+        if (lower.startsWith(query)) bonus = 35
+        else if (lower.startsWith(terms[0])) bonus = 15
+      }
+    }
+    const score = computeScore(entry, options.hostId, now) + bonus
+    if (scores.length === limit && score <= scores[limit - 1]) continue
+    let left = 0, right = scores.length
+    while (left < right) {
+      const mid = (left + right) >>> 1
+      if (scores[mid] >= score) left = mid + 1
+      else right = mid
+    }
+    scores.splice(left, 0, score)
+    matches.splice(left, 0, entry)
+    if (scores.length > limit) {
+      scores.pop()
+      matches.pop()
+    }
+  }
+  return matches
+}
+
 export function suggestPrefix(
   prefix: string,
   options: HistoryQueryOptions = {}
 ): CommandHistoryEntry[] {
   const normalized = prefix.trim().toLowerCase()
   if (!normalized) return []
-  ensureLoaded()
-
-  const limit = Math.max(1, options.limit ?? 8)
-  const now = Date.now()
-  const matched = entriesCache.filter(
-    (entry) =>
-      entry.command.toLowerCase().startsWith(normalized) &&
-      entry.command.toLowerCase() !== normalized
-  )
-
-  return matched
-    .sort((a, b) => computeScore(b, options.hostId, now) - computeScore(a, options.hostId, now))
-    .slice(0, limit)
+  return rankedHistory(normalized, options, true)
 }
 
 /**
@@ -253,34 +284,7 @@ export function searchHistory(
   query: string,
   options: HistoryQueryOptions = {}
 ): CommandHistoryEntry[] {
-  ensureLoaded()
-  const limit = Math.max(1, options.limit ?? 30)
-  const now = Date.now()
-  const trimmed = query.trim().toLowerCase()
-
-  if (!trimmed) {
-    return [...entriesCache]
-      .sort((a, b) => computeScore(b, options.hostId, now) - computeScore(a, options.hostId, now))
-      .slice(0, limit)
-  }
-
-  const terms = trimmed.split(/\s+/).filter(Boolean)
-  const scored: Array<{ entry: CommandHistoryEntry; score: number }> = []
-
-  for (const entry of entriesCache) {
-    const lower = entry.command.toLowerCase()
-    if (!terms.every((t) => lower.includes(t))) continue
-    let bonus = 0
-    if (lower.startsWith(trimmed)) bonus += 35
-    else if (lower.startsWith(terms[0])) bonus += 15
-    scored.push({
-      entry,
-      score: computeScore(entry, options.hostId, now) + bonus
-    })
-  }
-
-  scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, limit).map((item) => item.entry)
+  return rankedHistory(query.trim().toLowerCase(), options, false)
 }
 
 export function getRecentCommands(options: HistoryQueryOptions = {}): CommandHistoryEntry[] {
@@ -299,27 +303,32 @@ export function getRecentCommands(options: HistoryQueryOptions = {}): CommandHis
     .slice(0, limit)
 }
 
-export function removeHistoryCommand(command: string): void {
+function removeHostUsage(entry: CommandHistoryEntry, hostId: string) {
+  const stat = entry.hosts[hostId]
+  if (!stat) return false
+  delete entry.hosts[hostId]
+  entry.count -= stat.count
+  const remaining = Object.values(entry.hosts)
+  // 旧记录可以含有未关联主机的次数，它们没有单独的最近时间。
+  if (remaining.length && remaining.reduce((sum, host) => sum + host.count, 0) === entry.count) {
+    entry.lastUsedAt = Math.max(...remaining.map(host => host.lastUsedAt))
+  }
+  return true
+}
+
+export function removeHistoryCommand(command: string, hostId?: string): void {
   ensureLoaded()
-  const next = entriesCache.filter((item) => item.command !== command)
-  if (next.length === entriesCache.length) return
-  entriesCache = next
+  const entry = entriesCache.find(item => item.command === command)
+  if (!entry || (hostId && !removeHostUsage(entry, hostId))) return
+  if (!hostId || entry.count <= 0) entriesCache = entriesCache.filter(item => item.command !== command)
   scheduleSave()
 }
 
 export function clearCommandHistory(hostId?: string): void {
   ensureLoaded()
-  if (!hostId) {
-    entriesCache = []
-  } else {
-    entriesCache = entriesCache
-      .map((entry) => {
-        if (!entry.hosts[hostId]) return entry
-        const nextHosts = { ...entry.hosts }
-        delete nextHosts[hostId]
-        return { ...entry, hosts: nextHosts }
-      })
-      .filter((entry) => Object.keys(entry.hosts).length > 0 || entry.count > 0)
-  }
+  entriesCache = hostId ? entriesCache.filter(entry => {
+    removeHostUsage(entry, hostId)
+    return entry.count > 0
+  }) : []
   flushCommandHistory()
 }

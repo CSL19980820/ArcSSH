@@ -3,6 +3,7 @@ package ws
 import (
 	"arcssh/internal/model"
 	"arcssh/internal/sshclient"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -571,11 +572,23 @@ func readInput(
 	flow *flowWindow,
 	enqueueResize func(cols, rows int),
 ) error {
+	// Reuse storage for keystrokes and acknowledgments. Keep fragmented
+	// pastes atomic so a read error cannot deliver a partial command.
+	var frame bytes.Buffer
 	for {
-		kind, data, err := conn.ReadMessage()
+		if frame.Cap() > 2*wsMaxBatchBytes {
+			frame = bytes.Buffer{}
+		} else {
+			frame.Reset()
+		}
+		kind, reader, err := conn.NextReader()
 		if err != nil {
 			return err
 		}
+		if _, err := frame.ReadFrom(reader); err != nil {
+			return err
+		}
+		data := frame.Bytes()
 		switch kind {
 		case websocket.BinaryMessage:
 			if len(data) == 0 {

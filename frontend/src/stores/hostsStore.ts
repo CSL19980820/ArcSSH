@@ -581,74 +581,74 @@ function compareGroups(a: Group, b: Group): number {
  * 按 parentId 构建多级分组树，容错悬空父节点与循环引用，并统计直属/累计主机数量。
  */
 export function buildGroupTree(groups: Group[], hosts: HostSummary[]): GroupTreeNode[] {
-  const directCount = new Map<string, number>()
-  for (const h of hosts) {
-    if (!h.groupId) continue
-    directCount.set(h.groupId, (directCount.get(h.groupId) ?? 0) + 1)
+  const byId = new Map<string, GroupTreeNode>()
+  for (const group of groups) {
+    byId.set(group.id, { group, depth: -1, children: [], directHostCount: 0, totalHostCount: 0 })
+  }
+  for (const host of hosts) {
+    if (!host.groupId) continue
+    const node = byId.get(host.groupId)
+    if (node) node.directHostCount++
   }
 
-  const byId = new Map<string, Group>()
-  for (const g of groups) byId.set(g.id, g)
-
-  const childrenMap = new Map<string, Group[]>()
-  const roots: Group[] = []
-
-  const hasCycleToSelf = (groupId: string): boolean => {
-    const visited = new Set<string>([groupId])
-    let cur = byId.get(groupId)?.parentId
-    while (cur) {
-      if (visited.has(cur)) return true
-      visited.add(cur)
-      cur = byId.get(cur)?.parentId
-    }
-    return false
-  }
-
-  for (const g of groups) {
-    const pid = g.parentId?.trim() || ''
-    if (!pid || !byId.has(pid) || pid === g.id || hasCycleToSelf(g.id)) {
-      roots.push(g)
+  const ordered: GroupTreeNode[] = []
+  for (const node of byId.values()) {
+    node.totalHostCount = node.directHostCount
+    const parentId = node.group.parentId?.trim()
+    const parent = parentId && byId.get(parentId)
+    if (parent) {
+      parent.children.push(node)
     } else {
-      const list = childrenMap.get(pid) ?? []
-      list.push(g)
-      childrenMap.set(pid, list)
+      node.depth = 0
+      ordered.push(node)
     }
   }
 
-  roots.sort(compareGroups)
-  for (const list of childrenMap.values()) list.sort(compareGroups)
-
-  const buildNode = (group: Group, depth: number): GroupTreeNode => {
-    const childGroups = childrenMap.get(group.id) ?? []
-    const children = childGroups.map((child) => buildNode(child, depth + 1))
-    const direct = directCount.get(group.id) ?? 0
-    const total = children.reduce((sum, c) => sum + c.totalHostCount, direct)
-    return {
-      group,
-      depth,
-      children,
-      directHostCount: direct,
-      totalHostCount: total
+  // 每组最多只有一个父组，沿根节点向下标深度，再逆序汇总主机数。
+  for (const parent of ordered) {
+    for (const child of parent.children) {
+      child.depth = parent.depth + 1
+      ordered.push(child)
     }
   }
+  const compareNodes = (a: GroupTreeNode, b: GroupTreeNode) => compareGroups(a.group, b.group)
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const node = ordered[i]
+    if (node.children.length > 1) node.children.sort(compareNodes)
+    for (const child of node.children) node.totalHostCount += child.totalHostCount
+  }
 
-  return roots.map((g) => buildNode(g, 0))
+  const roots: GroupTreeNode[] = []
+  for (const node of byId.values()) {
+    // 无法从根到达的分组都在环上或依附于环，沿用逐个平铺的展示规则。
+    if (node.depth < 0) {
+      node.depth = 0
+      node.children.length = 0
+    }
+    if (node.depth === 0) roots.push(node)
+  }
+  return roots.sort(compareNodes)
 }
 
 /**
  * 收集指定分组及其全部子孙分组 ID（含自身），用于选中父分组时展示全量下属主机。
  */
 export function collectDescendantGroupIds(groups: Group[], rootGroupId: string): Set<string> {
+  const children = new Map<string, string[]>()
+  for (const group of groups) {
+    const parentId = group.parentId
+    if (!parentId) continue
+    const list = children.get(parentId)
+    if (list) list.push(group.id)
+    else children.set(parentId, [group.id])
+  }
+
+  // Set 遍历会继续访问新加入的成员，遇到环也只会处理每个分组一次。
   const result = new Set<string>([rootGroupId])
-  let expanded = true
-  while (expanded) {
-    expanded = false
-    for (const g of groups) {
-      if (g.parentId && result.has(g.parentId) && !result.has(g.id)) {
-        result.add(g.id)
-        expanded = true
-      }
-    }
+  for (const id of result) {
+    const list = children.get(id)
+    if (!list) continue
+    for (const child of list) result.add(child)
   }
   return result
 }
@@ -661,6 +661,7 @@ export interface HostsState {
   proxyProfiles: ProxyProfile[]
   prefs: AppPrefs
   hasLoaded: boolean
+  loadFailed: boolean
   prefsHydrated: boolean
   loading: boolean
   selectedNav: NavKey
@@ -675,11 +676,13 @@ export interface HostsState {
   setProxyProfiles: (items: ProxyProfile[]) => void
   initEvents: () => void
   disposeEvents: () => void
-  refreshList: () => Promise<void>
+  refreshList: (reason?: 'afterWrite') => Promise<void>
   saveGroup: (group: Group) => Promise<Group>
   deleteGroup: (groupId: string) => Promise<void>
   saveHost: (cfg: HostConfig) => Promise<HostSummary>
   deleteHost: (hostId: string) => Promise<void>
+  deleteHosts: (hostIds: string[]) => Promise<void>
+  moveHostsToGroup: (hostIds: string[], groupId: string) => Promise<HostSummary[]>
   duplicateHost: (hostId: string) => Promise<HostSummary>
   toggleFavorite: (host: HostSummary) => Promise<void>
   markHostConnected: (hostId: string) => void
@@ -709,7 +712,38 @@ function createInitialPrefs(): AppPrefs {
 
 let unsubEvents: Array<() => void> = []
 let initialNavApplied = false
-let inFlightRefresh: Promise<void> | null = null
+type HostChange = (hosts: HostSummary[]) => HostSummary[]
+let inFlightRefresh: { promise: Promise<void>; changes: HostChange[] } | null = null
+let savingPrefs: Promise<void> | null = null
+const favoriteWrites = new Map<string, { confirmed: boolean; next: boolean; saving?: Promise<void> }>()
+
+// 只在读取列表的短暂窗口内记录本机改动。应用回执时保留同时刷新的其他主机。
+function applyHostChange(change: HostChange) {
+  inFlightRefresh?.changes.push(change)
+  useHostsStore.setState((s) => ({ hosts: change(s.hosts) }))
+}
+
+function forgetHosts(ids: string[]) {
+  useHostProbesStore.getState().removeProbes(ids)
+  const removed = new Set(ids)
+  applyHostChange((hosts) => hosts.filter((host) => !removed.has(host.id)))
+}
+
+function putHost(saved: HostSummary) {
+  applyHostChange((hosts) => {
+    const index = hosts.findIndex((host) => host.id === saved.id)
+    if (index === -1) return [...hosts, saved]
+    return hosts.with(index, saved)
+  })
+}
+
+function patchHost(id: string, patch: Partial<HostSummary>) {
+  applyHostChange((hosts) => {
+    const index = hosts.findIndex((host) => host.id === id)
+    if (index === -1) return hosts
+    return hosts.with(index, { ...hosts[index], ...patch })
+  })
+}
 
 export const useHostsStore = create<HostsState>((set, get) => ({
   groups: [],
@@ -719,6 +753,7 @@ export const useHostsStore = create<HostsState>((set, get) => ({
   proxyProfiles: [],
   prefs: createInitialPrefs(),
   hasLoaded: false,
+  loadFailed: false,
   prefsHydrated: false,
   loading: false,
   selectedNav: 'all',
@@ -750,17 +785,22 @@ export const useHostsStore = create<HostsState>((set, get) => ({
     unsubEvents = []
   },
 
-  refreshList: async () => {
-    if (inFlightRefresh) {
-      return inFlightRefresh
+  refreshList: (reason) => {
+    if (inFlightRefresh && reason !== 'afterWrite') return inFlightRefresh.promise
+    const changes: HostChange[] = []
+    if (favoriteWrites.size > 0) {
+      const pending = new Map(Array.from(favoriteWrites, ([id, item]) => [id, item.next]))
+      changes.push((rows) => rows.map((h) => pending.has(h.id) ? { ...h, favorite: pending.get(h.id)! } : h))
     }
-    inFlightRefresh = (async () => {
-      set({ loading: true })
+    const originalPrefs = get().prefs
+    const writingPrefs = savingPrefs !== null
+    const load = async () => {
       try {
         const payload = await backendApi.listHosts()
+        if (inFlightRefresh?.changes !== changes) return inFlightRefresh?.promise
         const groups = payload.groups ?? []
-        const hosts = payload.hosts ?? []
-        const prefs = normalizeAppPrefs(payload.prefs)
+        const hosts = changes.reduce((rows, change) => change(rows), payload.hosts ?? [])
+        const prefs = writingPrefs || get().prefs !== originalPrefs ? get().prefs : normalizeAppPrefs(payload.prefs)
         set((s) => {
           let nav = s.selectedNav
           // First load after startup opens the first group instead of "all hosts".
@@ -788,71 +828,93 @@ export const useHostsStore = create<HostsState>((set, get) => ({
           }
         })
       } catch (err) {
-        set({ loading: false })
+        if (inFlightRefresh?.changes !== changes) return inFlightRefresh?.promise
+        set({ loading: false, loadFailed: true })
         throw err
       } finally {
-        inFlightRefresh = null
+        if (inFlightRefresh?.changes === changes) inFlightRefresh = null
       }
-    })()
-    return inFlightRefresh
+    }
+    const promise = load()
+    inFlightRefresh = { promise, changes }
+    set({ loading: true, loadFailed: false })
+    return promise
   },
 
   saveGroup: async (group) => {
     const saved = await backendApi.saveGroup(group)
-    await get().refreshList()
+    await get().refreshList('afterWrite')
     return saved
   },
 
   deleteGroup: async (groupId) => {
     await backendApi.deleteGroup(groupId)
     if (get().selectedNav === groupId) set({ selectedNav: 'all' })
-    await get().refreshList()
+    await get().refreshList('afterWrite')
   },
 
   saveHost: async (cfg) => {
     const saved = await backendApi.saveHost(cfg)
-    await get().refreshList()
+    putHost(saved)
     return saved
   },
 
   deleteHost: async (hostId) => {
     await backendApi.deleteHost(hostId)
-    useHostProbesStore.getState().removeProbe(hostId)
-    await get().refreshList()
+    forgetHosts([hostId])
+  },
+
+  deleteHosts: async (hostIds) => {
+    await backendApi.deleteHosts(hostIds)
+    forgetHosts(hostIds)
+  },
+
+  moveHostsToGroup: async (hostIds, groupId) => {
+    const moved = await backendApi.moveHostsToGroup(hostIds, groupId)
+    if (moved.length > 0) {
+      const updates = new Map(moved.map((host) => [host.id, host]))
+      applyHostChange((hosts) => hosts.map((host) => {
+        const next = updates.get(host.id)
+        return next ? { ...host, groupId: next.groupId, updatedAt: next.updatedAt } : host
+      }))
+    }
+    return moved
   },
 
   duplicateHost: async (hostId) => {
     const copy = await backendApi.duplicateHost(hostId)
-    await get().refreshList()
+    putHost(copy)
     return copy
   },
 
   toggleFavorite: async (host) => {
+    // 同一主机按点击顺序写入。较早的失败不能覆盖下一次点击。
+    const { id } = host
     const next = !host.favorite
-    set((s) => ({
-      hosts: s.hosts.map((h) => (h.id === host.id ? { ...h, favorite: next } : h))
-    }))
+    const item = favoriteWrites.get(id) ?? { confirmed: host.favorite, next }
+    item.next = next
+    const save = async () => {
+      await backendApi.toggleFavorite(id, next)
+      item.confirmed = next
+    }
+    const request = item.saving ? item.saving.then(save, save) : save()
+    item.saving = request
+    favoriteWrites.set(id, item)
+    patchHost(id, { favorite: next })
     try {
-      await backendApi.toggleFavorite(host.id, next)
-    } catch (err) {
-      set((s) => ({
-        hosts: s.hosts.map((h) => (h.id === host.id ? { ...h, favorite: host.favorite } : h))
-      }))
-      throw err
+      await request
+    } finally {
+      if (item.saving === request) {
+        favoriteWrites.delete(id)
+        if (next !== item.confirmed) patchHost(id, { favorite: item.confirmed })
+      }
     }
   },
 
   markHostConnected: (hostId) => {
-    if (!hostId) return
-    const now = Date.now()
-    set((s) => {
-      if (!s.hosts.some((h) => h.id === hostId)) return s
-      return {
-        hosts: s.hosts.map((h) =>
-          h.id === hostId ? { ...h, useCount: (h.useCount || 0) + 1, lastConnectedAt: now } : h
-        )
-      }
-    })
+    const host = get().hosts.find((h) => h.id === hostId)
+    if (!host) return
+    patchHost(hostId, { useCount: (host.useCount || 0) + 1, lastConnectedAt: Date.now() })
   },
 
   updateHostBookmarks: async (hostId, bookmarks) => {
@@ -860,9 +922,7 @@ export const useHostsStore = create<HostsState>((set, get) => ({
       new Set(bookmarks.map((b) => b.trim()).filter(Boolean))
     )
     const updated = await backendApi.updateHostBookmarks(hostId, cleaned)
-    set((s) => ({
-      hosts: s.hosts.map((h) => (h.id === hostId ? updated : h))
-    }))
+    patchHost(hostId, { bookmarks: updated.bookmarks, updatedAt: updated.updatedAt })
     return updated
   },
 
@@ -870,7 +930,7 @@ export const useHostsStore = create<HostsState>((set, get) => ({
 
   importOpenSSHConfigs: async (items, groupId = '') => {
     const created = await backendApi.importOpenSSHConfigs(items, groupId)
-    await get().refreshList()
+    await get().refreshList('afterWrite')
     return created ?? []
   },
 
@@ -879,15 +939,24 @@ export const useHostsStore = create<HostsState>((set, get) => ({
   importHostsJSON: async (rawJSON) => {
     const importedCount = await backendApi.importHostsJSON(rawJSON)
     if (importedCount > 0) {
-      await get().refreshList()
+      await get().refreshList('afterWrite')
     }
     return importedCount
   },
 
   updatePrefs: async (patch) => {
+    // 启动快照只含主题等显示选项，不能用它覆盖尚未读取的完整偏好。
+    if (!get().prefsHydrated) await get().refreshList()
     const next = normalizeAppPrefs({ ...get().prefs, ...patch })
-    set({ prefs: next, prefsHydrated: true })
-    await backendApi.saveAppPrefs(next)
+    set({ prefs: next })
+    const save = () => backendApi.saveAppPrefs(next)
+    const request = savingPrefs ? savingPrefs.then(save, save) : save()
+    savingPrefs = request
+    try {
+      await request
+    } finally {
+      if (savingPrefs === request) savingPrefs = null
+    }
   },
 
   probeHosts: async (hostIds, includeMetrics) => {
@@ -924,47 +993,3 @@ export const useHostsStore = create<HostsState>((set, get) => ({
     }))
   }
 }))
-
-export function selectFilteredHosts(
-  state: Pick<HostsState, 'groups' | 'hosts' | 'selectedNav' | 'searchQuery' | 'searchScope'>
-): HostSummary[] {
-  let base: HostSummary[]
-  if (state.searchQuery.trim() && state.searchScope === 'all') {
-    base = state.hosts
-  } else if (state.selectedNav === 'all') {
-    base = state.hosts
-  } else if (state.selectedNav === 'favorites') {
-    base = state.hosts.filter((h) => h.favorite)
-  } else if (state.selectedNav === 'recent') {
-    base = [...state.hosts]
-      .filter((h) => h.lastConnectedAt > 0)
-      .sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
-      .slice(0, 15)
-  } else if (state.selectedNav === 'frequent') {
-    base = [...state.hosts]
-      .filter((h) => h.useCount > 0)
-      .sort((a, b) => b.useCount - a.useCount)
-      .slice(0, 15)
-  } else {
-    const groupIds = collectDescendantGroupIds(state.groups, state.selectedNav)
-    base = state.hosts.filter((h) => groupIds.has(h.groupId))
-  }
-
-  const q = state.searchQuery.trim().toLowerCase()
-  if (!q) return base
-  return base.filter((h) => {
-    if (
-      h.name.toLowerCase().includes(q) ||
-      h.host.toLowerCase().includes(q) ||
-      h.username.toLowerCase().includes(q) ||
-      h.note.toLowerCase().includes(q) ||
-      `${h.username}@${h.host}`.toLowerCase().includes(q)
-    ) {
-      return true
-    }
-    if (h.tags && h.tags.some((t) => t.toLowerCase().includes(q))) {
-      return true
-    }
-    return false
-  })
-}

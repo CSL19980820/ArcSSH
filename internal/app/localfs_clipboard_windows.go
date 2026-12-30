@@ -4,7 +4,6 @@ package app
 
 import (
 	"os"
-	"strings"
 	"syscall"
 	"unsafe"
 
@@ -23,19 +22,9 @@ var (
 
 const cfHDrop = 15
 
-func isLocalHidden(name, fullPath string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	p16, err := syscall.UTF16PtrFromString(fullPath)
-	if err != nil {
-		return false
-	}
-	attrs, err := windows.GetFileAttributes(p16)
-	if err != nil {
-		return false
-	}
-	return attrs&windows.FILE_ATTRIBUTE_HIDDEN != 0
+// Windows includes these attributes in each directory entry.
+func hasLocalHiddenAttribute(info os.FileInfo) bool {
+	return info.Sys().(*syscall.Win32FileAttributeData).FileAttributes&windows.FILE_ATTRIBUTE_HIDDEN != 0
 }
 
 func readOSClipboardFiles() ([]string, error) {

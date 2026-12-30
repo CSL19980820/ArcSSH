@@ -67,6 +67,7 @@ export interface DirtyEditorFile {
   sessionId: string
   remotePath: string
   fileName: string
+  modal?: boolean
 }
 
 export interface FileEditorTarget {
@@ -169,8 +170,7 @@ interface UiState {
   setQuickThemeOpen: (open: boolean) => void
   toggleQuickThemeOpen: () => void
   enqueueSftpConflict: (item: SftpConflictItem) => void
-  shiftSftpConflict: (transferId?: string) => void
-  clearSftpConflicts: () => void
+  shiftSftpConflict: (transferId: string) => void
   setGlobalTransferOpen: (open: boolean) => void
   toggleGlobalTransferOpen: () => void
   setAppLockStatus: (status: AppLockStatus) => void
@@ -243,7 +243,7 @@ interface UiState {
     patch: Partial<Pick<EditorTabItem, 'dirty' | 'readOnly' | 'preview'>>
   ) => void
   setEditorTabViewerMode: (sessionId: string, remotePath: string, viewerMode: ViewerOpenMode) => void
-  closeEditorTab: (sessionId: string, remotePath: string) => void
+  closeEditorTabs: (sessionId: string, paths: ReadonlySet<string>) => void
   setEditorPanelOpen: (sessionId: string, open: boolean) => void
   toggleEditorPanel: (sessionId: string) => void
   setEditorMaximized: (sessionId: string, maximized: boolean) => void
@@ -258,20 +258,26 @@ interface UiState {
 
 let unsubAuthPromptEvents: Array<() => void> = []
 
-// 按 (sessionId, remotePath) 注册的编辑器文档保存函数，供关闭会话/退出应用前一键保存全部未保存文件
-type EditorSaver = () => Promise<boolean>
+// 同一文件可以同时在分栏和弹窗里打开。两个文档的内容、保存回执和卸载时间彼此独立。
+interface EditorSaver {
+  save: () => Promise<boolean>
+  isDirty: () => boolean
+}
 const editorSaverRegistry = new Map<string, EditorSaver>()
 
-function makeEditorSaverKey(sessionId: string, remotePath: string): string {
-  return `${sessionId}\0${remotePath}`
+function makeEditorSaverKey(sessionId: string, remotePath: string, modal = false): string {
+  return `${modal ? 'modal' : 'inline'}\0${sessionId}\0${remotePath}`
 }
 
 export function registerEditorSaver(
   sessionId: string,
   remotePath: string,
-  saver: EditorSaver
+  save: EditorSaver['save'],
+  isDirty: EditorSaver['isDirty'],
+  modal = false
 ): () => void {
-  const key = makeEditorSaverKey(sessionId, remotePath)
+  const key = makeEditorSaverKey(sessionId, remotePath, modal)
+  const saver = { save, isDirty }
   editorSaverRegistry.set(key, saver)
   return () => {
     if (editorSaverRegistry.get(key) === saver) {
@@ -280,17 +286,28 @@ export function registerEditorSaver(
   }
 }
 
+// 编辑器先处理按键，再把状态同步到标签。替换预览和关闭前以实时文档为准。
+function isTabDirty(tab: EditorTabItem): boolean {
+  return editorSaverRegistry.get(makeEditorSaverKey(tab.sessionId, tab.remotePath))?.isDirty() ?? tab.dirty
+}
+
 /**
  * 查询指定会话（或省略参数时全应用所有会话）下所有未保存的编辑器文件。
  */
 export function getDirtyEditorFiles(sessionIds?: string[]): DirtyEditorFile[] {
-  const bySession = useUiStore.getState().editorBySession
+  const { editorBySession: bySession, fileEditorTarget: modal } = useUiStore.getState()
   const filterSet = sessionIds && sessionIds.length > 0 ? new Set(sessionIds) : null
   const result: DirtyEditorFile[] = []
+  if (modal && (!filterSet || filterSet.has(modal.sessionId))) {
+    const { sessionId, remotePath, fileName } = modal
+    if (editorSaverRegistry.get(makeEditorSaverKey(sessionId, remotePath, true))?.isDirty()) {
+      result.push({ sessionId, remotePath, fileName: deriveFileName(remotePath, fileName), modal: true })
+    }
+  }
   for (const [sid, state] of Object.entries(bySession)) {
     if (filterSet && !filterSet.has(sid)) continue
     for (const tab of state.tabs) {
-      if (tab.dirty) {
+      if (isTabDirty(tab)) {
         result.push({
           sessionId: sid,
           remotePath: tab.remotePath,
@@ -307,15 +324,20 @@ export function getDirtyEditorFiles(sessionIds?: string[]): DirtyEditorFile[] {
  * 全部保存成功（或本无未保存项）返回 true；任一文件保存失败/取消/冲突返回 false。
  */
 export async function saveAllDirtyEditors(sessionIds?: string[]): Promise<boolean> {
-  const dirtyList = getDirtyEditorFiles(sessionIds)
-  if (dirtyList.length === 0) return true
-  for (const item of dirtyList) {
-    const saver = editorSaverRegistry.get(makeEditorSaverKey(item.sessionId, item.remotePath))
+  const pending = getDirtyEditorFiles(sessionIds).map((item) => {
+    const key = makeEditorSaverKey(item.sessionId, item.remotePath, item.modal)
+    return { key, saver: editorSaverRegistry.get(key) }
+  })
+  if (!pending.length) return true
+  for (const { key, saver } of pending) {
     if (!saver) return false
-    const ok = await saver()
+    // 同一路径关掉再打开是另一份文档，不能沿用先前的保存请求。
+    if (editorSaverRegistry.get(key) !== saver || !saver.isDirty()) continue
+    const ok = await saver.save()
     if (!ok) return false
   }
-  return true
+  // 等待其他文件写入时，已保存的文档可能又被修改。保留新输入，由用户再次保存。
+  return getDirtyEditorFiles(sessionIds).length === 0
 }
 
 export const useUiStore = create<UiState>((set, get) => ({
@@ -386,7 +408,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   enqueueSftpConflict: (item) => {
     if (!item?.transferId) return
     set((s) => {
-      if (s.sftpConflictQueue.some((c) => c.transferId === item.transferId && c.dstPath === item.dstPath)) {
+      if (s.sftpConflictQueue.some((c) => c.transferId === item.transferId)) {
         return s
       }
       return { sftpConflictQueue: [...s.sftpConflictQueue, item] }
@@ -395,10 +417,6 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   shiftSftpConflict: (transferId) => {
     set((s) => {
-      if (s.sftpConflictQueue.length === 0) return s
-      if (!transferId) {
-        return { sftpConflictQueue: s.sftpConflictQueue.slice(1) }
-      }
       const idx = s.sftpConflictQueue.findIndex((c) => c.transferId === transferId)
       if (idx < 0) return s
       return {
@@ -409,8 +427,6 @@ export const useUiStore = create<UiState>((set, get) => ({
       }
     })
   },
-
-  clearSftpConflicts: () => set({ sftpConflictQueue: [] }),
 
   setGlobalTransferOpen: (globalTransferOpen) =>
     set({
@@ -639,7 +655,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           viewerMode: explicitViewerMode ?? 'auto'
         }
         if (preview) {
-          const previewIdx = cur.tabs.findIndex((t) => t.preview && !t.dirty)
+          const previewIdx = cur.tabs.findIndex((t) => t.preview && !isTabDirty(t))
           if (previewIdx >= 0) {
             nextTabs = cur.tabs.map((t, i) => (i === previewIdx ? newTab : t))
           } else {
@@ -766,13 +782,12 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
   },
 
-  closeEditorTab: (sessionId, remotePath) => {
+  closeEditorTabs: (sessionId, paths) => {
     set((s) => {
       const cur = s.editorBySession[sessionId]
       if (!cur) return s
-      const idx = cur.tabs.findIndex((t) => t.remotePath === remotePath)
-      if (idx < 0) return s
-      const nextTabs = cur.tabs.filter((_, i) => i !== idx)
+      const nextTabs = cur.tabs.filter((tab) => !paths.has(tab.remotePath))
+      if (cur.tabs.length === nextTabs.length) return s
       if (nextTabs.length === 0) {
         return {
           editorBySession: {
@@ -788,9 +803,10 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
       }
       let nextActive = cur.activePath
-      if (cur.activePath === remotePath) {
-        const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)]
-        nextActive = fallback?.remotePath ?? null
+      if (cur.activePath && paths.has(cur.activePath)) {
+        const idx = cur.tabs.findIndex((tab) => tab.remotePath === cur.activePath)
+        const right = cur.tabs.find((tab, i) => i > idx && !paths.has(tab.remotePath))
+        nextActive = (right ?? nextTabs[nextTabs.length - 1]).remotePath
       }
       return {
         editorBySession: {
@@ -867,14 +883,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     })
   },
 
-  clearSessionEditors: (sessionId) => {
-    set((s) => {
-      if (!s.editorBySession[sessionId]) return s
-      const next = { ...s.editorBySession }
-      delete next[sessionId]
-      return { editorBySession: next }
-    })
-  },
+  clearSessionEditors: (sessionId) => get().clearSessionsEditors([sessionId]),
 
   clearSessionsEditors: (sessionIds) => {
     if (!sessionIds || sessionIds.length === 0) return
@@ -887,7 +896,10 @@ export const useUiStore = create<UiState>((set, get) => ({
           changed = true
         }
       }
-      return changed ? { editorBySession: next } : s
+      const closeModal = s.fileEditorTarget && sessionIds.includes(s.fileEditorTarget.sessionId)
+      return changed || closeModal
+        ? { editorBySession: next, fileEditorTarget: closeModal ? null : s.fileEditorTarget }
+        : s
     })
   },
 

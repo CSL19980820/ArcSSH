@@ -1,7 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
 import { AlertTriangle, File, Folder } from '@/components/icons'
-import { onEvent } from '@/api/backend'
 import { sftpExtApi } from '@/components/sftp/sftpApi'
 import { formatFileSize, formatModTime } from '@/components/sftp/sftpCache'
 import {
@@ -17,32 +16,16 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { useUiStore } from '@/stores/uiStore'
 import type { SftpConflictItem } from '@/types/arcssh'
 
-/**
- * Global SFTP name-collision guard dialog.
- * Subscribes to `sftp:conflict` events and lets the user decide per item or for the entire batch:
- * skip / keep-both / merge (default safe focus for directories) / overwrite / cancel.
- */
 export function SftpConflictDialog() {
   const queue = useUiStore((s) => s.sftpConflictQueue)
+  const current = queue[0]
+  if (!current) return null
+  return <ConflictPrompt key={current.transferId} current={current} count={queue.length} />
+}
+
+function ConflictPrompt({ current, count }: { current: SftpConflictItem; count: number }) {
   const [applyToAll, setApplyToAll] = useState(false)
   const [submitting, setSubmitting] = useState(false)
-
-  useEffect(() => {
-    const off = onEvent<SftpConflictItem>('sftp:conflict', (item) => {
-      if (!item?.transferId) return
-      useUiStore.getState().enqueueSftpConflict(item)
-    })
-    return off
-  }, [])
-
-  const current = queue[0] ?? null
-
-  useEffect(() => {
-    setApplyToAll(false)
-    setSubmitting(false)
-  }, [current?.transferId, current?.dstPath])
-
-  if (!current) return null
 
   const baseName = current.dstPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || current.dstPath
   const directionLabel = current.direction === 'download' ? '下载到本地' : '上传到服务器'
@@ -52,17 +35,18 @@ export function SftpConflictDialog() {
     setSubmitting(true)
     try {
       await sftpExtApi.sftpResolveConflict(current.transferId, action, applyToAll)
-      if (applyToAll) {
-        useUiStore.getState().clearSftpConflicts()
-      } else {
-        useUiStore.getState().shiftSftpConflict(current.transferId)
-      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-      useUiStore.getState().shiftSftpConflict(current.transferId)
-    } finally {
-      setSubmitting(false)
+      // 回执丢失时先核对后台是否仍在等待，查询失败允许重试。
+      const pending = await sftpExtApi.sftpPendingConflicts().catch(() => undefined)
+      if (!Array.isArray(pending) || pending.some((item) => item.transferId === current.transferId)) {
+        setSubmitting(false)
+        toast.error(Array.isArray(pending) ? (err instanceof Error ? err.message : String(err)) : '未能确认处理结果，请重试')
+        return
+      }
+      toast.info('这项冲突已不再等待处理')
     }
+    // 后台依次处理同批冲突，队列中其余询问来自其他批次。
+    useUiStore.getState().shiftSftpConflict(current.transferId)
   }
 
   return (
@@ -87,9 +71,9 @@ export function SftpConflictDialog() {
             >
               目标{current.isDir ? '文件夹' : '文件'}已存在：{baseName}
             </AlertDialogTitle>
-            {queue.length > 1 && (
+            {count > 1 && (
               <span className="ml-auto shrink-0 rounded-full bg-surface-2 px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums">
-                1 / {queue.length}
+                1 / {count}
               </span>
             )}
           </div>
@@ -129,6 +113,7 @@ export function SftpConflictDialog() {
           <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-foreground select-none">
             <Checkbox
               checked={applyToAll}
+              disabled={submitting}
               onCheckedChange={(checked) => setApplyToAll(Boolean(checked))}
             />
             <span>应用到当前批次全部剩余冲突</span>

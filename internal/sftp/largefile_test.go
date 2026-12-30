@@ -466,6 +466,117 @@ func TestLargeFileAutoEncodingOn256KBChunks(t *testing.T) {
 	}
 }
 
+func TestLargeFileFollowRotatedPath(t *testing.T) {
+	var opens atomic.Int64
+	stats := &countingSymlinkLister{}
+	c := sftpFixture(t, func(h *sftp.Handlers) {
+		h.FileGet = openCountingFileReader{h.FileGet, &opens}
+		stats.FileLister = h.FileList
+		h.FileList = stats
+	})
+	defer CloseClientLargeFileHandles(c)
+	target := testCwd + "/live.log"
+	const original = "old file still open\n"
+	writeRemoteBytes(t, c, target, []byte(original))
+	tail, err := ReadLargeFileChunk(c, target, FileChunkRequest{Mode: "tail"})
+	require(t, err)
+	poll := FileChunkRequest{Mode: "offset", Direction: "forward", Offset: tail.EndOffset}
+	before := stats.stats.Load()
+	unchanged, err := ReadLargeFileChunk(c, target, poll)
+	require(t, err)
+	if calls := stats.stats.Load() - before; calls != 1 {
+		t.Fatalf("idle poll did %d stats, want 1", calls)
+	}
+	if unchanged.Rotated || unchanged.BytesRead != 0 || opens.Load() != 1 {
+		t.Fatalf("unexpected idle poll: %+v, opens=%d", unchanged, opens.Load())
+	}
+	// A concurrent read may still own the old descriptor when the log rotates.
+	old, oldFile, _, err := acquireLargeReadHandle(c, target)
+	require(t, err)
+	defer releaseLargeReadHandle(old, false)
+	require(t, c.Rename(target, target+".1"))
+	const fresh = "fresh\n"
+	writeRemoteBytes(t, c, target, []byte(fresh))
+	rotated, err := ReadLargeFileChunk(c, target, poll)
+	require(t, err)
+	if !rotated.Rotated || rotated.Content != fresh || rotated.EndOffset != int64(len(fresh)) {
+		t.Fatalf("expected replacement file, got %+v", rotated)
+	}
+	before = stats.stats.Load()
+	again, err := ReadLargeFileChunk(c, target, FileChunkRequest{Mode: "offset", SkipStat: true, KnownFileSize: rotated.FileSize})
+	require(t, err)
+	if calls := stats.stats.Load() - before; calls != 0 {
+		t.Fatalf("known-size paging did %d stats, want 0", calls)
+	}
+	if again.Content != fresh || opens.Load() != 2 {
+		t.Fatalf("expected replacement handle to be reused: %+v, opens=%d", again, opens.Load())
+	}
+	oldBytes, err := readFileRangeAt(oldFile, 0, len(original))
+	require(t, err)
+	if string(oldBytes) != original {
+		t.Fatalf("concurrent reader lost old file: %q", oldBytes)
+	}
+	require(t, c.Rename(target, target+".2"))
+	const larger = "second replacement already past EOF\n"
+	writeRemoteBytes(t, c, target, []byte(larger))
+	poll.Offset = rotated.EndOffset
+	newer, err := ReadLargeFileChunk(c, target, poll)
+	require(t, err)
+	if !newer.Rotated || newer.Content != larger || opens.Load() != 3 {
+		t.Fatalf("expected larger replacement file, got %+v, opens=%d", newer, opens.Load())
+	}
+	f, err := c.OpenFile(target, os.O_WRONLY)
+	require(t, err)
+	_, err = f.WriteAt([]byte("extra\n"), newer.EndOffset)
+	require(t, err)
+	require(t, f.Close())
+	poll.Offset = newer.EndOffset
+	appended, err := ReadLargeFileChunk(c, target, poll)
+	require(t, err)
+	if appended.Rotated || appended.Content != "extra\n" || opens.Load() != 3 {
+		t.Fatalf("expected appended data only, got %+v, opens=%d", appended, opens.Load())
+	}
+}
+
+func TestIndexASCIIFold(t *testing.T) {
+	for _, tc := range []struct {
+		text, query string
+		want        int
+	}{
+		{"", "", 0},
+		{"a", "Ab", -1},
+		{"xXx", "X", 0},
+		{"xXab", "xa", 1},
+		{"XxaB", "XAB", 1},
+		{"_x_A", "_a", 2},
+		{"[ab", "{ab", -1},
+		{"中文😀aAB", "Ab", len("中文😀a")},
+		{strings.Repeat("a", 32<<10) + "b", strings.Repeat("A", 512) + "B", (32 << 10) - 512},
+	} {
+		if got := indexASCIIFold([]byte(tc.text), []byte(tc.query)); got != tc.want {
+			t.Errorf("lengths %d/%d: index=%d, want %d", len(tc.text), len(tc.query), got, tc.want)
+		}
+	}
+}
+
+func TestLargeFileFoldAcrossBlocks(t *testing.T) {
+	c := sftpFixture(t, func(*sftp.Handlers) {})
+	target := testCwd + "/split.log"
+	prefix := "中文😀\r\n"
+	line := "error_code " + strings.Repeat("a", (32<<10)-len(prefix)-len("error_code ")-3) + " ErRoR"
+	writeRemoteBytes(t, c, target, []byte(prefix+line+"\r\nERROR2\n"))
+	res, err := SearchLargeFileStream(t.Context(), c, target, LargeFileSearchRequest{Query: "error", WholeWord: true})
+	require(t, err)
+	if len(res.Hits) != 1 {
+		t.Fatalf("expected one whole-word hit, got %+v", res.Hits)
+	}
+	hit := res.Hits[0]
+	if hit.LineNumber != 2 || hit.ByteOffset != int64(len(prefix)) || hit.MatchLength != 5 ||
+		hit.MatchStart != LargeFileMaxHitTextRunes-5 || !strings.HasSuffix(hit.Text, "ErRoR") {
+		t.Fatalf("wrong hit offsets or text: %+v", hit)
+	}
+}
+
 func TestLargeFileSearchStreamModesAndTruncation(t *testing.T) {
 	c := sftpFixture(t, func(*sftp.Handlers) {})
 
@@ -797,6 +908,33 @@ func BenchmarkLargeFileReadChunkMiddle50MB(b *testing.B) {
 		if res.BytesRead == 0 {
 			b.Fatal("empty middle chunk")
 		}
+	}
+}
+
+func BenchmarkIndexASCIIFold(b *testing.B) {
+	const record = "2026-12-14 20:00:00 INFO [line-0000001] normal request path=/api/v1/health status=200 ok\n"
+	logs := strings.Repeat(record, 384)
+	for _, tc := range []struct {
+		name, text, query string
+		want              int
+	}{
+		{"Repeated32K", strings.Repeat("a", 32<<10), "ab", -1},
+		{"Repeated256K", strings.Repeat("a", 256<<10), "ab", -1},
+		{"LongPrefix", strings.Repeat("a", 32<<10), strings.Repeat("A", 512) + "b", -1},
+		{"LogAbsent", logs, "BENCH_SPARSE_HIT", -1},
+		{"LogCommonInitial", logs, "error", -1},
+		{"LogLate", logs + "Error", "error", len(logs)},
+		{"LogEarly", logs, "info", strings.Index(record, "INFO")},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			haystack, needle := []byte(tc.text), []byte(tc.query)
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := indexASCIIFold(haystack, needle); got != tc.want {
+					b.Fatalf("index=%d, want %d", got, tc.want)
+				}
+			}
+		})
 	}
 }
 

@@ -65,6 +65,7 @@ import {
   createSingleChunkWindow,
   detectLargeFileLabel,
   filterLinesByLevel,
+  findExactWindowLine,
   findLineInWindow,
   findMatchesInDisplayLines,
   flattenWindowLines,
@@ -146,7 +147,7 @@ type PendingScrollAction =
   | { type: 'none' }
   | { type: 'top' }
   | { type: 'bottom' }
-  | { type: 'lineKey'; key: string; flash?: boolean }
+  | { type: 'lineKey'; key: string; index: number; flash?: boolean }
   | {
       type: 'target'
       targetLineNumber?: number
@@ -533,6 +534,8 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
       () => (windowState ? flattenWindowLines(windowState) : []),
       [windowState]
     )
+    const allLinesRef = useRef(allLines)
+    allLinesRef.current = allLines
     const levelCounts = useMemo(() => countWindowLogLevels(windowState), [windowState])
     const filteredLines = useMemo(
       () => filterLinesByLevel(allLines, logLevelFilter),
@@ -721,6 +724,28 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
       })
     }, [])
 
+    const revealWindowLine = useCallback(
+      (line: LargeDisplayLine, flash = true) => {
+        const visibleLines = filteredLinesRef.current
+        const idx = visibleLines === allLinesRef.current ? line.globalIndex : visibleLines.indexOf(line)
+        if (idx < 0) {
+          pendingScrollRef.current = { type: 'lineKey', key: line.key, index: line.globalIndex, flash }
+          setLogLevelFilter('all')
+          return
+        }
+        markProgrammaticScroll()
+        rowVirtualizer.scrollToIndex(idx, { align: 'center' })
+        if (wordWrap) {
+          requestAnimationFrame(() => {
+            markProgrammaticScroll()
+            rowVirtualizer.scrollToIndex(idx, { align: 'center' })
+          })
+        }
+        if (flash) triggerFlashLine(line.key)
+      },
+      [markProgrammaticScroll, rowVirtualizer, wordWrap, triggerFlashLine]
+    )
+
     // 布局同步阶段执行锚点无跳动补偿或精准滚动定位
     useLayoutEffect(() => {
       const action = pendingScrollRef.current
@@ -767,50 +792,28 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
       }
 
       if (action.type === 'lineKey') {
-        const idx = filteredLines.findIndex((l) => l.key === action.key)
-        if (idx >= 0) {
-          markProgrammaticScroll()
-          rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-          if (wordWrap) {
-            requestAnimationFrame(() => {
-              markProgrammaticScroll()
-              rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-            })
-          }
-          if (action.flash) triggerFlashLine(action.key)
-        }
+        const line = filteredLines[action.index]?.key === action.key
+          ? filteredLines[action.index]
+          : filteredLines.find((l) => l.key === action.key)
+        if (line) revealWindowLine(line, action.flash)
         return
       }
 
       if (action.type === 'target') {
-        const matched = findLineInWindow(ws, filteredLines, {
+        const matched = findLineInWindow(ws, allLinesRef.current, {
           targetLineNumber: action.targetLineNumber,
           targetByteOffset: action.targetByteOffset,
           hintText: action.hintText
         })
-        if (matched) {
-          const idx = filteredLines.findIndex((l) => l.key === matched.key)
-          if (idx >= 0) {
-            markProgrammaticScroll()
-            rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-            if (wordWrap) {
-              requestAnimationFrame(() => {
-                markProgrammaticScroll()
-                rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-              })
-            }
-            if (action.flash) triggerFlashLine(matched.key)
-          }
-        }
+        if (matched) revealWindowLine(matched, action.flash)
       }
     }, [
       windowState,
       filteredLines,
       rowHeight,
       rowVirtualizer,
-      wordWrap,
       markProgrammaticScroll,
-      triggerFlashLine
+      revealWindowLine
     ])
 
     // 清除当前文件在客户端分片池里的所有历史缓存
@@ -1359,31 +1362,12 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
       (lineNumber: number) => {
         const target = Math.max(1, Math.floor(lineNumber))
         const ws = windowStateRef.current
-        if (ws) {
-          const fullLines = flattenWindowLines(ws)
-          const hitInWindow = fullLines.find((l) => l.lineNumberExact && l.lineNumber === target)
-          if (hitInWindow) {
-            if (logLevelFilter !== 'all' && hitInWindow.level !== logLevelFilter) {
-              setLogLevelFilter('all')
-              pendingScrollRef.current = { type: 'lineKey', key: hitInWindow.key, flash: true }
-              return
-            }
-            const idx = filteredLinesRef.current.findIndex((l) => l.key === hitInWindow.key)
-            if (idx >= 0) {
-              markProgrammaticScroll()
-              rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-              if (wordWrap) {
-                requestAnimationFrame(() => {
-                  markProgrammaticScroll()
-                  rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-                })
-              }
-              triggerFlashLine(hitInWindow.key)
-              return
-            }
-          }
+        const hitInWindow = ws && findExactWindowLine(ws, allLinesRef.current, target)
+        if (hitInWindow) {
+          revealWindowLine(hitInWindow)
+          return
         }
-        if (logLevelFilter !== 'all') setLogLevelFilter('all')
+        if (filteredLinesRef.current !== allLinesRef.current) setLogLevelFilter('all')
         void runNavigationRequest(
           (signal) =>
             jumpLargeFileToLine(
@@ -1398,17 +1382,7 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
           { pauseTail: true }
         )
       },
-      [
-        logLevelFilter,
-        markProgrammaticScroll,
-        rowVirtualizer,
-        wordWrap,
-        triggerFlashLine,
-        runNavigationRequest,
-        sessionId,
-        remotePath,
-        encoding
-      ]
+      [revealWindowLine, runNavigationRequest, sessionId, remotePath, encoding]
     )
 
     const jumpToOffset = useCallback(
@@ -1421,36 +1395,19 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
           const minOff = ws.chunks[0].startOffset
           const maxOff = ws.chunks[ws.chunks.length - 1].endOffset
           if (byteOffset >= minOff && byteOffset < maxOff) {
-            const fullLines = flattenWindowLines(ws)
-            const candidate = findLineInWindow(ws, fullLines, {
+            const candidate = findLineInWindow(ws, allLinesRef.current, {
               targetByteOffset: byteOffset,
               targetLineNumber,
               hintText
             })
             if (candidate && (!hintText || lineMatchesHint(candidate.text, hintText))) {
-              if (logLevelFilter !== 'all' && candidate.level !== logLevelFilter) {
-                setLogLevelFilter('all')
-                pendingScrollRef.current = { type: 'lineKey', key: candidate.key, flash: true }
-              } else {
-                const idx = filteredLinesRef.current.findIndex((l) => l.key === candidate.key)
-                if (idx >= 0) {
-                  markProgrammaticScroll()
-                  rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-                  if (wordWrap) {
-                    requestAnimationFrame(() => {
-                      markProgrammaticScroll()
-                      rowVirtualizer.scrollToIndex(idx, { align: 'center' })
-                    })
-                  }
-                  triggerFlashLine(candidate.key)
-                }
-              }
+              revealWindowLine(candidate)
               return
             }
           }
         }
 
-        if (logLevelFilter !== 'all') setLogLevelFilter('all')
+        if (filteredLinesRef.current !== allLinesRef.current) setLogLevelFilter('all')
         const safeOffset = Math.max(0, byteOffset)
         void runNavigationRequest(
           (signal) =>
@@ -1476,16 +1433,7 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
           { pauseTail: true }
         )
       },
-      [
-        encoding,
-        logLevelFilter,
-        markProgrammaticScroll,
-        rowVirtualizer,
-        wordWrap,
-        triggerFlashLine,
-        runNavigationRequest,
-        fetchChunkWithCache
-      ]
+      [encoding, revealWindowLine, runNavigationRequest, fetchChunkWithCache]
     )
 
     const changeEncoding = useCallback(
@@ -2257,7 +2205,7 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
       >
         {/* 顶部主控制栏：导航、文件进度定位、追尾与工具开关 */}
         <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-1.5 border-b border-line-subtle bg-surface-1 px-2 py-1 select-none">
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div className="flex max-w-full shrink-0 flex-wrap items-center gap-0.5">
             <Button
               size="xs"
               variant="ghost"
@@ -2371,7 +2319,7 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div className="flex max-w-full shrink-0 flex-wrap items-center gap-0.5">
             <Button
               size="xs"
               variant="ghost"
@@ -2424,6 +2372,7 @@ export const LargeFileViewer = forwardRef<LargeFileViewerHandle, LargeFileViewer
             <Button
               size="icon-xs"
               variant="ghost"
+              aria-label="重新加载当前位置"
               title="重新加载当前位置"
               disabled={initialLoading || navLoading}
               onClick={handleReload}

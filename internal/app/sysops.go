@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -169,29 +168,22 @@ func (a *App) OpenContainerShell(sessionID, runtimeName, containerID, preferredS
 }
 
 type streamMonitorTask struct {
-	cancel  context.CancelFunc
-	done    chan struct{}
-	history *monitor.MetricHistory
+	cancel context.CancelFunc
+	done   chan struct{}
 }
-
-var (
-	streamMonMu   sync.Mutex
-	streamMonApps = make(map[*App]map[string]*streamMonitorTask)
-)
 
 func (a *App) stopStreamMonitorByKey(key string) {
 	if a == nil || key == "" {
 		return
 	}
-	streamMonMu.Lock()
-	var old *streamMonitorTask
-	if m := streamMonApps[a]; m != nil {
-		old = m[key]
-		delete(m, key)
-	}
-	streamMonMu.Unlock()
+	a.streamMonMu.Lock()
+	old := a.streamMonitors[key]
+	// 保留登记直到读取退出，让并发重启也能等待这次停止。
 	if old != nil {
 		old.cancel()
+	}
+	a.streamMonMu.Unlock()
+	if old != nil {
 		<-old.done
 	}
 }
@@ -200,30 +192,79 @@ func (a *App) stopAllStreamMonitors() {
 	if a == nil {
 		return
 	}
-	streamMonMu.Lock()
-	m := streamMonApps[a]
-	delete(streamMonApps, a)
-	streamMonMu.Unlock()
-	for _, task := range m {
-		if task != nil {
-			task.cancel()
-		}
+	a.streamMonMu.Lock()
+	tasks := a.streamMonitors
+	a.streamMonitors = nil
+	a.streamMonMu.Unlock()
+	for _, task := range tasks {
+		task.cancel()
 	}
-	for _, task := range m {
-		if task != nil {
-			<-task.done
-		}
+	for _, task := range tasks {
+		<-task.done
 	}
 }
 
-func (a *App) registerStreamMonitorTask(key string, task *streamMonitorTask) {
-	a.stopStreamMonitorByKey(key)
-	streamMonMu.Lock()
-	if streamMonApps[a] == nil {
-		streamMonApps[a] = make(map[string]*streamMonitorTask)
+// 在同一把锁下替换任务，避免两个启动请求各自看不到前一个任务。
+// 等待读取退出时不占用其他会话的锁。
+func (a *App) launchStreamMonitor(key, ip string, runner monitor.StreamRunner, isWindows bool, release func()) {
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
 	}
-	streamMonApps[a][key] = task
-	streamMonMu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	task := &streamMonitorTask{cancel: cancel, done: make(chan struct{})}
+	a.streamMonMu.Lock()
+	if a.streamMonitors == nil {
+		a.streamMonitors = make(map[string]*streamMonitorTask)
+	}
+	previous := a.streamMonitors[key]
+	if previous != nil {
+		previous.cancel()
+	}
+	a.streamMonitors[key] = task
+	a.streamMonMu.Unlock()
+
+	go func() {
+		defer close(task.done)
+		defer cancel()
+		if release != nil {
+			defer release()
+		}
+		if previous != nil {
+			<-previous.done
+		}
+
+		emitSample := func(sample monitor.StreamSample) {
+			if ctx.Err() == nil {
+				a.emitEvent("monitor:update", sample.ToSnapshot(key, ip))
+			}
+		}
+		var err error
+		if ctx.Err() == nil {
+			if isWindows {
+				err = runWindowsStreamMonitor(ctx, runner, 1, emitSample)
+			} else {
+				err = monitor.RunLinuxStream(ctx, runner, emitSample)
+			}
+		}
+		a.streamMonMu.Lock()
+		current := a.streamMonitors[key] == task
+		if current {
+			delete(a.streamMonitors, key)
+		}
+		a.streamMonMu.Unlock()
+		if current && ctx.Err() == nil {
+			// 远端脚本正常退出同样意味着采集已停止。不把远端输出带入界面。
+			message := "监控流已中断"
+			switch {
+			case errors.Is(err, monitor.ErrStreamUnsupported):
+				message = "当前系统不支持流式监控"
+			case errors.Is(err, monitor.ErrStreamMalformed):
+				message = "监控数据格式无效"
+			}
+			a.emitEvent("monitor:error", map[string]string{"sessionId": key, "error": message})
+		}
+	}()
 }
 
 // StartStreamMonitor 启动持久化单会话流式监控（不再每秒新建 SSH channel），持续通过 monitor:update 推送快照。
@@ -242,42 +283,7 @@ func (a *App) StartStreamMonitor(sessionID string) error {
 	hostIP := sess.Info().Host
 	isWin := monitor.IsWindowsServer(client) || strings.EqualFold(strings.TrimSpace(host.OSHint), "windows")
 
-	rootCtx := a.ctx
-	if rootCtx == nil {
-		rootCtx = context.Background()
-	}
-	ctx, cancel := context.WithCancel(rootCtx)
-	history := monitor.NewMetricHistory(120, 4*time.Second)
-	task := &streamMonitorTask{
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		history: history,
-	}
-	a.registerStreamMonitorTask(sessionID, task)
-
-	go func() {
-		defer close(task.done)
-		defer cancel()
-		defer release()
-		defer func() {
-			streamMonMu.Lock()
-			if m := streamMonApps[a]; m != nil && m[sessionID] == task {
-				delete(m, sessionID)
-			}
-			streamMonMu.Unlock()
-		}()
-		runner := monitor.SSHStreamRunner{Client: client}
-		emitSample := func(sample monitor.StreamSample) {
-			history.Record(sample)
-			snap := sample.ToSnapshot(sessionID, hostIP)
-			a.emitEvent("monitor:update", snap)
-		}
-		if isWin {
-			_ = runWindowsStreamMonitor(ctx, runner, 1, emitSample)
-		} else {
-			_ = monitor.RunLinuxStream(ctx, runner, emitSample)
-		}
-	}()
+	a.launchStreamMonitor(sessionID, hostIP, monitor.SSHStreamRunner{Client: client}, isWin, release)
 	return nil
 }
 
@@ -370,36 +376,7 @@ func (a *App) StartWslStreamMonitor(distro string) (string, error) {
 		return "", err
 	}
 	monitorID := "wsl:" + d
-	rootCtx := a.ctx
-	if rootCtx == nil {
-		rootCtx = context.Background()
-	}
-	ctx, cancel := context.WithCancel(rootCtx)
-	history := monitor.NewMetricHistory(120, 4*time.Second)
-	task := &streamMonitorTask{
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		history: history,
-	}
-	a.registerStreamMonitorTask(monitorID, task)
-
-	go func() {
-		defer close(task.done)
-		defer cancel()
-		defer func() {
-			streamMonMu.Lock()
-			if m := streamMonApps[a]; m != nil && m[monitorID] == task {
-				delete(m, monitorID)
-			}
-			streamMonMu.Unlock()
-		}()
-		runner := wslStreamRunner{distro: d}
-		_ = monitor.RunLinuxStream(ctx, runner, func(sample monitor.StreamSample) {
-			history.Record(sample)
-			snap := sample.ToSnapshot(monitorID, "127.0.0.1")
-			a.emitEvent("monitor:update", snap)
-		})
-	}()
+	a.launchStreamMonitor(monitorID, "127.0.0.1", wslStreamRunner{distro: d}, false, nil)
 	return monitorID, nil
 }
 

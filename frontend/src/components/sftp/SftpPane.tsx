@@ -1,7 +1,6 @@
 import React, {
   type CSSProperties,
   useCallback,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,8 +21,6 @@ import {
   CornerLeftUp,
   Crosshair,
   Download,
-  Eye,
-  EyeOff,
   FilePlus,
   Folder,
   FolderInput,
@@ -43,8 +40,9 @@ import {
   X
 } from '@/components/icons'
 import { backendApi, isWailsRuntime, onEvent } from '@/api/backend'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useI18n } from '@/lib/i18n'
-import { probeTerminalIdleState, resolveWslDistroFromSession } from '@/lib/inputCompat'
+import { resolveWslDistroFromSession } from '@/lib/inputCompat'
 import { FileOpenerDialog } from '@/components/sftp/FileOpenerDialog'
 import {
   type DetectedEditor,
@@ -58,7 +56,7 @@ import {
   resolveWslLocalRootBridge,
   sftpListAsyncBridge
 } from '@/components/terminal/terminalBackendBridge'
-import { copyTextCrossPlatform, useIsMobileViewport } from '@/lib/platform'
+import { copyTextCrossPlatform, isTouchDevice, useIsMobileViewport } from '@/lib/platform'
 import {
   ARCSSH_REMOTE_DRAG_MIME,
   getActiveRemoteDrag,
@@ -66,13 +64,15 @@ import {
   setActiveRemoteDrag,
   type RemoteDragPayload
 } from '@/lib/remoteDrag'
-import { focusTerminal, getTerminalCwd, sendInputToTerminal } from '@/lib/terminalRegistry'
+import { focusTerminal, getTerminalCwd, probeTerminalIdleState, sendInputToTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { makeShellCwdKey, useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore, type ViewerOpenMode } from '@/stores/uiStore'
 import type { SftpDockMode, SftpEntry } from '@/types/arcssh'
+import { FileDeleteList } from './FileDeleteList'
+import { createRemoteSelection } from './remoteSelection'
 import { ChmodDialog } from '@/components/sftp/ChmodDialog'
 import { resolveRemotePathInput, SftpBreadcrumbBar } from '@/components/sftp/SftpBreadcrumbBar'
 import {
@@ -88,6 +88,7 @@ import {
 } from '@/components/sftp/SftpEntryRow'
 import {
   createOptimisticEntry,
+  createSftpDirectoryFilter,
   dedupedListDir,
   getCachedDir,
   getCachedDirRecord,
@@ -139,7 +140,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
-import { claimHoverMenu, releaseHoverMenu, type MenuAnchorRect } from '@/components/ui/hover-menu'
+import { claimHoverMenu, releaseHoverMenu } from '@/components/ui/hover-menu'
 import { Input } from '@/components/ui/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
@@ -257,15 +258,19 @@ function ToolbarIconButton({
   )
 }
 
+export const ARCSSH_LOCAL_DRAG_MIME = 'application/x-arcssh-local-paths'
+
 export interface SftpPaneProps {
   sessionId: string
   shellId?: string
   dockMode: SftpDockMode
+  dualPane?: boolean
   onToggleDock?: () => void
   visible: boolean
   initialDir?: string
-  relayAction?: SftpRelayAction
+  relayAction?: SftpRelayAction & { destination?: string }
   onDirChange?: (dir: string) => void
+  onLocalDrop?: (paths: string, targetDir: string) => void
   onClosePane?: () => void
 }
 
@@ -273,11 +278,13 @@ export const SftpPane = React.memo(function SftpPane({
   sessionId,
   shellId,
   dockMode,
+  dualPane,
   onToggleDock,
   visible,
   initialDir,
   relayAction,
   onDirChange,
+  onLocalDrop,
   onClosePane
 }: SftpPaneProps) {
   const { isZh } = useI18n()
@@ -301,6 +308,7 @@ export const SftpPane = React.memo(function SftpPane({
   const hostSummary = useHostsStore((s) =>
     hostId ? s.hosts.find((h) => h.id === hostId) : undefined
   )
+  const privacyMask = useHostsStore((s) => s.prefs.privacyMask)
   const uiDensity = useHostsStore((s) => s.prefs.uiDensity)
   const defaultDownloadDir = useHostsStore((s) => s.prefs.defaultDownloadDir)
   const showHidden = useHostsStore((s) => Boolean(s.prefs.sftpShowHidden))
@@ -309,6 +317,7 @@ export const SftpPane = React.memo(function SftpPane({
     return ed?.open ? ed.activePath : null
   })
   const isMobile = useIsMobileViewport()
+  const [touchDevice] = useState(isTouchDevice)
 
   const shellCwd = useTelemetryStore((s) =>
     effectiveShellId ? s.cwdByShell[makeShellCwdKey(sessionId, effectiveShellId)] : undefined
@@ -342,9 +351,8 @@ export const SftpPane = React.memo(function SftpPane({
   const isAtRootDir = parentDir(currentDir) === currentDir
   const [filterOpen, setFilterOpen] = useState(false)
   const [filterText, setFilterText] = useState('')
-  const deferredFilter = useDeferredValue(filterText)
   const [loading, setLoading] = useState(false)
-  const [fetchingCurrentDir, setFetchingCurrentDir] = useState(false)
+  const [dirFailure, setDirFailure] = useState<{ path: string; hidden: boolean; message: string } | null>(null)
   const [slowLoading, setSlowLoading] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [dragMode, setDragMode] = useState<'upload' | 'relay'>('upload')
@@ -374,6 +382,7 @@ export const SftpPane = React.memo(function SftpPane({
   )
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set())
   const anchorPathRef = useRef<string | null>(null)
+  const [cursor, setCursor] = useState(-1)
 
   const historyRef = useRef<{ stack: string[]; index: number }>(
     savedSnapshot?.historyStack?.length
@@ -387,6 +396,7 @@ export const SftpPane = React.memo(function SftpPane({
 
   const [transferManagerOpen, setTransferManagerOpen] = useState(false)
   const [promptOpen, setPromptOpen] = useState(false)
+  const promptContext = useRef({ dir: currentDir })
   const [promptMode, setPromptMode] = useState<'mkdir' | 'mkfile' | 'rename' | 'compress' | 'move'>(
     'mkdir'
   )
@@ -421,34 +431,19 @@ export const SftpPane = React.memo(function SftpPane({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const contextMenuRef = useRef<ContextMenuState | null>(null)
   contextMenuRef.current = contextMenu
-  const sftpHoverOpenTimerRef = useRef<number | null>(null)
-  const sftpHoverCloseTimerRef = useRef<number | null>(null)
-  const sftpHoverMenuIdRef = useRef(Symbol('sftp-row-menu'))
+  const sftpMenuIdRef = useRef(Symbol('sftp-row-menu'))
 
-  const clearSftpMenuTimers = useCallback(() => {
-    if (sftpHoverOpenTimerRef.current !== null) {
-      window.clearTimeout(sftpHoverOpenTimerRef.current)
-      sftpHoverOpenTimerRef.current = null
-    }
-    if (sftpHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(sftpHoverCloseTimerRef.current)
-      sftpHoverCloseTimerRef.current = null
+  useEffect(() => {
+    const id = sftpMenuIdRef.current
+    return () => {
+      releaseHoverMenu(id)
     }
   }, [])
 
-  useEffect(() => {
-    const id = sftpHoverMenuIdRef.current
-    return () => {
-      clearSftpMenuTimers()
-      releaseHoverMenu(id)
-    }
-  }, [clearSftpMenuTimers])
-
   const closeSftpContextMenu = useCallback(() => {
-    clearSftpMenuTimers()
-    releaseHoverMenu(sftpHoverMenuIdRef.current)
+    releaseHoverMenu(sftpMenuIdRef.current)
     setContextMenu(null)
-  }, [clearSftpMenuTimers])
+  }, [])
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -456,8 +451,12 @@ export const SftpPane = React.memo(function SftpPane({
   const uploadDirRef = useRef<string>(homeDir)
   const currentDirRef = useRef<string>(currentDir)
   currentDirRef.current = currentDir
-  const onDirChangeRef = useRef(onDirChange)
-  onDirChangeRef.current = onDirChange
+  // 双栏的目标目录也可能来自初始路径、恢复的标签或跟随终端。
+  useLayoutEffect(() => {
+    onDirChange?.(currentDir)
+  }, [sessionId, currentDir, onDirChange])
+  const localDropRef = useRef(onLocalDrop)
+  localDropRef.current = onLocalDrop
   const homeDirRef = useRef<string>(homeDir)
   homeDirRef.current = homeDir
   const shellCwdRef = useRef<string | undefined>(shellCwd)
@@ -480,10 +479,9 @@ export const SftpPane = React.memo(function SftpPane({
   const isConnectedRef = useRef<boolean>(isSessionConnected)
   isConnectedRef.current = isSessionConnected
   const prevConnectedRef = useRef<boolean>(isSessionConnected)
-  const loadSeqByPathRef = useRef<Map<string, number>>(new Map())
+  const loadsByPathRef = useRef(new Map<string, symbol>())
   const fetchingDirRef = useRef<Map<string, number>>(new Map())
   const activeLoadsRef = useRef(0)
-  const lastReadyDirRef = useRef('')
   const pendingScrollTopRef = useRef(false)
   const followReqSeqRef = useRef(0)
   const lastFollowedKeyRef = useRef('')
@@ -550,10 +548,9 @@ export const SftpPane = React.memo(function SftpPane({
     return subscribeSftpCache((changedBucket, changedDirs) => {
       if (changedBucket !== activeBucketKey) return
       const cur = currentDirRef.current
-      const ready = lastReadyDirRef.current
       const expanded = expandedPathsRef.current
       for (const dir of changedDirs) {
-        if (dir === cur || dir === ready || expanded[dir]) {
+        if (dir === cur || expanded[dir]) {
           setCacheVersion((v) => v + 1)
           return
         }
@@ -654,7 +651,6 @@ export const SftpPane = React.memo(function SftpPane({
   const syncFetchingState = useCallback(() => {
     const cur = currentDirRef.current
     const fetchingCur = (fetchingDirRef.current.get(cur) ?? 0) > 0
-    setFetchingCurrentDir(fetchingCur)
     if (!fetchingCur) {
       clearSlowLoadTimer()
       setSlowLoading(false)
@@ -725,11 +721,11 @@ export const SftpPane = React.memo(function SftpPane({
       const cacheHit = getCachedDir(sessionId, hidden, target) !== undefined
       const showSpinner = !options?.silent && !options?.skipGlobalSpinner && !cacheHit
 
-      const nextSeq = (loadSeqByPathRef.current.get(target) ?? 0) + 1
-      loadSeqByPathRef.current.set(target, nextSeq)
+      const request = Symbol()
+      loadsByPathRef.current.set(target, request)
       fetchingDirRef.current.set(target, (fetchingDirRef.current.get(target) ?? 0) + 1)
       if (target === currentDirRef.current && !cacheHit && !options?.skipGlobalSpinner) {
-        setFetchingCurrentDir(true)
+        setDirFailure(null)
         scheduleSlowLoadIndicator()
       }
       if (showSpinner) {
@@ -744,13 +740,19 @@ export const SftpPane = React.memo(function SftpPane({
           (p) => fetchDirEntries(p, hidden),
           { force: options?.force, protectedDir: currentDirRef.current }
         )
-        return loadSeqByPathRef.current.get(target) === nextSeq
+        return loadsByPathRef.current.get(target) === request
       } catch (err) {
-        if ((!options?.silent || options?.reportError) && isLiveConnected()) {
-          toast.error(err instanceof Error ? err.message : String(err))
+        if (loadsByPathRef.current.get(target) !== request || !isLiveConnected()) return false
+        const message = err instanceof Error ? err.message : String(err)
+        const active = target === currentDirRef.current && hidden === showHiddenRef.current
+        if (active && !hasCachedDir(sessionId, hidden, target)) {
+          setDirFailure({ path: target, hidden, message })
+        } else if ((!options?.silent || options?.reportError) && (active || expandedPathsRef.current[target])) {
+          toast.error(message)
         }
         return false
       } finally {
+        if (loadsByPathRef.current.get(target) === request) loadsByPathRef.current.delete(target)
         const prevCount = fetchingDirRef.current.get(target) ?? 0
         if (prevCount <= 1) fetchingDirRef.current.delete(target)
         else fetchingDirRef.current.set(target, prevCount - 1)
@@ -803,8 +805,8 @@ export const SftpPane = React.memo(function SftpPane({
       setExpandedPaths({})
       setLoadingExpandedDirs((prev) => (prev.size === 0 ? prev : new Set()))
       setSelectedPaths(new Set())
+      setCursor(-1)
       anchorPathRef.current = null
-      onDirChangeRef.current?.(normalized)
       if (options?.scrollTop) {
         if (alreadyCached) {
           pendingScrollTopRef.current = false
@@ -851,16 +853,21 @@ export const SftpPane = React.memo(function SftpPane({
     pendingScrollFileRef.current = null
     setProbedHomeDir('')
     setHighlightedPath(null)
-    loadSeqByPathRef.current.clear()
+    loadsByPathRef.current.clear()
     fetchingDirRef.current.clear()
     activeLoadsRef.current = 0
-    lastReadyDirRef.current = ''
     pendingScrollTopRef.current = false
     followReqSeqRef.current += 1
     clearPrefetchTimers()
     lastRootPrefetchedKeyRef.current = ''
     clearSlowLoadTimer()
-    setFetchingCurrentDir(false)
+    setDirFailure(null)
+    setPromptOpen(false)
+    setDeleteTargets([])
+    setChmodTargets([])
+    setOverwriteConfirm(null)
+    setCompressOverwriteConfirm(null)
+    promptContext.current = { dir: '/' }
     setSlowLoading(false)
 
     const snap = getSessionNavSnapshot(sessionId)
@@ -876,6 +883,7 @@ export const SftpPane = React.memo(function SftpPane({
     setExpandedPaths(snap?.expandedPaths ?? {})
     setLoadingExpandedDirs((prev) => (prev.size === 0 ? prev : new Set()))
     setSelectedPaths(new Set())
+    setCursor(-1)
     anchorPathRef.current = null
     closeSftpContextMenu()
     setLoading(false)
@@ -1240,33 +1248,28 @@ export const SftpPane = React.memo(function SftpPane({
   const effectiveRowHeight = isMobile ? MOBILE_SFTP_ROW_HEIGHT : rowHeight
 
   const hasCurrentDirCache = hasCachedDir(sessionId, showHidden, currentDir)
-  if (hasCurrentDirCache) {
-    lastReadyDirRef.current = currentDir
-  }
-  const renderedDir = hasCurrentDirCache
-    ? currentDir
-    : lastReadyDirRef.current && hasCachedDir(sessionId, showHidden, lastReadyDirRef.current)
-      ? lastReadyDirRef.current
-      : currentDir
-  const isInitialEmptyLoading =
-    !hasCurrentDirCache && renderedDir === currentDir && (loading || fetchingCurrentDir)
+  const loadError = !hasCurrentDirCache && dirFailure?.path === currentDir && dirFailure.hidden === showHidden
+    ? dirFailure
+    : null
 
   useLayoutEffect(() => {
-    if (renderedDir === currentDir && pendingScrollTopRef.current) {
+    if (pendingScrollTopRef.current) {
       pendingScrollTopRef.current = false
-      if (scrollParentRef.current) {
-        scrollParentRef.current.scrollTop = 0
-      }
+      if (scrollParentRef.current) scrollParentRef.current.scrollTop = 0
     }
-  }, [renderedDir, currentDir])
+  }, [currentDir, hasCurrentDirCache])
+
+  const lowerQuery = filterText.trim().toLowerCase()
+  const filtering = Boolean(lowerQuery)
+  const filterDirectory = useMemo(
+    () => createSftpDirectoryFilter(sortField, sortOrder, effectiveViewMode),
+    [sessionId, currentDir, showHidden, sortField, sortOrder, effectiveViewMode, filtering]
+  )
 
   const { displayRows, entryCount } = useMemo(() => {
-    const q = deferredFilter.trim().toLowerCase()
-
     if (effectiveViewMode === 'list') {
-      const items = peekCachedDir(sessionId, showHidden, renderedDir) ?? []
-      const filtered = q ? items.filter((e) => e.name.toLowerCase().includes(q)) : items
-      const sorted = getSortedSftpEntries(filtered, sortField, sortOrder)
+      const items = peekCachedDir(sessionId, showHidden, currentDir) ?? []
+      const sorted = filterDirectory(items, lowerQuery)
       const rows: SftpDisplayRow[] = sorted.map((entry) => ({
         kind: 'entry',
         key: entry.path,
@@ -1283,9 +1286,8 @@ export const SftpPane = React.memo(function SftpPane({
     const walk = (parentPath: string, depth: number) => {
       const items = peekCachedDir(sessionId, showHidden, parentPath)
       if (!items || items.length === 0) return
-      const sorted = getSortedSftpEntries(items, sortField, sortOrder)
+      const sorted = filterDirectory(items, lowerQuery)
       for (const item of sorted) {
-        if (q && !item.name.toLowerCase().includes(q) && !item.isDir) continue
         const expanded = Boolean(expandedPaths[item.path])
         const isLoadingChildren = expanded && loadingExpandedDirs.has(item.path)
         out.push({
@@ -1309,7 +1311,7 @@ export const SftpPane = React.memo(function SftpPane({
               })
             }
           } else if (children.length === 0) {
-            if (!q) {
+            if (!lowerQuery) {
               out.push({
                 kind: 'empty',
                 key: `__empty__:${item.path}`,
@@ -1323,40 +1325,62 @@ export const SftpPane = React.memo(function SftpPane({
         }
       }
     }
-    walk(renderedDir, 0)
+    walk(currentDir, 0)
     return { displayRows: out, entryCount: totalEntries }
   }, [
     sessionId,
     showHidden,
     cacheVersion,
-    renderedDir,
+    currentDir,
     expandedPaths,
     loadingExpandedDirs,
-    deferredFilter,
+    lowerQuery,
     effectiveViewMode,
-    sortField,
-    sortOrder
+    filterDirectory
   ])
 
   const displayRowsRef = useRef<SftpDisplayRow[]>(displayRows)
   displayRowsRef.current = displayRows
 
-  const entryByPath = useMemo(() => {
-    const map = new Map<string, SftpEntry>()
-    for (const row of displayRows) {
-      if (row.kind === 'entry') map.set(row.entry.path, row.entry)
-    }
-    return map
-  }, [displayRows])
+  const selection = useMemo(() => createRemoteSelection(displayRows, lowerQuery), [displayRows, lowerQuery])
+  const selectedEntries = useMemo(
+    () => selection.entries(selectedPaths, cursor),
+    [selection, selectedPaths, cursor]
+  )
 
-  const selectedEntries = useMemo(() => {
-    const list: SftpEntry[] = []
-    for (const p of selectedPaths) {
-      const item = entryByPath.get(p)
-      if (item) list.push(item)
+  const clearSelection = useCallback(() => {
+    setSelectedPaths(new Set())
+    anchorPathRef.current = null
+    setCursor(-1)
+  }, [])
+
+  const changeFilter = (text: string) => {
+    setFilterText(text)
+    const query = text.trim().toLowerCase()
+    if (selectedPaths.size) {
+      setSelectedPaths(new Set(selectedEntries.filter(entry => entry.name.toLowerCase().includes(query)).map(entry => entry.path)))
     }
-    return list
-  }, [selectedPaths, entryByPath])
+    anchorPathRef.current = null
+    setCursor(-1)
+    if (scrollParentRef.current) scrollParentRef.current.scrollTop = 0
+  }
+
+  const selectRow = useCallback((index: number, event: Pick<React.MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'>) => {
+    const row = displayRows[index]
+    if (row?.kind !== 'entry') return
+    const path = row.entry.path
+    const additive = event.ctrlKey || event.metaKey
+    const anchor = event.shiftKey && anchorPathRef.current ? selection.indexOf(anchorPathRef.current, cursor) : -1
+    setCursor(index)
+    if (anchor >= 0) {
+      setSelectedPaths(selection.range(anchor, index, additive ? selectedPathsRef.current : undefined))
+      return
+    }
+    anchorPathRef.current = path
+    const next = new Set(additive ? selectedPathsRef.current : [])
+    if (!next.delete(path)) next.add(path)
+    setSelectedPaths(next)
+  }, [displayRows, selection, cursor])
 
   const rowVirtualizer = useVirtualizer({
     count: displayRows.length,
@@ -1377,6 +1401,7 @@ export const SftpPane = React.memo(function SftpPane({
     const idx = displayRows.findIndex((r) => r.kind === 'entry' && r.entry.path === targetPath)
     if (idx < 0) return
     pendingScrollFileRef.current = null
+    setCursor(idx)
     setSelectedPaths(new Set([targetPath]))
     anchorPathRef.current = targetPath
     triggerHighlightFile(targetPath)
@@ -1528,7 +1553,7 @@ export const SftpPane = React.memo(function SftpPane({
   }, [sessionId, isLiveConnected, runBatchPrefetch])
 
   const expandDirSync = useCallback(
-    (target: SftpEntry) => {
+    (target: Pick<SftpEntry, 'isDir' | 'path'>) => {
       if (!target.isDir || !isLiveConnected()) return
       const hidden = showHiddenRef.current
       const next = !expandedPathsRef.current[target.path]
@@ -1663,37 +1688,14 @@ export const SftpPane = React.memo(function SftpPane({
   )
 
   const handleRowClick = useCallback(
-    (e: React.MouseEvent, entry: SftpEntry) => {
-      const path = entry.path
-      if (e.shiftKey && anchorPathRef.current) {
-        const rows = displayRowsRef.current
-        const startIdx = rows.findIndex(
-          (r) => r.kind === 'entry' && r.entry.path === anchorPathRef.current
-        )
-        const endIdx = rows.findIndex((r) => r.kind === 'entry' && r.entry.path === path)
-        if (startIdx >= 0 && endIdx >= 0) {
-          const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx]
-          const next = new Set(e.ctrlKey || e.metaKey ? selectedPathsRef.current : [])
-          for (let i = lo; i <= hi; i += 1) {
-            const item = rows[i]
-            if (item.kind === 'entry') next.add(item.entry.path)
-          }
-          setSelectedPaths(next)
-          return
-        }
-      }
-
-      if (e.ctrlKey || e.metaKey) {
-        const next = new Set(selectedPathsRef.current)
-        if (next.has(path)) next.delete(path)
-        else next.add(path)
-        setSelectedPaths(next)
-        anchorPathRef.current = path
+    (e: React.MouseEvent, entry: SftpEntry, index: number) => {
+      if (entry.isDir && lowerQuery && effectiveViewModeRef.current === 'tree' &&
+          !entry.name.toLowerCase().includes(lowerQuery) && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        toggleTreeExpand(entry)
         return
       }
-
-      setSelectedPaths(new Set([path]))
-      anchorPathRef.current = path
+      selectRow(index, e)
+      if (e.shiftKey || e.ctrlKey || e.metaKey) return
 
       if (isMobile) {
         void openEntry(entry, { preview: false })
@@ -1707,7 +1709,7 @@ export const SftpPane = React.memo(function SftpPane({
         void openEntry(entry, { preview: true })
       }
     },
-    [isMobile, openEntry, toggleTreeExpand]
+    [isMobile, openEntry, toggleTreeExpand, selectRow, lowerQuery]
   )
 
   const handleRowContextMenu = useCallback(
@@ -1718,127 +1720,18 @@ export const SftpPane = React.memo(function SftpPane({
         setSelectedPaths(new Set([entry.path]))
         anchorPathRef.current = entry.path
       }
-      clearSftpMenuTimers()
-      claimHoverMenu(sftpHoverMenuIdRef.current, () => {
-        clearSftpMenuTimers()
+      claimHoverMenu(sftpMenuIdRef.current, () => {
         setContextMenu(null)
       })
       setContextMenu({ x: e.clientX, y: e.clientY, entry, source: 'context' })
     },
-    [clearSftpMenuTimers]
+    []
   )
-
-  const handleHoverSftpMenuEnter = useCallback(
-    (el: HTMLElement, entry: SftpEntry) => {
-      if (sftpHoverCloseTimerRef.current !== null) {
-        window.clearTimeout(sftpHoverCloseTimerRef.current)
-        sftpHoverCloseTimerRef.current = null
-      }
-      const cur = contextMenuRef.current
-      if (cur?.entry?.path === entry.path) return
-
-      if (sftpHoverOpenTimerRef.current !== null) {
-        window.clearTimeout(sftpHoverOpenTimerRef.current)
-      }
-      const delay = cur?.source === 'hover' ? 40 : 90
-      sftpHoverOpenTimerRef.current = window.setTimeout(() => {
-        sftpHoverOpenTimerRef.current = null
-        if (!el.isConnected) return
-        const r = el.getBoundingClientRect()
-        const anchorRect: MenuAnchorRect = {
-          left: r.left,
-          right: r.right,
-          top: r.top,
-          bottom: r.bottom
-        }
-        claimHoverMenu(sftpHoverMenuIdRef.current, () => {
-          clearSftpMenuTimers()
-          setContextMenu(null)
-        })
-        setContextMenu({
-          x: anchorRect.right,
-          y: anchorRect.bottom + 4,
-          entry,
-          source: 'hover',
-          anchorRect
-        })
-      }, delay)
-    },
-    [clearSftpMenuTimers]
-  )
-
-  const handleHoverSftpMenuLeave = useCallback(() => {
-    if (sftpHoverOpenTimerRef.current !== null) {
-      window.clearTimeout(sftpHoverOpenTimerRef.current)
-      sftpHoverOpenTimerRef.current = null
-    }
-    if (contextMenuRef.current?.source !== 'hover') return
-    if (sftpHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(sftpHoverCloseTimerRef.current)
-    }
-    sftpHoverCloseTimerRef.current = window.setTimeout(() => {
-      sftpHoverCloseTimerRef.current = null
-      if (contextMenuRef.current?.source === 'hover') {
-        releaseHoverMenu(sftpHoverMenuIdRef.current)
-        setContextMenu(null)
-      }
-    }, 190)
-  }, [])
-
-  const handleClickSftpMenu = useCallback(
-    (el: HTMLElement, entry: SftpEntry) => {
-      clearSftpMenuTimers()
-      const cur = contextMenuRef.current
-      const r = el.getBoundingClientRect()
-      const anchorRect: MenuAnchorRect = {
-        left: r.left,
-        right: r.right,
-        top: r.top,
-        bottom: r.bottom
-      }
-      if (cur?.entry?.path === entry.path) {
-        if (cur.source === 'hover') {
-          if (!selectedPathsRef.current.has(entry.path)) {
-            setSelectedPaths(new Set([entry.path]))
-            anchorPathRef.current = entry.path
-          }
-          setContextMenu({ ...cur, source: 'click', anchorRect })
-          return
-        }
-        releaseHoverMenu(sftpHoverMenuIdRef.current)
-        setContextMenu(null)
-        return
-      }
-      setSelectedPaths(new Set([entry.path]))
-      anchorPathRef.current = entry.path
-      claimHoverMenu(sftpHoverMenuIdRef.current, () => {
-        clearSftpMenuTimers()
-        setContextMenu(null)
-      })
-      setContextMenu({
-        x: anchorRect.right,
-        y: anchorRect.bottom + 4,
-        entry,
-        source: 'click',
-        anchorRect
-      })
-    },
-    [clearSftpMenuTimers]
-  )
-
-  const handleSftpMenuPointerEnter = useCallback(() => {
-    if (sftpHoverCloseTimerRef.current !== null) {
-      window.clearTimeout(sftpHoverCloseTimerRef.current)
-      sftpHoverCloseTimerRef.current = null
-    }
-  }, [])
-
-  const handleSftpMenuPointerLeave = useCallback(() => {
-    handleHoverSftpMenuLeave()
-  }, [handleHoverSftpMenuLeave])
 
   const openPrompt = useCallback(
     (mode: 'mkdir' | 'mkfile' | 'rename' | 'move', target: SftpEntry | null) => {
+      promptContext.current = { dir: currentDirRef.current }
+      setPromptBusy(false)
       setPromptMode(mode)
       setPromptTarget(target)
       setCompressTargets([])
@@ -1975,6 +1868,8 @@ export const SftpPane = React.memo(function SftpPane({
   const openCompressPrompt = useCallback((targets: SftpEntry[]) => {
     if (targets.length === 0) return
     const firstName = targets[0].name.replace(/\/+$/, '') || 'archive'
+    promptContext.current = { dir: currentDirRef.current }
+    setPromptBusy(false)
     setPromptMode('compress')
     setPromptTarget(null)
     setCompressTargets(targets)
@@ -1988,24 +1883,30 @@ export const SftpPane = React.memo(function SftpPane({
       if (
         targetEl &&
         (targetEl.tagName === 'INPUT' ||
+          targetEl.closest('button') ||
           targetEl.tagName === 'TEXTAREA' ||
           targetEl.isContentEditable)
       ) {
         return
       }
+      if (e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        const allPaths: string[] = []
-        for (const r of displayRowsRef.current) {
-          if (r.kind === 'entry') allPaths.push(r.entry.path)
-        }
-        setSelectedPaths(new Set(allPaths))
+        anchorPathRef.current = null
+        setSelectedPaths(selection.range(0, displayRows.length - 1))
+      } else if (['Home', 'End', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+        e.preventDefault()
+        e.stopPropagation()
+        const index = selection.move(e.key, cursor)
+        if (index < 0) return
+        selectRow(index, e)
+        rowVirtualizerRef.current.scrollToIndex(index, { align: 'auto' })
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
         e.preventDefault()
         void handlePasteClipboardUpload(currentDir)
       } else if (e.key === 'Escape') {
         if (contextMenu) closeSftpContextMenu()
-        else if (selectedPaths.size > 0) setSelectedPaths(new Set())
+        else if (selectedPaths.size > 0) clearSelection()
       } else if (e.key === 'Delete' && selectedEntries.length > 0) {
         e.preventDefault()
         setDeleteTargets(selectedEntries)
@@ -2022,6 +1923,11 @@ export const SftpPane = React.memo(function SftpPane({
     },
     [
       contextMenu,
+      selection,
+      selectRow,
+      cursor,
+      clearSelection,
+      displayRows.length,
       selectedPaths.size,
       selectedEntries,
       openPrompt,
@@ -2112,7 +2018,9 @@ export const SftpPane = React.memo(function SftpPane({
       return
     }
     if (!isLiveConnected() || promptBusy) return
-    const baseDir = promptTarget?.isDir ? promptTarget.path : currentDir
+    // 终端可能在弹窗打开后切换目录。旧请求完成时也不能关闭已重新打开的弹窗。
+    const context = promptContext.current
+    const baseDir = promptTarget?.isDir ? promptTarget.path : context.dir
     const hidden = showHiddenRef.current
     const isLocal = isLocalSessionRef.current
     setPromptBusy(true)
@@ -2126,14 +2034,12 @@ export const SftpPane = React.memo(function SftpPane({
         }
         const newPath = joinRemote(baseDir, val)
         const optimisticEntry = createOptimisticEntry(baseDir, val, isDir)
-        setPromptOpen(false)
-        setPromptBusy(false)
 
         await runOptimisticDirMutation(
           sessionId,
           hidden,
           [baseDir],
-          (bucket) => upsertEntryInBucket(bucket, baseDir, optimisticEntry),
+          (bucket, showHidden) => upsertEntryInBucket(bucket, baseDir, optimisticEntry, showHidden),
           () =>
             isLocal
               ? sftpExtApi.localFsMkdir(toLocalFsPath(newPath))
@@ -2141,6 +2047,7 @@ export const SftpPane = React.memo(function SftpPane({
                 ? backendApi.sftpMkdir(sessionId, newPath)
                 : backendApi.sftpCreateFile(sessionId, newPath)
         )
+        if (promptContext.current === context) setPromptOpen(false)
         void loadDir(baseDir, { hidden, silent: true })
         if (!isDir && !isLocal) {
           useUiStore.getState().openFileEditor(sessionId, newPath, val, { preview: false })
@@ -2149,14 +2056,12 @@ export const SftpPane = React.memo(function SftpPane({
         const target = promptTarget
         const pDir = parentDir(target.path)
         const newPath = joinRemote(pDir, val)
-        setPromptOpen(false)
-        setPromptBusy(false)
 
         await runOptimisticDirMutation(
           sessionId,
           hidden,
           [pDir],
-          (bucket) => renameEntryInBucket(bucket, target.path, val),
+          (bucket, showHidden) => renameEntryInBucket(bucket, target, val, showHidden),
           () =>
             isLocal
               ? sftpExtApi.localFsRename(
@@ -2165,13 +2070,13 @@ export const SftpPane = React.memo(function SftpPane({
                 )
               : backendApi.sftpRename(sessionId, target.rawPath ?? target.path, newPath)
         )
+        if (promptContext.current === context) setPromptOpen(false)
         if (target.isDir && expandedPathsRef.current[target.path]) {
-          setExpandedPaths((prev) => {
-            const next = { ...prev }
-            delete next[target.path]
-            next[newPath] = true
-            return next
-          })
+          // 收起原路径，再按正常展开流程读取新路径下的子目录。
+          expandDirSync(target)
+          if ((showHiddenRef.current || !val.startsWith('.')) && !expandedPathsRef.current[newPath]) {
+            expandDirSync({ path: newPath, isDir: true })
+          }
         }
         void loadDir(pDir, { hidden, silent: true })
       } else if (promptMode === 'move' && promptTarget) {
@@ -2181,10 +2086,9 @@ export const SftpPane = React.memo(function SftpPane({
           return
         }
         const target = promptTarget
-        const dstDir = resolveRemotePathInput(val, homeDir, currentDir)
-        setPromptOpen(false)
-        setPromptBusy(false)
+        const dstDir = resolveRemotePathInput(val, homeDir, context.dir)
         await sftpExtApi.sftpMove(sessionId, target.rawPath ?? target.path, dstDir)
+        if (promptContext.current === context) setPromptOpen(false)
         toast.success(`已移动至 ${dstDir}`)
         void loadDir(parentDir(target.path), { hidden, silent: true })
         void loadDir(dstDir, { hidden, silent: true })
@@ -2202,13 +2106,15 @@ export const SftpPane = React.memo(function SftpPane({
             val,
             false
           )
-          setPromptOpen(false)
-          setCompressTargets([])
+          if (promptContext.current === context) {
+            setPromptOpen(false)
+            setCompressTargets([])
+          }
           toast.success(`已压缩为 ${archivePath.split('/').pop() || val}`)
-          await loadDir(currentDir, { silent: true })
+          await loadDir(context.dir, { silent: true })
         } catch (compErr) {
           const msg = compErr instanceof Error ? compErr.message : String(compErr)
-          if (msg.includes('ARCHIVE_EXISTS')) {
+          if (msg.includes('ARCHIVE_EXISTS') && promptContext.current === context) {
             setPromptOpen(false)
             setCompressOverwriteConfirm({ paths: targetPaths, archiveName: val })
           } else {
@@ -2219,7 +2125,7 @@ export const SftpPane = React.memo(function SftpPane({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
-      setPromptBusy(false)
+      if (promptContext.current === context) setPromptBusy(false)
     }
   }
 
@@ -2230,7 +2136,6 @@ export const SftpPane = React.memo(function SftpPane({
     const isLocal = isLocalSessionRef.current
     const parents = Array.from(new Set(targets.map((t) => parentDir(t.path))))
     setDeleteTargets([])
-    setSelectedPaths(new Set())
 
     try {
       await runOptimisticDirMutation(
@@ -2254,11 +2159,19 @@ export const SftpPane = React.memo(function SftpPane({
               )
         }
       )
+      if (selectedPathsRef.current === selectedPaths) clearSelection()
       toast.success(
         targets.length === 1 ? `已删除 ${targets[0].name}` : `已批量删除 ${targets.length} 项`
       )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+      // 服务端逐项执行，失败前可能已经删除部分文件。重新核对可见的目录。
+      if (prevSessionRef.current !== sessionId) return
+      for (const parent of parents) {
+        if (parent === currentDirRef.current || expandedPathsRef.current[parent]) {
+          void loadDir(parent, { hidden, force: true, silent: true, reportError: true })
+        }
+      }
     }
   }
 
@@ -2451,6 +2364,10 @@ export const SftpPane = React.memo(function SftpPane({
       const fallbackRemote = getActiveRemoteDrag()
       setActiveRemoteDrag(null)
 
+      if (localDropRef.current && e.dataTransfer.types.includes(ARCSSH_LOCAL_DRAG_MIME)) {
+        localDropRef.current(e.dataTransfer.getData(ARCSSH_LOCAL_DRAG_MIME), targetDir)
+        return
+      }
       if (e.dataTransfer?.types.includes(ARCSSH_REMOTE_DRAG_MIME) || fallbackRemote) {
         const raw = e.dataTransfer?.getData(ARCSSH_REMOTE_DRAG_MIME)
         if (raw) {
@@ -2557,13 +2474,6 @@ export const SftpPane = React.memo(function SftpPane({
     },
     [toggleTreeExpand]
   )
-  const handleRowCopyPath = useCallback((p: string) => copyPaths([p]), [copyPaths])
-  const handleRowOpenEditor = useCallback(
-    (target: SftpEntry) => {
-      void openEntry(target, { preview: false })
-    },
-    [openEntry]
-  )
   const handleRowDownload = useCallback(
     (target: SftpEntry) => {
       void triggerDownloadEntries([target])
@@ -2572,11 +2482,15 @@ export const SftpPane = React.memo(function SftpPane({
   )
   const handleRowOpenMenuAtButton = useCallback(
     (rect: DOMRect, target: SftpEntry) => {
-      setSelectedPaths(new Set([target.path]))
-      anchorPathRef.current = target.path
-      clearSftpMenuTimers()
-      claimHoverMenu(sftpHoverMenuIdRef.current, () => {
-        clearSftpMenuTimers()
+      if (contextMenuRef.current?.entry?.path === target.path) {
+        closeSftpContextMenu()
+        return
+      }
+      if (!selectedPathsRef.current.has(target.path)) {
+        setSelectedPaths(new Set([target.path]))
+        anchorPathRef.current = target.path
+      }
+      claimHoverMenu(sftpMenuIdRef.current, () => {
         setContextMenu(null)
       })
       setContextMenu({
@@ -2592,7 +2506,7 @@ export const SftpPane = React.memo(function SftpPane({
         }
       })
     },
-    [clearSftpMenuTimers]
+    [closeSftpContextMenu]
   )
 
   useEffect(() => {
@@ -2607,17 +2521,14 @@ export const SftpPane = React.memo(function SftpPane({
     return () => ro.disconnect()
   }, [visible])
 
-  const isBottom = dockMode === 'bottom' && !isMobile
+  const compactDual = dualPane && paneWidth > 0 && paneWidth < 520
+  const isBottom = dockMode === 'bottom' && !isMobile && !compactDual
+  const showFilter = filterOpen || (compactDual && Boolean(filterText))
   const canClosePane = Boolean(onClosePane || onToggleDock || shellId)
-  const isNarrowBottom = isBottom && paneWidth > 0 && paneWidth < 760
+  const isNarrowBottom = isBottom && paneWidth < 640
   const isNarrowLeft = !isBottom && paneWidth > 0 && paneWidth < 292
-  const isCompactSelectionBar = !isBottom || (paneWidth > 0 && paneWidth < 520)
+  const multi = selectedEntries.length > 1
   const iconBtnCls = isMobile ? 'size-8' : ''
-
-  const currentSubDirNames = useMemo(() => {
-    const entries = peekCachedDir(sessionId, showHidden, currentDir) ?? []
-    return entries.filter((e) => e.isDir).map((e) => e.name)
-  }, [sessionId, showHidden, currentDir, cacheVersion])
 
   const breadcrumbBar = (
     <SftpBreadcrumbBar
@@ -2628,13 +2539,18 @@ export const SftpPane = React.memo(function SftpPane({
       isBottom={isBottom}
       visible={visible}
       pulseHighlight={revealDirPulse}
-      filterOpen={filterOpen}
+      filterOpen={Boolean(showFilter)}
       hasFilterText={Boolean(filterText)}
       recentPaths={historyRef.current.stack}
-      subDirNames={currentSubDirNames}
+      entries={peekCachedDir(sessionId, showHidden, currentDir)}
+      compact={compactDual ? paneWidth < 380 : isNarrowLeft && paneWidth < 240}
+      maxVisibleTail={isBottom ? (isNarrowBottom ? 2 : 4) : isNarrowLeft || compactDual ? 1 : 2}
       onNavigate={(p) => void navigateTo(p, { scrollTop: true, userInitiated: true })}
       onCdTerminal={cdInTerminal}
-      onToggleFilter={() => setFilterOpen((v) => !v)}
+      onToggleFilter={() => {
+        if (compactDual && showFilter) setFilterText('')
+        setFilterOpen(!showFilter)
+      }}
     />
   )
 
@@ -2680,17 +2596,6 @@ export const SftpPane = React.memo(function SftpPane({
       disabled: !historyNav.canBack,
       onClick: () => goHistory(-1)
     },
-    ...(isBottom && !isMobile && !isNarrowBottom
-      ? [
-          {
-            key: 'forward',
-            tip: '前进',
-            icon: <ArrowRight className="size-3.5" />,
-            disabled: !historyNav.canForward,
-            onClick: () => goHistory(1)
-          }
-        ]
-      : []),
     {
       key: 'up',
       tip: '上级目录',
@@ -2698,47 +2603,298 @@ export const SftpPane = React.memo(function SftpPane({
       disabled: isAtRootDir,
       onClick: () =>
         void navigateTo(parentDir(currentDir), { scrollTop: true, userInitiated: true })
-    },
-    {
-      key: 'home',
-      tip: `家目录 (${homeDir})`,
-      icon: <Home className="size-3.5" />,
-      disabled: false,
-      onClick: () => void navigateTo(homeDir, { scrollTop: true, userInitiated: true })
     }
   ]
+  const showFollow = !relayAction && !isNarrowBottom
+  const fileActions = (
+    <div role="group" aria-label="文件列表操作" className="flex shrink-0 items-center gap-0.5">
+      {relayAction && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={relayAction.label}
+                className={iconBtnCls}
+                disabled={relayAction.disabled || selectedEntries.length !== 1}
+                aria-description={selectedEntries.length === 1 ? relayAction.destination : '仅支持单选'}
+                onClick={() => relayAction.onRelay(selectedEntries[0])}
+              >
+                <ArrowLeftRight className="size-3.5" />
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {selectedEntries.length !== 1 && '仅支持单选 · '}
+            {relayAction.label}
+            {relayAction.destination && ' · ' + relayAction.destination}
+          </TooltipContent>
+        </Tooltip>
+      )}
 
-  const sharedToolButtons = [
-    {
-      key: 'mkfile',
-      tip: '新建文件',
-      icon: <FilePlus className="size-3.5" />,
-      onClick: () => openPrompt('mkfile', null)
-    },
-    {
-      key: 'mkdir',
-      tip: '新建目录',
-      icon: <FolderPlus className="size-3.5" />,
-      onClick: () => openPrompt('mkdir', null)
-    },
-    {
-      key: 'refresh',
-      tip: '刷新目录',
-      icon: <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />,
-      onClick: () => void loadDir(currentDir, { force: true })
-    },
-    {
-      key: 'hidden',
-      tip: showHidden ? '隐藏点文件' : '显示隐藏文件',
-      pressed: showHidden,
-      icon: showHidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />,
-      onClick: toggleShowHidden
-    }
-  ]
+      {multi && (
+        <>
+          <Button
+            size="xs"
+            title={`下载选中 ${selectedEntries.length} 项`}
+            aria-label={`下载选中 ${selectedEntries.length} 项`}
+            onClick={() => void triggerDownloadEntries(selectedEntries)}
+            className="gap-1 px-1.5 tabular-nums"
+          >
+            <Download className="size-3.5" />
+            <span className="hidden @min-[370px]/files:inline">下载选中</span>
+            <span>({selectedEntries.length})</span>
+          </Button>
+          <ToolbarIconButton
+            tip="删除选中"
+            className="text-danger hover:text-danger"
+            icon={<Trash2 className="size-3.5" />}
+            onClick={() => setDeleteTargets(selectedEntries)}
+          />
+          <ToolbarIconButton tip="取消选中" icon={<X className="size-3.5" />} onClick={clearSelection} />
+        </>
+      )}
+      <div className={multi ? 'hidden' : 'contents'}>
+        {showFollow && (
+          <ToolbarIconButton
+            tip={
+              followCwd
+                ? '跟随终端目录：已开启（点击关闭）'
+                : '跟随终端目录：已关闭（点击开启并同步）'
+            }
+            ariaLabel={followCwd ? '跟随终端目录：已开启' : '跟随终端目录：已关闭'}
+            pressed={followCwd}
+            icon={<Link2 className="size-3.5" />}
+            className={cn(iconBtnCls, followCwd && 'ring-1 ring-brand/25')}
+            onClick={handleToggleFollowCwd}
+          />
+        )}
+        <ToolbarIconButton
+          tip="刷新目录"
+          icon={<RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />}
+          className={iconBtnCls}
+          onClick={() => void loadDir(currentDir, { force: true })}
+        />
+        {isBottom && (
+          <ToolbarIconButton
+            tip="上传文件"
+            icon={<Upload className="size-3.5" />}
+            onClick={() => void triggerUpload(currentDir)}
+          />
+        )}
+        <TransferManagerPopover
+          sessionId={sessionId}
+          open={transferManagerOpen}
+          onOpenChange={setTransferManagerOpen}
+          onLocateDir={handleLocateTransferDir}
+          iconBtnCls={iconBtnCls}
+          align={isBottom ? 'end' : 'start'}
+        />
+      </div>
 
-  const visibleLeftToolButtons = isNarrowLeft
-    ? sharedToolButtons.filter((b) => b.key === 'refresh')
-    : sharedToolButtons
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label="更多文件操作"
+            title="更多文件操作"
+            className={iconBtnCls}
+          >
+            <MoreHorizontal className="size-3.5" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-44">
+          {multi && (
+            <>
+              {!isLocalSession && (
+                <>
+                  <DropdownMenuItem onClick={() => openCompressPrompt(selectedEntries)}>
+                    <Archive />
+                    压缩选中
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setChmodTargets(selectedEntries)}>
+                    <Shield />
+                    修改权限
+                  </DropdownMenuItem>
+                </>
+              )}
+              <DropdownMenuItem onClick={() => void loadDir(currentDir, { force: true })}>
+                <RefreshCw />
+                刷新目录
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          )}
+          {(!isBottom || multi) && (
+            <DropdownMenuItem onClick={() => void triggerUpload(currentDir)}>
+              <Upload />
+              <span>上传文件</span>
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem onClick={() => void triggerUploadDirectory(currentDir)}>
+            <FolderInput />
+            <span>上传文件夹</span>
+          </DropdownMenuItem>
+          {!multi && (
+            <DropdownMenuItem
+              disabled={selectedEntries.length === 0}
+              onClick={() => void triggerDownloadEntries(selectedEntries)}
+            >
+              <Download />
+              <span>下载选中</span>
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => openPrompt('mkfile', null)}>
+            <FilePlus />
+            <span>新建文件</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => openPrompt('mkdir', null)}>
+            <FolderPlus />
+            <span>新建目录</span>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {(!showFollow || multi) && (
+            <DropdownMenuCheckboxItem checked={followCwd} onCheckedChange={handleToggleFollowCwd}>
+              跟随终端目录
+            </DropdownMenuCheckboxItem>
+          )}
+          <DropdownMenuItem onClick={() => void syncFromTerminalCwd()}>
+            <Crosshair />
+            <span>同步终端目录</span>
+          </DropdownMenuItem>
+
+          <DropdownMenuSeparator />
+
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <CornerLeftUp />
+              <span>目录导航</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="w-40">
+              <DropdownMenuItem disabled={!historyNav.canBack} onClick={() => goHistory(-1)}>
+                <ArrowLeft />
+                <span>后退目录</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!historyNav.canForward}
+                onClick={() => goHistory(1)}
+              >
+                <ArrowRight />
+                <span>前进目录</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={isAtRootDir}
+                onClick={() =>
+                  void navigateTo(parentDir(currentDir), {
+                    scrollTop: true,
+                    userInitiated: true
+                  })
+                }
+              >
+                <CornerLeftUp />
+                <span>上级目录</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() =>
+                  void navigateTo(homeDir, { scrollTop: true, userInitiated: true })
+                }
+              >
+                <Home />
+                <span>回到家目录</span>
+              </DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <ArrowUpDown />
+              <span>视图与排序</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="w-44">
+              {dockMode !== 'bottom' && !isMobile && (
+                <>
+                  <DropdownMenuRadioGroup
+                    value={viewMode}
+                    onValueChange={(v) => setViewMode(v as 'tree' | 'list')}
+                  >
+                    <DropdownMenuRadioItem value="tree">
+                      <FolderTree className="mr-1.5 inline size-3.5 text-muted-foreground" />
+                      <span>树形视图</span>
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="list">
+                      <List className="mr-1.5 inline size-3.5 text-muted-foreground" />
+                      <span>列表视图</span>
+                    </DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                  <DropdownMenuSeparator />
+                </>
+              )}
+              <DropdownMenuCheckboxItem
+                checked={showHidden}
+                onCheckedChange={toggleShowHidden}
+              >
+                <span>显示隐藏文件</span>
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuSeparator />
+              {(['name', 'modTime', 'size', 'perm'] as SortField[]).map((field) => {
+                const active = sortField === field
+                return (
+                  <DropdownMenuItem key={field} onClick={() => toggleSort(field)}>
+                    <Check
+                      className={cn('size-3.5', active ? 'text-brand' : 'opacity-0')}
+                    />
+                    <span className="flex-1">按{SORT_LABELS[field]}</span>
+                    {active &&
+                      (sortOrder === 'asc' ? (
+                        <ArrowUp className="size-3 text-muted-foreground" />
+                      ) : (
+                        <ArrowDown className="size-3 text-muted-foreground" />
+                      ))}
+                  </DropdownMenuItem>
+                )
+              })}
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup
+                value={filenameEncoding}
+                onValueChange={(next) => {
+                  if (next !== filenameEncoding) void handleToggleFilenameEncoding()
+                }}
+              >
+                <DropdownMenuRadioItem value="utf-8">
+                  <span>编码 UTF-8</span>
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="gb18030">
+                  <span>编码 GB18030</span>
+                </DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+
+          <DropdownMenuSeparator />
+
+          <DropdownMenuItem onClick={() => useUiStore.getState().setGlobalTransferOpen(true)}>
+            <ArrowLeftRight />
+            <span>全局传输中心</span>
+          </DropdownMenuItem>
+          {onToggleDock && !isMobile && (
+            <DropdownMenuItem onClick={onToggleDock}>
+              {isBottom ? <PanelLeft /> : <PanelBottom />}
+              <span>{isBottom ? '切换到左侧边栏' : '切换到底部宽表'}</span>
+            </DropdownMenuItem>
+          )}
+          {canClosePane && (
+            <DropdownMenuItem onClick={closePane}>
+              <X />
+              <span>收起文件栏</span>
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  )
 
   return (
     <div
@@ -2747,13 +2903,18 @@ export const SftpPane = React.memo(function SftpPane({
       data-sftp-drop-session={sessionId}
       data-sftp-drop-dir={currentDir}
       className={cn(
-        'arc-slide-in-left relative flex h-full w-full flex-col overflow-hidden bg-surface-1',
+        '@container/files arc-slide-in-left relative flex h-full w-full flex-col overflow-hidden bg-surface-1',
         dragOver && 'wails-drop-target-active'
       )}
       onDragOver={(e) => {
         const isRemote = e.dataTransfer?.types.includes(ARCSSH_REMOTE_DRAG_MIME)
         const isFiles = e.dataTransfer?.types.includes('Files')
-        if (!isFiles && !isRemote) return
+        const isLocal = onLocalDrop && e.dataTransfer.types.includes(ARCSSH_LOCAL_DRAG_MIME)
+        if (!isFiles && !isRemote && !isLocal) return
+        if (isLocal) {
+          const target = (e.target as Element).closest<HTMLElement>('[data-sftp-drop-dir]')
+          setDropHoverDir(target && target !== e.currentTarget ? target.dataset.sftpDropDir || null : null)
+        }
         if (isRemote) {
           const active = getActiveRemoteDrag()
           if (active && active.sessionId === sessionId) return
@@ -2793,9 +2954,9 @@ export const SftpPane = React.memo(function SftpPane({
               <Input
                 ref={bottomFilterInputRef}
                 value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
+                onChange={(e) => changeFilter(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape' && filterText) {
+                  if (e.key === 'Escape' && filterText && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     e.stopPropagation()
                     setFilterText('')
@@ -2824,434 +2985,46 @@ export const SftpPane = React.memo(function SftpPane({
               )}
             </div>
 
-            <div className="flex items-center gap-0.5">
-              {!isNarrowBottom && (
-                <>
-                  <ToolbarIconButton
-                    tip={
-                      followCwd
-                        ? '跟随终端目录：已开启（点击关闭）'
-                        : '跟随终端目录：已关闭（点击开启并同步）'
-                    }
-                    ariaLabel={followCwd ? '跟随终端目录：已开启' : '跟随终端目录：已关闭'}
-                    pressed={followCwd}
-                    icon={<Link2 className="size-3.5" />}
-                    className={cn(iconBtnCls, followCwd && 'ring-1 ring-brand/25')}
-                    onClick={handleToggleFollowCwd}
-                  />
-                  <ToolbarIconButton
-                    tip="同步终端目录"
-                    icon={<Crosshair className="size-3.5" />}
-                    className={iconBtnCls}
-                    onClick={() => void syncFromTerminalCwd()}
-                  />
-                  {sharedToolButtons.map((btn) => (
-                    <ToolbarIconButton
-                      key={btn.key}
-                      tip={btn.tip}
-                      icon={btn.icon}
-                      pressed={btn.pressed}
-                      className={iconBtnCls}
-                      onClick={btn.onClick}
-                    />
-                  ))}
-                  <ToolbarIconButton
-                    tip="上传文件"
-                    icon={<Upload className="size-3.5" />}
-                    className={iconBtnCls}
-                    onClick={() => void triggerUpload(currentDir)}
-                  />
-                  <ToolbarIconButton
-                    tip="上传文件夹"
-                    icon={<FolderInput className="size-3.5" />}
-                    className={iconBtnCls}
-                    onClick={() => void triggerUploadDirectory(currentDir)}
-                  />
-                </>
-              )}
-
-              {isNarrowBottom && (
-                <>
-                  <ToolbarIconButton
-                    tip="刷新目录"
-                    icon={<RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />}
-                    className={iconBtnCls}
-                    onClick={() => void loadDir(currentDir, { force: true })}
-                  />
-                  <ToolbarIconButton
-                    tip="上传文件"
-                    icon={<Upload className="size-3.5" />}
-                    className={iconBtnCls}
-                    onClick={() => void triggerUpload(currentDir)}
-                  />
-                </>
-              )}
-
-              <TransferManagerPopover
-                sessionId={sessionId}
-                open={transferManagerOpen}
-                onOpenChange={setTransferManagerOpen}
-                onLocateDir={handleLocateTransferDir}
-                iconBtnCls={iconBtnCls}
-                align="end"
-              />
-
-              {isNarrowBottom && (
-                <DropdownMenu openOnHover>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label="更多操作"
-                      className={iconBtnCls}
-                    >
-                      <MoreHorizontal className="size-3.5" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-44">
-                    <DropdownMenuItem onClick={() => openPrompt('mkfile', null)}>
-                      <FilePlus />
-                      <span>新建文件</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => openPrompt('mkdir', null)}>
-                      <FolderPlus />
-                      <span>新建目录</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => void triggerUploadDirectory(currentDir)}>
-                      <FolderInput />
-                      <span>上传文件夹</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={toggleShowHidden}>
-                      {showHidden ? <Eye /> : <EyeOff />}
-                      <span>{showHidden ? '隐藏点文件' : '显示隐藏文件'}</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      disabled={!historyNav.canForward}
-                      onClick={() => goHistory(1)}
-                    >
-                      <ArrowRight />
-                      <span>前进目录</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={handleToggleFollowCwd}>
-                      <Link2 />
-                      <span className="flex-1">跟随终端目录</span>
-                      <Check className={cn('size-3.5', followCwd ? 'text-brand' : 'opacity-0')} />
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => void syncFromTerminalCwd()}>
-                      <Crosshair />
-                      <span>同步终端目录</span>
-                    </DropdownMenuItem>
-                    {onToggleDock && !isMobile && (
-                      <>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem onClick={onToggleDock}>
-                          <PanelLeft />
-                          <span>切换到左侧边栏</span>
-                        </DropdownMenuItem>
-                      </>
-                    )}
-                    {canClosePane && (
-                      <DropdownMenuItem onClick={closePane}>
-                        <X />
-                        <span>收起文件栏</span>
-                      </DropdownMenuItem>
-                    )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
-
-              {!isNarrowBottom && onToggleDock && !isMobile && (
-                <ToolbarIconButton
-                  tip="切换到左侧边栏"
-                  icon={<PanelLeft className="size-3.5" />}
-                  className={iconBtnCls}
-                  onClick={onToggleDock}
-                />
-              )}
-              {!isNarrowBottom && canClosePane && (
-                <ToolbarIconButton
-                  tip="收起文件栏"
-                  icon={<X className="size-3" />}
-                  className={iconBtnCls}
-                  onClick={closePane}
-                />
-              )}
-            </div>
+            {fileActions}
           </div>
         </div>
       ) : (
         <div className="shrink-0 border-b border-line-subtle bg-surface-1">
-          <div className="flex h-9 items-center justify-between gap-2 px-2.5">
-            <div className="flex min-w-0 shrink-0 items-center gap-1.5 whitespace-nowrap">
-              <Folder className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="shrink-0 whitespace-nowrap text-base font-medium text-foreground">
-                文件
-              </span>
-              <span className="shrink-0 whitespace-nowrap font-mono text-[11px] leading-none text-subtle-foreground tabular-nums">
-                {entryCount}
-              </span>
-            </div>
+          <div className="flex h-9 items-center justify-between gap-1 px-2">
+            {compactDual ? breadcrumbBar : (
+              <div className={cn('flex min-w-0 items-center gap-1.5 whitespace-nowrap', multi && isNarrowLeft && 'invisible')}>
+                {paneWidth >= 220 && <Folder className="size-3.5 shrink-0 text-muted-foreground" />}
+                <span className="shrink-0 whitespace-nowrap text-base font-medium text-foreground">
+                  文件
+                </span>
+                <span className="truncate font-mono text-[11px] leading-none text-subtle-foreground tabular-nums">
+                  {entryCount}
+                </span>
+              </div>
+            )}
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              {relayAction && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="inline-flex">
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={relayAction.label}
-                        className={iconBtnCls}
-                        disabled={relayAction.disabled || selectedEntries.length === 0}
-                        onClick={() => {
-                          const target = selectedEntries[0]
-                          if (target) relayAction.onRelay(target)
-                          else toast.info('请先选择要传输的条目')
-                        }}
-                      >
-                        <ArrowLeftRight className="size-3.5" />
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>{relayAction.label}</TooltipContent>
-                </Tooltip>
-              )}
-
-              <ToolbarIconButton
-                tip={
-                  followCwd
-                    ? '跟随终端目录：已开启（点击关闭）'
-                    : '跟随终端目录：已关闭（点击开启并同步）'
-                }
-                ariaLabel={followCwd ? '跟随终端目录：已开启' : '跟随终端目录：已关闭'}
-                pressed={followCwd}
-                icon={<Link2 className="size-3.5" />}
-                className={cn(iconBtnCls, followCwd && 'ring-1 ring-brand/25')}
-                onClick={handleToggleFollowCwd}
-              />
-
-              {visibleLeftToolButtons.map((btn) => (
-                <ToolbarIconButton
-                  key={btn.key}
-                  tip={btn.tip}
-                  icon={btn.icon}
-                  pressed={btn.pressed}
-                  className={iconBtnCls}
-                  onClick={btn.onClick}
-                />
-              ))}
-
-              <TransferManagerPopover
-                sessionId={sessionId}
-                open={transferManagerOpen}
-                onOpenChange={setTransferManagerOpen}
-                onLocateDir={handleLocateTransferDir}
-                iconBtnCls={iconBtnCls}
-                align="start"
-              />
-
-              <DropdownMenu openOnHover>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="更多操作"
-                    className={iconBtnCls}
-                  >
-                    <MoreHorizontal className="size-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-44">
-                  <DropdownMenuItem onClick={() => void triggerUpload(currentDir)}>
-                    <Upload />
-                    <span>上传文件</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void triggerUploadDirectory(currentDir)}>
-                    <FolderInput />
-                    <span>上传文件夹</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    disabled={selectedEntries.length === 0}
-                    onClick={() => void triggerDownloadEntries(selectedEntries)}
-                  >
-                    <Download />
-                    <span>下载选中</span>
-                  </DropdownMenuItem>
-                  {relayAction && (
-                    <DropdownMenuItem
-                      disabled={relayAction.disabled || selectedEntries.length === 0}
-                      onClick={() => {
-                        const target = selectedEntries[0]
-                        if (target) relayAction.onRelay(target)
-                      }}
-                    >
-                      <ArrowLeftRight />
-                      <span className="truncate">{relayAction.label}</span>
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuItem onClick={() => openPrompt('mkfile', null)}>
-                    <FilePlus />
-                    <span>新建文件</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => openPrompt('mkdir', null)}>
-                    <FolderPlus />
-                    <span>新建目录</span>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void syncFromTerminalCwd()}>
-                    <Crosshair />
-                    <span>同步终端目录</span>
-                  </DropdownMenuItem>
-
-                  <DropdownMenuSeparator />
-
-                  <DropdownMenuSub>
-                    <DropdownMenuSubTrigger>
-                      <CornerLeftUp />
-                      <span>目录导航</span>
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="w-40">
-                      <DropdownMenuItem disabled={!historyNav.canBack} onClick={() => goHistory(-1)}>
-                        <ArrowLeft />
-                        <span>后退目录</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={!historyNav.canForward}
-                        onClick={() => goHistory(1)}
-                      >
-                        <ArrowRight />
-                        <span>前进目录</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={isAtRootDir}
-                        onClick={() =>
-                          void navigateTo(parentDir(currentDir), {
-                            scrollTop: true,
-                            userInitiated: true
-                          })
-                        }
-                      >
-                        <CornerLeftUp />
-                        <span>上级目录</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() =>
-                          void navigateTo(homeDir, { scrollTop: true, userInitiated: true })
-                        }
-                      >
-                        <Home />
-                        <span>回到家目录</span>
-                      </DropdownMenuItem>
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
-
-                  <DropdownMenuSub>
-                    <DropdownMenuSubTrigger>
-                      <ArrowUpDown />
-                      <span>视图与排序</span>
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="w-44">
-                      {!isMobile && (
-                        <>
-                          <DropdownMenuRadioGroup
-                            value={viewMode}
-                            onValueChange={(v) => setViewMode(v as 'tree' | 'list')}
-                          >
-                            <DropdownMenuRadioItem value="tree">
-                              <FolderTree className="mr-1.5 inline size-3.5 text-muted-foreground" />
-                              <span>树形视图</span>
-                            </DropdownMenuRadioItem>
-                            <DropdownMenuRadioItem value="list">
-                              <List className="mr-1.5 inline size-3.5 text-muted-foreground" />
-                              <span>列表视图</span>
-                            </DropdownMenuRadioItem>
-                          </DropdownMenuRadioGroup>
-                          <DropdownMenuSeparator />
-                        </>
-                      )}
-                      <DropdownMenuCheckboxItem
-                        checked={showHidden}
-                        onCheckedChange={toggleShowHidden}
-                      >
-                        <span>显示隐藏文件</span>
-                      </DropdownMenuCheckboxItem>
-                      <DropdownMenuSeparator />
-                      {(['name', 'modTime', 'size', 'perm'] as SortField[]).map((field) => {
-                        const active = sortField === field
-                        return (
-                          <DropdownMenuItem key={field} onClick={() => toggleSort(field)}>
-                            <Check
-                              className={cn('size-3.5', active ? 'text-brand' : 'opacity-0')}
-                            />
-                            <span className="flex-1">按{SORT_LABELS[field]}</span>
-                            {active &&
-                              (sortOrder === 'asc' ? (
-                                <ArrowUp className="size-3 text-muted-foreground" />
-                              ) : (
-                                <ArrowDown className="size-3 text-muted-foreground" />
-                              ))}
-                          </DropdownMenuItem>
-                        )
-                      })}
-                      <DropdownMenuSeparator />
-                      <DropdownMenuRadioGroup
-                        value={filenameEncoding}
-                        onValueChange={(next) => {
-                          if (next !== filenameEncoding) void handleToggleFilenameEncoding()
-                        }}
-                      >
-                        <DropdownMenuRadioItem value="utf-8">
-                          <span>编码 UTF-8</span>
-                        </DropdownMenuRadioItem>
-                        <DropdownMenuRadioItem value="gb18030">
-                          <span>编码 GB18030</span>
-                        </DropdownMenuRadioItem>
-                      </DropdownMenuRadioGroup>
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
-
-                  <DropdownMenuSeparator />
-
-                  <DropdownMenuItem onClick={() => useUiStore.getState().setGlobalTransferOpen(true)}>
-                    <ArrowLeftRight />
-                    <span>全局传输中心</span>
-                  </DropdownMenuItem>
-                  {onToggleDock && !isMobile && (
-                    <DropdownMenuItem onClick={onToggleDock}>
-                      <PanelBottom />
-                      <span>切换到底部宽表</span>
-                    </DropdownMenuItem>
-                  )}
-                  {canClosePane && (
-                    <DropdownMenuItem onClick={closePane}>
-                      <X />
-                      <span>收起文件栏</span>
-                    </DropdownMenuItem>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
+            {fileActions}
           </div>
 
-          <div className="flex items-center px-2.5 pb-2">{breadcrumbBar}</div>
+          {!compactDual && <div className="flex items-center px-2.5 pb-2">{breadcrumbBar}</div>}
 
-          {filterOpen && (
+          {showFilter && (
             <div className="px-2 pb-2">
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle-foreground" />
                 <Input
                   ref={leftFilterInputRef}
                   value={filterText}
-                  onChange={(e) => setFilterText(e.target.value)}
+                  onChange={(e) => changeFilter(e.target.value)}
                   placeholder="筛选文件名"
                   autoFocus
                   className="pl-7 pr-6 text-sm"
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
                       e.preventDefault()
                       e.stopPropagation()
-                      setFilterText('')
-                      setFilterOpen(false)
+                      if (filterText) changeFilter('')
+                      else setFilterOpen(false)
                     }
                   }}
                 />
@@ -3280,7 +3053,10 @@ export const SftpPane = React.memo(function SftpPane({
       )}
 
       {dragOver && !dropHoverDir && (
-        <div className="mx-2 mt-1.5 flex shrink-0 items-center justify-between gap-2 rounded-md bg-selected px-2.5 py-1 text-xs text-foreground">
+        <div className={cn(
+          'mx-2 mt-1.5 flex shrink-0 items-center justify-between gap-2 rounded-md bg-selected px-2.5 py-1 text-xs text-foreground',
+          dualPane && 'pointer-events-none absolute inset-x-0 top-0 z-10'
+        )}>
           <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
             {dragMode === 'relay' ? (
               <ArrowLeftRight className="size-3.5 shrink-0 text-brand" />
@@ -3294,92 +3070,15 @@ export const SftpPane = React.memo(function SftpPane({
         </div>
       )}
 
-      {selectedEntries.length > 1 && (
-        <div className="mx-2 mt-1.5 flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-md border border-line-subtle bg-surface-2 px-2 py-1 text-xs">
-          <span className="shrink-0 whitespace-nowrap font-medium text-foreground tabular-nums">
-            已选 {selectedEntries.length} 项
-          </span>
-          {isCompactSelectionBar ? (
-            <div className="flex flex-wrap items-center gap-0.5">
-              <ToolbarIconButton
-                tip={`下载选中 (${selectedEntries.length})`}
-                ariaLabel={`下载选中 ${selectedEntries.length} 项`}
-                icon={<Download className="size-3.5" />}
-                onClick={() => void triggerDownloadEntries(selectedEntries)}
-              />
-              <ToolbarIconButton
-                tip="压缩选中"
-                ariaLabel="压缩选中"
-                icon={<Archive className="size-3.5" />}
-                onClick={() => openCompressPrompt(selectedEntries)}
-              />
-              <ToolbarIconButton
-                tip="修改权限"
-                ariaLabel="修改权限"
-                icon={<Shield className="size-3.5" />}
-                onClick={() => setChmodTargets(selectedEntries)}
-              />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon-xs"
-                    variant="destructive-ghost"
-                    aria-label="删除选中"
-                    onClick={() => setDeleteTargets(selectedEntries)}
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>删除选中</TooltipContent>
-              </Tooltip>
-              <ToolbarIconButton
-                tip="取消选中"
-                ariaLabel="取消选中"
-                icon={<X className="size-3.5" />}
-                onClick={() => setSelectedPaths(new Set())}
-              />
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-1">
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => void triggerDownloadEntries(selectedEntries)}
-              >
-                <Download className="size-3.5" />
-                <span>下载({selectedEntries.length})</span>
-              </Button>
-              <Button size="xs" variant="secondary" onClick={() => openCompressPrompt(selectedEntries)}>
-                <Archive className="size-3.5" />
-                <span>压缩</span>
-              </Button>
-              <Button size="xs" variant="secondary" onClick={() => setChmodTargets(selectedEntries)}>
-                <Shield className="size-3.5" />
-                <span>改权限</span>
-              </Button>
-              <Button
-                size="xs"
-                variant="destructive-outline"
-                onClick={() => setDeleteTargets(selectedEntries)}
-              >
-                <Trash2 className="size-3.5" />
-                <span>删除</span>
-              </Button>
-              <Button variant="secondary" size="xs" onClick={() => setSelectedPaths(new Set())}>
-                取消
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
-
       <div
         ref={scrollParentRef}
         tabIndex={0}
+        role="group"
+        aria-label={isLocalSession ? '本地文件列表' : '远端文件列表'}
         style={
           isBottom
             ? ({
-                '--sftp-bottom-cols': `minmax(${bottomColWidths[0]}px, 1fr) ${bottomColWidths[1]}px ${bottomColWidths[2]}px ${bottomColWidths[3]}px 88px`
+                '--sftp-bottom-cols': `minmax(${bottomColWidths[0]}px, 1fr) ${bottomColWidths[1]}px ${bottomColWidths[2]}px ${bottomColWidths[3]}px 56px`
               } as CSSProperties)
             : undefined
         }
@@ -3387,16 +3086,14 @@ export const SftpPane = React.memo(function SftpPane({
         onScroll={handleScrollPrefetch}
         onContextMenu={(e) => {
           e.preventDefault()
-          clearSftpMenuTimers()
-          claimHoverMenu(sftpHoverMenuIdRef.current, () => {
-            clearSftpMenuTimers()
+          claimHoverMenu(sftpMenuIdRef.current, () => {
             setContextMenu(null)
           })
           setContextMenu({ x: e.clientX, y: e.clientY, entry: null, source: 'context' })
         }}
         onClick={(e) => {
           if (e.target === e.currentTarget && selectedPaths.size > 0) {
-            setSelectedPaths(new Set())
+            clearSelection()
           }
         }}
         className={cn(
@@ -3415,7 +3112,7 @@ export const SftpPane = React.memo(function SftpPane({
           <div
             style={{
               gridTemplateColumns:
-                'var(--sftp-bottom-cols, minmax(160px, 1fr) 76px 124px 64px 88px)'
+                'var(--sftp-bottom-cols, minmax(160px, 1fr) 76px 124px 64px 56px)'
             }}
             className="sticky top-0 z-10 grid h-8 min-w-[520px] items-center gap-2 border-b border-line-subtle bg-surface-1 px-3"
           >
@@ -3457,51 +3154,32 @@ export const SftpPane = React.memo(function SftpPane({
           </div>
         )}
 
-        {!isAtRootDir && !deferredFilter.trim() && isBottom && (
-          <div
-            role="button"
-            tabIndex={0}
-            title={`上级目录 (${parentDir(currentDir)})`}
-            style={{
-              height: 'var(--sftp-row-height)',
-              gridTemplateColumns:
-                'var(--sftp-bottom-cols, minmax(160px, 1fr) 76px 124px 64px 88px)'
-            }}
-            onClick={() =>
-              void navigateTo(parentDir(currentDir), { scrollTop: true, userInitiated: true })
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                void navigateTo(parentDir(currentDir), { scrollTop: true, userInitiated: true })
-              }
-            }}
-            className="mx-1.5 mt-1 grid min-w-[520px] cursor-pointer items-center gap-2 rounded-md px-2 text-base text-muted-foreground transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground"
-          >
-            <div className="flex min-w-0 items-center gap-1.5">
-              <CornerLeftUp className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="font-mono text-sm font-medium">..</span>
-            </div>
-            <span className="pr-2 text-right font-mono text-xs text-subtle-foreground tabular-nums">--</span>
-            <span className="pl-1 text-left font-mono text-xs text-subtle-foreground tabular-nums">--</span>
-            <span className="text-center font-mono text-xs text-subtle-foreground tabular-nums">--</span>
-            <span />
+        {loadError ? (
+          <div data-sftp-load-error role="alert" className="flex min-h-32 flex-col items-center justify-center gap-2 px-4 py-5 text-center">
+            <Folder className="size-6 text-warning" />
+            <div className="text-sm font-medium text-foreground">{isZh ? '无法读取目录' : 'Cannot open folder'}</div>
+            <div className="max-w-full text-sm break-words text-muted-foreground [overflow-wrap:anywhere]">{loadError.message}</div>
+            <Button variant="secondary" size="sm" onClick={() => void loadDir(currentDir, { force: true })}>
+              <RefreshCw className="size-3.5" />
+              {isZh ? '重试' : 'Retry'}
+            </Button>
           </div>
-        )}
-
-        {displayRows.length === 0 ? (
-          <div className="flex h-full min-h-20 items-center justify-center text-sm text-muted-foreground">
-            {isInitialEmptyLoading
-              ? '读取目录中...'
-              : deferredFilter.trim()
-                ? '无匹配文件'
-                : hasCurrentDirCache
-                  ? '空目录'
-                  : '读取目录中...'}
+        ) : displayRows.length === 0 ? (
+          <div className="flex min-h-24 flex-col items-center justify-center gap-2 px-3 py-4 text-sm text-muted-foreground">
+            {!hasCurrentDirCache ? (
+              isZh ? '读取目录中…' : 'Loading folder…'
+            ) : filtering ? (
+              <>
+                <span>{isZh ? '没有匹配的文件' : 'No matching files'}</span>
+                <Button variant="secondary" size="sm" onClick={() => setFilterText('')}>
+                  {isZh ? '清除筛选' : 'Clear filter'}
+                </Button>
+              </>
+            ) : isZh ? '空目录' : 'Empty folder'}
           </div>
         ) : (
           <div
-            key={renderedDir}
+            key={currentDir}
             className={cn(
               'arc-dir-swap',
               isBottom && 'min-w-[520px]',
@@ -3532,12 +3210,14 @@ export const SftpPane = React.memo(function SftpPane({
                 <SftpEntryRow
                   key={row.key}
                   sessionId={sessionId}
+                  index={vRow.index}
                   entry={entry}
                   depth={depth}
                   expanded={expanded}
                   isLoadingChildren={isLoadingChildren}
                   startY={vRow.start}
                   isBottom={isBottom}
+                  touchActions={isMobile || touchDevice}
                   isMobile={isMobile}
                   effectiveViewMode={effectiveViewMode}
                   isSelected={selectedPaths.has(entry.path)}
@@ -3553,14 +3233,9 @@ export const SftpPane = React.memo(function SftpPane({
                   onContextMenu={handleRowContextMenu}
                   onToggleExpand={handleRowToggleExpand}
                   onCdTerminal={cdInTerminal}
-                  onCopyPath={handleRowCopyPath}
-                  onOpenEditor={handleRowOpenEditor}
                   onDownload={handleRowDownload}
                   onOpenContextMenuAtButton={handleRowOpenMenuAtButton}
                   isMenuOpen={contextMenu?.entry?.path === entry.path}
-                  onHoverContextMenuEnter={handleHoverSftpMenuEnter}
-                  onHoverContextMenuLeave={handleHoverSftpMenuLeave}
-                  onClickContextMenuAtButton={handleClickSftpMenu}
                   onHoverPrefetchDir={handleHoverPrefetchDir}
                 />
               )
@@ -3583,8 +3258,6 @@ export const SftpPane = React.memo(function SftpPane({
         relayAction={relayAction}
         detectedEditors={detectedEditors}
         onClose={closeSftpContextMenu}
-        onMenuPointerEnter={handleSftpMenuPointerEnter}
-        onMenuPointerLeave={handleSftpMenuPointerLeave}
         onOpenFile={(target) => {
           if (isLocalSessionRef.current) {
             toast.info(
@@ -3745,15 +3418,17 @@ export const SftpPane = React.memo(function SftpPane({
           if (!open) setDeleteTargets([])
         }}
         tone="danger"
-        title={deleteTargets.length > 1 ? `删除 ${deleteTargets.length} 项` : '删除远程文件'}
+        title={deleteTargets.length > 1 ? `删除 ${deleteTargets.length} 个${isLocalSession ? '本机' : '远端'}项目？` : isLocalSession ? '删除本机项目' : '删除远程文件'}
         description={(() => {
           const isProd = Boolean(hostSummary?.isProduction)
-          const hostLabel = session?.hostName || hostSummary?.name || session?.host || ''
+          const host = session?.host || ''
+          const name = session?.hostName || hostSummary?.name
+          const hostLabel = name && name !== host ? name : formatHostAddress(host, undefined, privacyMask)
           const detailText =
             deleteTargets.length === 1
               ? `删除「${deleteTargets[0].path}」${deleteTargets[0].isDir ? '及全部子项' : ''}后不可恢复。`
-              : `删除已选 ${deleteTargets.length} 个条目后不可恢复。`
-          if (!isProd) return detailText
+              : '选中的文件和目录将永久删除。'
+          if (!isProd) return <p className="max-h-[25dvh] overflow-auto break-all whitespace-pre-wrap">{detailText}</p>
           return (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -3764,13 +3439,15 @@ export const SftpPane = React.memo(function SftpPane({
                   {hostLabel || '生产主机'}
                 </span>
               </div>
-              <p>{detailText}</p>
+              <p className="max-h-[25dvh] overflow-auto break-all whitespace-pre-wrap">{detailText}</p>
             </div>
           )
         })()}
         confirmText="确认删除"
         onConfirm={executeDelete}
-      />
+      >
+        {deleteTargets.length > 1 && <FileDeleteList entries={deleteTargets} remote={!isLocalSession} />}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={overwriteConfirm !== null}

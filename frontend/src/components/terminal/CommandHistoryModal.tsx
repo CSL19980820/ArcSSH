@@ -14,11 +14,10 @@ import {
 import { backendApi } from '@/api/backend'
 import { removeHistoryCommand, searchHistory } from '@/lib/commandHistory'
 import { modKeyLabel } from '@/lib/platform'
-import { focusTerminal, sendInputToTerminal } from '@/lib/terminalRegistry'
-import { useHostsStore } from '@/stores/hostsStore'
+import { focusTerminal } from '@/lib/terminalRegistry'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
-import { resolveActiveShellTarget } from '@/components/terminal/SnippetsPopover'
+import { dispatchHistoryCommand, isHighRiskCommand, resolveActiveShellTarget, stillFocused } from './commandTarget'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -39,12 +38,6 @@ interface DisplayHistoryItem {
   lastTs?: number
 }
 
-const HIGH_RISK_CMD_RE =
-  /(\brm\s+-[^\s]*[rf][^\s]*|\brm\s+|--no-preserve-root|\bshutdown\b|\breboot\b|\bpoweroff\b|\bhalt\b|\binit\s+[06]\b|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if=|\bdrop\s+(?:database|table|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|\bchmod\s+-R\s+777\b|\bchown\s+-R\b|\bkill\s+-9\b|\bpkill\b|\bsystemctl\s+(?:stop|disable|restart)\b|>\s*\/dev\/(?:sd|vd|nvme|hd)[a-z0-9]*)/i
-
-function isHighRiskCommand(command: string): boolean {
-  return HIGH_RISK_CMD_RE.test(command)
-}
 
 function formatRelativeTime(ts: number): string {
   if (!ts || ts <= 0) return ''
@@ -60,15 +53,6 @@ function formatRelativeTime(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-function matchMultiTerm(command: string, query: string): boolean {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  if (tokens.length === 0) return true
-  const lower = command.toLowerCase()
-  for (let i = 0; i < tokens.length; i += 1) {
-    if (!lower.includes(tokens[i])) return false
-  }
-  return true
-}
 
 /**
  * 命令历史模糊搜索面板（Ctrl+Shift+R），支持本机（当前主机/全部主机）与远端服务端 Shell 历史。
@@ -80,10 +64,10 @@ export function CommandHistoryModal() {
 }
 
 function CommandHistoryModalBody() {
-  const activeSessionId = useSessionsStore((s) => s.activeSessionId)
-  const activeSession = useSessionsStore((s) =>
-    s.activeSessionId ? s.sessionById[s.activeSessionId] : undefined
-  )
+  const focused = useSessionsStore(s => s.focusedCommandPane())
+  const activeSessionId = focused?.sessionId
+  const activeSession = useSessionsStore(s => activeSessionId ? s.sessionById[activeSessionId] : undefined)
+  const target = resolveActiveShellTarget(activeSessionId, focused?.shellId)
 
   const currentHostId = activeSession?.hostId || ''
   const canLoadRemote = Boolean(activeSessionId && activeSession?.status === 'connected')
@@ -105,8 +89,8 @@ function CommandHistoryModalBody() {
   const closeAndRefocus = useCallback(() => {
     useUiStore.getState().closeHistorySearch()
     const target = resolveActiveShellTarget()
-    if (target.shellId) {
-      requestAnimationFrame(() => focusTerminal(target.shellId))
+    if (target) {
+      requestAnimationFrame(() => { if (stillFocused(target)) focusTerminal(target.shellId) })
     }
   }, [])
 
@@ -145,10 +129,14 @@ function CommandHistoryModalBody() {
 
   const entries = useMemo<DisplayHistoryItem[]>(() => {
     if (scope === 'remote') {
+      if (remoteLoading || remoteError || !canLoadRemote || remoteLoadedSessionId !== activeSessionId) return []
+      const terms = query.trim().toLowerCase().split(/\s+/)
       const filtered: DisplayHistoryItem[] = []
       for (let i = 0; i < remoteCommands.length; i += 1) {
         const cmd = remoteCommands[i]
-        if (!cmd || !matchMultiTerm(cmd, query)) continue
+        if (!cmd) continue
+        const lower = cmd.toLowerCase()
+        if (!terms.every(term => lower.includes(term))) continue
         filtered.push({
           key: `remote-${i}-${cmd}`,
           command: cmd,
@@ -160,14 +148,11 @@ function CommandHistoryModalBody() {
     }
 
     void version
-    const allMatched = searchHistory(query, {
-      hostId: scope === 'host' && currentHostId ? currentHostId : undefined,
-      limit: 120
+    const list = searchHistory(query, {
+      hostId: scope === 'host' ? currentHostId : undefined,
+      hostOnly: scope === 'host',
+      limit: 80
     })
-    const list =
-      scope === 'host' && currentHostId
-        ? allMatched.filter((item) => Boolean(item.hosts[currentHostId])).slice(0, 80)
-        : allMatched.slice(0, 80)
 
     return list.map((item) => {
       const hostStat = currentHostId ? item.hosts[currentHostId] : undefined
@@ -179,7 +164,8 @@ function CommandHistoryModalBody() {
         lastTs: scope === 'host' && hostStat ? hostStat.lastUsedAt : item.lastUsedAt
       }
     })
-  }, [query, scope, currentHostId, version, remoteCommands])
+  }, [query, scope, currentHostId, version, remoteCommands, remoteLoading, remoteError,
+    canLoadRemote, remoteLoadedSessionId, activeSessionId])
 
   useEffect(() => {
     setSelectedIndex((prev) => {
@@ -208,52 +194,18 @@ function CommandHistoryModalBody() {
     return list
   }, [currentHostId, canLoadRemote])
 
-  const sendHistoryCommand = useCallback((command: string, execute: boolean) => {
-    const target = resolveActiveShellTarget()
-    useUiStore.getState().closeHistorySearch()
+  const sendHistoryCommand = (command: string, execute: boolean) => {
+    if (dispatchHistoryCommand(target, command, execute)) useUiStore.getState().closeHistorySearch()
+  }
 
-    const doSend = () => {
-      if (!target.shellId) return
-      const payload =
-        execute && !command.endsWith('\r') && !command.endsWith('\n') ? `${command}\r` : command
-      sendInputToTerminal(target.shellId, payload)
-      const state = useSessionsStore.getState()
-      if (state.broadcast.enabled && state.broadcast.inputMode === 'realtime') {
-        state.sendBroadcastInput(payload, target.shellId)
-      }
-      requestAnimationFrame(() => focusTerminal(target.shellId))
-    }
-
-    if (execute && isHighRiskCommand(command)) {
-      const sess = target.sessionId
-        ? useSessionsStore.getState().sessionById[target.sessionId]
-        : undefined
-      const isProd = Boolean(
-        sess?.hostId && useHostsStore.getState().hosts.find((h) => h.id === sess.hostId)?.isProduction
-      )
-      useUiStore.getState().requestDangerousCommandConfirm({
-        title: '确认执行历史高危命令',
-        command,
-        targetLabel: target.targetLabel,
-        isProduction: isProd,
-        onConfirm: doSend,
-        onCancel: () => {
-          if (target.shellId) requestAnimationFrame(() => focusTerminal(target.shellId))
-        }
-      })
-      return
-    }
-
-    doSend()
-  }, [])
-
-  const handleDeleteEntry = useCallback((command: string, e?: React.MouseEvent) => {
-    e?.stopPropagation()
-    removeHistoryCommand(command)
-    setVersion((v) => v + 1)
-  }, [])
+  const handleDeleteEntry = (command: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    removeHistoryCommand(command, scope === 'host' ? currentHostId : undefined)
+    setVersion(v => v + 1)
+  }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (entries.length > 0) setSelectedIndex((i) => (i + 1) % entries.length)
@@ -269,14 +221,14 @@ function CommandHistoryModalBody() {
       if (!current) return
       e.preventDefault()
       // 与快捷命令弹窗统一：Enter 仅填入不执行，Ctrl+Enter (macOS ⌘+Enter) 立即执行（兼容 Shift+Enter）
-      sendHistoryCommand(current.command, e.ctrlKey || e.metaKey || e.shiftKey)
+      if (!e.repeat) sendHistoryCommand(current.command, e.ctrlKey || e.metaKey || e.shiftKey)
       return
     }
     if (e.key === 'Tab' && availableScopes.length > 1) {
       e.preventDefault()
       setScope((prev) => {
         const idx = availableScopes.indexOf(prev)
-        return availableScopes[(idx + 1) % availableScopes.length]
+        return availableScopes[(idx + (e.shiftKey ? -1 : 1) + availableScopes.length) % availableScopes.length]
       })
       setSelectedIndex(0)
       return
@@ -298,8 +250,8 @@ function CommandHistoryModalBody() {
         showCloseButton={false}
         instant
         placement="top"
-        onKeyDown={handleKeyDown}
-        className="flex h-[min(560px,74vh)] w-[min(680px,92vw)] max-w-none flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
+        onEscapeKeyDown={e => { if (e.isComposing || e.keyCode === 229) e.preventDefault() }}
+        className="flex max-h-[min(560px,74vh)] w-[min(680px,92vw)] max-w-none flex-col gap-0 overflow-hidden rounded-xl border border-line bg-surface-3 p-0 shadow-[var(--shadow-dialog)] sm:max-w-none"
       >
         <DialogTitle className="sr-only">命令历史</DialogTitle>
         <DialogDescription className="sr-only">
@@ -309,11 +261,13 @@ function CommandHistoryModalBody() {
         {/* 顶部搜索框 + 三范围切换 */}
         <div
           data-dialog-drag-handle=""
-          className="flex h-11 shrink-0 items-center gap-2 border-b border-line-subtle px-3.5 select-none"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line-subtle px-3.5 py-2 select-none"
         >
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
+            aria-label="搜索历史命令"
+            onKeyDown={handleKeyDown}
             type="text"
             value={query}
             onChange={(e) => {
@@ -325,7 +279,7 @@ function CommandHistoryModalBody() {
                 ? '搜索服务端历史命令（支持空格多词过滤）...'
                 : '搜索历史命令（支持空格多词过滤）...'
             }
-            className="h-7 min-w-0 flex-1 bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-subtle-foreground focus:outline-none"
+            className="h-7 min-w-0 flex-[1_1_210px] bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-subtle-foreground focus:outline-none"
           />
 
           <SegmentedTabs<HistoryScope>
@@ -334,6 +288,7 @@ function CommandHistoryModalBody() {
             onChange={(next) => {
               setScope(next)
               setSelectedIndex(0)
+              inputRef.current?.focus()
             }}
             items={[
               { value: 'host', label: '当前主机', disabled: !currentHostId },
@@ -357,14 +312,14 @@ function CommandHistoryModalBody() {
         </div>
 
         {/* 历史命令列表 */}
-        <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+        <div role={entries.length ? 'list' : undefined} className="min-h-0 flex-auto overflow-y-auto p-1.5">
           {scope === 'remote' && remoteLoading ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            <div className="flex min-h-24 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-muted-foreground" />
               <span>正在读取服务端 Shell 历史...</span>
             </div>
           ) : scope === 'remote' && remoteError ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2.5 text-sm text-muted-foreground">
+            <div className="flex min-h-24 flex-col items-center justify-center gap-2.5 text-sm text-muted-foreground">
               <AlertTriangle className="size-4 text-warning" />
               <span className="max-w-md truncate px-4 text-center">{remoteError}</span>
               {activeSessionId && (
@@ -379,7 +334,7 @@ function CommandHistoryModalBody() {
               )}
             </div>
           ) : entries.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            <div className="flex min-h-24 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
               <History className="size-4 text-subtle-foreground" />
               <span>
                 {query.trim()
@@ -397,12 +352,11 @@ function CommandHistoryModalBody() {
               return (
                 <div
                   key={entry.key}
-                  role="button"
-                  tabIndex={-1}
+                  role="listitem"
                   ref={(el) => {
                     rowRefs.current[idx] = el
                   }}
-                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onMouseMove={() => setSelectedIndex(idx)}
                   onClick={() => sendHistoryCommand(entry.command, false)}
                   className={cn(
                     'group flex h-8 cursor-pointer items-center justify-between gap-2.5 rounded-md px-2.5 transition-colors duration-150',
@@ -426,7 +380,7 @@ function CommandHistoryModalBody() {
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     {!entry.isRemote && (
-                      <span className="inline-flex items-center gap-1 text-xs text-subtle-foreground tabular-nums">
+                      <span className="hidden items-center gap-1 text-xs text-subtle-foreground tabular-nums sm:inline-flex">
                         <span>{entry.usedCount ?? 0}次</span>
                         {(entry.lastTs ?? 0) > 0 && (
                           <>
@@ -443,17 +397,19 @@ function CommandHistoryModalBody() {
                         variant="ghost"
                         size="xs"
                         title="填入终端 (Enter)"
+                        aria-label="填入"
                         onClick={(e) => {
                           e.stopPropagation()
                           sendHistoryCommand(entry.command, false)
                         }}
                       >
                         <Send className="size-3.5" />
-                        <span>填入</span>
+                        <span className="hidden sm:inline">填入</span>
                       </Button>
                       <Button
                         variant="ghost"
                         size="xs"
+                        aria-label="执行"
                         title={
                           risky
                             ? '执行高危命令（需二次确认）'
@@ -465,17 +421,18 @@ function CommandHistoryModalBody() {
                         }}
                       >
                         <Play className="size-3.5" />
-                        <span>执行</span>
+                        <span className="hidden sm:inline">执行</span>
                       </Button>
                       {!entry.isRemote && (
                         <Button
                           variant="ghost"
                           size="xs"
-                          title="删除该条历史"
+                          title={scope === 'host' ? '仅从当前主机的本机历史移除' : '从全部主机的本机历史移除'}
+                          aria-label={scope === 'host' ? '从当前主机移除' : '从全部主机移除'}
                           onClick={(e) => handleDeleteEntry(entry.command, e)}
                         >
                           <Trash2 className="size-3.5" />
-                          <span>删除</span>
+                          <span className="hidden sm:inline">删除</span>
                         </Button>
                       )}
                     </div>
@@ -491,14 +448,14 @@ function CommandHistoryModalBody() {
           data-dialog-drag-handle=""
           className="flex h-7 shrink-0 items-center justify-between border-t border-line-subtle bg-surface-1 px-3.5 text-xs text-subtle-foreground select-none"
         >
-          <div className="flex items-center gap-3 font-mono">
-            <span>↑↓ 选择</span>
-            <span>Enter 填入（不执行）</span>
+          <div className="flex shrink-0 items-center gap-2 font-mono">
+            <span className="hidden sm:inline">↑↓ 选择</span>
+            <span>Enter 填入</span>
             <span>{modKeyLabel()}+Enter 执行</span>
-            {availableScopes.length > 1 && <span>Tab 切范围</span>}
-            <span>Esc 关闭</span>
+            {availableScopes.length > 1 && <span className="hidden sm:inline">Tab 切范围</span>}
           </div>
-          <span className="font-mono tabular-nums">共 {entries.length} 条</span>
+          <span className="min-w-0 truncate px-2 text-foreground" title={target?.targetLabel}>{target?.targetLabel}</span>
+          <span className="shrink-0 font-mono tabular-nums">{entries.length} 条</span>
         </div>
       </DialogContent>
     </Dialog>

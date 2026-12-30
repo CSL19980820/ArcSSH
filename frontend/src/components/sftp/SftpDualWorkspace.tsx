@@ -1,25 +1,23 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { toast } from 'sonner'
 import {
   ArrowLeftRight,
+  Check,
   CornerLeftUp,
   Download,
   Edit3,
-  Eye,
-  EyeOff,
-  File,
-  Folder,
   FolderPlus,
   HardDrive,
   Home,
   Loader2,
-  PackageOpen,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Search,
   Server,
   Shield,
+  Sliders,
   Trash2,
   Upload,
   X
@@ -33,10 +31,21 @@ import {
 import { backendApi } from '@/api/backend'
 import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { sftpExtApi } from '@/components/sftp/sftpApi'
+import { renderEntryIcon } from './SftpEntryRow'
+import { FileDeleteList } from './FileDeleteList'
+import { useLocalDirectory } from './useLocalDirectory'
+import { joinLocal, localBaseName, localListing, localParentDir } from './localFiles'
 import { formatFileSize, formatModTime, joinRemote } from '@/components/sftp/sftpCache'
-import { SftpPane } from '@/components/sftp/SftpPane'
+import { ARCSSH_LOCAL_DRAG_MIME, SftpPane } from '@/components/sftp/SftpPane'
 import { ConfirmDialog, PromptDialog } from '@/components/ui/app-dialog'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -48,6 +57,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '@/components/ui/select'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useIsMobileViewport } from '@/lib/platform'
 import { ARCSSH_REMOTE_DRAG_MIME, type RemoteDragPayload } from '@/lib/remoteDrag'
 import { safePairMins } from '@/lib/useResizableDimension'
@@ -58,41 +68,6 @@ import { useSessionsStore } from '@/stores/sessionsStore'
 import { useUiStore } from '@/stores/uiStore'
 import type { LocalFsEntry } from '@/types/arcssh'
 
-const ARCSSH_LOCAL_DRAG_MIME = 'application/x-arcssh-local-paths'
-
-interface LocalTab {
-  id: string
-  dir: string
-  title: string
-}
-
-function localParentDir(p: string): string {
-  const clean = p.replace(/[\\/]+$/, '')
-  if (!clean) return p
-  const sep = clean.includes('\\') ? '\\' : '/'
-  const idx = clean.lastIndexOf(sep)
-  if (idx < 0) return p
-  if (idx === 0) return '/'
-  const parent = clean.slice(0, idx)
-  // Keep Windows drive root like C:\
-  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`
-  return parent
-}
-
-function localBaseName(p: string): string {
-  const clean = p.replace(/[\\/]+$/, '')
-  if (!clean) return p
-  const parts = clean.split(/[\\/]/)
-  return parts[parts.length - 1] || p
-}
-
-function joinLocal(dir: string, name: string): string {
-  const sep = dir.includes('\\') ? '\\' : '/'
-  const trimmed = dir.replace(/[\\/]+$/, '')
-  if (!trimmed) return name
-  return `${trimmed}${sep}${name}`
-}
-
 /**
  * Dedicated independent dual-pane SFTP workspace (Local <-> Remote or Remote <-> Remote)
  * with multi-tab support, Windows drive dropdown, bidirectional drag-and-drop, and packed transfer support.
@@ -102,6 +77,9 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
   const activeSessionId = useSessionsStore((s) => s.activeSessionId)
   const hosts = useHostsStore((s) => s.hosts)
   const probes = useHostProbesStore((s) => s.probes)
+  const privacyMask = useHostsStore((s) => s.prefs.privacyMask)
+  const address = (host: string) => formatHostAddress(host, undefined, privacyMask)
+  const hostName = (name: string, host: string) => (name && name !== host ? name : address(host))
   const packedEnabled = useHostsStore((s) => Boolean(s.prefs.packedTransferEnabled))
   const bridgeReadOnly = useHostsStore((s) => Boolean(s.prefs.bridgeReadOnly))
   const isMobile = useIsMobileViewport()
@@ -175,17 +153,19 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
   const [leftRemoteDir, setLeftRemoteDir] = useState('/')
 
   // Local multi-tab state
-  const [localTabs, setLocalTabs] = useState<LocalTab[]>([
-    { id: 'local-1', dir: '', title: '本机' }
-  ])
-  const [activeLocalTabId, setActiveLocalTabId] = useState('local-1')
-  const [localRoots, setLocalRoots] = useState<LocalFsEntry[]>([])
-  const [localEntries, setLocalEntries] = useState<LocalFsEntry[]>([])
-  const [localHasLoaded, setLocalHasLoaded] = useState(false)
-  const [localLoading, setLocalLoading] = useState(false)
-  const wasVisibleRef = useRef(visible)
-  const [localShowHidden, setLocalShowHidden] = useState(false)
+  const local = useLocalDirectory(visible && paneMode === 'local-remote')
+  const {
+    tabs: localTabs, tab: activeLocalTab, roots: localRoots, dir: currentLocalDir, hidden: localShowHidden,
+    setHidden: setLocalShowHidden, loading: localLoading, error: localError, navigate: loadLocalDir,
+    refresh: refreshLocalDir
+  } = local
+  const localReady = Boolean(currentLocalDir && !localError && (!localLoading || local.entries.length))
+  const localAnchor = useRef(-1)
+  const [localCursor, setLocalCursor] = useState(-1)
+  const [localSubmitting, setLocalSubmitting] = useState(false)
   const [localFilter, setLocalFilter] = useState('')
+  const [localFilterOpen, setLocalFilterOpen] = useState(false)
+  const localFilterButton = useRef<HTMLButtonElement>(null)
   const [localSelected, setLocalSelected] = useState<Set<string>>(() => new Set())
   const [localPathEditing, setLocalPathEditing] = useState(false)
   const [localPathDraft, setLocalPathDraft] = useState('')
@@ -202,11 +182,15 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
   const localScrollRef = useRef<HTMLDivElement | null>(null)
   const localFilterInputRef = useRef<HTMLInputElement | null>(null)
 
-  const activeLocalTab = useMemo(
-    () => localTabs.find((t) => t.id === activeLocalTabId) ?? localTabs[0],
-    [localTabs, activeLocalTabId]
-  )
-  const currentLocalDir = activeLocalTab?.dir || ''
+  useLayoutEffect(() => {
+    setLocalSelected(new Set())
+  }, [activeLocalTab, localShowHidden])
+
+  useLayoutEffect(() => {
+    setLocalFilter('')
+    setLocalFilterOpen(false)
+    setLocalPathEditing(false)
+  }, [activeLocalTab])
 
   // Keep selected remote sessions synced with available live sessions.
   useEffect(() => {
@@ -278,6 +262,11 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
     [hosts, rightConnectingHostId]
   )
 
+  const leftTarget = !leftConnectingHostId && connectedSessions.find(s => s.sessionId === leftSessionId)
+  const rightTarget = !rightConnectingHostId && connectedSessions.find(s => s.sessionId === rightSessionId)
+  const leftLabel = isMobile ? '上方' : '左侧'
+  const rightLabel = isMobile ? '下方' : '右侧'
+
   const renderRemoteSelector = (side: 'left' | 'right') => {
     const sessionId = side === 'left' ? leftSessionId : rightSessionId
     const connectingHost = side === 'left' ? leftConnectingHost : rightConnectingHost
@@ -296,13 +285,13 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
             <span className="inline-flex min-w-0 items-center gap-1.5 text-foreground">
               <Loader2 className="size-3 shrink-0 animate-spin text-brand" />
               <span className="truncate">
-                正在连接 {connectingHost.name || connectingHost.host}…
+                正在连接 {hostName(connectingHost.name, connectingHost.host)}…
               </span>
             </span>
           ) : (
             <SelectValue
               placeholder={
-                side === 'left' ? '选择左侧远端会话或主机' : '选择右侧远端会话或主机'
+                '选择' + (side === 'left' ? leftLabel : rightLabel) + '远端会话或主机'
               }
             />
           )}
@@ -316,7 +305,8 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                   <span className="inline-flex min-w-0 items-center gap-2">
                     <span className="size-1.5 shrink-0 rounded-full bg-success" />
                     <span className="truncate">
-                      {s.hostName} ({s.host})
+                      {hostName(s.hostName, s.host)}
+                      {s.hostName && s.hostName !== s.host && ` (${address(s.host)})`}
                     </span>
                   </span>
                 </SelectItem>
@@ -339,7 +329,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                       showTitle={false}
                     />
                     <span className="truncate">
-                      {h.name} ({h.username}@{h.host})
+                      {h.name && h.name !== h.host && h.name + ' '}({h.username}@{address(h.host)})
                     </span>
                   </span>
                 </SelectItem>
@@ -356,66 +346,17 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
     )
   }
 
-  const loadLocalDir = useCallback(
-    async (dir: string, hidden = localShowHidden, silent = false) => {
-      if (!silent) setLocalLoading(true)
-      try {
-        let target = dir
-        if (!target) {
-          target = await sftpExtApi.localFsHomeDir()
-        }
-        const rows = await sftpExtApi.localFsList(target, hidden)
-        setLocalEntries(Array.isArray(rows) ? rows : [])
-        setLocalHasLoaded(true)
-        if (!silent) setLocalSelected(new Set())
-        setLocalTabs((prev) =>
-          prev.map((tab) =>
-            tab.id === activeLocalTabId
-              ? { ...tab, dir: target, title: localBaseName(target) || target }
-              : tab
-          )
-        )
-      } catch (err) {
-        if (!silent) toast.error(err instanceof Error ? err.message : String(err))
-      } finally {
-        if (!silent) setLocalLoading(false)
-      }
-    },
-    [activeLocalTabId, localShowHidden]
-  )
+  const listing = useMemo(() => localListing(local.entries), [local.entries])
+  const filteredLocalEntries = useMemo(() => listing.filter(localFilter), [listing, localFilter])
 
-  useEffect(() => {
-    void sftpExtApi
-      .localFsRoots()
-      .then((roots) => setLocalRoots(Array.isArray(roots) ? roots : []))
-      .catch(() => {})
-  }, [])
+  useLayoutEffect(() => {
+    localAnchor.current = -1
+    setLocalCursor(-1)
+  }, [filteredLocalEntries])
 
-  useEffect(() => {
-    if (paneMode === 'local-remote') {
-      void loadLocalDir(currentLocalDir, localShowHidden, false)
-    }
-  }, [paneMode, activeLocalTabId, localShowHidden])
-
-  useEffect(() => {
-    const prev = wasVisibleRef.current
-    wasVisibleRef.current = visible
-    if (visible && !prev) {
-      void sftpExtApi
-        .localFsRoots()
-        .then((roots) => setLocalRoots(Array.isArray(roots) ? roots : []))
-        .catch(() => {})
-      if (paneMode === 'local-remote' && localHasLoaded) {
-        void loadLocalDir(currentLocalDir, localShowHidden, true)
-      }
-    }
-  }, [visible, paneMode, localHasLoaded, currentLocalDir, localShowHidden, loadLocalDir])
-
-  const filteredLocalEntries = useMemo(() => {
-    const q = localFilter.trim().toLowerCase()
-    if (!q) return localEntries
-    return localEntries.filter((item) => item.name.toLowerCase().includes(q))
-  }, [localEntries, localFilter])
+  useLayoutEffect(() => {
+    if (localScrollRef.current) localScrollRef.current.scrollTop = 0
+  }, [activeLocalTab, localFilter])
 
   const localVirtualizer = useVirtualizer({
     count: filteredLocalEntries.length,
@@ -425,13 +366,13 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
   })
 
   const selectedLocalEntries = useMemo(
-    () => filteredLocalEntries.filter((e) => localSelected.has(e.path)),
-    [filteredLocalEntries, localSelected]
+    () => listing.selected(localSelected, localFilter, localCursor),
+    [listing, localFilter, localSelected, localCursor]
   )
 
-  const handleUploadSelectedToRight = async (entries: LocalFsEntry[], usePacked = packedEnabled) => {
-    if (!rightSessionId) {
-      toast.warning('请先在右侧选择一个已连接的服务器会话')
+  const handleUploadSelectedToRight = async (entries: LocalFsEntry[], targetDir = rightRemoteDir) => {
+    if (!rightTarget) {
+      toast.warning('请先在' + rightLabel + '选择一个已连接的服务器会话')
       return
     }
     if (entries.length === 0) return
@@ -441,19 +382,19 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
       if (files.length > 0) {
         await backendApi.sftpUploadPaths(
           rightSessionId,
-          rightRemoteDir || '/',
+          targetDir,
           files.map((f) => f.path)
         )
       }
       for (const dir of dirs) {
         await sftpExtApi.sftpUploadDirectoryPath(
           rightSessionId,
-          rightRemoteDir || '/',
+          targetDir,
           dir.path,
-          usePacked
+          packedEnabled
         )
       }
-      toast.success(`已发起上传 ${entries.length} 项至 ${rightRemoteDir || '/'}`)
+      toast.success(`已发起上传 ${entries.length} 项至 ${targetDir}`)
       window.dispatchEvent(
         new CustomEvent('arcssh:sftp-refresh', { detail: { sessionId: rightSessionId } })
       )
@@ -465,7 +406,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
   const handleDropRemoteIntoLocal = async (e: React.DragEvent) => {
     e.preventDefault()
     setLocalDragOver(false)
-    if (!currentLocalDir) return
+    if (!localReady) return
     const raw = e.dataTransfer?.getData(ARCSSH_REMOTE_DRAG_MIME)
     if (!raw) return
     try {
@@ -480,50 +421,90 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
       } else {
         await backendApi.sftpDownloadPaths(payload.sessionId, [payload.path], currentLocalDir)
       }
-      toast.success(`已开始下载 ${payload.name} 至 ${currentLocalDir}`)
-      window.setTimeout(() => void loadLocalDir(currentLocalDir), 800)
+      toast.success(`下载完成 ${payload.name} 至 ${currentLocalDir}`)
+      refreshLocalDir()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
-  const handleDropLocalIntoRightWrapper = async (e: React.DragEvent) => {
-    const raw = e.dataTransfer?.getData(ARCSSH_LOCAL_DRAG_MIME)
-    if (!raw || !rightSessionId) return
-    e.preventDefault()
-    e.stopPropagation()
+  const handleLocalDrop = (raw: string, targetDir: string) => {
+    let paths: unknown
     try {
-      const paths = JSON.parse(raw) as string[]
-      const matched = localEntries.filter((item) => paths.includes(item.path))
-      if (matched.length > 0) {
-        await handleUploadSelectedToRight(matched)
-      }
+      paths = JSON.parse(raw)
     } catch {
-      // ignore
+      return
+    }
+    if (!Array.isArray(paths)) return
+    const visibleEntries = listing.selected(new Set(paths), localFilter, localCursor)
+    if (visibleEntries.length) void handleUploadSelectedToRight(visibleEntries, targetDir)
+  }
+
+  const clearSelection = () => {
+    localAnchor.current = -1
+    setLocalSelected(new Set())
+    setLocalCursor(-1)
+  }
+
+  const selectLocal = (event: React.MouseEvent | React.KeyboardEvent, index: number) => {
+    const entry = filteredLocalEntries[index]
+    const additive = event.ctrlKey || event.metaKey
+    const anchor = event.shiftKey && localAnchor.current < filteredLocalEntries.length ? localAnchor.current : -1
+    setLocalCursor(index)
+    if (anchor >= 0) {
+      setLocalSelected(prev => {
+        const next = new Set(additive ? prev : [])
+        for (let i = Math.min(anchor, index); i <= Math.max(anchor, index); i++) {
+          next.add(filteredLocalEntries[i].path)
+        }
+        return next
+      })
+    } else {
+      localAnchor.current = index
+      setLocalSelected(prev => {
+        const next = new Set(additive ? prev : [])
+        if (!next.delete(entry.path)) next.add(entry.path)
+        return next
+      })
     }
   }
 
-  const handleAddLocalTab = async () => {
-    const id = `local-${Date.now()}`
-    const dir = currentLocalDir || (await sftpExtApi.localFsHomeDir().catch(() => ''))
-    setLocalTabs((prev) => [...prev, { id, dir, title: localBaseName(dir) || '本机' }])
-    setActiveLocalTabId(id)
+  const renameLocal = () => {
+    const target = selectedLocalEntries[0]
+    setLocalPrompt({ mode: 'rename', target, value: target.name })
   }
 
-  const handleCloseLocalTab = (id: string) => {
-    if (localTabs.length <= 1) return
-    setLocalTabs((prev) => {
-      const next = prev.filter((t) => t.id !== id)
-      if (activeLocalTabId === id && next[0]) {
-        setActiveLocalTabId(next[0].id)
-      }
-      return next
-    })
+  const handleLocalKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.altKey) return
+    const count = filteredLocalEntries.length
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      setLocalSelected(new Set(filteredLocalEntries.map(entry => entry.path)))
+    } else if (event.key === 'Escape') {
+      clearSelection()
+    } else if (event.key === 'F2' && selectedLocalEntries.length === 1) {
+      renameLocal()
+    } else if (event.key === 'Delete' && selectedLocalEntries.length) {
+      setLocalDeleteTargets(selectedLocalEntries)
+    } else if (event.key === 'Backspace') {
+      loadLocalDir(localParentDir(currentLocalDir))
+    } else if (event.key === 'Enter' && selectedLocalEntries.length === 1 && selectedLocalEntries[0].isDir) {
+      loadLocalDir(selectedLocalEntries[0].path)
+    } else if (count && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+        : Math.max(0, Math.min(count - 1, localCursor + (event.key === 'ArrowUp' ? -1 : 1)))
+      selectLocal(event, next)
+      localVirtualizer.scrollToIndex(next, { align: 'auto' })
+    } else {
+      return
+    }
+    event.preventDefault()
+    event.stopPropagation()
   }
 
   const submitLocalPrompt = async () => {
-    if (!localPrompt || !localPrompt.value.trim()) return
+    if (localSubmitting || !localPrompt || !localPrompt.value.trim()) return
     const val = localPrompt.value.trim()
+    setLocalSubmitting(true)
     try {
       if (localPrompt.mode === 'mkdir') {
         await sftpExtApi.localFsMkdir(joinLocal(currentLocalDir, val))
@@ -532,22 +513,30 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
         await sftpExtApi.localFsRename(localPrompt.target.path, joinLocal(parent, val))
       }
       setLocalPrompt(null)
-      await loadLocalDir(currentLocalDir)
+      setLocalSelected(new Set())
+      refreshLocalDir()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLocalSubmitting(false)
     }
   }
 
   const confirmDeleteLocal = async () => {
-    if (localDeleteTargets.length === 0) return
+    if (localSubmitting || !localDeleteTargets.length) return
     const targets = localDeleteTargets
-    setLocalDeleteTargets([])
+    setLocalSubmitting(true)
     try {
       await sftpExtApi.localFsDeletePaths(targets.map((t) => t.path))
       toast.success(`已删除 ${targets.length} 项本地文件`)
-      await loadLocalDir(currentLocalDir)
+      setLocalSelected(new Set())
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLocalSubmitting(false)
+      setLocalDeleteTargets([])
+      // 本机逐项删除可能部分成功，按实际目录保留未删项目。
+      refreshLocalDir()
     }
   }
 
@@ -556,7 +545,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
       const next = !bridgeReadOnly
       await sftpExtApi.sftpSetBridgeReadOnly(next)
       await useHostsStore.getState().updatePrefs({ bridgeReadOnly: next })
-      toast.success(next ? 'SSH Bridge 已切换为只读保护模式' : 'SSH Bridge 已允许远端写入')
+      toast.success(next ? '开发工具桥接已设为只读' : '开发工具桥接已允许写入')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
@@ -567,9 +556,11 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
       {/* Top workspace bar */}
       <div className="no-scrollbar flex h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-line-subtle bg-surface-2/60 px-3">
         <div className="flex shrink-0 items-center gap-2">
-          <span className="shrink-0 whitespace-nowrap text-sm font-semibold text-foreground">
-            双栏文件传输
-          </span>
+          {dualWidth >= 560 && (
+            <span className="shrink-0 whitespace-nowrap text-sm font-semibold text-foreground">
+              双栏文件传输
+            </span>
+          )}
           <div className="flex shrink-0 items-center rounded-lg border border-line-subtle bg-surface-1 p-0.5 text-xs">
             <button
               type="button"
@@ -599,28 +590,34 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            variant="secondary"
-            size="xs"
-            aria-pressed={packedEnabled}
-            onClick={() =>
-              void useHostsStore.getState().updatePrefs({ packedTransferEnabled: !packedEnabled })
-            }
-            title="目录传输优先使用流式 tar.gz 零落盘直传，不可用自动回退普通 SFTP"
-          >
-            <PackageOpen className="size-3.5" />
-            <span>流式打包：{packedEnabled ? '开' : '关'}</span>
-          </Button>
-          <Button
-            variant="secondary"
-            size="xs"
-            aria-pressed={bridgeReadOnly}
-            onClick={() => void handleToggleBridgeReadOnly()}
-            title="保护生产主机：限制本机 IDE 通过 SSH Bridge 仅可执行只读 SFTP"
-          >
-            <Shield className={cn('size-3.5', bridgeReadOnly && 'text-warning')} />
-            <span>IDE 桥只读：{bridgeReadOnly ? '开' : '关'}</span>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-label="传输设置"
+                title={bridgeReadOnly ? '传输设置 · 开发工具桥接只读' : '传输设置'}
+              >
+                {bridgeReadOnly ? <Shield className="size-3.5 text-warning" /> : <Sliders className="size-3.5" />}
+                {dualWidth >= 400 && <span>传输设置</span>}
+                {bridgeReadOnly && dualWidth >= 560 && <span className="text-warning">桥接只读</span>}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuCheckboxItem
+                checked={packedEnabled}
+                onCheckedChange={(enabled) => {
+                  void useHostsStore.getState().updatePrefs({ packedTransferEnabled: enabled })
+                    .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
+                }}
+              >
+                优先打包传输目录
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={bridgeReadOnly} onCheckedChange={handleToggleBridgeReadOnly}>
+                开发工具桥接只读
+              </DropdownMenuCheckboxItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button
             variant="secondary"
             size="xs"
@@ -639,7 +636,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
             paneMode === 'local-remote' ? (
               <div
                 className={cn(
-                  'flex h-full min-h-0 flex-col overflow-hidden bg-surface-1',
+                  '@container/local flex h-full min-h-0 flex-col overflow-hidden bg-surface-1',
                   localDragOver && 'ring-2 ring-inset ring-brand/50'
                 )}
                 onDragOver={(e) => {
@@ -658,23 +655,30 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                 {localTabs.map((tab) => (
                   <div
                     key={tab.id}
-                    onClick={() => setActiveLocalTabId(tab.id)}
                     className={cn(
                       'group flex h-6 max-w-[150px] shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-xs transition-colors',
-                      tab.id === activeLocalTabId
+                      tab === activeLocalTab
                         ? 'border border-line-subtle bg-surface-3 font-medium text-foreground shadow-xs'
                         : 'text-muted-foreground hover:bg-hover hover:text-foreground'
                     )}
                   >
-                    <span className="truncate">{tab.title}</span>
+                    <button
+                      type="button"
+                      title={tab.dir || local.home}
+                      aria-pressed={tab === activeLocalTab}
+                      className="truncate rounded-sm focus-visible:ring-1 focus-visible:ring-brand/40"
+                      onClick={() => local.setActiveID(tab.id)}
+                    >
+                      {localBaseName(tab.dir || local.home) || '本机'}
+                    </button>
                     {localTabs.length > 1 && (
                       <button
                         type="button"
                         title="关闭标签页"
-                        aria-label={`关闭 ${tab.title} 标签页`}
+                        aria-label={`关闭 ${localBaseName(tab.dir || local.home) || '本机'} 标签页`}
                         onClick={(e) => {
                           e.stopPropagation()
-                          handleCloseLocalTab(tab.id)
+                          local.closeTab(tab.id)
                         }}
                         className="rounded-sm opacity-60 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
                       >
@@ -687,25 +691,58 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                   type="button"
                   title="新建本地标签页"
                   aria-label="新建本地标签页"
-                  onClick={() => void handleAddLocalTab()}
+                  onClick={local.addTab}
                   className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
                 >
                   <Plus className="size-3.5" />
                 </button>
               </div>
-              {selectedLocalEntries.length > 0 && rightSessionId && (
-                <Button
-                  size="xs"
-                  onClick={() => void handleUploadSelectedToRight(selectedLocalEntries)}
-                >
-                  <Upload className="size-3.5" />
-                  <span>上传选中 ({selectedLocalEntries.length})</span>
-                </Button>
+              {selectedLocalEntries.length > 0 && (
+                <div role="group" aria-label="本机选中操作" className="flex shrink-0 items-center gap-0.5">
+                  {rightTarget ? (
+                    <Button
+                      size="xs"
+                      aria-label={`上传选中 (${selectedLocalEntries.length})`}
+                      title={`上传到${rightLabel} · ${hostName(rightTarget.hostName, rightTarget.host)} · ${rightRemoteDir}`}
+                      onClick={() => void handleUploadSelectedToRight(selectedLocalEntries)}
+                    >
+                      <Upload className="size-3.5" />
+                      <span className="hidden @min-[360px]/local:inline">上传选中</span>
+                      <span>({selectedLocalEntries.length})</span>
+                    </Button>
+                  ) : (
+                    <span className="px-1 text-xs text-muted-foreground">已选 {selectedLocalEntries.length} 项</span>
+                  )}
+                  {selectedLocalEntries.length === 1 && (
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      title="重命名 (F2)"
+                      aria-label="重命名"
+                      onClick={renameLocal}
+                    >
+                      <Edit3 className="size-3.5" />
+                    </Button>
+                  )}
+                  <Button
+                    variant="destructive-ghost"
+                    size="icon-xs"
+                    title="删除选中本地项"
+                    aria-label="删除选中本地项"
+                    onClick={() => setLocalDeleteTargets(selectedLocalEntries)}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                  <Button variant="ghost" size="icon-xs" title="取消选中" aria-label="取消选中"
+                    onClick={clearSelection}>
+                    <X className="size-3.5" />
+                  </Button>
+                </div>
               )}
             </div>
 
             {/* Local toolbar */}
-            <div className="flex shrink-0 items-center gap-1 border-b border-line-subtle px-2 py-1.5">
+            <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line-subtle px-2">
               {localRoots.length > 0 && (
                 <Select
                   value={
@@ -715,7 +752,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                   }
                   onValueChange={(val) => void loadLocalDir(val)}
                 >
-                  <SelectTrigger size="xs" className="h-7 w-auto min-w-[68px] max-w-[140px] shrink-0 font-mono text-xs">
+                  <SelectTrigger size="xs" aria-label="本机盘符" className="h-7 w-auto max-w-16 shrink-0 font-mono text-xs @min-[400px]/local:max-w-32">
                     <SelectValue placeholder="盘符" />
                   </SelectTrigger>
                   <SelectContent>
@@ -732,17 +769,10 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                 variant="ghost"
                 size="icon-xs"
                 title="返回上级"
+                aria-label="返回上级"
                 onClick={() => void loadLocalDir(localParentDir(currentLocalDir))}
               >
                 <CornerLeftUp className="size-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                title="回到主目录"
-                onClick={() => void loadLocalDir('')}
-              >
-                <Home className="size-3.5" />
               </Button>
 
               {localPathEditing ? (
@@ -752,6 +782,7 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                   onChange={(e) => setLocalPathDraft(e.target.value)}
                   onBlur={() => setLocalPathEditing(false)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
                     if (e.key === 'Enter') {
                       setLocalPathEditing(false)
                       if (localPathDraft.trim()) void loadLocalDir(localPathDraft.trim())
@@ -776,114 +807,132 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
               )}
 
               <Button
+                ref={localFilterButton}
                 variant="ghost"
                 size="icon-xs"
-                title="新建本地文件夹"
-                onClick={() => setLocalPrompt({ mode: 'mkdir', value: '' })}
+                title="筛选本机文件"
+                aria-label="筛选本机文件"
+                aria-expanded={localFilterOpen}
+                className={localFilterOpen ? 'bg-selected text-foreground' : undefined}
+                onClick={() => {
+                  if (localFilterOpen) setLocalFilter('')
+                  setLocalFilterOpen(!localFilterOpen)
+                }}
               >
-                <FolderPlus className="size-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                title={localShowHidden ? '隐藏点文件' : '显示隐藏文件'}
-                onClick={() => setLocalShowHidden((v) => !v)}
-              >
-                {localShowHidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                <Search className="size-3.5" />
               </Button>
               <Button
                 variant="ghost"
                 size="icon-xs"
                 title="刷新本地目录"
-                onClick={() => void loadLocalDir(currentLocalDir)}
+                aria-label="刷新本地目录"
+                onClick={refreshLocalDir}
               >
                 <RefreshCw className={cn('size-3.5', localLoading && 'animate-spin')} />
               </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-xs" title="更多本地文件操作" aria-label="更多本地文件操作">
+                    <MoreHorizontal className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-40">
+                  <DropdownMenuItem disabled={!localReady} onClick={() => setLocalPrompt({ mode: 'mkdir', value: '' })}>
+                    <FolderPlus />
+                    新建本地文件夹
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => void loadLocalDir('')}>
+                    <Home />
+                    回到主目录
+                  </DropdownMenuItem>
+                  <DropdownMenuCheckboxItem checked={localShowHidden} onCheckedChange={setLocalShowHidden}>
+                    显示隐藏文件
+                  </DropdownMenuCheckboxItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
 
-            {/* Local filter */}
-            <div className="flex shrink-0 items-center gap-1.5 border-b border-line-subtle px-2 py-1">
-              <Search className="size-3.5 shrink-0 text-subtle-foreground" />
-              <input
-                ref={localFilterInputRef}
-                value={localFilter}
-                onChange={(e) => setLocalFilter(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape' && localFilter) {
+            {localFilterOpen && (
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-line-subtle px-2 py-1">
+                <Search className="size-3.5 shrink-0 text-subtle-foreground" />
+                <input
+                  ref={localFilterInputRef}
+                  autoFocus
+                  value={localFilter}
+                  onChange={(e) => setLocalFilter(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return
                     e.preventDefault()
                     e.stopPropagation()
-                    setLocalFilter('')
-                  }
-                }}
-                placeholder="筛选本机文件"
-                className="h-6 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-subtle-foreground"
-              />
-              {localFilter && (
-                <button
-                  type="button"
-                  title="清空筛选"
-                  aria-label="清空筛选"
-                  onClick={() => {
-                    setLocalFilter('')
-                    localFilterInputRef.current?.focus()
+                    if (localFilter) setLocalFilter('')
+                    else {
+                      setLocalFilterOpen(false)
+                      localFilterButton.current?.focus()
+                    }
                   }}
-                  className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-subtle-foreground hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
-                >
-                  <X className="size-3" />
-                </button>
-              )}
-              {selectedLocalEntries.length === 1 && (
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title="重命名"
-                  aria-label="重命名"
-                  onClick={() =>
-                    setLocalPrompt({
-                      mode: 'rename',
-                      target: selectedLocalEntries[0],
-                      value: selectedLocalEntries[0].name
-                    })
-                  }
-                >
-                  <Edit3 className="size-3.5" />
-                </Button>
-              )}
-              {selectedLocalEntries.length > 0 && (
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title="删除选中本地项"
-                  aria-label="删除选中本地项"
-                  onClick={() => setLocalDeleteTargets(selectedLocalEntries)}
-                >
-                  <Trash2 className="size-3.5 text-danger" />
-                </Button>
-              )}
-            </div>
+                  aria-label="筛选本机文件"
+                  placeholder="筛选本机文件"
+                  className="h-6 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-subtle-foreground"
+                />
+                {localFilter.trim() && (
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                    {filteredLocalEntries.length.toLocaleString()} / {local.entries.length.toLocaleString()}
+                  </span>
+                )}
+                {localFilter && (
+                  <button
+                    type="button"
+                    title="清空筛选"
+                    aria-label="清空筛选"
+                    onClick={() => {
+                      setLocalFilter('')
+                      localFilterInputRef.current?.focus()
+                    }}
+                    className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-subtle-foreground hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+                  >
+                    <X className="size-3" />
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Compact local column header */}
             <div className="flex h-7 shrink-0 items-center gap-2 border-b border-line-subtle bg-surface-2/35 px-3.5 text-xs font-medium text-muted-foreground select-none">
-              <span className="min-w-0 flex-1 truncate whitespace-nowrap text-center">文件名</span>
+              <span className="min-w-0 flex-1 truncate whitespace-nowrap pl-[22px] text-left">文件名</span>
               <span className="w-16 shrink-0 whitespace-nowrap text-center">大小</span>
-              <span className="hidden w-28 shrink-0 whitespace-nowrap text-center lg:inline">
+              <span className="hidden w-28 shrink-0 whitespace-nowrap text-center @min-[440px]/local:inline">
                 修改时间
               </span>
-              {rightSessionId && (
-                <span className="w-8 shrink-0 whitespace-nowrap text-center">操作</span>
-              )}
+              <span aria-hidden="true" className="w-8 shrink-0" />
             </div>
 
             {/* Local file list */}
-            <div ref={localScrollRef} className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1">
-              {filteredLocalEntries.length === 0 ? (
-                !localHasLoaded || localLoading ? (
+            <div
+              ref={localScrollRef}
+              tabIndex={0}
+              role="grid"
+              aria-label="本机文件"
+              aria-rowcount={filteredLocalEntries.length}
+              aria-multiselectable="true"
+              onKeyDown={handleLocalKey}
+              className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand/50"
+            >
+              {localError ? (
+                <div role="alert" className="flex min-h-32 flex-col items-center justify-center gap-2 p-3 text-center">
+                  <span className="max-w-full text-xs break-all text-foreground">{localError}</span>
+                  <Button variant="secondary" size="xs" onClick={refreshLocalDir}>
+                    <RefreshCw className="size-3.5" />
+                    重试
+                  </Button>
+                </div>
+              ) : filteredLocalEntries.length === 0 ? (
+                localLoading ? (
                   <div className="flex h-32 items-center justify-center">
                     <Loader2 className="size-4 animate-spin text-muted-foreground" />
                   </div>
                 ) : (
                   <div className="flex h-32 items-center justify-center text-xs text-muted-foreground">
-                    空目录
+                    {localFilter.trim() ? '没有匹配的本机文件' : '空目录'}
                   </div>
                 )
               ) : (
@@ -900,30 +949,26 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                     return (
                       <div
                         key={entry.path}
+                        role="row"
+                        aria-rowindex={vRow.index + 1}
+                        aria-selected={isSel}
+                        data-local-entry={entry.path}
                         draggable
                         onDragStart={(e) => {
                           const dragPaths = isSel
-                            ? Array.from(localSelected)
+                            ? selectedLocalEntries.map(item => item.path)
                             : [entry.path]
                           e.dataTransfer.setData(ARCSSH_LOCAL_DRAG_MIME, JSON.stringify(dragPaths))
                           e.dataTransfer.effectAllowed = 'copy'
                         }}
                         onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey) {
-                            setLocalSelected((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(entry.path)) next.delete(entry.path)
-                              else next.add(entry.path)
-                              return next
-                            })
-                          } else {
-                            setLocalSelected(new Set([entry.path]))
-                          }
+                          localScrollRef.current?.focus({ preventScroll: true })
+                          selectLocal(e, vRow.index)
                         }}
                         onDoubleClick={() => {
                           if (entry.isDir) {
                             void loadLocalDir(entry.path)
-                          } else if (rightSessionId) {
+                          } else if (rightTarget) {
                             void handleUploadSelectedToRight([entry])
                           }
                         }}
@@ -937,29 +982,28 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                         }}
                         className={cn(
                           'group flex cursor-pointer items-center gap-2 rounded-md px-2 text-xs select-none',
-                          isSel ? 'bg-selected text-foreground' : 'text-foreground hover:bg-hover'
+                          isSel ? 'bg-brand/10 text-foreground' : 'text-foreground hover:bg-hover'
                         )}
                       >
-                        {entry.isDir ? (
-                          <Folder className="size-4 shrink-0 text-info" />
-                        ) : (
-                          <File className="size-4 shrink-0 text-muted-foreground" />
-                        )}
-                        <span title={entry.name} className="min-w-0 flex-1 truncate text-left">
+                        {renderEntryIcon(entry)}
+                        <span role="gridcell" title={entry.name} className="min-w-0 flex-1 truncate text-left">
                           {entry.name}
                         </span>
-                        <span className="w-16 shrink-0 text-center font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <span role="gridcell" className="w-16 shrink-0 text-center font-mono text-[11px] text-muted-foreground tabular-nums">
                           {entry.isDir ? '--' : formatFileSize(entry.size)}
                         </span>
-                        <span className="hidden w-28 shrink-0 text-center font-mono text-[11px] text-subtle-foreground lg:inline">
+                        <span role="gridcell" className="hidden w-28 shrink-0 text-center font-mono text-[11px] text-subtle-foreground @min-[440px]/local:inline">
                           {formatModTime(entry.modTime)}
                         </span>
-                        {rightSessionId && (
-                          <div className="inline-flex w-8 shrink-0 items-center justify-center">
+                        <div className="relative inline-flex w-8 shrink-0 items-center justify-center">
+                          {isSel && (
+                            <Check aria-hidden="true" className={cn('pointer-events-none absolute size-3.5 text-brand', rightTarget && 'group-hover:hidden group-focus-within:hidden')} />
+                          )}
+                          {rightTarget && (
                             <button
                               type="button"
-                              title="上传到右侧远端目录"
-                              aria-label={`上传 ${entry.name} 到右侧远端目录`}
+                              title={`上传到${rightLabel} · ${hostName(rightTarget.hostName, rightTarget.host)} · ${rightRemoteDir}`}
+                              aria-label={`上传 ${entry.name} 到${rightLabel}远端目录`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 void handleUploadSelectedToRight([entry])
@@ -968,8 +1012,8 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                             >
                               <Upload className="size-3" />
                             </button>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
                     )
                   })}
@@ -988,22 +1032,24 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
               {leftConnectingHost ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
                   <Loader2 className="size-5 animate-spin text-brand" />
-                  <span>正在连接 {leftConnectingHost.name || leftConnectingHost.host}…</span>
+                  <span>正在连接 {hostName(leftConnectingHost.name, leftConnectingHost.host)}…</span>
                 </div>
               ) : leftSessionId ? (
                 <SftpPane
                   key={leftSessionId}
                   sessionId={leftSessionId}
                   dockMode="bottom"
+                  dualPane
                   visible={visible}
                   onDirChange={setLeftRemoteDir}
                   relayAction={
-                    rightSessionId && rightSessionId !== leftSessionId
+                    rightTarget && rightSessionId !== leftSessionId
                       ? {
-                          label: '直传到右侧主机',
-                          contextLabel: '跨机零落盘直传到右侧',
+                          label: `直传到${rightLabel}主机`,
+                          destination: `${hostName(rightTarget.hostName, rightTarget.host)} · ${rightRemoteDir}`,
+                          contextLabel: `直传到${rightLabel}`,
                           onRelay: (entry) => {
-                            const dst = joinRemote(rightRemoteDir || '/', entry.name)
+                            const dst = joinRemote(rightRemoteDir, entry.name)
                             void backendApi
                               .sftpRelayTransfer(leftSessionId, entry.path, rightSessionId, dst)
                               .then(() => toast.success(`已发起跨机直传：${entry.name}`))
@@ -1046,30 +1092,37 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
                   e.preventDefault()
                 }
               }}
-              onDrop={(e) => void handleDropLocalIntoRightWrapper(e)}
+              onDrop={(e) => {
+                if (paneMode !== 'local-remote' || !e.dataTransfer.types.includes(ARCSSH_LOCAL_DRAG_MIME)) return
+                e.preventDefault()
+                e.stopPropagation()
+                handleLocalDrop(e.dataTransfer.getData(ARCSSH_LOCAL_DRAG_MIME), rightRemoteDir)
+              }}
             >
           <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-surface-2/40 px-2.5">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <Server className="size-3.5 shrink-0 text-brand" />
               {renderRemoteSelector('right')}
             </div>
-            {paneMode === 'local-remote' && rightSessionId && currentLocalDir && (
+            {paneMode === 'local-remote' && rightTarget && currentLocalDir && (
               <Button
                 variant="ghost"
                 size="xs"
-                title="将右侧当前远端目录流式打包下载到左侧本地目录"
+                title={`打包下载 ${rightRemoteDir} 到 ${currentLocalDir}`}
+                aria-label="下载整个目录"
+                disabled={!localReady}
                 onClick={() => {
                   void sftpExtApi
-                    .sftpPackedDownloadPaths(rightSessionId, [rightRemoteDir || '/'], currentLocalDir)
+                    .sftpPackedDownloadPaths(rightSessionId, [rightRemoteDir], currentLocalDir)
                     .then(() => {
-                      toast.success(`已开始流式打包下载至 ${currentLocalDir}`)
-                      window.setTimeout(() => void loadLocalDir(currentLocalDir), 800)
+                      toast.success(`已下载至 ${currentLocalDir}`)
+                      refreshLocalDir()
                     })
                     .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
                 }}
               >
                 <Download className="size-3.5" />
-                <span>打包下载到左栏</span>
+                <span>下载整个目录</span>
               </Button>
             )}
           </div>
@@ -1078,22 +1131,25 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
             {rightConnectingHost ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="size-5 animate-spin text-brand" />
-                <span>正在连接 {rightConnectingHost.name || rightConnectingHost.host}…</span>
+                <span>正在连接 {hostName(rightConnectingHost.name, rightConnectingHost.host)}…</span>
               </div>
             ) : rightSessionId ? (
               <SftpPane
                 key={rightSessionId}
                 sessionId={rightSessionId}
                 dockMode="bottom"
+                dualPane
                 visible={visible}
                 onDirChange={setRightRemoteDir}
+                onLocalDrop={paneMode === 'local-remote' ? handleLocalDrop : undefined}
                 relayAction={
-                  paneMode === 'remote-remote' && leftSessionId && leftSessionId !== rightSessionId
+                  paneMode === 'remote-remote' && leftTarget && leftSessionId !== rightSessionId
                     ? {
-                        label: '直传到左侧主机',
-                        contextLabel: '跨机零落盘直传到左侧',
+                        label: `直传到${leftLabel}主机`,
+                        destination: `${hostName(leftTarget.hostName, leftTarget.host)} · ${leftRemoteDir}`,
+                        contextLabel: `直传到${leftLabel}`,
                         onRelay: (entry) => {
-                          const dst = joinRemote(leftRemoteDir || '/', entry.name)
+                          const dst = joinRemote(leftRemoteDir, entry.name)
                           void backendApi
                             .sftpRelayTransfer(rightSessionId, entry.path, leftSessionId, dst)
                             .then(() => toast.success(`已发起跨机直传：${entry.name}`))
@@ -1156,7 +1212,8 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
 
       <PromptDialog
         open={localPrompt !== null}
-        onOpenChange={(o) => !o && setLocalPrompt(null)}
+        loading={localSubmitting}
+        onOpenChange={(o) => !o && !localSubmitting && setLocalPrompt(null)}
         title={localPrompt?.mode === 'mkdir' ? '新建本地文件夹' : '重命名本地项'}
         value={localPrompt?.value ?? ''}
         onValueChange={(value) =>
@@ -1167,13 +1224,16 @@ export function SftpDualWorkspace({ visible = true }: { visible?: boolean } = {}
 
       <ConfirmDialog
         open={localDeleteTargets.length > 0}
-        onOpenChange={(o) => !o && setLocalDeleteTargets([])}
+        loading={localSubmitting}
+        onOpenChange={(o) => !o && !localSubmitting && setLocalDeleteTargets([])}
         tone="danger"
-        title={`删除 ${localDeleteTargets.length} 项本地文件？`}
-        description="本地文件将被永久删除且无法恢复。"
+        title={`删除 ${localDeleteTargets.length} 个本机项目？`}
+        description="选中的文件和目录将永久删除。"
         confirmText="确认删除"
         onConfirm={confirmDeleteLocal}
-      />
+      >
+        <FileDeleteList entries={localDeleteTargets} />
+      </ConfirmDialog>
     </div>
   )
 }

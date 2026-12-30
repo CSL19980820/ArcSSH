@@ -50,7 +50,7 @@ export interface ContextMenuState {
   x: number
   y: number
   entry: SftpEntry | null
-  source?: 'context' | 'hover' | 'click'
+  source?: 'context' | 'click'
   anchorRect?: MenuAnchorRect
 }
 
@@ -84,8 +84,6 @@ export interface SftpContextMenuProps {
   relayAction?: SftpRelayAction
   detectedEditors?: DetectedEditor[]
   onClose: () => void
-  onMenuPointerEnter?: () => void
-  onMenuPointerLeave?: () => void
   onOpenFile: (entry: SftpEntry) => void
   onOpenLargeFile?: (entry: SftpEntry) => void
   onOpenDir: (dirPath: string) => void
@@ -113,21 +111,12 @@ export interface SftpContextMenuProps {
 }
 
 export function SftpContextMenu(props: SftpContextMenuProps) {
-  const {
-    menu,
-    currentDir,
-    selectedEntries,
-    selectedPaths,
-    relayAction,
-    onClose,
-    onMenuPointerEnter,
-    onMenuPointerLeave
-  } = props
+  const { menu, currentDir, selectedEntries, selectedPaths, relayAction, onClose } = props
   const menuRef = useRef<HTMLDivElement | null>(null)
-  const [layout, setLayout] = useState<{ left: number; top: number; flippedUp: boolean; ready: boolean }>({
+  const keyboardTrigger = useRef<HTMLElement | null>(null)
+  const [layout, setLayout] = useState({
     left: -9999,
     top: -9999,
-    flippedUp: false,
     ready: false
   })
   const submenu = useSubmenuController()
@@ -141,7 +130,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
       setLayout((prev) =>
         !prev.ready && prev.left === -9999
           ? prev
-          : { left: -9999, top: -9999, flippedUp: false, ready: false }
+          : { left: -9999, top: -9999, ready: false }
       )
       return
     }
@@ -157,17 +146,25 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
       const top = flippedUp
         ? Math.max(pad, a.top - 4 - rect.height)
         : Math.max(pad, Math.min(a.bottom + 4, window.innerHeight - rect.height - pad))
-      setLayout({ left, top, flippedUp, ready: true })
+      setLayout({ left, top, ready: true })
       return
     }
 
     setLayout({
       left: Math.max(pad, Math.min(menu.x, window.innerWidth - rect.width - pad)),
       top: Math.max(pad, Math.min(menu.y, window.innerHeight - rect.height - pad)),
-      flippedUp: false,
       ready: true
     })
   }, [menu])
+
+  useLayoutEffect(() => {
+    const trigger = document.activeElement
+    keyboardTrigger.current = null
+    if (layout.ready && menu?.source === 'click' && trigger instanceof HTMLElement && trigger.matches('[data-sftp-menu-trigger]:focus-visible')) {
+      keyboardTrigger.current = trigger
+      menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true })
+    }
+  }, [layout.ready, menu])
 
   useEffect(() => {
     if (!menu) return
@@ -183,24 +180,19 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
       onClose()
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    const onScroll = (e: Event) => {
-      if (menu.source !== 'hover') return
-      const targetEl = e.target instanceof Element ? e.target : null
-      if (targetEl?.closest(`[${ARC_FLOATING_MENU_ATTR}="true"]`)) return
-      onClose()
+      if (e.key === 'Escape') {
+        keyboardTrigger.current?.focus({ preventScroll: true })
+        onClose()
+      }
     }
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('resize', onClose)
-    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', onClose)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('resize', onClose)
-      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('blur', onClose)
     }
   }, [menu, onClose])
@@ -208,7 +200,7 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
   if (!menu) return null
 
   const target = menu.entry
-  const isMulti = Boolean(target && selectedPaths.size > 1 && selectedPaths.has(target.path))
+  const isMulti = Boolean(target && selectedEntries.length > 1 && selectedPaths.has(target.path))
   const installedEditors = (props.detectedEditors ?? []).filter((e) => e.installed)
   const pasteShortcut = isMacOS() ? `${modKeyLabel()}V` : `${modKeyLabel()}+V`
   const run = (fn: () => void) => {
@@ -251,8 +243,6 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
       onOpen={() => submenu.openSubmenuImmediate(sub.id)}
       onClose={() => submenu.closeSubmenuById(sub.id)}
       onTriggerPointerEnter={(e) => submenu.handleSubTriggerPointerEnter(sub.id, e)}
-      onMenuPointerEnter={onMenuPointerEnter}
-      onMenuPointerLeave={onMenuPointerLeave}
       onAnchorPointerMove={(pt) => submenu.handleTriggerPointerMove(sub.id, pt)}
       onSubmenuRectChange={submenu.handleSubmenuRectChange}
       onPanelPointerEnter={submenu.handleSubPanelPointerEnter}
@@ -359,7 +349,6 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
   const singleIdeSub = target
     ? buildIdeSub(target.rawPath ?? target.path, target.isDir)
     : buildIdeSub(currentDir, true)
-  const showHoverBridge = menu.source === 'hover' && Boolean(menu.anchorRect) && layout.ready
 
   return createPortal(
     <div
@@ -370,14 +359,6 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
         top: layout.top,
         visibility: layout.ready ? 'visible' : 'hidden'
       }}
-      onPointerEnter={(e) => {
-        if (e.pointerType !== 'mouse') return
-        onMenuPointerEnter?.()
-      }}
-      onPointerLeave={(e) => {
-        if (e.pointerType !== 'mouse') return
-        onMenuPointerLeave?.()
-      }}
       onPointerMove={(e) => {
         if (e.pointerType !== 'mouse') return
         submenu.handleMenuPointerMove({ x: e.clientX, y: e.clientY })
@@ -385,15 +366,19 @@ export function SftpContextMenu(props: SftpContextMenuProps) {
       onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 overflow-visible"
     >
-      {showHoverBridge && (
-        <div
-          aria-hidden="true"
-          className={cn('absolute inset-x-0 h-2', layout.flippedUp ? '-bottom-2' : '-top-2')}
-        />
-      )}
       <div
         ref={menuRef}
         role="menu"
+        onKeyDown={event => {
+          const el = event.target as HTMLElement
+          if (el.closest('[role="menu"]') !== event.currentTarget) return
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+          event.preventDefault()
+          event.stopPropagation()
+          const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')]
+          const delta = event.key === 'ArrowDown' ? 1 : -1
+          items[(items.indexOf(el) + delta + items.length) % items.length]?.focus()
+        }}
         data-state={layout.ready ? 'open' : undefined}
         className="max-h-[calc(100vh-16px)] min-w-52 max-w-64 overflow-y-auto rounded-lg p-1 text-popover-foreground shadow-[var(--shadow-popover)] arc-glass-popover arc-popover-anim"
       >

@@ -60,6 +60,8 @@ export interface EditorFindReplaceBarProps {
   activeIndex: number
   /** 当前文档/窗口匹配总数 */
   totalMatches: number
+  /** 当前查询仍在等待计算。跳转与替换会在执行前同步定位。 */
+  pending?: boolean
   /** 当匹配数超过 5000 截断时传 true（显示 5000+） */
   truncated?: boolean
   /** 正则表达式语法错误文案 */
@@ -68,6 +70,7 @@ export interface EditorFindReplaceBarProps {
   canSearchInSelection?: boolean
   /** 是否允许执行替换（缺省时依据 !readOnly && totalMatches > 0 && !regexError 自动判断） */
   canReplace?: boolean
+  onJumpToMatch?: (number: number) => void
   onFindNext: () => void
   onFindPrev: () => void
   onReplaceCurrent?: () => void
@@ -132,10 +135,12 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
       onOptionsChange,
       activeIndex,
       totalMatches,
+      pending = false,
       truncated = false,
       regexError = null,
       canSearchInSelection = false,
       canReplace,
+      onJumpToMatch,
       onFindNext,
       onFindPrev,
       onReplaceCurrent,
@@ -154,6 +159,9 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
     const findInputRef = useRef<HTMLInputElement | null>(null)
     const replaceInputRef = useRef<HTMLInputElement | null>(null)
     const wasOpenRef = useRef(false)
+    const [jumpDraft, setJumpDraft] = useState<string | null>(null)
+    const jumpNumber = Number(jumpDraft)
+    const validJump = Number.isInteger(jumpNumber) && jumpNumber >= 1 && jumpNumber <= totalMatches
 
     const resolvedMode: EditorFindBarMode = readOnly
       ? 'find'
@@ -219,6 +227,7 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
           focusFind(true)
         }
       }
+      if (!open) setJumpDraft(null)
       wasOpenRef.current = open
     }, [open, showReplaceRow, query, focusFind, focusReplace])
 
@@ -234,19 +243,20 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
 
     const hasQuery = query.length > 0
     const hasRegexError = Boolean(regexError)
-    const hasMatches = totalMatches > 0 && !hasRegexError
+    const hasMatches = (totalMatches > 0 || (pending && hasQuery)) && !hasRegexError
     const canReplaceNow =
       canReplace !== undefined ? canReplace && !readOnly : !readOnly && hasQuery && hasMatches
 
     const countText = useMemo(() => {
       if (!hasQuery || hasRegexError) return ''
+      if (pending) return '查找中'
       if (totalMatches === 0) return '无结果'
-      const totalLabel = truncated ? '5000+' : String(totalMatches)
+      const totalLabel = String(totalMatches) + (truncated ? '+' : '')
       if (activeIndex >= 0) {
         return `${activeIndex + 1} / ${totalLabel}`
       }
       return totalLabel
-    }, [hasQuery, hasRegexError, totalMatches, truncated, activeIndex])
+    }, [hasQuery, hasRegexError, pending, totalMatches, truncated, activeIndex])
 
     const fullFileSummary = useMemo(
       () => (fullFileSearch?.enabled ? formatFullFileSummary(fullFileSearch) : null),
@@ -436,6 +446,7 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
               onKeyDown={handleFindKeyDown}
               placeholder={placeholder}
               aria-label="查找内容"
+              aria-busy={pending}
               aria-invalid={hasRegexError}
               spellCheck={false}
               className="selectable h-full min-w-[96px] flex-1 bg-transparent px-1 font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-subtle-foreground"
@@ -483,11 +494,48 @@ export const EditorFindReplaceBar = forwardRef<EditorFindReplaceBarHandle, Edito
           </div>
 
           {/* 匹配计数 / 报错反馈 */}
-          {countText && (
+          {countText && onJumpToMatch && totalMatches > 1 && jumpDraft !== null ? (
+            <label className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-brand px-1 font-mono text-xs tabular-nums text-muted-foreground">
+              <input
+                autoFocus
+                inputMode="numeric"
+                aria-label="匹配序号"
+                aria-invalid={!validJump}
+                value={jumpDraft}
+                onFocus={e => e.currentTarget.select()}
+                onChange={e => setJumpDraft(e.target.value)}
+                onBlur={() => setJumpDraft(null)}
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing || (e.key !== 'Escape' && e.key !== 'Enter')) return
+                  e.stopPropagation()
+                  e.preventDefault()
+                  if (e.key === 'Enter') {
+                    if (!validJump) return
+                    onJumpToMatch(jumpNumber)
+                  }
+                  setJumpDraft(null)
+                  focusFind(false)
+                }}
+                className={cn('min-w-0 bg-transparent text-right outline-none', validJump ? 'text-foreground' : 'text-danger')}
+                style={{ width: Math.max(3, String(totalMatches).length + 1) + 'ch' }}
+              />
+              / {totalMatches}
+            </label>
+          ) : countText && onJumpToMatch && totalMatches > 1 ? (
+            <button
+              type="button"
+              title="按序号跳转"
+              aria-label={`按序号跳转，当前 ${countText}`}
+              className="min-w-[48px] shrink-0 rounded px-1 py-0.5 text-center font-mono text-xs tabular-nums text-brand hover:bg-hover"
+              onClick={() => setJumpDraft(String(activeIndex + 1))}
+            >
+              {countText}
+            </button>
+          ) : countText && (
             <span
               className={cn(
                 'min-w-[48px] shrink-0 px-1 text-center font-mono text-xs tabular-nums',
-                totalMatches === 0 ? 'text-danger' : 'text-muted-foreground'
+                !pending && totalMatches === 0 ? 'text-danger' : 'text-muted-foreground'
               )}
             >
               {countText}

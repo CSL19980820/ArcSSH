@@ -11,11 +11,11 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 )
@@ -43,11 +43,15 @@ type Service struct {
 	progress         map[string]model.TransferProgress
 	records          map[string]model.TransferRecord
 	children         map[string][]model.TransferRecord
+	batchRoots       map[string][]batchRoot
+	resumeState      map[string]resumeState
+	resuming         map[string]bool
 	active           map[string]activeTransfer
 	pendingConflicts map[string]pendingConflict
 	serialStates     map[*sftp.Client]*clientSerialState
 	defaultConflict  string
 	dataDir          string
+	history          transferHistory
 	emit             func(string, any)
 }
 
@@ -59,6 +63,9 @@ func New(emit func(string, any)) *Service {
 		progress:         make(map[string]model.TransferProgress),
 		records:          make(map[string]model.TransferRecord),
 		children:         make(map[string][]model.TransferRecord),
+		batchRoots:       make(map[string][]batchRoot),
+		resumeState:      make(map[string]resumeState),
+		resuming:         make(map[string]bool),
 		active:           make(map[string]activeTransfer),
 		pendingConflicts: make(map[string]pendingConflict),
 		serialStates:     make(map[*sftp.Client]*clientSerialState),
@@ -82,12 +89,24 @@ func isWindowsDriveRoot(raw string) bool {
 	return false
 }
 
-func normalizeRemoteSftpPath(raw string) string {
-	s := strings.TrimSpace(raw)
+// RemotePathSlashes 只处理 Windows 路径分隔符。绝对 Unix 路径中的反斜杠可能是
+// 文件名字符，也可能是旧编码多字节字符的一部分。
+func RemotePathSlashes(s string) string {
+	if !strings.Contains(s, `\`) || !utf8.ValidString(s) {
+		return s
+	}
+	if s[0] == '/' && !(len(s) >= 3 && isASCIIDriveLetter(s[1]) && s[2] == ':') {
+		return s
+	}
+	return strings.ReplaceAll(s, `\`, "/")
+}
+
+// 由服务器返回的文件名允许包含首尾空格，路径清理不能改变目标。
+func normalizeRemoteSftpPath(s string) string {
 	if s == "" {
 		return ""
 	}
-	s = strings.ReplaceAll(s, `\`, "/")
+	s = RemotePathSlashes(s)
 	var drive, rest string
 	switch {
 	case len(s) >= 3 && s[0] == '/' && isASCIIDriveLetter(s[1]) && s[2] == ':' && (len(s) == 3 || s[3] == '/'):
@@ -108,7 +127,7 @@ func normalizeRemoteSftpPath(raw string) string {
 
 func joinRemoteSftpPath(dir, name string) string {
 	norm := normalizeRemoteSftpPath(dir)
-	cleanName := strings.ReplaceAll(strings.TrimSpace(name), `\`, "/")
+	cleanName := strings.ReplaceAll(name, `\`, "/")
 	if cleanName == "" || cleanName == "." {
 		return norm
 	}
@@ -157,7 +176,7 @@ func formatOctalPerm(mode os.FileMode) string {
 
 func fastJoinCleanDir(cleanDir, prefix, name string) string {
 	n := len(name)
-	if n > 0 && name != "." && name != ".." && name[0] > ' ' && name[n-1] > ' ' && !strings.ContainsAny(name, `/\`) {
+	if n > 0 && name != "." && name != ".." && !strings.ContainsRune(name, '/') {
 		return prefix + name
 	}
 	return joinRemoteSftpPath(cleanDir, name)
@@ -421,7 +440,11 @@ func CreateFile(c *sftp.Client, target string) error {
 }
 
 func resolveDeletableTarget(c *sftp.Client, cwd, target string) (string, error) {
-	rawSlash := strings.TrimSpace(strings.ReplaceAll(target, `\`, "/"))
+	return resolveDeletePath(c, cwd, target, nil)
+}
+
+func resolveDeletePath(c *sftp.Client, cwd, target string, parents map[string]string) (string, error) {
+	rawSlash := RemotePathSlashes(target)
 	if rawSlash == "" || rawSlash == "/" || isWindowsDriveRoot(rawSlash) {
 		return "", errors.New("cannot delete root or current directory")
 	}
@@ -440,12 +463,19 @@ func resolveDeletableTarget(c *sftp.Client, cwd, target string) (string, error) 
 	} else if isWindowsDriveRoot(parent) {
 		parent = normalizeRemoteSftpPath(parent)
 	}
-	resolved, err := c.RealPath(parent)
-	if err != nil {
-		return "", err
+	// 同一批先解析所有目标，再执行删除。仅在本批预检中复用同一个父目录。
+	resolved, ok := parents[parent]
+	if !ok {
+		real, err := c.RealPath(parent)
+		if err != nil {
+			return "", err
+		}
+		resolved = normalizeRemoteSftpPath(real)
+		if parents != nil {
+			parents[parent] = resolved
+		}
 	}
-	resolved = normalizeRemoteSftpPath(resolved)
-	full := joinRemoteSftpPath(resolved, leaf)
+	full := path.Join(resolved, leaf)
 	fullTrim := strings.TrimRight(full, "/")
 	if full == "/" || isWindowsDriveRoot(full) || full == normCwd || (fullTrim != "" && strings.HasPrefix(normCwd, fullTrim+"/")) {
 		return "", errors.New("cannot delete root or current directory")
@@ -479,8 +509,9 @@ func DeletePaths(c *sftp.Client, targets []string) error {
 	}
 	resolved := make([]string, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
+	parents := make(map[string]string)
 	for _, target := range targets {
-		full, err := resolveDeletableTarget(c, cwd, target)
+		full, err := resolveDeletePath(c, cwd, target, parents)
 		if err != nil {
 			return err
 		}
@@ -663,6 +694,10 @@ func replace(c *sftp.Client, source, target string) error {
 func (s *Service) Cancel(id string) error {
 	s.mu.Lock()
 	t, ok := s.active[id]
+	if ok && t.committing {
+		s.mu.Unlock()
+		return errors.New("directory replacement in progress")
+	}
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("transfer %q not active", id)
@@ -672,18 +707,23 @@ func (s *Service) Cancel(id string) error {
 }
 
 func (s *Service) transfer(parent context.Context, p model.TransferProgress, action func(context.Context, *model.TransferProgress) error) error {
+	return s.transferTo(parent, p, nil, action)
+}
+
+func (s *Service) transferTo(parent context.Context, p model.TransferProgress, approved os.FileInfo, action func(context.Context, *model.TransferProgress) error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	p = s.register(p, cancel)
+	p = s.registerTransfer(ctx, p, cancel, approved)
 	s.emit("sftp:progress", p)
 	err := action(ctx, &p)
 	return s.complete(ctx, p, err)
 }
 
 type activeTransfer struct {
-	cancel  context.CancelFunc
-	started time.Time
-	paused  *atomic.Bool
+	cancel     context.CancelFunc
+	started    time.Time
+	paused     *atomic.Bool
+	committing bool
 }
 
 type progressMeter struct {
@@ -749,11 +789,10 @@ func (m *progressMeter) emitLocked(now time.Time, done int64) model.TransferProg
 	m.lastBytes = done
 	m.p.BytesDone = done
 	m.p.EtaSec = computeEtaSec(done, m.p.BytesTotal, m.p.BytesPerSec)
-	m.p.UpdatedAt = now.UnixMilli()
+	m.p.UpdatedAt = max(now.UnixMilli(), m.p.StartedAt)
 	snap := m.p
 	m.service.mu.Lock()
-	m.service.progress[snap.TransferID] = snap
-	m.service.records[snap.TransferID] = progressToRecord(snap)
+	m.service.updateTransferLocked(snap)
 	m.service.mu.Unlock()
 	return snap
 }
@@ -800,11 +839,15 @@ type progressReader struct {
 	io.Reader
 	meter *progressMeter
 	size  int64
+	ctx   context.Context
 }
 
 // ReadFrom uses Size to choose the number of in-flight SFTP write requests.
 func (r progressReader) Size() int64 { return r.size }
 func (r progressReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := r.Reader.Read(b)
 	r.meter.advance(n)
 	return n, err
@@ -813,12 +856,28 @@ func (r progressReader) Read(b []byte) (int, error) {
 type progressWriter struct {
 	io.Writer
 	meter *progressMeter
+	ctx   context.Context
 }
 
 func (w progressWriter) Write(b []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := w.Writer.Write(b)
 	w.meter.advance(n)
+	if n != len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
 	return n, err
+}
+
+// ReadFrom and WriteTo treat an early EOF as success. Verify the per-file count
+// before renaming a staged file, even if the progress meter spans a whole batch.
+func checkTransferSize(copied, expected int64, err error) error {
+	if err != nil || expected < 0 || copied == expected {
+		return err
+	}
+	return fmt.Errorf("file size changed during transfer: expected %d bytes, copied %d", expected, copied)
 }
 
 type plannedUpload struct {
@@ -827,6 +886,9 @@ type plannedUpload struct {
 	remotePath string
 	fileName   string
 	size       int64
+	mtime      int64
+	retry      *uploadAttempt
+	choice     *transferChoice
 }
 
 type uploadPlan struct {
@@ -835,6 +897,8 @@ type uploadPlan struct {
 	localRoot  string
 	dirs       []string
 	files      []plannedUpload
+	duplicates []duplicateUploadRoot
+	rootNames  map[string]int
 	totalBytes int64
 }
 
@@ -849,13 +913,13 @@ func pathDepth(p string) int {
 func collectUploadPlan(paths []string, remoteDir string, singleFolder bool) (uploadPlan, error) {
 	remoteDir = normalizeRemoteSftpPath(remoteDir)
 	var plan uploadPlan
-	dirSet := make(map[string]struct{})
+	roots := make(map[string]int, len(paths))
 	addDir := func(d string) {
 		clean := normalizeRemoteSftpPath(d)
 		if clean == "" || clean == "." || clean == "/" || isWindowsDriveRoot(clean) {
 			return
 		}
-		dirSet[clean] = struct{}{}
+		plan.dirs = append(plan.dirs, clean)
 	}
 	for _, rawLocal := range paths {
 		local := filepath.Clean(strings.TrimSpace(rawLocal))
@@ -879,6 +943,7 @@ func collectUploadPlan(paths []string, remoteDir string, singleFolder bool) (upl
 			plan.remoteRoot = joinRemoteSftpPath(remoteDir, baseName)
 		}
 		root := joinRemoteSftpPath(remoteDir, filepath.Base(local))
+		firstDir, firstFile := len(plan.dirs), len(plan.files)
 		err := filepath.WalkDir(local, func(name string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
@@ -908,6 +973,7 @@ func collectUploadPlan(paths []string, remoteDir string, singleFolder bool) (upl
 				remotePath: remote,
 				fileName:   entry.Name(),
 				size:       info.Size(),
+				mtime:      info.ModTime().UnixNano(),
 			})
 			plan.totalBytes += info.Size()
 			return nil
@@ -915,18 +981,23 @@ func collectUploadPlan(paths []string, remoteDir string, singleFolder bool) (upl
 		if err != nil {
 			return uploadPlan{}, err
 		}
-	}
-	plan.dirs = make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		plan.dirs = append(plan.dirs, d)
-	}
-	sort.Slice(plan.dirs, func(i, j int) bool {
-		di, dj := pathDepth(plan.dirs[i]), pathDepth(plan.dirs[j])
-		if di != dj {
-			return di < dj
+		if firstDir == len(plan.dirs) && firstFile == len(plan.files) {
+			continue
 		}
-		return plan.dirs[i] < plan.dirs[j]
-	})
+		if _, duplicate := roots[root]; duplicate {
+			plan.rootNames = roots
+			plan.duplicates = append(plan.duplicates, duplicateUploadRoot{
+				path:      root,
+				firstDir:  firstDir,
+				endDir:    len(plan.dirs),
+				firstFile: firstFile,
+				endFile:   len(plan.files),
+			})
+		}
+		roots[root] = 0
+	}
+	// Keep each walk contiguous until duplicate roots are assigned. Directory
+	// creation already groups parents and children by depth.
 	return plan, nil
 }
 
@@ -962,52 +1033,37 @@ func (s *Service) UploadPathsWithPolicy(ctx context.Context, open OpenTransfer, 
 		return nil, err
 	}
 	defer finish()
+	dirCache := newRemoteDirCache(nil)
+	targets := uploadTargets{plan: &plan, cache: dirCache, conflicts: newBatchConflictState(s, conflictPolicy)}
+	if err := targets.separateRoots(batch, client); err != nil {
+		return nil, err
+	}
 	createdDirs, err := ensureRemoteDirsTracked(batch, client, plan.dirs)
 	if err != nil {
 		return nil, err
 	}
-	dirCache := newRemoteDirCache(createdDirs)
+	dirCache.newDirs = createdDirs
 	parentDirs := make([]string, 0, len(plan.files))
 	for _, item := range plan.files {
 		parentDirs = append(parentDirs, path.Dir(item.remotePath))
 	}
 	dirCache.preload(batch, client, parentDirs)
 
-	conflicts := newBatchConflictState(s, conflictPolicy)
 	uploaded := make([]string, len(plan.files))
+	var firstInterruption error
+	var interrupted sync.Once
 	uploadErr := s.runAdaptive(batch, client, len(plan.files), maxTransferWorkers, func(idx int) error {
-		item := plan.files[idx]
-		targetPath := item.remotePath
-		existingInfo, exists := dirCache.lookup(client, targetPath)
-		if exists && existingInfo != nil {
-			action, cErr := conflicts.resolve(batch, model.SftpConflictItem{
-				TransferID: fmt.Sprintf("up-%s-%d", id, item.index),
-				Direction:  "upload",
-				SrcPath:    item.localPath,
-				DstPath:    targetPath,
-				IsDir:      existingInfo.IsDir(),
-				SrcSize:    item.size,
-				DstSize:    existingInfo.Size(),
-				DstMtime:   existingInfo.ModTime().UnixMilli(),
-			})
-			if cErr != nil {
-				return cErr
-			}
-			switch action {
-			case ConflictSkip:
-				return nil
-			case ConflictCancel:
-				return ErrConflictCancelled
-			case ConflictKeepBoth:
-				targetPath = NextCopyPathRemote(targetPath, func(p string) bool {
-					_, hit := dirCache.lookup(client, p)
-					return hit
-				})
-				dirCache.markReserved(targetPath)
-				existingInfo = nil
-			}
+		item := &plan.files[idx]
+		attempt, err := targets.resolve(batch, client, item)
+		if err == ErrTransferSkipped {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		targetPath := attempt.target
 		p := model.TransferProgress{
+			TransferID: attempt.transferID,
 			SessionID:  id,
 			Direction:  "upload",
 			FileName:   path.Base(targetPath),
@@ -1016,19 +1072,33 @@ func (s *Service) UploadPathsWithPolicy(ctx context.Context, open OpenTransfer, 
 			BytesTotal: item.size,
 			Resumable:  true,
 		}
-		err := s.transfer(batch, p, func(fileCtx context.Context, tp *model.TransferProgress) error {
-			stop := context.AfterFunc(fileCtx, cancel)
-			defer stop()
+		err = s.transferTo(batch, p, attempt.existing, func(fileCtx context.Context, tp *model.TransferProgress) error {
+			// Only a single-file upload owns the channel exclusively.
+			if len(plan.files) == 1 {
+				stop := context.AfterFunc(fileCtx, cancel)
+				defer stop()
+			}
 			meter := newProgressMeter(s, *tp)
-			err := s.uploadFileResumableWithMeta(fileCtx, client, cleanup, item.localPath, tp.RemotePath, item.size, tp.TransferID, meter, existingInfo, true)
+			err := s.uploadFileResumable(fileCtx, client, cleanup, item.localPath, tp.RemotePath, partVersion{item.size, item.mtime}, tp.TransferID, meter, attempt.existing)
+			if err != nil {
+				item.retry = &uploadAttempt{target: targetPath, existing: attempt.existing, transferID: tp.TransferID}
+			}
 			tp.BytesDone = meter.snapshotBytesDone()
 			return err
 		})
 		if err == nil {
 			uploaded[item.index] = targetPath
+		} else if len(plan.files) > 1 && batch.Err() == nil && (errors.Is(err, ErrTransferPaused) || errors.Is(err, context.Canceled)) {
+			// Keep queued siblings eligible for scheduling. Return the interruption
+			// to the caller after all independent transfers have settled.
+			interrupted.Do(func() { firstInterruption = err })
+			return nil
 		}
 		return err
 	})
+	if uploadErr == nil {
+		uploadErr = firstInterruption
+	}
 	result := make([]string, 0, len(plan.files))
 	for _, r := range uploaded {
 		if r != "" {
@@ -1045,6 +1115,10 @@ func (s *Service) UploadDirectory(ctx context.Context, open OpenTransfer, cleanu
 
 // UploadDirectoryWithPolicy uploads localDir as a single aggregated parent task with child records, conflict handling, and resume.
 func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, remoteDir, localDir, conflictPolicy string) ([]string, error) {
+	return s.uploadDirectoryWithPolicy(ctx, open, cleanup, id, remoteDir, localDir, conflictPolicy, "", batchRoot{})
+}
+
+func (s *Service) uploadDirectoryWithPolicy(ctx context.Context, open OpenTransfer, cleanup func(string) error, id, remoteDir, localDir, conflictPolicy, transferID string, resumeRoot batchRoot) ([]string, error) {
 	plan, err := collectUploadPlan([]string{localDir}, remoteDir, true)
 	if err != nil {
 		return nil, err
@@ -1057,17 +1131,33 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 	}
 	defer finish()
 
+	setRoot := func(newRoot string) {
+		oldRoot := plan.remoteRoot
+		plan.remoteRoot = newRoot
+		plan.baseName = path.Base(newRoot)
+		for i := range plan.dirs {
+			plan.dirs[i] = strings.Replace(plan.dirs[i], oldRoot, newRoot, 1)
+		}
+		for i := range plan.files {
+			plan.files[i].remotePath = strings.Replace(plan.files[i].remotePath, oldRoot, newRoot, 1)
+		}
+	}
+	if resumeRoot.Remote != "" && resumeRoot.Remote != plan.remoteRoot {
+		setRoot(resumeRoot.Remote)
+	}
 	conflicts := newBatchConflictState(s, conflictPolicy)
-	if info, statErr := client.Lstat(plan.remoteRoot); statErr == nil && info.IsDir() {
+	var swap *directoryReplacement
+	if info, statErr := client.Lstat(plan.remoteRoot); statErr != nil && !os.IsNotExist(statErr) {
+		return nil, statErr
+	} else if statErr == nil && info.IsDir() {
 		action, cErr := conflicts.resolve(uploadCtx, model.SftpConflictItem{
-			TransferID: "updir-" + id + "-" + plan.baseName,
-			Direction:  "upload",
-			SrcPath:    plan.localRoot,
-			DstPath:    plan.remoteRoot,
-			IsDir:      true,
-			SrcSize:    plan.totalBytes,
-			DstSize:    info.Size(),
-			DstMtime:   info.ModTime().UnixMilli(),
+			Direction: "upload",
+			SrcPath:   plan.localRoot,
+			DstPath:   plan.remoteRoot,
+			IsDir:     true,
+			SrcSize:   plan.totalBytes,
+			DstSize:   info.Size(),
+			DstMtime:  info.ModTime().UnixMilli(),
 		})
 		if cErr != nil {
 			return nil, cErr
@@ -1078,28 +1168,51 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 		case ConflictCancel:
 			return nil, ErrConflictCancelled
 		case ConflictKeepBoth:
+			var lookupErr error
 			newRoot := NextCopyPathRemote(plan.remoteRoot, func(p string) bool {
 				_, e := client.Lstat(p)
+				if e != nil && !os.IsNotExist(e) {
+					lookupErr = e
+				}
 				return e == nil
 			})
-			oldRoot := plan.remoteRoot
-			plan.remoteRoot = newRoot
-			plan.baseName = path.Base(newRoot)
-			for i := range plan.dirs {
-				plan.dirs[i] = strings.Replace(plan.dirs[i], oldRoot, newRoot, 1)
+			if lookupErr != nil {
+				return nil, lookupErr
 			}
-			for i := range plan.files {
-				plan.files[i].remotePath = strings.Replace(plan.files[i].remotePath, oldRoot, newRoot, 1)
-			}
+			setRoot(newRoot)
 		case ConflictOverwrite:
-			_ = Delete(client, plan.remoteRoot)
+			swap, err = stageRemoteDirectory(client, plan.remoteRoot)
+			if err != nil {
+				return nil, err
+			}
+			defer swap.discard()
+			resumeRoot.Version, err = swap.guardResume(uploadCtx, client, resumeRoot.Version)
+			if err != nil {
+				return nil, err
+			}
+			for i, dir := range plan.dirs {
+				plan.dirs[i] = swap.writePath(dir)
+			}
 		case ConflictMerge:
 			// Merge into existing remote directory; per-file conflicts still honored.
 		}
 	}
 
 	totalFiles := len(plan.files)
-	progress := s.register(model.TransferProgress{
+	session := transferSessionFrom(ctx)
+	if session.resume != nil {
+		// A merge decision for the directory does not approve replacing
+		// files which appeared while the transfer was paused.
+		conflicts = newBatchConflictState(s, ConflictAsk)
+	}
+	targets := uploadTargets{plan: &plan, conflicts: conflicts, swap: swap, track: session.peer != "" && swap == nil}
+	if session.resume != nil {
+		if err := targets.restoreChoices(session.resume.Uploads); err != nil {
+			return nil, err
+		}
+	}
+	progress := s.registerTransfer(uploadCtx, model.TransferProgress{
+		TransferID:    transferID,
 		SessionID:     id,
 		Direction:     "upload",
 		FileName:      formatFolderTaskName(plan.baseName, 0, totalFiles),
@@ -1108,67 +1221,47 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 		BytesTotal:    plan.totalBytes,
 		Resumable:     true,
 		ChildrenCount: totalFiles,
-	}, cancel)
+	}, cancel, nil, batchRoot{Remote: plan.remoteRoot, Overwrite: swap != nil, Version: resumeRoot.Version})
 	s.emit("sftp:progress", progress)
 	meter := newProgressMeter(s, progress)
 
 	uploaded := make([]string, totalFiles)
 	var completed atomic.Int64
+	childSlots := make([]int, len(plan.files))
 	createdDirs, runErr := ensureRemoteDirsTracked(uploadCtx, client, plan.dirs)
 	if runErr == nil {
 		dirCache := newRemoteDirCache(createdDirs)
 		parentDirs := make([]string, 0, len(plan.files))
 		for _, item := range plan.files {
-			parentDirs = append(parentDirs, path.Dir(item.remotePath))
+			parentDirs = append(parentDirs, path.Dir(swap.writePath(item.remotePath)))
 		}
 		dirCache.preload(uploadCtx, client, parentDirs)
+		targets.cache = dirCache
 
 		runErr = s.runAdaptive(uploadCtx, client, len(plan.files), maxTransferWorkers, func(idx int) error {
-			item := plan.files[idx]
+			item := &plan.files[idx]
 			childID := fmt.Sprintf("%s#%d", progress.TransferID, item.index)
-			targetPath := item.remotePath
-			existingInfo, exists := dirCache.lookup(client, targetPath)
-			if exists && existingInfo != nil {
-				action, cErr := conflicts.resolve(uploadCtx, model.SftpConflictItem{
+			attempt, err := targets.resolve(uploadCtx, client, item)
+			targetPath := attempt.target
+			if err == ErrTransferSkipped {
+				s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 					TransferID: childID,
+					SessionID:  id,
 					Direction:  "upload",
-					SrcPath:    item.localPath,
-					DstPath:    targetPath,
-					IsDir:      existingInfo.IsDir(),
-					SrcSize:    item.size,
-					DstSize:    existingInfo.Size(),
-					DstMtime:   existingInfo.ModTime().UnixMilli(),
+					FileName:   item.fileName,
+					LocalPath:  item.localPath,
+					RemotePath: targetPath,
+					BytesTotal: item.size,
+					Status:     "done",
 				})
-				if cErr != nil {
-					return cErr
-				}
-				switch action {
-				case ConflictSkip:
-					s.upsertChildRecord(progress.TransferID, model.TransferRecord{
-						TransferID: childID,
-						SessionID:  id,
-						Direction:  "upload",
-						FileName:   item.fileName,
-						LocalPath:  item.localPath,
-						RemotePath: targetPath,
-						BytesTotal: item.size,
-						Status:     "done",
-					})
-					done := int(completed.Add(1))
-					meter.updateLabel(formatFolderTaskName(plan.baseName, done, totalFiles), done == totalFiles || totalFiles <= 16)
-					return nil
-				case ConflictCancel:
-					return ErrConflictCancelled
-				case ConflictKeepBoth:
-					targetPath = NextCopyPathRemote(targetPath, func(p string) bool {
-						_, hit := dirCache.lookup(client, p)
-						return hit
-					})
-					dirCache.markReserved(targetPath)
-					existingInfo = nil
-				}
+				done := int(completed.Add(1))
+				meter.updateLabel(formatFolderTaskName(plan.baseName, done, totalFiles), done == totalFiles || totalFiles <= 16)
+				return nil
 			}
-			s.upsertChildRecord(progress.TransferID, model.TransferRecord{
+			if err != nil {
+				return err
+			}
+			s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 				TransferID: childID,
 				SessionID:  id,
 				Direction:  "upload",
@@ -1178,11 +1271,15 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 				BytesTotal: item.size,
 				Status:     "running",
 			})
-			err := s.uploadFileResumableWithMeta(uploadCtx, client, cleanup, item.localPath, targetPath, item.size, progress.TransferID, meter, existingInfo, true)
+			err = s.uploadFileResumable(uploadCtx, client, cleanup, item.localPath, swap.writePath(targetPath), partVersion{item.size, item.mtime}, progress.TransferID, meter, attempt.existing)
 			childStatus := "done"
 			childErr := ""
 			childDone := item.size
 			if err != nil {
+				item.retry = &uploadAttempt{target: targetPath, existing: attempt.existing}
+				if targets.track && attempt.existing != nil {
+					item.recordChoice(targetPath, false, attempt.existing)
+				}
 				childStatus = "error"
 				if s.isPaused(progress.TransferID) {
 					childStatus = "paused"
@@ -1192,7 +1289,7 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 				childErr = err.Error()
 				childDone = 0
 			}
-			s.upsertChildRecord(progress.TransferID, model.TransferRecord{
+			s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 				TransferID: childID,
 				SessionID:  id,
 				Direction:  "upload",
@@ -1205,6 +1302,9 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 				Error:      childErr,
 			})
 			if err == nil {
+				if item.choice != nil {
+					item.choice.Overwrite = 0
+				}
 				uploaded[item.index] = targetPath
 				done := int(completed.Add(1))
 				meter.updateLabel(formatFolderTaskName(plan.baseName, done, totalFiles), done == totalFiles || totalFiles <= 16)
@@ -1213,6 +1313,18 @@ func (s *Service) UploadDirectoryWithPolicy(ctx context.Context, open OpenTransf
 		})
 	}
 	progress.BytesDone = meter.snapshotBytesDone()
+	if swap != nil {
+		if runErr == nil {
+			runErr = s.publishDirectories(uploadCtx, &progress, []*directoryReplacement{swap})
+		}
+		if runErr != nil {
+			uploaded = nil
+			completed.Add(-s.revertStagedChildren(uploadCtx, &progress, childSlots, func(int) bool { return true }))
+		}
+	}
+	if targets.track && (runErr != nil || s.isPaused(progress.TransferID)) {
+		s.rememberUploadChoices(progress.TransferID, plan.files)
+	}
 	if runErr == nil {
 		progress.FileName = formatFolderTaskName(plan.baseName, totalFiles, totalFiles)
 	} else {
@@ -1247,31 +1359,24 @@ func (s *Service) upload(ctx context.Context, c *sftp.Client, cleanup func(strin
 	return err
 }
 
-func (s *Service) uploadFileResumable(ctx context.Context, c *sftp.Client, cleanup func(string) error, localPath, remotePath string, size int64, transferID string, meter *progressMeter) error {
-	return s.uploadFileResumableWithMeta(ctx, c, cleanup, localPath, remotePath, size, transferID, meter, nil, false)
-}
-
-// uploadFileResumableWithMeta uploads localPath to remotePath using deterministic .arcssh-part-*
+// uploadFileResumable uploads localPath to remotePath using deterministic .arcssh-part-*
 // staging with 64 KiB tail SHA-256 verification for safe resume, preserves target file permissions,
 // falls back to replaceRemoteAside (.old staging + rollback) when posix-rename is unavailable,
 // and performs confirmRemoteCommit verification on commit timeout/replay errors.
-func (s *Service) uploadFileResumableWithMeta(ctx context.Context, c *sftp.Client, cleanup func(string) error, localPath, remotePath string, size int64, transferID string, meter *progressMeter, existingInfo os.FileInfo, targetChecked bool) (err error) {
+func (s *Service) uploadFileResumable(ctx context.Context, c *sftp.Client, cleanup func(string) error, localPath, remotePath string, version partVersion, transferID string, meter *progressMeter, existingInfo os.FileInfo) (err error) {
+	size := version.Size
 	srcFile, err := os.Open(localPath)
 	if err != nil {
 		return err
 	}
 	defer srcFile.Close()
 
-	targetExists := existingInfo != nil
-	if !targetChecked && existingInfo == nil {
-		if info, statErr := c.Lstat(remotePath); statErr == nil {
-			existingInfo = info
-			targetExists = true
-		}
+	session := transferSessionFrom(ctx)
+	partPath := DeterministicRemotePartPath(partSource(session.peer, transferID, localPath), remotePath)
+	var resumeOffset int64
+	if s.canResumePart(session, transferID, path.Base(partPath), version) {
+		resumeOffset = VerifyUploadResumeOffset(c, localPath, partPath, size)
 	}
-
-	partPath := DeterministicRemotePartPath(localPath, remotePath)
-	resumeOffset := VerifyUploadResumeOffset(c, localPath, partPath, size)
 
 	var rf *sftp.File
 	if resumeOffset > 0 {
@@ -1303,7 +1408,12 @@ func (s *Service) uploadFileResumableWithMeta(ctx context.Context, c *sftp.Clien
 	}
 
 	defer func() {
-		if err != nil && !s.isPaused(transferID) && cleanup != nil {
+		if err == nil {
+			return
+		}
+		if s.isPaused(transferID) || sessionInterrupted(ctx) {
+			s.rememberPart(transferID, path.Base(partPath), version)
+		} else if cleanup != nil {
 			if cleanupErr := cleanup(partPath); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove temporary upload: %w", cleanupErr))
 			}
@@ -1311,24 +1421,17 @@ func (s *Service) uploadFileResumableWithMeta(ctx context.Context, c *sftp.Clien
 	}()
 
 	remaining := max(int64(0), size-resumeOffset)
-	_, copyErr := rf.ReadFrom(progressReader{srcFile, meter, remaining})
-	if err = errors.Join(copyErr, rf.Close(), ctx.Err()); err != nil {
+	n, copyErr := rf.ReadFrom(progressReader{srcFile, meter, remaining, ctx})
+	if err = checkTransferSize(n, remaining, errors.Join(copyErr, rf.Close(), ctx.Err())); err != nil {
 		return err
 	}
-	if targetExists {
-		if chmodErr := preserveRemoteFileMode(c, partPath, remotePath, existingInfo); chmodErr != nil {
-			return chmodErr
-		}
-	}
-	return commitRemoteWithConfirm(ctx, c, partPath, remotePath, size, targetExists, 0, defaultCommitConfirmWindow)
+	return publishUpload(ctx, c, partPath, remotePath, size, existingInfo)
 }
 
 func (s *Service) uploadWithMeter(ctx context.Context, c *sftp.Client, cleanup func(string) error, from io.Reader, temp, remotePath string, size int64, meter *progressMeter) (err error) {
-	var existingInfo os.FileInfo
-	targetExists := false
-	if info, statErr := c.Lstat(remotePath); statErr == nil {
-		existingInfo = info
-		targetExists = true
+	existingInfo, err := c.Lstat(remotePath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	f, err := c.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
@@ -1341,49 +1444,94 @@ func (s *Service) uploadWithMeter(ctx context.Context, c *sftp.Client, cleanup f
 			}
 		}
 	}()
-	_, copyErr := f.ReadFrom(progressReader{from, meter, size})
-	if err := errors.Join(copyErr, f.Close(), ctx.Err()); err != nil {
+	n, copyErr := f.ReadFrom(progressReader{from, meter, size, ctx})
+	if err := checkTransferSize(n, size, errors.Join(copyErr, f.Close(), ctx.Err())); err != nil {
 		return err
 	}
-	if targetExists {
-		if chmodErr := preserveRemoteFileMode(c, temp, remotePath, existingInfo); chmodErr != nil {
-			return chmodErr
-		}
-	}
-	return commitRemoteWithConfirm(ctx, c, temp, remotePath, size, targetExists, 0, defaultCommitConfirmWindow)
+	return publishUpload(ctx, c, temp, remotePath, size, existingInfo)
 }
 
-func (s *Service) downloadFile(ctx context.Context, c *sftp.Client, remote, local string, p *model.TransferProgress) error {
+// New names use create-only rename. Only approved replacements need a final
+// attribute lookup, so new files keep the batch directory lookup fast path.
+func publishUpload(ctx context.Context, c *sftp.Client, part, target string, size int64, approved os.FileInfo) error {
+	replace := false
+	if approved != nil {
+		if err := preserveRemoteFileMode(c, part, target, approved); err != nil {
+			return err
+		}
+		current, err := c.Lstat(target)
+		if err == nil {
+			if resumeFileInfo(current) != resumeFileInfo(approved) {
+				return errors.New("目标文件已变化，请重新发起传输并确认是否覆盖")
+			}
+			replace = true
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return commitRemoteWithConfirm(ctx, c, part, target, size, replace, 0, defaultCommitConfirmWindow)
+}
+
+type downloadTarget struct {
+	path     string
+	approved os.FileInfo
+}
+
+// New files and copies must never displace a file that arrived mid-transfer.
+// Even an explicit overwrite only approves the version presented to the user.
+func (dst downloadTarget) publish(part string) error {
+	if dst.approved != nil {
+		current, err := os.Lstat(dst.path)
+		if err == nil {
+			if resumeFileInfo(current) != resumeFileInfo(dst.approved) {
+				return errors.New("目标文件已变化，请重新发起传输并确认是否覆盖")
+			}
+			return os.Rename(part, dst.path)
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return RenameLocalNoReplace(part, dst.path)
+}
+
+func (s *Service) downloadFile(ctx context.Context, c *sftp.Client, remote string, dst downloadTarget, p *model.TransferProgress, mtime int64) error {
 	meter := newProgressMeter(s, *p)
-	err := s.downloadFileResumable(ctx, c, remote, local, p.TransferID, &p.BytesTotal, meter)
+	err := s.downloadFileResumable(ctx, c, remote, dst, p.TransferID, &p.BytesTotal, mtime, meter, nil)
 	p.BytesDone = meter.snapshotBytesDone()
 	return err
 }
 
 // downloadFileResumable downloads remote into local using deterministic .arcssh-part-*
 // staging with 64 KiB tail SHA-256 verification and pause preservation.
-func (s *Service) downloadFileResumable(ctx context.Context, c *sftp.Client, remote, local, transferID string, totalSize *int64, meter *progressMeter) (err error) {
+func (s *Service) downloadFileResumable(ctx context.Context, c *sftp.Client, remote string, dst downloadTarget, transferID string, totalSize *int64, mtime int64, meter *progressMeter, job *plannedDownload) (err error) {
 	source, err := c.Open(remote)
 	if err != nil {
 		return err
 	}
 	defer source.Close()
 
-	remoteSize := int64(0)
+	remoteSize := int64(-1)
 	if totalSize != nil && *totalSize > 0 {
 		remoteSize = *totalSize
 	} else if info, statErr := source.Stat(); statErr == nil {
 		remoteSize = info.Size()
+		mtime = info.ModTime().UnixNano()
 		if totalSize != nil {
 			*totalSize = remoteSize
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(local), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst.path), 0755); err != nil {
 		return err
 	}
 
-	partPath := DeterministicLocalPartPath(remote, local)
-	resumeOffset := VerifyDownloadResumeOffset(c, remote, partPath, remoteSize)
+	session := transferSessionFrom(ctx)
+	partPath := DeterministicLocalPartPath(partSource(session.peer, transferID, remote), dst.path)
+	var resumeOffset int64
+	version := partVersion{remoteSize, mtime}
+	if s.canResumePart(session, transferID, filepath.Base(partPath), version) {
+		resumeOffset = VerifyDownloadResumeOffset(c, remote, partPath, remoteSize)
+	}
 
 	var target *os.File
 	if resumeOffset > 0 {
@@ -1414,20 +1562,39 @@ func (s *Service) downloadFileResumable(ctx context.Context, c *sftp.Client, rem
 		}
 	}
 
+	var receipt uint64
 	defer func() {
-		if err != nil && !s.isPaused(transferID) {
+		if err == nil {
+			if job != nil {
+				job.delivered = receipt
+				if job.choice != nil {
+					job.choice.Overwrite = 0
+					if job.choice.Copy == "" {
+						job.choice = nil
+					}
+				}
+			}
+			return
+		}
+		if s.isPaused(transferID) || sessionInterrupted(ctx) {
+			s.rememberPart(transferID, filepath.Base(partPath), version)
+		} else {
 			_ = os.Remove(partPath)
 		}
 	}()
 
-	_, copyErr := source.WriteTo(progressWriter{target, meter})
-	if err = errors.Join(copyErr, target.Close()); err != nil {
+	n, copyErr := source.WriteTo(progressWriter{target, meter, ctx})
+	// Read the handle we wrote, not a replacement that could appear at the
+	// final path after rename. Publish the receipt only on successful delivery.
+	if copyErr == nil && job != nil && job.swap == nil && session.peer != "" {
+		if info, statErr := target.Stat(); statErr == nil && info.Size() == job.size {
+			receipt = job.version(dst.path, info)
+		}
+	}
+	if err = checkTransferSize(resumeOffset+n, remoteSize, errors.Join(copyErr, target.Close(), ctx.Err())); err != nil {
 		return err
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	return os.Rename(partPath, local)
+	return dst.publish(partPath)
 }
 
 func (s *Service) DownloadToPath(ctx context.Context, open OpenTransfer, id, remote, local string) error {
@@ -1443,21 +1610,23 @@ func (s *Service) DownloadToPathWithPolicy(ctx context.Context, open OpenTransfe
 		}
 		defer finish()
 		dstLocal := local
+		var overwrite os.FileInfo
+		var mtime int64
 		if info, statErr := os.Lstat(dstLocal); statErr == nil {
 			var srcSize int64
 			if rInfo, rErr := c.Stat(remote); rErr == nil {
 				srcSize = rInfo.Size()
+				mtime = rInfo.ModTime().UnixNano()
 				p.BytesTotal = srcSize
 			}
 			action, cErr := conflicts.resolve(ctx, model.SftpConflictItem{
-				TransferID: p.TransferID,
-				Direction:  "download",
-				SrcPath:    remote,
-				DstPath:    dstLocal,
-				IsDir:      info.IsDir(),
-				SrcSize:    srcSize,
-				DstSize:    info.Size(),
-				DstMtime:   info.ModTime().UnixMilli(),
+				Direction: "download",
+				SrcPath:   remote,
+				DstPath:   dstLocal,
+				IsDir:     info.IsDir(),
+				SrcSize:   srcSize,
+				DstSize:   info.Size(),
+				DstMtime:  info.ModTime().UnixMilli(),
 			})
 			if cErr != nil {
 				return cErr
@@ -1474,9 +1643,15 @@ func (s *Service) DownloadToPathWithPolicy(ctx context.Context, open OpenTransfe
 				})
 				p.LocalPath = dstLocal
 				p.FileName = filepath.Base(dstLocal)
+				s.rememberDestination(*p, nil)
+			default:
+				overwrite = info
+				s.rememberDestination(*p, info)
 			}
+		} else if !os.IsNotExist(statErr) {
+			return statErr
 		}
-		return s.downloadFile(ctx, c, remote, dstLocal, p)
+		return s.downloadFile(ctx, c, remote, downloadTarget{dstLocal, overwrite}, p, mtime)
 	})
 }
 
@@ -1488,15 +1663,35 @@ func safeLocalChild(parent, name string) (string, error) {
 }
 
 type plannedDownload struct {
-	remote string
-	local  string
-	name   string
-	size   int64
+	choice    *transferChoice
+	delivered uint64
+	swap      *directoryReplacement
+	remote    string
+	local     string
+	size      int64
+	mtime     int64
 }
 
 type downloadDirScan struct {
+	swap   *directoryReplacement
 	remote string
 	local  string
+}
+
+// Keep the top-level selection, including any resolved "keep both" directory name.
+// Child listings are rebuilt on resume rather than persisting every file in a tree.
+type batchRoot struct {
+	Remote    string `json:"remote"`
+	LocalName string `json:"localName,omitempty"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// Older history has no complete source list. An empty folder has zero children
+// and a generated label, whereas a single file keeps its actual basename.
+func isLegacyBatchDownload(rec model.TransferRecord) bool {
+	return rec.ChildrenCount > 0 || (strings.HasSuffix(rec.FileName, " (空目录)") &&
+		rec.FileName != path.Base(rec.RemotePath) && rec.FileName != filepath.Base(rec.LocalPath))
 }
 
 // DownloadPaths recursively downloads remote files and directories into localDir using concurrent workers.
@@ -1506,7 +1701,15 @@ func (s *Service) DownloadPaths(ctx context.Context, open OpenTransfer, id strin
 }
 
 func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer, id string, remotePaths []string, localDir, conflictPolicy string) error {
-	if len(remotePaths) == 0 {
+	roots := make([]batchRoot, len(remotePaths))
+	for i, remote := range remotePaths {
+		roots[i].Remote = remote
+	}
+	return s.downloadPathsWithPolicy(ctx, open, id, roots, localDir, conflictPolicy, "")
+}
+
+func (s *Service) downloadPathsWithPolicy(ctx context.Context, open OpenTransfer, id string, roots []batchRoot, localDir, conflictPolicy, transferID string) error {
+	if len(roots) == 0 {
 		return nil
 	}
 	localDir = filepath.Clean(localDir)
@@ -1530,11 +1733,29 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 		hasDir    bool
 		rootLabel string
 	)
-	for _, remote := range remotePaths {
+	var swaps []*directoryReplacement
+	// Multiple selected roots can have the same basename. Reserve each final
+	// name before starting concurrent writes, including names chosen for copies.
+	reserved := make(map[string]bool, len(roots))
+	key := func(name string) string {
+		if os.PathSeparator == '\\' {
+			return strings.ToUpper(name)
+		}
+		return name
+	}
+	inUse := func(candidate string) bool {
+		if reserved[key(candidate)] {
+			return true
+		}
+		_, err := os.Lstat(candidate)
+		return err == nil
+	}
+	selected := make([]batchRoot, 0, len(roots))
+	for _, root := range roots {
 		if err := batch.Err(); err != nil {
 			return err
 		}
-		cleaned := normalizeRemoteSftpPath(remote)
+		cleaned := normalizeRemoteSftpPath(root.Remote)
 		if cleaned == "" || cleaned == "/" || isWindowsDriveRoot(cleaned) {
 			return errors.New("cannot download filesystem root")
 		}
@@ -1543,6 +1764,9 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 			return err
 		}
 		base := path.Base(cleaned)
+		if root.LocalName != "" {
+			base = root.LocalName
+		}
 		if rootLabel == "" {
 			rootLabel = base
 		}
@@ -1550,21 +1774,27 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 		if err != nil {
 			return err
 		}
+		if reserved[key(dest)] {
+			dest = NextCopyPathLocal(dest, inUse)
+		}
 		if info.IsDir() {
+			var swap *directoryReplacement
 			hasDir = true
 			if existInfo, lErr := os.Lstat(dest); lErr == nil && existInfo.IsDir() {
 				action, cErr := conflicts.resolve(batch, model.SftpConflictItem{
-					TransferID: "dldir-" + id + "-" + base,
-					Direction:  "download",
-					SrcPath:    cleaned,
-					DstPath:    dest,
-					IsDir:      true,
-					SrcSize:    info.Size(),
-					DstSize:    existInfo.Size(),
-					DstMtime:   existInfo.ModTime().UnixMilli(),
+					Direction: "download",
+					SrcPath:   cleaned,
+					DstPath:   dest,
+					IsDir:     true,
+					SrcSize:   info.Size(),
+					DstSize:   existInfo.Size(),
+					DstMtime:  existInfo.ModTime().UnixMilli(),
 				})
 				if cErr != nil {
 					return cErr
+				}
+				if root.Overwrite {
+					action = ConflictOverwrite
 				}
 				switch action {
 				case ConflictSkip:
@@ -1572,20 +1802,34 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 				case ConflictCancel:
 					return ErrConflictCancelled
 				case ConflictKeepBoth:
-					dest = NextCopyPathLocal(dest, func(cand string) bool {
-						_, e := os.Lstat(cand)
-						return e == nil
-					})
+					dest = NextCopyPathLocal(dest, inUse)
 				case ConflictOverwrite:
-					_ = os.RemoveAll(dest)
+					swap, err = stageLocalDirectory(dest)
+					if err != nil {
+						return err
+					}
+					defer swap.discard()
+					root.Version, err = swap.guardResume(batch, nil, root.Version)
+					if err != nil {
+						return err
+					}
+					root.Overwrite = true
+					swaps = append(swaps, swap)
 				case ConflictMerge:
 				}
 			}
-			localDirs[dest] = struct{}{}
-			pending = append(pending, downloadDirScan{remote: cleaned, local: dest})
+			localDirs[swap.writePath(dest)] = struct{}{}
+			pending = append(pending, downloadDirScan{remote: cleaned, local: dest, swap: swap})
 		} else if info.Mode().IsRegular() {
-			jobs = append(jobs, plannedDownload{remote: cleaned, local: dest, name: info.Name(), size: info.Size()})
+			jobs = append(jobs, plannedDownload{remote: cleaned, local: dest, size: info.Size(), mtime: info.ModTime().UnixNano()})
+		} else {
+			continue
 		}
+		reserved[key(dest)] = true
+		if filepath.Base(dest) != path.Base(cleaned) {
+			root.LocalName = filepath.Base(dest)
+		}
+		selected = append(selected, root)
 	}
 
 	for len(pending) > 0 {
@@ -1610,19 +1854,20 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 				}
 				childRemote := path.Join(d.remote, row.Name())
 				if row.IsDir() {
-					subDirs = append(subDirs, downloadDirScan{remote: childRemote, local: childLocal})
+					subDirs = append(subDirs, downloadDirScan{remote: childRemote, local: childLocal, swap: d.swap})
 				} else if row.Mode().IsRegular() {
 					fileJobs = append(fileJobs, plannedDownload{
 						remote: childRemote,
 						local:  childLocal,
-						name:   row.Name(),
+						swap:   d.swap,
 						size:   row.Size(),
+						mtime:  row.ModTime().UnixNano(),
 					})
 				}
 			}
 			mu.Lock()
 			for _, sd := range subDirs {
-				localDirs[sd.local] = struct{}{}
+				localDirs[sd.swap.writePath(sd.local)] = struct{}{}
 				next = append(next, sd)
 			}
 			jobs = append(jobs, fileJobs...)
@@ -1641,20 +1886,23 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 		}
 	}
 
+	if transferSessionFrom(ctx).resume != nil {
+		conflicts = newBatchConflictState(s, ConflictAsk)
+	}
 	// Single regular file keeps a clean single-item transfer task.
-	if !hasDir && len(jobs) == 1 {
+	if !hasDir && len(jobs) == 1 && transferID == "" {
 		job := jobs[0]
 		dstLocal := job.local
+		var overwrite os.FileInfo
 		if existInfo, lErr := os.Lstat(dstLocal); lErr == nil {
 			action, cErr := conflicts.resolve(batch, model.SftpConflictItem{
-				TransferID: "dl-" + id + "-" + job.name,
-				Direction:  "download",
-				SrcPath:    job.remote,
-				DstPath:    dstLocal,
-				IsDir:      existInfo.IsDir(),
-				SrcSize:    job.size,
-				DstSize:    existInfo.Size(),
-				DstMtime:   existInfo.ModTime().UnixMilli(),
+				Direction: "download",
+				SrcPath:   job.remote,
+				DstPath:   dstLocal,
+				IsDir:     existInfo.IsDir(),
+				SrcSize:   job.size,
+				DstSize:   existInfo.Size(),
+				DstMtime:  existInfo.ModTime().UnixMilli(),
 			})
 			if cErr != nil {
 				return cErr
@@ -1669,9 +1917,14 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 					_, e := os.Lstat(cand)
 					return e == nil
 				})
+			default:
+				overwrite = existInfo
 			}
+		} else if !os.IsNotExist(lErr) {
+			return lErr
 		}
 		p := model.TransferProgress{
+			TransferID: transferID,
 			SessionID:  id,
 			Direction:  "download",
 			FileName:   filepath.Base(dstLocal),
@@ -1680,14 +1933,36 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 			BytesTotal: job.size,
 			Resumable:  true,
 		}
-		return s.transfer(batch, p, func(fileCtx context.Context, tp *model.TransferProgress) error {
+		return s.transferTo(batch, p, overwrite, func(fileCtx context.Context, tp *model.TransferProgress) error {
 			stop := context.AfterFunc(fileCtx, cancel)
 			defer stop()
-			return s.downloadFile(fileCtx, c, job.remote, dstLocal, tp)
+			return s.downloadFile(fileCtx, c, job.remote, downloadTarget{dstLocal, overwrite}, tp, job.mtime)
 		})
 	}
 
 	// Aggregated parent task for directories or multi-file batches.
+	// Reserve all scheduled names lazily on the first copy, including files
+	// not yet written by other workers. Assignments share this batch's lock.
+	childrenReserved := false
+	copyPath := func(original string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		if !childrenReserved {
+			for i := range jobs {
+				reserved[key(jobs[i].local)] = true
+			}
+			childrenReserved = true
+		}
+		dst := NextCopyPathLocal(original, inUse)
+		reserved[key(dst)] = true
+		return dst
+	}
+	session := transferSessionFrom(ctx)
+	if session.resume != nil {
+		if err := session.resume.Downloads.restore(jobs, reserved, key, copyPath); err != nil {
+			return err
+		}
+	}
 	var totalBytes int64
 	for _, j := range jobs {
 		totalBytes += j.size
@@ -1696,77 +1971,55 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 	if rootLabel == "" {
 		rootLabel = "download"
 	}
-	if len(remotePaths) > 1 {
-		rootLabel = fmt.Sprintf("%s 等 %d 项", rootLabel, len(remotePaths))
+	if len(roots) > 1 {
+		rootLabel = fmt.Sprintf("%s 等 %d 项", rootLabel, len(roots))
 	}
-	progress := s.register(model.TransferProgress{
+	progress := s.registerTransfer(batch, model.TransferProgress{
+		TransferID:    transferID,
 		SessionID:     id,
 		Direction:     "download",
 		FileName:      formatFolderTaskName(rootLabel, 0, totalFiles),
-		RemotePath:    remotePaths[0],
+		RemotePath:    roots[0].Remote,
 		LocalPath:     localDir,
 		BytesTotal:    totalBytes,
 		Resumable:     true,
 		ChildrenCount: totalFiles,
-	}, cancel)
+	}, cancel, nil, selected...)
 	s.emit("sftp:progress", progress)
 	meter := newProgressMeter(s, progress)
 
 	var completed atomic.Int64
-	type indexedDownload struct {
-		idx int
-		job plannedDownload
-	}
-	indexed := make([]indexedDownload, len(jobs))
-	for i, j := range jobs {
-		indexed[i] = indexedDownload{idx: i, job: j}
-	}
-
-	runErr := s.runAdaptive(batch, c, len(indexed), maxTransferWorkers, func(idx int) error {
-		item := indexed[idx]
-		job := item.job
-		childID := fmt.Sprintf("%s#%d", progress.TransferID, item.idx)
-		dstLocal := job.local
-		if existInfo, lErr := os.Lstat(dstLocal); lErr == nil {
-			action, cErr := conflicts.resolve(batch, model.SftpConflictItem{
+	childSlots := make([]int, len(jobs))
+	runErr := s.runAdaptive(batch, c, len(jobs), maxTransferWorkers, func(idx int) error {
+		job := &jobs[idx]
+		childID := fmt.Sprintf("%s#%d", progress.TransferID, idx)
+		dstLocal, overwrite, skip, err := job.resolve(batch, conflicts, copyPath)
+		if err != nil {
+			return err
+		}
+		if skip {
+			var delivered int64
+			if job.delivered != 0 {
+				delivered = job.size
+				meter.addInitial(delivered)
+			}
+			s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 				TransferID: childID,
+				SessionID:  id,
 				Direction:  "download",
-				SrcPath:    job.remote,
-				DstPath:    dstLocal,
-				IsDir:      existInfo.IsDir(),
-				SrcSize:    job.size,
-				DstSize:    existInfo.Size(),
-				DstMtime:   existInfo.ModTime().UnixMilli(),
+				FileName:   filepath.Base(dstLocal),
+				RemotePath: job.remote,
+				LocalPath:  dstLocal,
+				BytesDone:  delivered,
+				BytesTotal: job.size,
+				Status:     "done",
 			})
-			if cErr != nil {
-				return cErr
-			}
-			switch action {
-			case ConflictSkip:
-				s.upsertChildRecord(progress.TransferID, model.TransferRecord{
-					TransferID: childID,
-					SessionID:  id,
-					Direction:  "download",
-					FileName:   job.name,
-					RemotePath: job.remote,
-					LocalPath:  dstLocal,
-					BytesTotal: job.size,
-					Status:     "done",
-				})
-				done := int(completed.Add(1))
-				meter.updateLabel(formatFolderTaskName(rootLabel, done, totalFiles), done == totalFiles || totalFiles <= 16)
-				return nil
-			case ConflictCancel:
-				return ErrConflictCancelled
-			case ConflictKeepBoth:
-				dstLocal = NextCopyPathLocal(dstLocal, func(cand string) bool {
-					_, e := os.Lstat(cand)
-					return e == nil
-				})
-			}
+			done := int(completed.Add(1))
+			meter.updateLabel(formatFolderTaskName(rootLabel, done, totalFiles), done == totalFiles || totalFiles <= 16)
+			return nil
 		}
 
-		s.upsertChildRecord(progress.TransferID, model.TransferRecord{
+		s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 			TransferID: childID,
 			SessionID:  id,
 			Direction:  "download",
@@ -1777,7 +2030,8 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 			Status:     "running",
 		})
 		sz := job.size
-		err := s.downloadFileResumable(batch, c, job.remote, dstLocal, progress.TransferID, &sz, meter)
+		dst := downloadTarget{job.swap.writePath(dstLocal), overwrite}
+		err = s.downloadFileResumable(batch, c, job.remote, dst, progress.TransferID, &sz, job.mtime, meter, job)
 		childStatus := "done"
 		childErr := ""
 		childDone := job.size
@@ -1791,7 +2045,7 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 			childErr = err.Error()
 			childDone = 0
 		}
-		s.upsertChildRecord(progress.TransferID, model.TransferRecord{
+		s.upsertChildRecord(progress.TransferID, &childSlots[idx], model.TransferRecord{
 			TransferID: childID,
 			SessionID:  id,
 			Direction:  "download",
@@ -1811,6 +2065,19 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 	})
 
 	progress.BytesDone = meter.snapshotBytesDone()
+	if len(swaps) > 0 {
+		if runErr == nil {
+			runErr = s.publishDirectories(batch, &progress, swaps)
+		}
+		if runErr != nil {
+			completed.Add(-s.revertStagedChildren(batch, &progress, childSlots, func(i int) bool {
+				return jobs[i].swap != nil && jobs[i].swap.stage != ""
+			}))
+		}
+	}
+	if session.peer != "" && (s.isPaused(progress.TransferID) || runErr != nil && (batch.Err() == nil || sessionInterrupted(batch))) {
+		s.rememberDownloads(progress.TransferID, jobs)
+	}
 	if runErr == nil {
 		progress.FileName = formatFolderTaskName(rootLabel, totalFiles, totalFiles)
 	} else {
@@ -1821,16 +2088,45 @@ func (s *Service) DownloadPathsWithPolicy(ctx context.Context, open OpenTransfer
 
 // ResumeTransfer resumes a previously paused upload or download transfer by ID.
 func (s *Service) ResumeTransfer(ctx context.Context, open OpenTransfer, cleanup func(string) error, transferID string) error {
-	rec, err := s.GetTransferRecord(transferID)
-	if err != nil {
-		return err
+	// A batch opens a channel and lists its sources before register runs.
+	// Reserve the ID during that interval without holding the lock across I/O.
+	s.mu.Lock()
+	rec, ok := s.records[transferID]
+	if !ok {
+		s.mu.Unlock()
+		return fmt.Errorf("transfer %q not found", transferID)
 	}
-	if rec.Status == "running" {
+	if s.resuming[transferID] || rec.Status == "running" {
+		s.mu.Unlock()
 		return fmt.Errorf("transfer %q is already running", transferID)
 	}
-	if rec.Status != "paused" && rec.Status != "error" {
+	restart := rec.Status == "cancelled" && rec.Resumable && s.resumeState[transferID].Peer != ""
+	if rec.Status != "paused" && rec.Status != "error" && !restart {
+		s.mu.Unlock()
 		return fmt.Errorf("transfer %q in status %q is not resumable", transferID, rec.Status)
 	}
+	session := transferSessionFrom(ctx)
+	state := s.resumeState[transferID]
+	if session.peer != state.Peer {
+		s.mu.Unlock()
+		return errors.New("连接已更换，请重新连接原主机后再续传")
+	}
+	if session.id != "" {
+		rec.SessionID = session.id
+	}
+	s.resuming[transferID] = true
+	roots := s.batchRoots[transferID]
+	s.mu.Unlock()
+	if state.Peer != "" {
+		session.resume = &state
+		session.restart = restart
+		ctx = context.WithValue(ctx, transferSessionKey{}, session)
+	}
+	defer func() {
+		s.mu.Lock()
+		delete(s.resuming, transferID)
+		s.mu.Unlock()
+	}()
 	switch rec.Direction {
 	case "upload":
 		if rec.LocalPath == "" || rec.RemotePath == "" {
@@ -1840,8 +2136,19 @@ func (s *Service) ResumeTransfer(ctx context.Context, open OpenTransfer, cleanup
 		if statErr != nil {
 			return statErr
 		}
+		if state.Peer != "" && info.IsDir() != (len(roots) != 0) {
+			return errors.New("上传源的类型已变化，请重新选择文件或目录")
+		}
 		if info.IsDir() {
-			_, err := s.UploadDirectoryWithPolicy(ctx, open, cleanup, rec.SessionID, path.Dir(rec.RemotePath), rec.LocalPath, ConflictMerge)
+			policy := ConflictMerge
+			root := batchRoot{Remote: rec.RemotePath}
+			if len(roots) == 1 {
+				root = roots[0]
+			}
+			if root.Overwrite {
+				policy = ConflictOverwrite
+			}
+			_, err := s.uploadDirectoryWithPolicy(ctx, open, cleanup, rec.SessionID, path.Dir(rec.RemotePath), rec.LocalPath, policy, transferID, root)
 			return err
 		}
 		p := model.TransferProgress{
@@ -1861,7 +2168,11 @@ func (s *Service) ResumeTransfer(ctx context.Context, open OpenTransfer, cleanup
 			}
 			defer finish()
 			meter := newProgressMeter(s, *tp)
-			err = s.uploadFileResumable(fileCtx, c, cleanup, rec.LocalPath, rec.RemotePath, info.Size(), tp.TransferID, meter)
+			existing, lookupErr := c.Lstat(rec.RemotePath)
+			if err := state.checkDestination(existing, lookupErr); err != nil {
+				return err
+			}
+			err = s.uploadFileResumable(fileCtx, c, cleanup, rec.LocalPath, rec.RemotePath, partVersion{info.Size(), info.ModTime().UnixNano()}, tp.TransferID, meter, existing)
 			tp.BytesDone = meter.snapshotBytesDone()
 			return err
 		})
@@ -1869,8 +2180,15 @@ func (s *Service) ResumeTransfer(ctx context.Context, open OpenTransfer, cleanup
 		if rec.LocalPath == "" || rec.RemotePath == "" {
 			return errors.New("incomplete download metadata for resume")
 		}
-		if rec.ChildrenCount > 0 {
-			return s.DownloadPathsWithPolicy(ctx, open, rec.SessionID, []string{rec.RemotePath}, rec.LocalPath, ConflictMerge)
+		if len(roots) > 0 {
+			return s.downloadPathsWithPolicy(ctx, open, rec.SessionID, roots, rec.LocalPath, ConflictMerge, transferID)
+		}
+		if isLegacyBatchDownload(rec) {
+			return errors.New("download history lacks the full source list; select the files again")
+		}
+		overwrite, lookupErr := os.Lstat(rec.LocalPath)
+		if err := state.checkDestination(overwrite, lookupErr); err != nil {
+			return err
 		}
 		p := model.TransferProgress{
 			TransferID: rec.TransferID,
@@ -1888,7 +2206,13 @@ func (s *Service) ResumeTransfer(ctx context.Context, open OpenTransfer, cleanup
 				return err
 			}
 			defer finish()
-			return s.downloadFile(fileCtx, c, rec.RemotePath, rec.LocalPath, tp)
+			// The source may have changed since the previous attempt.
+			info, err := c.Stat(rec.RemotePath)
+			if err != nil {
+				return err
+			}
+			tp.BytesTotal = info.Size()
+			return s.downloadFile(fileCtx, c, rec.RemotePath, downloadTarget{rec.LocalPath, overwrite}, tp, info.ModTime().UnixNano())
 		})
 	default:
 		return fmt.Errorf("resume is not supported for direction %q", rec.Direction)

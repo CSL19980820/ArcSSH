@@ -1,3 +1,5 @@
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { expect, test } from '@playwright/test';
 import {
   assertNoHorizontalOverflowAndTruncation,
@@ -6,6 +8,17 @@ import {
   saveMilestoneScreenshot,
   waitAppReady,
 } from './helpers/assertions';
+
+// 并行演示服务使用不同的本机临时端口，保留原有启动、授权和拒绝断言。
+async function demoPort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  if (!address || typeof address === 'string') throw new Error('未取得演示端口');
+  return String(address.port);
+}
 
 async function callApi<T>(page: import('@playwright/test').Page, method: string, args: unknown[] = []): Promise<T> {
   const resp = await page.request.post(`/api/${method}`, {
@@ -65,7 +78,7 @@ test('04 - 切换主视图、已知主机指纹、MCP 策略配置与审批弹�
     await mcpNav.click();
     await expect(dialog.getByRole('tab', { name: '接入方式' }).first()).toBeVisible({ timeout: 8_000 });
 
-    // Switch transport sub-tab to "HTTP 服务", enable HTTP server, and set port 28931.
+    // 仅在当前演示数据目录配置本地服务。
     await dialog.getByRole('tab', { name: 'HTTP 服务' }).first().click();
     const httpSwitch = dialog
       .getByText('启用 HTTP 服务', { exact: true })
@@ -82,7 +95,7 @@ test('04 - 切换主视图、已知主机指纹、MCP 策略配置与审批弹�
       .locator('input')
       .first();
     await expect(portInput).toBeVisible({ timeout: 5_000 });
-    await portInput.fill('28931');
+    await portInput.fill(await demoPort());
 
     // Switch to "权限与安全" tab to grant full access and configure a custom rule.
     await dialog.getByRole('tab', { name: '权限与安全' }).first().click();
@@ -99,10 +112,13 @@ test('04 - 切换主视图、已知主机指纹、MCP 策略配置与审批弹�
     await safetyHeader.click();
     await expect(dialog.getByText('人工审批策略').first()).toBeVisible({ timeout: 5_000 });
 
-    await dialog.locator('input[placeholder="规则名称"]').fill('E2E高危拦截');
-    await dialog.locator('input[placeholder*="关键词或正则"]').fill('E2E_APPROVAL_CHECK');
+    const round = test.info().repeatEachIndex + 1;
+    const ruleName = 'E2E高危拦截 ' + round;
+    const marker = 'E2E_APPROVAL_CHECK_' + round + '_END';
+    await dialog.locator('input[placeholder="规则名称"]').fill(ruleName);
+    await dialog.locator('input[placeholder*="关键词或正则"]').fill(marker);
     await dialog.locator('button', { hasText: '添加规则' }).click();
-    await expect(dialog.getByText('E2E高危拦截')).toBeVisible({ timeout: 5_000 });
+    await expect(dialog.getByText(ruleName, { exact: true })).toBeVisible({ timeout: 5_000 });
 
     const applyBtn = dialog.locator('button', { hasText: '应用配置' }).first();
     await applyBtn.click();
@@ -165,7 +181,7 @@ test('04 - 切换主视图、已知主机指纹、MCP 策略配置与审批弹�
           name: 'arcssh_exec',
           arguments: {
             hostName: '本地演示环境',
-            command: 'echo E2E_APPROVAL_CHECK',
+            command: 'echo ' + marker,
           },
         },
       },
@@ -176,7 +192,7 @@ test('04 - 切换主视图、已知主机指纹、MCP 策略配置与审批弹�
       .filter({ hasText: 'MCP 操作人工审批' })
       .first();
     await expect(approvalDialog).toBeVisible({ timeout: 10_000 });
-    await expect(approvalDialog).toContainText('E2E_APPROVAL_CHECK');
+    await expect(approvalDialog).toContainText(marker);
     await assertNoHorizontalOverflowAndTruncation(page, 'mcp-approval-dialog');
     await saveMilestoneScreenshot(page, '04-mcp-approval-dialog');
 

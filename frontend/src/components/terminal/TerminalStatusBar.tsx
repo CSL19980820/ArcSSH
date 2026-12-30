@@ -35,9 +35,10 @@ import {
 } from '@/components/icons'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
 import { useI18n } from '@/lib/i18n'
-import { isLegacyNonUtf8Encoding, probeTerminalIdleState } from '@/lib/inputCompat'
+import { readMonitorMetrics } from '@/lib/monitorChart'
+import { isLegacyNonUtf8Encoding } from '@/lib/inputCompat'
 import { copyTextCrossPlatform } from '@/lib/platform'
-import { sendInputToTerminal } from '@/lib/terminalRegistry'
+import { probeTerminalIdleState, sendInputToTerminal } from '@/lib/terminalRegistry'
 import {
   addTempHighlightRule,
   clearTempHighlightRules,
@@ -47,6 +48,7 @@ import {
   subscribeTempHighlights,
   type HighlightColorKey
 } from '@/lib/terminalHighlighter'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { useHostsStore } from '@/stores/hostsStore'
 import { collectLeafPanes, resolveShellSeedCwd, useSessionsStore } from '@/stores/sessionsStore'
@@ -84,15 +86,6 @@ export interface TerminalStatusBarProps {
   onToggleEditor: () => void
   onToggleMonitor: () => void
   onToggleDock: () => void
-}
-
-function maskHostAddress(host: string): string {
-  const parts = host.split('.')
-  if (parts.length === 4) {
-    return `${parts[0]}.*.*.${parts[3]}`
-  }
-  if (host.length <= 4) return '****'
-  return `${host.slice(0, 2)}***${host.slice(-2)}`
 }
 
 function formatCompactRate(bytesPerSec: number): string {
@@ -415,18 +408,19 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
 
   if (!snapshot) return null
 
-  const cpuPct = Math.max(0, Math.min(100, snapshot.cpuTotalPercent || 0))
-  const memPct =
-    snapshot.memTotalBytes > 0
-      ? Math.max(0, Math.min(100, (snapshot.memUsedBytes / snapshot.memTotalBytes) * 100))
-      : 0
+  const metrics = readMonitorMetrics(snapshot)
+  const cpuPct = metrics.cpu ?? 0
+  const memPct = metrics.mem ?? 0
+  const upload = metrics.netTx === null ? '--' : formatCompactRate(metrics.netTx)
+  const download = metrics.netRx === null ? '--' : formatCompactRate(metrics.netRx)
   const swapPct =
     snapshot.swapTotalBytes > 0
       ? Math.max(0, Math.min(100, (snapshot.swapUsedBytes / snapshot.swapTotalBytes) * 100))
       : 0
   const load1 = Number.isFinite(snapshot.load1) ? snapshot.load1 : 0
-  const coreCount = Math.max(1, snapshot.cpuCores?.length || 1)
-  const loadRatio = load1 / coreCount
+  const hasLoad = !snapshot.loadUnavailable && !/windows/i.test(snapshot.osName)
+  const coreCount = snapshot.cpuCores?.length ?? 0
+  const loadRatio = coreCount ? load1 / coreCount : 0
 
   const primaryDisk =
     snapshot.disks?.find((d) => d.mountPoint === '/') ??
@@ -456,33 +450,33 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
       >
         <span className="inline-flex items-center gap-1.5">
           <span className="font-sans text-[11px] text-subtle-foreground">CPU</span>
-          <MicroMeterBar percent={cpuPct} tone="cpu" />
+          {metrics.cpu !== null && <MicroMeterBar percent={cpuPct} tone="cpu" />}
           <span className={cn('min-w-[2.1em] text-right', getLevelColorClass(cpuPct, 70, 90))}>
-            {Math.round(cpuPct)}%
+            {metrics.cpu === null ? '--' : Math.round(cpuPct) + '%'}
           </span>
         </span>
 
         <span className="hidden items-center gap-1.5 sm:inline-flex">
           <span className="font-sans text-[11px] text-subtle-foreground">内存</span>
-          <MicroMeterBar percent={memPct} tone="mem" />
+          {metrics.mem !== null && <MicroMeterBar percent={memPct} tone="mem" />}
           <span className={cn('min-w-[2.1em] text-right', getLevelColorClass(memPct, 75, 90))}>
-            {Math.round(memPct)}%
+            {metrics.mem === null ? '--' : Math.round(memPct) + '%'}
           </span>
         </span>
 
-        <span className="hidden items-center gap-1 md:inline-flex">
+        {hasLoad && <span className="hidden items-center gap-1 md:inline-flex">
           <span className="font-sans text-[11px] text-subtle-foreground">负载</span>
           <span className={getLevelColorClass(loadRatio, 0.8, 1.2)}>{load1.toFixed(2)}</span>
-        </span>
+        </span>}
 
         <span className="hidden items-center gap-1.5 text-[11px] text-muted-foreground lg:inline-flex">
           <span>
             <span className="text-metric-net-up">↑</span>
-            {formatCompactRate(snapshot.netTxBytesPerSec)}
+            {upload}
           </span>
           <span>
             <span className="text-metric-net-down">↓</span>
-            {formatCompactRate(snapshot.netRxBytesPerSec)}
+            {download}
           </span>
         </span>
       </button>
@@ -515,20 +509,20 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
                 <div className="flex items-center justify-between text-sm">
                   <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                     <Cpu className="size-3.5 text-metric-cpu" />
-                    <span>处理器 ({coreCount} 核)</span>
+                    <span>处理器{snapshot.cpuCores.length ? ` (${coreCount} 核)` : ''}</span>
                   </span>
                   <span className={getLevelColorClass(cpuPct, 70, 90)}>
-                    {cpuPct.toFixed(1)}%
+                    {metrics.cpu === null ? '--' : cpuPct.toFixed(1) + '%'}
                   </span>
                 </div>
-                <MicroMeterBar percent={cpuPct} widthClass="w-full" tone="cpu" />
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                {metrics.cpu !== null && <MicroMeterBar percent={cpuPct} widthClass="w-full" tone="cpu" />}
+                {hasLoad && <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>平均负载（1/5/15 分钟）</span>
                   <span className="text-foreground">
                     {snapshot.load1.toFixed(2)} / {snapshot.load5.toFixed(2)} /{' '}
                     {snapshot.load15.toFixed(2)}
                   </span>
-                </div>
+                </div>}
               </div>
 
               <div className="space-y-1.5">
@@ -538,11 +532,10 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
                     <span>内存</span>
                   </span>
                   <span className={getLevelColorClass(memPct, 75, 90)}>
-                    {formatBytesShort(snapshot.memUsedBytes)} /{' '}
-                    {formatBytesShort(snapshot.memTotalBytes)} ({memPct.toFixed(0)}%)
+                    {metrics.mem === null ? '--' : `${formatBytesShort(snapshot.memUsedBytes)} / ${formatBytesShort(snapshot.memTotalBytes)} (${memPct.toFixed(0)}%)`}
                   </span>
                 </div>
-                <MicroMeterBar percent={memPct} widthClass="w-full" tone="mem" />
+                {metrics.mem !== null && <MicroMeterBar percent={memPct} widthClass="w-full" tone="mem" />}
                 {snapshot.swapTotalBytes > 0 && (
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span>交换分区</span>
@@ -562,11 +555,11 @@ const StatusBarMetrics = React.memo(function StatusBarMetrics({
                 <span className="flex items-center gap-2.5 text-xs text-foreground">
                   <span>
                     <span className="text-metric-net-up">↑</span>{' '}
-                    {formatCompactRate(snapshot.netTxBytesPerSec)}/s
+                    {metrics.netTx === null ? '--' : upload + '/s'}
                   </span>
                   <span>
                     <span className="text-metric-net-down">↓</span>{' '}
-                    {formatCompactRate(snapshot.netRxBytesPerSec)}/s
+                    {metrics.netRx === null ? '--' : download + '/s'}
                   </span>
                 </span>
               </div>
@@ -797,7 +790,7 @@ const StatusBarBroadcastToggle = React.memo(function StatusBarBroadcastToggle({
         confirmText="确认开启广播"
         onConfirm={() => {
           if (pendingProdTargets) {
-            markBroadcastProdPanesConfirmed(pendingProdTargets.map((t) => t.paneId))
+            markBroadcastProdPanesConfirmed(pendingProdTargets)
           }
           setPendingProdTargets(null)
           useSessionsStore.getState().setBroadcastEnabled(true)
@@ -951,7 +944,7 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
   const endpointText = sessionInfo
     ? sessionInfo.isLocal
       ? `本机 · ${sessionInfo.localShell || sessionInfo.hostName}`
-      : `${sessionInfo.username}@${privacyMask ? maskHostAddress(sessionInfo.host) : sessionInfo.host}:${sessionInfo.port}`
+      : `${sessionInfo.username}@${formatHostAddress(sessionInfo.host, sessionInfo.port, privacyMask)}`
     : '未连接'
 
   const handleOpenSaveWorkspaceTemplate = useCallback(() => {
@@ -980,7 +973,7 @@ export const TerminalStatusBar = React.memo(function TerminalStatusBar({
   }, [tabId, templateName])
 
   const mobileHostLabel = sessionInfo
-    ? sessionInfo.hostName || (privacyMask ? maskHostAddress(sessionInfo.host) : sessionInfo.host)
+    ? sessionInfo.hostName || formatHostAddress(sessionInfo.host, undefined, privacyMask)
     : '未连接'
 
   const filesShortcutText = formatShortcutDisplay(resolvedBindings['workspace.toggleFiles'])

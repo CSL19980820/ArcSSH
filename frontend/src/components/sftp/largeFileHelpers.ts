@@ -1132,6 +1132,23 @@ export function lineMatchesHint(lineText: string, hintText: string): boolean {
   return lineText.includes(snippet)
 }
 
+// 每块内部行号连续。仅在完整窗口内按块定位，近似行号不能替代精确跳行。
+export function findExactWindowLine(
+  windowState: LargeWindowState,
+  allLines: readonly LargeDisplayLine[],
+  targetLine: number
+): LargeDisplayLine | undefined {
+  let first = 0
+  for (const chunk of windowState.chunks) {
+    const index = targetLine - chunk.startLine
+    if (chunk.lineNumberExact && index >= 0 && index < chunk.lines.length) {
+      return allLines[first + index]
+    }
+    first += chunk.lines.length
+  }
+  return undefined
+}
+
 /**
  * 在当前缓存分片窗口内按精确行号 / 实际字节偏移（计入 LF/CRLF 实际换行字节宽度）/ 线索文本定位目标行
  */
@@ -1145,74 +1162,40 @@ export function findLineInWindow(
   const { targetLineNumber, targetByteOffset, hintText } = candidate
 
   if (typeof targetLineNumber === 'number' && targetLineNumber >= 1) {
-    const exactMatch = lines.find(
-      (line) => line.lineNumberExact && line.lineNumber === targetLineNumber
-    )
+    const exactMatch = findExactWindowLine(windowState, lines, targetLineNumber)
     if (exactMatch) return exactMatch
   }
 
   if (typeof targetByteOffset === 'number' && targetByteOffset >= 0) {
-    const targetChunk = windowState.chunks.find(
-      (c) => targetByteOffset >= c.startOffset && targetByteOffset < c.endOffset
-    )
-    if (targetChunk) {
-      const chunkLines = lines.filter((l) => l.chunkId === targetChunk.id)
-      if (chunkLines.length > 0) {
-        if (windowState.encoding === 'utf-8') {
-          let byteCursor = targetChunk.startOffset
-          let bestIdx = 0
-          for (let i = 0; i < chunkLines.length; i += 1) {
-            const eolWidth = targetChunk.lineEolBytes[i] ?? 1
-            const lineBytes = utf8ByteEncoder.encode(chunkLines[i].text).length + eolWidth
-            if (targetByteOffset < byteCursor + lineBytes) {
-              bestIdx = i
-              break
-            }
-            byteCursor += lineBytes
-            bestIdx = i
-          }
-          const picked = chunkLines[bestIdx]
-          if (!hintText || !picked || lineMatchesHint(picked.text, hintText)) {
-            return picked
-          }
-          const cleanHint = extractCleanHintSnippet(hintText)
-          if (cleanHint) {
-            let nearest: LargeDisplayLine | null = null
-            let minDist = Number.POSITIVE_INFINITY
-            for (let i = 0; i < chunkLines.length; i += 1) {
-              if (chunkLines[i].text.includes(cleanHint)) {
-                const dist = Math.abs(i - bestIdx)
-                if (dist < minDist) {
-                  minDist = dist
-                  nearest = chunkLines[i]
-                }
-              }
-            }
-            if (nearest) return nearest
-          }
-          return picked
-        }
-
-        const span = Math.max(1, targetChunk.endOffset - targetChunk.startOffset)
-        const ratio = Math.min(1, Math.max(0, (targetByteOffset - targetChunk.startOffset) / span))
-        const estIdx = Math.min(chunkLines.length - 1, Math.floor(ratio * chunkLines.length))
-        const cleanHint = hintText ? extractCleanHintSnippet(hintText) : ''
-        if (cleanHint) {
-          let nearest: LargeDisplayLine | null = null
-          let minDist = Number.POSITIVE_INFINITY
-          for (let i = 0; i < chunkLines.length; i += 1) {
-            if (chunkLines[i].text.includes(cleanHint)) {
-              const dist = Math.abs(i - estIdx)
-              if (dist < minDist) {
-                minDist = dist
-                nearest = chunkLines[i]
-              }
-            }
-          }
-          if (nearest) return nearest
-        }
-        return chunkLines[estIdx]
+    let first = 0
+    for (const chunk of windowState.chunks) {
+      const count = chunk.lines.length
+      if (!count || targetByteOffset < chunk.startOffset || targetByteOffset >= chunk.endOffset) {
+        first += count
+        continue
       }
+
+      let index = 0
+      if (windowState.encoding === 'utf-8') {
+        let cursor = chunk.startOffset
+        for (; index < count - 1; index++) {
+          cursor += utf8ByteEncoder.encode(chunk.lines[index]).length + chunk.lineEolBytes[index]
+          if (targetByteOffset < cursor) break
+        }
+      } else {
+        const ratio = (targetByteOffset - chunk.startOffset) / (chunk.endOffset - chunk.startOffset)
+        index = Math.min(count - 1, Math.floor(ratio * count))
+      }
+
+      // 长行截断或非 UTF-8 估算可能有偏差。从定位点向两侧找最近的提示文本，同距取前一行。
+      const hint = hintText ? extractCleanHintSnippet(hintText) : ''
+      if (hint && !chunk.lines[index].includes(hint)) {
+        for (let d = 1; d < count; d++) {
+          if (index >= d && chunk.lines[index - d].includes(hint)) return lines[first + index - d]
+          if (index + d < count && chunk.lines[index + d].includes(hint)) return lines[first + index + d]
+        }
+      }
+      return lines[first + index]
     }
   }
 

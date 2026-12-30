@@ -32,7 +32,9 @@ export const PinnedSnippetBar = React.memo(function PinnedSnippetBar({
     }))
   )
 
-  const [varPrompt, setVarPrompt] = useState<{ snippet: Snippet; execute: boolean } | null>(null)
+  const [varPrompt, setVarPrompt] = useState<{
+    snippet: Snippet; execute: boolean; sessionId: string; shellId: string
+  } | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [fadeState, setFadeState] = useState<'none' | 'left' | 'right' | 'both'>('none')
 
@@ -47,7 +49,7 @@ export const PinnedSnippetBar = React.memo(function PinnedSnippetBar({
   const handleTrigger = useCallback(
     (snippet: Snippet, execute: boolean) => {
       if (extractTemplateVars(snippet.body).length > 0) {
-        setVarPrompt({ snippet, execute })
+        setVarPrompt({ snippet, execute, sessionId, shellId })
         return
       }
       dispatchSnippetCommand({
@@ -67,6 +69,7 @@ export const PinnedSnippetBar = React.memo(function PinnedSnippetBar({
     const withShortcut = snippets.filter((s) => Boolean(s.shortkey?.trim()))
     if (withShortcut.length === 0) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -207,13 +210,13 @@ export const PinnedSnippetBar = React.memo(function PinnedSnippetBar({
         initialExecute={varPrompt?.execute ?? false}
         onClose={() => setVarPrompt(null)}
         onSubmit={(rendered, execute) => {
-          if (!varPrompt) return
-          dispatchSnippetCommand({
+          if (!varPrompt) return false
+          return dispatchSnippetCommand({
             snippet: varPrompt.snippet,
             command: rendered,
             execute,
-            sessionId,
-            shellId
+            sessionId: varPrompt.sessionId,
+            shellId: varPrompt.shellId
           })
         }}
       />

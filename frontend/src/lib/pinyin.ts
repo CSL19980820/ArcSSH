@@ -202,6 +202,14 @@ function buildPinyinIndex(text: string): PinyinIndex {
 
   for (const ch of text) {
     const pys = getCharPinyins(ch)
+    if (pys.length === 1) {
+      const py = pys[0]
+      for (let i = 0; i < fullList.length; i++) {
+        fullList[i] += py
+        initList[i] += py[0] || ''
+      }
+      continue
+    }
     const nextFull: string[] = []
     const nextInit: string[] = []
     for (const py of pys) {
@@ -221,6 +229,21 @@ function buildPinyinIndex(text: string): PinyinIndex {
   if (textIndexCache.size > 4000) textIndexCache.clear()
   textIndexCache.set(text, idx)
   return idx
+}
+
+/** 空白分隔的搜索词不会跨字段命中。非中文字段无需重复保存拼音。 */
+export function indexPinyinFields(fields: (string | undefined | null)[]): string {
+  const tokens: string[] = []
+  for (const field of fields) {
+    if (!field) continue
+    if (!CJK_RE.test(field)) {
+      tokens.push(field.toLowerCase())
+      continue
+    }
+    const idx = buildPinyinIndex(field)
+    tokens.push(idx.lower, ...idx.fullVariants, ...idx.initialVariants)
+  }
+  return tokens.join('\n')
 }
 
 /** 获取文本的默认全拼与首字母串 */

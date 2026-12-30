@@ -8,6 +8,9 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +34,49 @@ func (f fakeStreamRunner) StreamCommand(_ context.Context, command string, _ int
 	return f.err
 }
 
+func TestLinuxStreamScriptOnFixture(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("POSIX shell unavailable")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "net"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("stat", "cpu 12 3 5 60 2 1 1 2 0 0\ncpu0 12 3 5 60 2 1 1 2 0 0\n")
+	write("meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
+	write("uptime", "101.50 51.2\n")
+	write("net/route", "Iface Destination Gateway\neth1 00000000 00000000\n")
+	write("net/dev", "  eth0: 9999 1 0 0 0 0 0 0 9999 1\n  eth1: 1500 1 0 0 0 0 0 0 300 1\n")
+	// 保留完整采样函数，仅读测试目录，并在首次采样后退出。
+	body, _, ok := strings.Cut(linuxStreamBody, "\nsleep 0.25")
+	if !ok {
+		t.Fatal("first sample boundary missing")
+	}
+	for _, withLoad := range []bool{false, true} {
+		if withLoad {
+			write("loadavg", "0.00 0.25 1.25 1/100 99\n")
+		}
+		cmd := exec.CommandContext(t.Context(), sh, "-c", strings.ReplaceAll(body, "/proc/", "./"))
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		want := "arcssh-core 0 24 86\n"
+		if withLoad {
+			want += "arcssh-load 0.00 0.25 1.25\n"
+		}
+		want += "arcssh-net-primary eth1\narcssh-stats-v2 24 86 1500 300 1000 400 101.50\n"
+		if err != nil || string(out) != want {
+			t.Fatalf("with load %t: %v, output %q, want %q", withLoad, err, out, want)
+		}
+	}
+}
+
 func TestLinuxStreamCommandAndParsing(t *testing.T) {
 	cmd := LinuxStreamCommand()
 	for _, want := range []string{
@@ -40,6 +86,7 @@ func TestLinuxStreamCommandAndParsing(t *testing.T) {
 		"sleep 0.25",
 		"sleep 1",
 		"arcssh-net-primary",
+		"/proc/loadavg",
 		"arcssh-core",
 		"arcssh-stats-v2",
 	} {
@@ -59,6 +106,7 @@ func TestLinuxStreamCommandAndParsing(t *testing.T) {
 			"arcssh-core 0 150 1100",
 			"arcssh-core 1 200 1100",
 			"arcssh-net-primary eth0",
+			"arcssh-load 1.2 0.45 0.75",
 			"arcssh-stats-v2 325 2100 12500 6000 16384000 6144000 100.25",
 			// 1s tick with rx counter drop simulating counter reset => NetworkUnavailable & NaN rate
 			"arcssh-core 0 200 1200",
@@ -94,7 +142,15 @@ func TestLinuxStreamCommandAndParsing(t *testing.T) {
 		t.Fatalf("ToSnapshot mismatch: %+v", snap)
 	}
 
+	if snap.NetRxTotalBytes != 12500 || snap.NetTxTotalBytes != 6000 ||
+		snap.LoadUnavailable || snap.Load1 != 1.2 || snap.Load5 != 0.45 || snap.Load15 != 0.75 || snap.Disks == nil {
+		t.Fatalf("missing totals, load or disk list: %+v", snap)
+	}
 	second := samples[1]
+	reset := second.ToSnapshot("s1", "10.0.0.1")
+	if reset.NetRxTotalBytes != 100 || reset.NetTxTotalBytes != 50 || !reset.LoadUnavailable || reset.Load1 != 0 {
+		t.Fatalf("stale totals after reset: %+v", reset)
+	}
 	if !second.NetworkUnavailable || !math.IsNaN(second.ReceiveBytesPerSec) || !math.IsNaN(second.SendBytesPerSec) {
 		t.Fatalf("expected NaN on counter reset, got rx=%v tx=%v unavail=%v", second.ReceiveBytesPerSec, second.SendBytesPerSec, second.NetworkUnavailable)
 	}
@@ -333,5 +389,14 @@ func TestContainerShellCommandResolutionAndCustomExec(t *testing.T) {
 	wantExec := "nerdctl exec -it " + fullID + " tail -n 20 '/var/log/app name.log'"
 	if execCmd != wantExec {
 		t.Fatalf("got %q, want %q", execCmd, wantExec)
+	}
+}
+
+func TestLinuxStreamRejectsInvalidLoad(t *testing.T) {
+	for _, line := range []string{"arcssh-load 0 1", "arcssh-load NaN 0 1", "arcssh-load 1 -2 3", "arcssh-load 4 1 +Inf"} {
+		err := RunLinuxStream(t.Context(), fakeStreamRunner{lines: []string{line}}, nil)
+		if !errors.Is(err, ErrStreamMalformed) {
+			t.Errorf("invalid load %q returned %v", line, err)
+		}
 	}
 }

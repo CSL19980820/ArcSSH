@@ -27,6 +27,7 @@ func (a pipeAddr) String() string  { return string(a) }
 
 type winPipeListener struct {
 	path      string
+	first     atomic.Uintptr
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeCh   chan struct{}
@@ -34,16 +35,15 @@ type winPipeListener struct {
 
 func listenLocalIPC(dataDir, nonce string) (net.Listener, string, error) {
 	endpoint := fmt.Sprintf(`\\.\pipe\arcssh-bridge-%s`, nonce)
-	// Validate pipe creation eagerly so start errors surface immediately.
+	// The endpoint can be discovered before the accept goroutine runs.
+	// Keep the first instance open so an immediate connection can queue.
 	h, err := createServerPipe(endpoint, true)
 	if err != nil {
 		return nil, "", fmt.Errorf("create Windows named pipe %s: %w", endpoint, err)
 	}
-	_ = windows.CloseHandle(h)
-	return &winPipeListener{
-		path:    endpoint,
-		closeCh: make(chan struct{}),
-	}, endpoint, nil
+	l := &winPipeListener{path: endpoint, closeCh: make(chan struct{})}
+	l.first.Store(uintptr(h))
+	return l, endpoint, nil
 }
 
 func createServerPipe(path string, first bool) (windows.Handle, error) {
@@ -78,9 +78,14 @@ func (l *winPipeListener) Accept() (net.Conn, error) {
 	if l.closed.Load() {
 		return nil, net.ErrClosed
 	}
-	h, err := createServerPipe(l.path, false)
-	if err != nil {
-		return nil, err
+	// Either the first Accept or Close takes ownership, never both.
+	h := windows.Handle(l.first.Swap(0))
+	if h == 0 {
+		var err error
+		h, err = createServerPipe(l.path, false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -137,6 +142,9 @@ func (l *winPipeListener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
 		close(l.closeCh)
+		if h := windows.Handle(l.first.Swap(0)); h != 0 {
+			_ = windows.CloseHandle(h)
+		}
 	})
 	return nil
 }

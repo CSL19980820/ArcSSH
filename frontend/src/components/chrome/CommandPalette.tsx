@@ -32,9 +32,10 @@ import { DistroAvatar } from '@/components/host/DistroAvatar'
 import { searchHistory } from '@/lib/commandHistory'
 import { useI18n } from '@/lib/i18n'
 import { formatShortcutDisplay, resolveKeybindings } from '@/lib/keybindings'
+import { createHostMatcher } from '@/lib/hostSearch'
 import { matchPinyinFields, matchPinyinQuery } from '@/lib/pinyin'
 import { formatQuickConnectTarget, parseQuickConnect } from '@/lib/quickConnect'
-import { sendInputToTerminal } from '@/lib/terminalRegistry'
+import { dispatchHistoryCommand, resolveActiveShellTarget } from '@/components/terminal/commandTarget'
 import {
   ARC_THEMES,
   buildEyeCareTogglePatch,
@@ -43,6 +44,7 @@ import {
   type ArcThemeDefinition
 } from '@/lib/themes'
 import { cn } from '@/lib/utils'
+import { formatHostAddress } from '@/lib/hostAddress'
 import { useHostProbesStore } from '@/stores/hostProbesStore'
 import { useHostsStore } from '@/stores/hostsStore'
 import { useServicesStore } from '@/stores/servicesStore'
@@ -54,6 +56,7 @@ import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 
 const EMPTY_SERVICES: MountedService[] = []
+const RESULT_LIMIT = 26
 
 const HOST_ENV_DOT: Record<string, string> = {
   red: 'bg-env-red',
@@ -104,13 +107,7 @@ function CommandPaletteInner() {
   const { hosts, themePrefs, showExtensions, customKeybindings } = useHostsStore(
     useShallow((s) => ({
       hosts: s.hosts,
-      themePrefs: {
-        theme: s.prefs.theme,
-        themeMode: s.prefs.themeMode,
-        darkTheme: s.prefs.darkTheme,
-        lightTheme: s.prefs.lightTheme,
-        eyeCareTheme: s.prefs.eyeCareTheme
-      },
+      themePrefs: s.prefs,
       showExtensions: s.prefs.showExtensions,
       customKeybindings: s.prefs.keybindings
     }))
@@ -178,7 +175,7 @@ function CommandPaletteInner() {
   }, [mode, activeContext?.sessionId, query])
 
   const historyMatches = useMemo(() => {
-    if (mode !== 'all') return []
+    if (mode !== 'all' || (!query.trim() && !activeContext)) return []
     return searchHistory(query, {
       hostId: activeContext?.hostId,
       limit: query.trim() ? 8 : 4
@@ -324,23 +321,17 @@ function CommandPaletteInner() {
       }
     }
 
+    // 各类结果按展示顺序追加，收满后无需再匹配后续项。专属主题视图不受此上限约束。
     // 1. SSH 主机列表（支持中文全拼与首字母拼音检索）
+    const matchesHost = q ? createHostMatcher(q) : null
     for (const h of hosts) {
       const probe = probes[h.id]
-      if (
-        q &&
-        !matchPinyinFields(
-          [h.name, h.host, String(h.port), h.username, h.note, h.osHint, probe?.osName, ...(h.tags ?? [])],
-          q
-        )
-      ) {
-        continue
-      }
+      if (matchesHost && !matchesHost(h, probe?.osName)) continue
       out.push({
         id: `host:${h.id}`,
         category: 'host',
         title: h.name,
-        subtitle: `${h.username}@${h.host}:${h.port}${h.tags && h.tags.length > 0 ? ` [${h.tags.join(', ')}]` : ''}`,
+        subtitle: `${h.username}@${formatHostAddress(h.host, h.port, themePrefs.privacyMask)}${h.tags && h.tags.length > 0 ? ` [${h.tags.join(', ')}]` : ''}`,
         hint: activeContext
           ? isZh
             ? 'Enter 连接 / Shift+Enter 分屏'
@@ -369,6 +360,7 @@ function CommandPaletteInner() {
           }
         }
       })
+      if (out.length === RESULT_LIMIT) return out
     }
 
     // 2. 快捷命令（支持拼音搜索）
@@ -413,10 +405,11 @@ function CommandPaletteInner() {
           )
         }
       })
+      if (out.length === RESULT_LIMIT) return out
     }
 
     // 3. 本地命令历史
-    if (historyMatches.length > 0 && (q || activeContext)) {
+    if (historyMatches.length > 0) {
       for (const entry of historyMatches) {
         out.push({
           id: `hist:${entry.command}`,
@@ -437,12 +430,12 @@ function CommandPaletteInner() {
               toast.success(isZh ? '已复制历史命令' : 'History command copied')
               return
             }
-            sendInputToTerminal(
-              activeContext.shellId,
-              opts?.shiftKey ? `${entry.command}\r` : entry.command
-            )
+            // 命令面板的历史操作只投递到当前窗格。
+            const target = resolveActiveShellTarget(activeContext.sessionId, activeContext.shellId, false)
+            dispatchHistoryCommand(target, entry.command, Boolean(opts?.shiftKey))
           }
         })
+        if (out.length === RESULT_LIMIT) return out
       }
     }
 
@@ -467,6 +460,7 @@ function CommandPaletteInner() {
             }
           }
         })
+        if (out.length === RESULT_LIMIT) return out
       }
     }
 
@@ -685,6 +679,7 @@ function CommandPaletteInner() {
     for (const act of actions) {
       if (!q || matchPinyinFields([act.title, act.subtitle, act.keywords], q)) {
         out.push(act)
+        if (out.length === RESULT_LIMIT) return out
       }
     }
 
@@ -711,10 +706,11 @@ function CommandPaletteInner() {
           keywords: kw.toLowerCase(),
           run: () => applyShellTheme(theme)
         })
+        if (out.length === RESULT_LIMIT) return out
       }
     }
 
-    return out.slice(0, 26)
+    return out
   }, [
     mode,
     query,
@@ -727,6 +723,7 @@ function CommandPaletteInner() {
     services,
     showExtensions,
     currentThemeMeta,
+    themePrefs,
     activeContext,
     activeSessionId,
     broadcastEnabled,
@@ -869,6 +866,7 @@ function CommandPaletteInner() {
             autoFocus
             className="h-7 border-0 bg-transparent px-0 text-md shadow-none focus-visible:border-0 focus-visible:bg-transparent focus-visible:ring-0"
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
               if (e.key === 'Backspace' && !query && mode === 'theme') {
                 e.preventDefault()
                 setMode('all')

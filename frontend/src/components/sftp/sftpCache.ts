@@ -62,7 +62,8 @@ export function isWindowsRemotePath(p: string): boolean {
 }
 
 export function normalizeRemotePath(raw: string): string {
-  const trimmed = raw.trim()
+  // 从目录项取得的绝对路径可能以空格结尾，编辑框的输入在提交处清理。
+  const trimmed = raw.startsWith('/') ? raw : raw.trim()
   if (!trimmed || trimmed === '/') return '/'
   if (isUncRemotePath(trimmed)) {
     const { root, restSegments } = splitUncRemotePath(trimmed)
@@ -162,7 +163,8 @@ export function parentDir(path: string): string {
 
 function isSameOrSubPath(candidate: string, parent: string): boolean {
   if (candidate === parent) return true
-  return parent.endsWith('/') ? candidate.startsWith(parent) : candidate.startsWith(`${parent}/`)
+  const sep = isUncRemotePath(parent) ? '\\' : '/'
+  return candidate.startsWith(parent.endsWith(sep) ? parent : parent + sep)
 }
 
 export function isAutoPrefetchSkippedDir(dirPath: string): boolean {
@@ -171,6 +173,33 @@ export function isAutoPrefetchSkippedDir(dirPath: string): boolean {
     if (norm === prefix || norm.startsWith(`${prefix}/`)) return true
   }
   return false
+}
+
+export function getPathSuggestions(
+  dir: string,
+  input: string,
+  entries: SftpEntry[] | undefined,
+  recent: string[]
+) {
+  const query = input.trim().toLowerCase()
+  const seen = new Set<string>()
+  const results: Array<{ path: string; kind: 'dir' | 'history' }> = []
+  for (const entry of entries ?? []) {
+    if (!entry.isDir) continue
+    const path = joinRemote(dir, entry.name)
+    if (seen.has(path) || (query && !path.toLowerCase().includes(query))) continue
+    seen.add(path)
+    results.push({ path, kind: 'dir' })
+    if (results.length === 8) return results
+  }
+  for (const raw of recent) {
+    const path = normalizeRemotePath(raw)
+    if (seen.has(path) || (query && !path.toLowerCase().includes(query))) continue
+    seen.add(path)
+    results.push({ path, kind: 'history' })
+    if (results.length === 8) break
+  }
+  return results
 }
 
 export function formatFileSize(size: number): string {
@@ -244,24 +273,69 @@ export function compareSftpEntries(
 
 const sortedEntriesCache = new WeakMap<SftpEntry[], Map<string, SftpEntry[]>>()
 
+export function filterSftpEntries<T extends Pick<SftpEntry, 'name' | 'isDir'>>(
+  entries: T[], lowerQuery: string, keepDirectories: boolean
+) {
+  let matches: T[] | undefined
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    if ((keepDirectories && entry.isDir) || entry.name.toLowerCase().includes(lowerQuery)) {
+      matches?.push(entry)
+    } else if (!matches) {
+      // 全部命中时直接复用已有列表，首次排除文件时再复制前面的命中项。
+      matches = entries.slice(0, i)
+    }
+  }
+  return matches ?? entries
+}
+
 export function getSortedSftpEntries(
   entries: SftpEntry[],
   field: SftpSortField,
-  order: SftpSortOrder
+  order: SftpSortOrder,
+  lowerQuery = '',
+  keepDirectories = false
 ): SftpEntry[] {
-  if (entries.length <= 1) return entries
+  if (entries.length <= 1) return lowerQuery ? filterSftpEntries(entries, lowerQuery, keepDirectories) : entries
   const sortKey = `${field}:${order}`
   let byKey = sortedEntriesCache.get(entries)
-  if (byKey) {
-    const hit = byKey.get(sortKey)
-    if (hit) return hit
-  } else {
+  const hit = byKey?.get(sortKey)
+  if (hit) return lowerQuery ? filterSftpEntries(hit, lowerQuery, keepDirectories) : hit
+
+  // 首次带关键词打开时只排序命中项，目录排序缓存只保留完整列表。
+  const matches = lowerQuery ? filterSftpEntries(entries, lowerQuery, keepDirectories) : entries
+  const sorted = matches === entries ? [...entries] : matches
+  sorted.sort((a, b) => compareSftpEntries(a, b, field, order))
+  if (sorted.length !== entries.length) return sorted
+  if (!byKey) {
     byKey = new Map<string, SftpEntry[]>()
     sortedEntriesCache.set(entries, byKey)
   }
-  const sorted = [...entries].sort((a, b) => compareSftpEntries(a, b, field, order))
   byKey.set(sortKey, sorted)
   return sorted
+}
+
+export function createSftpDirectoryFilter(
+  field: SftpSortField,
+  order: SftpSortOrder,
+  view: 'tree' | 'list'
+) {
+  // 每个窗格只复用各展开目录最近一次的命中项。目录内容变化时数组引用也会更换。
+  const previous = new WeakMap<SftpEntry[], { query: string; matches: SftpEntry[] }>()
+  const keepDirectories = view === 'tree'
+  return (entries: SftpEntry[], lowerQuery: string) => {
+    if (!lowerQuery) {
+      previous.delete(entries)
+      return getSortedSftpEntries(entries, field, order)
+    }
+    const last = previous.get(entries)
+    if (last?.query === lowerQuery) return last.matches
+    const matches = last && lowerQuery.includes(last.query)
+      ? filterSftpEntries(last.matches, lowerQuery, keepDirectories)
+      : getSortedSftpEntries(entries, field, order, lowerQuery, keepDirectories)
+    previous.set(entries, { query: lowerQuery, matches })
+    return matches
+  }
 }
 
 export function makeSftpCacheBucketKey(sessionId: string, showHidden: boolean): string {
@@ -274,7 +348,7 @@ const navSnapshots = new Map<string, SftpNavSnapshot>()
 const cacheListeners = new Set<SftpCacheListener>()
 const inFlightListMap = new Map<string, Promise<SftpEntry[]>>()
 const inFlightHoverByBucket = new Map<string, Set<string>>()
-const inFlightBatchDirs = new Set<string>()
+const inFlightBatchDirs = new Map<string, string[]>()
 const batchCooldownUntil = new Map<string, number>()
 const BATCH_MISS_COOLDOWN_MS = 5000
 
@@ -500,10 +574,10 @@ export function clearSessionSftpCache(sessionId: string): void {
     const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
     dirBuckets.delete(bucketKey)
     inFlightHoverByBucket.delete(bucketKey)
-    const cooldownPrefix = `${bucketKey}|`
-    for (const key of Array.from(batchCooldownUntil.keys())) {
-      if (key.startsWith(cooldownPrefix)) {
-        batchCooldownUntil.delete(key)
+    const prefix = `${bucketKey}|`
+    for (const requests of [batchCooldownUntil, inFlightListMap, inFlightBatchDirs]) {
+      for (const key of requests.keys()) {
+        if (key.startsWith(prefix)) requests.delete(key)
       }
     }
   }
@@ -548,9 +622,12 @@ export function dedupedListDir(
     if (existing) return existing
   }
 
+  // 打开目录优先于后台预取。旧请求即使迟到，也不能覆盖刷新后的列表或恢复已清理的会话。
+  inFlightBatchDirs.delete(flightKey)
   const promise = fetcher(norm)
     .then((entries) => {
       const list = entries ?? []
+      if (inFlightListMap.get(flightKey) !== promise) return list
       batchCooldownUntil.delete(flightKey)
       setCachedDir(sessionId, showHidden, norm, list, {
         protectedDir: options?.protectedDir
@@ -641,7 +718,7 @@ export async function prefetchDirsBatch(
   }
 
   if (batch.length === 0) return
-  for (const fk of flightKeys) inFlightBatchDirs.add(fk)
+  for (const fk of flightKeys) inFlightBatchDirs.set(fk, batch)
 
   try {
     const resp = await batchFetcher(batch)
@@ -651,6 +728,7 @@ export async function prefetchDirsBatch(
       for (const [rawDir, entries] of Object.entries(resp)) {
         if (Array.isArray(entries)) {
           const normDir = normalizeRemotePath(rawDir)
+          if (inFlightBatchDirs.get(`${bucketKey}|${normDir}`) !== batch) continue
           normalized[normDir] = entries
           returnedSet.add(normDir)
           batchCooldownUntil.delete(`${bucketKey}|${normDir}`)
@@ -659,7 +737,7 @@ export async function prefetchDirsBatch(
       if (batchCooldownUntil.size > 512) batchCooldownUntil.clear()
       const expireAt = Date.now() + BATCH_MISS_COOLDOWN_MS
       for (const dir of batch) {
-        if (!returnedSet.has(dir)) {
+        if (!returnedSet.has(dir) && inFlightBatchDirs.get(`${bucketKey}|${dir}`) === batch) {
           batchCooldownUntil.set(`${bucketKey}|${dir}`, expireAt)
         }
       }
@@ -671,7 +749,7 @@ export async function prefetchDirsBatch(
     // 静默忽略后台批量预取异常
   } finally {
     for (const fk of flightKeys) {
-      inFlightBatchDirs.delete(fk)
+      if (inFlightBatchDirs.get(fk) === batch) inFlightBatchDirs.delete(fk)
     }
   }
 }
@@ -802,67 +880,52 @@ function collectBucketDiffDirs(
 }
 
 /**
- * 在本地缓存执行就地乐观改动并异步确认远端结果；失败时自动无损回滚快照。
+ * 改动时替换目录记录，保留旧引用供失败时回滚，包括改名、删除时移除的子目录。
  */
 export async function runOptimisticDirMutation<T>(
   sessionId: string,
   showHidden: boolean,
   affectedDirs: string[],
-  mutator: (bucket: Map<string, SftpCacheRecord>) => void,
+  mutator: (bucket: Map<string, SftpCacheRecord>, showHidden: boolean) => void,
   remoteAction: () => Promise<T>
 ): Promise<T> {
-  const bucketKey = makeSftpCacheBucketKey(sessionId, showHidden)
-  const bucket = getOrCreateBucket(bucketKey)
-  const snapshots = new Map<string, SftpCacheRecord | undefined>()
   const uniqueDirs = Array.from(new Set(affectedDirs.map(normalizeRemotePath)))
-  for (const dir of uniqueDirs) {
-    const rec = bucket.get(dir)
-    snapshots.set(dir, rec ? { entries: [...rec.entries], updatedAt: rec.updatedAt } : undefined)
-  }
-  const beforePrimary = new Map(bucket)
-
-  const siblingBucketKey = makeSftpCacheBucketKey(sessionId, !showHidden)
-  const siblingBucket = dirBuckets.get(siblingBucketKey)
-  const siblingSnapshots = new Map<string, SftpCacheRecord | undefined>()
-  let beforeSibling: Map<string, SftpCacheRecord> | null = null
-  if (siblingBucket) {
-    beforeSibling = new Map(siblingBucket)
-    for (const dir of uniqueDirs) {
-      const rec = siblingBucket.get(dir)
-      siblingSnapshots.set(
-        dir,
-        rec ? { entries: [...rec.entries], updatedAt: rec.updatedAt } : undefined
-      )
+  const apply = (bucket: Map<string, SftpCacheRecord>, hidden: boolean) => {
+    const before = new Map(bucket)
+    mutator(bucket, hidden)
+    const dirs = collectBucketDiffDirs(before, bucket)
+    const changes = dirs.map(dir => ({ dir, prev: before.get(dir), next: bucket.get(dir) }))
+    const key = makeSftpCacheBucketKey(sessionId, hidden)
+    // 变更前发出的读取或预取即使最后返回，也不能重新放回已删除或已改名的项目。
+    for (const dir of new Set([...uniqueDirs, ...dirs])) {
+      const request = key + '|' + dir
+      inFlightListMap.delete(request)
+      inFlightBatchDirs.delete(request)
     }
+    return { key, bucket, dirs, changes }
   }
 
-  mutator(bucket)
-  if (siblingBucket) mutator(siblingBucket)
-  const primaryChanged = collectBucketDiffDirs(beforePrimary, bucket)
-  notifyCacheBucket(bucketKey, primaryChanged.length > 0 ? primaryChanged : uniqueDirs)
-  if (siblingBucket && beforeSibling) {
-    const siblingChanged = collectBucketDiffDirs(beforeSibling, siblingBucket)
-    notifyCacheBucket(siblingBucketKey, siblingChanged.length > 0 ? siblingChanged : uniqueDirs)
+  const primary = getOrCreateBucket(makeSftpCacheBucketKey(sessionId, showHidden))
+  const sibling = dirBuckets.get(makeSftpCacheBucketKey(sessionId, !showHidden))
+  const mutations = [apply(primary, showHidden)]
+  if (sibling) mutations.push(apply(sibling, !showHidden))
+  for (const { key, dirs } of mutations) {
+    notifyCacheBucket(key, dirs.length > 0 ? dirs : uniqueDirs)
   }
 
   try {
     return await remoteAction()
   } catch (err) {
-    const rollbackPrimary: string[] = []
-    for (const [dir, prev] of snapshots.entries()) {
-      if (prev) bucket.set(dir, prev)
-      else bucket.delete(dir)
-      rollbackPrimary.push(dir)
-    }
-    notifyCacheBucket(bucketKey, rollbackPrimary)
-    if (siblingBucket) {
-      const rollbackSibling: string[] = []
-      for (const [dir, prev] of siblingSnapshots.entries()) {
-        if (prev) siblingBucket.set(dir, prev)
-        else siblingBucket.delete(dir)
-        rollbackSibling.push(dir)
+    for (const { key, bucket, changes } of mutations) {
+      const restored: string[] = []
+      for (const { dir, prev, next } of changes) {
+        // 远端请求期间若已收到更新的目录，不能用旧快照覆盖。
+        if (bucket.get(dir) !== next) continue
+        if (prev) bucket.set(dir, prev)
+        else bucket.delete(dir)
+        restored.push(dir)
       }
-      notifyCacheBucket(siblingBucketKey, rollbackSibling)
+      notifyCacheBucket(key, restored)
     }
     throw err
   }
@@ -871,8 +934,10 @@ export async function runOptimisticDirMutation<T>(
 export function upsertEntryInBucket(
   bucket: Map<string, SftpCacheRecord>,
   dirPath: string,
-  entry: SftpEntry
+  entry: SftpEntry,
+  showHidden: boolean
 ): void {
+  if (!showHidden && entry.name.startsWith('.')) return
   const normDir = normalizeRemotePath(dirPath)
   const rec = bucket.get(normDir)
   if (!rec) return
@@ -885,47 +950,54 @@ export function removeEntriesInBucket(
   bucket: Map<string, SftpCacheRecord>,
   paths: string[]
 ): void {
-  const removeSet = new Set(paths.map(normalizeRemotePath))
-  const byParent = new Map<string, Set<string>>()
-  for (const p of removeSet) {
-    const pDir = parentDir(p)
-    let set = byParent.get(pDir)
-    if (!set) {
-      set = new Set()
-      byParent.set(pDir, set)
-    }
-    set.add(p)
-    // 移除目录自身及其子路径缓存
-    for (const cachedDir of Array.from(bucket.keys())) {
-      if (isSameOrSubPath(cachedDir, p)) {
-        bucket.delete(cachedDir)
-      }
-    }
+  const removed = new Set<string>()
+  const parents = new Set<string>()
+  for (const path of paths) {
+    const target = normalizeRemotePath(path)
+    removed.add(target)
+    parents.add(parentDir(target))
   }
-  for (const [dir, dirRemovals] of byParent.entries()) {
-    const rec = bucket.get(dir)
-    if (!rec) continue
-    bucket.set(dir, {
-      entries: rec.entries.filter((item) => !dirRemovals.has(normalizeRemotePath(item.path))),
-      updatedAt: Date.now()
-    })
+
+  // 缓存目录数有上限。逐目录查祖先，避免每个文件遍历整份缓存。
+  for (const [dir, record] of bucket) {
+    let ancestor = dir
+    while (!removed.has(ancestor)) {
+      const parent = parentDir(ancestor)
+      if (parent === ancestor) break
+      ancestor = parent
+    }
+    if (removed.has(ancestor)) {
+      bucket.delete(dir)
+    } else if (parents.has(dir)) {
+      const entries = record.entries.filter(item => !removed.has(normalizeRemotePath(item.path)))
+      if (entries.length !== record.entries.length) bucket.set(dir, { entries, updatedAt: Date.now() })
+    }
   }
 }
 
 export function renameEntryInBucket(
   bucket: Map<string, SftpCacheRecord>,
-  oldPath: string,
-  newName: string
+  target: SftpEntry,
+  newName: string,
+  showHidden: boolean
 ): void {
-  const normOld = normalizeRemotePath(oldPath)
+  const normOld = normalizeRemotePath(target.path)
   const pDir = parentDir(normOld)
   const newPath = joinRemote(pDir, newName)
+  // 原始路径只对旧文件名有效。下次列目录前让后端按新路径处理文件名编码。
+  const renamed = { name: newName, path: newPath, rawPath: undefined }
   const rec = bucket.get(pDir)
-  if (rec) {
+  if (!showHidden && newName.startsWith('.')) {
+    removeEntriesInBucket(bucket, [normOld])
+    return
+  }
+  if (!showHidden && target.name.startsWith('.')) {
+    upsertEntryInBucket(bucket, pDir, { ...target, ...renamed }, showHidden)
+  } else if (rec) {
     bucket.set(pDir, {
       entries: rec.entries.map((item) =>
         normalizeRemotePath(item.path) === normOld
-          ? { ...item, name: newName, path: newPath }
+          ? { ...item, ...renamed }
           : item
       ),
       updatedAt: Date.now()

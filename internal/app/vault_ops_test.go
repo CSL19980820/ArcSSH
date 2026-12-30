@@ -146,6 +146,9 @@ func TestAppLockBlocksAllSensitiveEndpointsAndRestoresOnUnlock(t *testing.T) {
 		t.Fatalf("LockApp: %v", err)
 	}
 
+	if hosts, available := DesktopTrayHosts(a); available || len(hosts) != 0 {
+		t.Fatal("locked tray must not show hosts")
+	}
 	assertLocked := func(name string, gotErr error) {
 		t.Helper()
 		if !errors.Is(gotErr, lock.ErrLocked) {
@@ -207,6 +210,9 @@ func TestAppLockBlocksAllSensitiveEndpointsAndRestoresOnUnlock(t *testing.T) {
 	// Unlock restores full access
 	if _, err := a.UnlockApp("vault-lock-pass"); err != nil {
 		t.Fatalf("UnlockApp: %v", err)
+	}
+	if hosts, available := DesktopTrayHosts(a); !available || len(hosts) != 1 || hosts[0].Name != "prod-vault-test" {
+		t.Fatal("unlocked tray must restore saved hosts")
 	}
 	exported, err := a.ExportHostsJSON(true)
 	if err != nil || !strings.Contains(exported, "super-secret-password") {

@@ -148,7 +148,8 @@ function FileEditModalInner({ target }: { target: FileEditorTarget }) {
           <span className="flex items-center gap-2">
             {status.readOnly && !isLargeViewerMode && <Lock className="size-3.5 shrink-0 text-warning" />}
             <span className="truncate">{fileName}</span>
-            {status.dirty && <StatusBadge tone="warning">未保存</StatusBadge>}
+            {status.saving ? <StatusBadge tone="info">保存中</StatusBadge>
+              : status.dirty && <StatusBadge tone="warning">未保存</StatusBadge>}
             {isLargeViewerMode ? (
               <StatusBadge tone="info">{status.isLikelyLog ? '大日志 · 极速只读' : '极速只读'}</StatusBadge>
             ) : (
@@ -347,6 +348,7 @@ function FileEditModalInner({ target }: { target: FileEditorTarget }) {
       >
         <CodeMirrorDocument
           ref={docRef}
+          modal
           sessionId={sessionId}
           remotePath={remotePath}
           fileName={fileName}

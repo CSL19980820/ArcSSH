@@ -77,35 +77,6 @@ const (
 	cmdHostBase     = 2000
 )
 
-type trayHostItem struct {
-	ID    string
-	Label string
-}
-
-type traySnapshot struct {
-	WindowHidden bool
-	ActiveCount  int
-	CloseToTray  bool
-	QuickHosts   []trayHostItem
-	Tooltip      string
-}
-
-type trayCallbacks struct {
-	Snapshot        func() traySnapshot
-	ShowWindow      func()
-	HideWindow      func()
-	QuickConnect    func()
-	CommandPalette  func()
-	NewHost         func()
-	ConnectHost     func(hostID string)
-	DisconnectAll   func()
-	OpenSettings    func()
-	OpenDataDir     func()
-	ToggleCloseTray func()
-	OnGlobalHotkey  func()
-	Quit            func()
-}
-
 type winRect struct {
 	left   int32
 	top    int32
@@ -604,7 +575,9 @@ func (t *systemTray) showContextMenu() {
 	// Quick-connect host submenu
 	hSub, _, _ := procCreatePopupMenu.Call()
 	if hSub != 0 {
-		if len(snap.QuickHosts) == 0 {
+		if snap.HostsUnavailable {
+			appendMenuString(hSub, mfString|mfGrayed|mfDisabled, 0, "请先打开主窗口解锁")
+		} else if len(snap.QuickHosts) == 0 {
 			appendMenuString(hSub, mfString|mfGrayed|mfDisabled, 0, "暂无已配置主机")
 		} else {
 			for i, h := range snap.QuickHosts {

@@ -519,13 +519,14 @@ export function PromptDialog({
   const inputNode = (
     <Input
       id={label ? inputId : undefined}
+      readOnly={loading}
       value={value}
       onChange={(e) => onValueChange(e.target.value)}
       placeholder={placeholder}
       autoFocus
       className={cn(label && 'min-w-0 flex-1', mono && 'font-mono')}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && !loading) {
+        if (e.key === 'Enter' && !loading && !e.nativeEvent.isComposing && e.keyCode !== 229) {
           e.preventDefault()
           void onSubmit()
         }

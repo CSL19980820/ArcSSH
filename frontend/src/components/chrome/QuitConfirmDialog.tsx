@@ -59,7 +59,7 @@ function QuitConfirmDialogInner() {
       if (!allSaved) {
         const remaining = getDirtyEditorFiles()
         toast.warning('部分文件保存失败或存在远端冲突，请处理后再退出')
-        if (remaining[0]?.sessionId) {
+        if (remaining[0]?.sessionId && !remaining[0].modal) {
           useSessionsStore.getState().switchToSession(remaining[0].sessionId)
           useUiStore.getState().setActiveEditorTab(remaining[0].sessionId, remaining[0].remotePath)
         }
@@ -124,7 +124,7 @@ function QuitConfirmDialogInner() {
               const hostName = sess?.hostName || 'SSH 会话'
               return (
                 <div
-                  key={`${file.sessionId}::${file.remotePath}`}
+                  key={`${file.sessionId}::${file.remotePath}::${file.modal ? 'modal' : 'inline'}`}
                   className="flex items-center justify-between gap-3 px-3.5 py-2"
                   title={`${hostName}:${file.remotePath}`}
                 >
@@ -133,7 +133,7 @@ function QuitConfirmDialogInner() {
                     <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
                     <div className="min-w-0">
                       <div className="truncate text-base font-medium text-foreground">
-                        {file.fileName}
+                        {file.fileName}{file.modal && '（弹窗）'}
                       </div>
                       <div className="truncate font-mono text-xs text-muted-foreground">
                         {file.remotePath}

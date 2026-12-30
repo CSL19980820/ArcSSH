@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -374,7 +375,11 @@ func (s *Service) runRelay(ctx context.Context, src, dst *sftp.Client, root, tar
 	// SFTP v3 RENAME rejects an existing target; POSIX rename would replace it.
 	return dst.Rename(stage, target)
 }
-func (s *Service) register(p model.TransferProgress, cancel context.CancelFunc) model.TransferProgress {
+func (s *Service) register(p model.TransferProgress, cancel context.CancelFunc, roots ...batchRoot) model.TransferProgress {
+	return s.registerTransfer(context.Background(), p, cancel, nil, roots...)
+}
+
+func (s *Service) registerTransfer(ctx context.Context, p model.TransferProgress, cancel context.CancelFunc, approved os.FileInfo, roots ...batchRoot) model.TransferProgress {
 	now := time.Now()
 	if p.TransferID == "" {
 		p.TransferID = uuid.NewString()
@@ -391,28 +396,68 @@ func (s *Service) register(p model.TransferProgress, cancel context.CancelFunc) 
 	if s.records == nil {
 		s.records = make(map[string]model.TransferRecord)
 	}
+	last, known := s.records[p.TransferID]
+	if known {
+		// A retry may vacate a history slot or restore an older, omitted item.
+		s.history.candidates = nil
+		// Eviction of a previous attempt must not erase a running retry.
+		if i := slices.Index(s.recent, p.TransferID); i >= 0 {
+			s.recent = slices.Delete(s.recent, i, i+1)
+		}
+		// A retry can start in the same millisecond as the previous end event.
+		p.StartedAt = max(p.StartedAt, last.UpdatedAt+1)
+		p.UpdatedAt = max(p.UpdatedAt, p.StartedAt)
+	} else if s.history.candidates != nil && p.ParentID == "" {
+		s.history.candidates = append(s.history.candidates, p.TransferID)
+	}
 	s.active[p.TransferID] = activeTransfer{cancel: cancel, started: now, paused: new(atomic.Bool)}
+	session := transferSessionFrom(ctx)
+	if peer := session.peer; p.Resumable && peer != "" {
+		state := s.resumeState[p.TransferID]
+		state.Peer = peer
+		// Planned transfers already resolved the conflict. Save that decision
+		// with registration, before the first progress event or file write.
+		if approved != nil {
+			original := resumeFileInfo(approved)
+			state.Overwrite = &original
+		}
+		s.resumeState[p.TransferID] = state
+	}
+	delete(s.children, p.TransferID)
+	if len(roots) > 0 {
+		s.batchRoots[p.TransferID] = roots
+	}
+	rec := progressToRecord(p)
+	rec.HostID, rec.HostName = session.hostID, session.hostName
+	if known {
+		rec.HostID, rec.HostName = last.HostID, last.HostName
+	}
 	s.progress[p.TransferID] = p
-	s.records[p.TransferID] = progressToRecord(p)
+	s.records[p.TransferID] = rec
 	s.persistTransfersLocked()
 	return p
 }
 func (s *Service) complete(ctx context.Context, p model.TransferProgress, err error) error {
 	now := time.Now()
-	p.UpdatedAt = now.UnixMilli()
+	p.UpdatedAt = max(now.UnixMilli(), p.StartedAt)
 	s.mu.Lock()
 	act := s.active[p.TransferID]
 	wasPaused := act.paused != nil && act.paused.Load()
+	interrupted := err != nil && p.Resumable && sessionInterrupted(ctx)
 	elapsed := now.Sub(act.started)
 
-	if wasPaused {
+	if wasPaused || interrupted {
 		p.Status = "paused"
 		p.Paused = true
 		p.Resumable = true
 		p.Error = ""
 		p.BytesPerSec = 0
 		p.EtaSec = 0
-		err = ErrTransferPaused
+		if interrupted && !wasPaused {
+			err = errors.Join(ErrTransferPaused, err)
+		} else {
+			err = ErrTransferPaused
+		}
 	} else if err != nil {
 		p.Status = "error"
 		if ctx.Err() != nil {
@@ -428,7 +473,7 @@ func (s *Service) complete(ctx context.Context, p model.TransferProgress, err er
 		p.EtaSec = 0
 	}
 
-	if !wasPaused && p.BytesDone > 0 {
+	if !p.Paused && p.BytesDone > 0 {
 		if elapsed <= 0 {
 			elapsed = time.Microsecond
 		}
@@ -438,11 +483,14 @@ func (s *Service) complete(ctx context.Context, p model.TransferProgress, err er
 		p.BytesTotal = p.BytesDone
 	}
 	delete(s.active, p.TransferID)
-	s.progress[p.TransferID] = p
-	if s.records == nil {
-		s.records = make(map[string]model.TransferRecord)
+	if p.Status == "cancelled" {
+		p.Resumable = p.Resumable && s.resumeState[p.TransferID].Peer != "" && len(s.batchRoots[p.TransferID]) == 0
 	}
-	s.records[p.TransferID] = progressToRecord(p)
+	if p.Status == "done" || (p.Status == "cancelled" && !p.Resumable) {
+		delete(s.batchRoots, p.TransferID)
+		delete(s.resumeState, p.TransferID)
+	}
+	s.updateTransferLocked(p)
 	s.recent = append(s.recent, p.TransferID)
 	if len(s.recent) > 128 {
 		evict := s.recent[0]

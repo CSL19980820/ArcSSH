@@ -701,6 +701,9 @@ export interface MonitorSnapshot {
   uptimeSeconds: number
   cpuTotalPercent: number
   cpuCores: number[]
+  cpuUnavailable?: boolean
+  unavailableCores?: number[]
+  loadUnavailable?: boolean
   load1: number
   load5: number
   load15: number
@@ -715,6 +718,10 @@ export interface MonitorSnapshot {
   netRxBytesPerSec: number
   netTxTotalBytes: number
   netRxTotalBytes: number
+  netTxUnavailable?: boolean
+  netRxUnavailable?: boolean
+  networkTotalsUnavailable?: boolean
+  networkInterface?: string
   diskTotalBytes: number
   diskUsedBytes: number
   diskReadBps?: number

@@ -6,7 +6,6 @@ import (
 	"crypto/des"
 	"crypto/md5"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -137,8 +136,13 @@ func loadEncryptedPEM(block *pem.Block, passphrase []byte) (ssh.Signer, error) {
 	}
 	defer clear(plain)
 
+	return parseLegacyKey(block.Type, plain)
+}
+
+func parseLegacyKey(kind string, plain []byte) (ssh.Signer, error) {
 	var keyObj any
-	switch block.Type {
+	var err error
+	switch kind {
 	case "RSA PRIVATE KEY":
 		keyObj, err = x509.ParsePKCS1PrivateKey(plain)
 	case "EC PRIVATE KEY":
@@ -146,15 +150,11 @@ func loadEncryptedPEM(block *pem.Block, passphrase []byte) (ssh.Signer, error) {
 	case "PRIVATE KEY":
 		keyObj, err = x509.ParsePKCS8PrivateKey(plain)
 	default:
-		return nil, fmt.Errorf("ssh: unsupported key type %q", block.Type)
+		return nil, fmt.Errorf("ssh: unsupported key type %q", kind)
 	}
 	if err != nil {
-		var structural asn1.StructuralError
-		var syntax asn1.SyntaxError
-		if errors.As(err, &structural) || errors.As(err, &syntax) {
-			return nil, x509.IncorrectPasswordError
-		}
-		return nil, err
+		// 标准库有时只保留解析错误的文字。与加密 PKCS#8 一致，不能仅依赖底层错误类型。
+		return nil, x509.IncorrectPasswordError
 	}
 	return ssh.NewSignerFromKey(keyObj)
 }

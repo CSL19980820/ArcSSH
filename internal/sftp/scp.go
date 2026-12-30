@@ -409,8 +409,19 @@ func readScpAck(r *bufio.Reader) error {
 	}
 }
 
+func writeScpBlock(w io.Writer, data []byte) (int, error) {
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
 // ScpSendStream writes a single file over an already-started `scp -t` pipe pair.
 func ScpSendStream(ctx context.Context, stdin io.Writer, stdout io.Reader, fileName string, mode os.FileMode, size int64, body io.Reader, onProgress func(int64)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if fileName == "" || strings.ContainsAny(fileName, "/\\\r\n\x00") {
 		return fmt.Errorf("invalid SCP file name %q", fileName)
 	}
@@ -423,7 +434,7 @@ func ScpSendStream(ctx context.Context, stdin io.Writer, stdout io.Reader, fileN
 		perm = 0644
 	}
 	header := fmt.Sprintf("C%04o %d %s\n", perm, size, fileName)
-	if _, err := io.WriteString(stdin, header); err != nil {
+	if _, err := writeScpBlock(stdin, []byte(header)); err != nil {
 		return err
 	}
 	if err := readScpAck(br); err != nil {
@@ -441,12 +452,13 @@ func ScpSendStream(ctx context.Context, stdin io.Writer, stdout io.Reader, fileN
 		}
 		n, rErr := body.Read(buf[:toRead])
 		if n > 0 {
-			if _, wErr := stdin.Write(buf[:n]); wErr != nil {
-				return wErr
+			written, wErr := writeScpBlock(stdin, buf[:n])
+			sent += int64(written)
+			if onProgress != nil && written > 0 {
+				onProgress(int64(written))
 			}
-			sent += int64(n)
-			if onProgress != nil {
-				onProgress(int64(n))
+			if wErr != nil {
+				return wErr
 			}
 		}
 		if rErr == io.EOF {
@@ -459,7 +471,10 @@ func ScpSendStream(ctx context.Context, stdin io.Writer, stdout io.Reader, fileN
 	if sent != size {
 		return fmt.Errorf("short read during SCP send: sent %d of %d bytes", sent, size)
 	}
-	if _, err := stdin.Write([]byte{0}); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := writeScpBlock(stdin, []byte{0}); err != nil {
 		return err
 	}
 	return readScpAck(br)
@@ -467,9 +482,12 @@ func ScpSendStream(ctx context.Context, stdin io.Writer, stdout io.Reader, fileN
 
 // ScpReceiveStream reads a single file over an already-started `scp -f` pipe pair.
 func ScpReceiveStream(ctx context.Context, stdin io.Writer, stdout io.Reader, dst io.Writer, onProgress func(int64)) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	br := bufio.NewReader(stdout)
 	// Signal ready to receive file header.
-	if _, err := stdin.Write([]byte{0}); err != nil {
+	if _, err := writeScpBlock(stdin, []byte{0}); err != nil {
 		return "", 0, err
 	}
 	for {
@@ -489,7 +507,7 @@ func ScpReceiveStream(ctx context.Context, stdin io.Writer, stdout io.Reader, ds
 			if _, err := br.ReadString('\n'); err != nil {
 				return "", 0, err
 			}
-			if _, err := stdin.Write([]byte{0}); err != nil {
+			if _, err := writeScpBlock(stdin, []byte{0}); err != nil {
 				return "", 0, err
 			}
 			continue
@@ -508,7 +526,7 @@ func ScpReceiveStream(ctx context.Context, stdin io.Writer, stdout io.Reader, ds
 			}
 			name := fields[2]
 			// Ack header, start receiving body.
-			if _, err := stdin.Write([]byte{0}); err != nil {
+			if _, err := writeScpBlock(stdin, []byte{0}); err != nil {
 				return "", 0, err
 			}
 			buf := make([]byte, 64<<10)
@@ -523,24 +541,28 @@ func ScpReceiveStream(ctx context.Context, stdin io.Writer, stdout io.Reader, ds
 				}
 				n, rErr := br.Read(buf[:toRead])
 				if n > 0 {
-					if _, wErr := dst.Write(buf[:n]); wErr != nil {
-						return name, received, wErr
+					written, wErr := writeScpBlock(dst, buf[:n])
+					received += int64(written)
+					if onProgress != nil && written > 0 {
+						onProgress(int64(written))
 					}
-					received += int64(n)
-					if onProgress != nil {
-						onProgress(int64(n))
+					if wErr != nil {
+						return name, received, wErr
 					}
 				}
 				if rErr != nil {
 					return name, received, rErr
 				}
 			}
+			if err := ctx.Err(); err != nil {
+				return name, received, err
+			}
 			if err := readScpAck(br); err != nil {
 				return name, received, err
 			}
 			// Send final completion ack.
-			_, _ = stdin.Write([]byte{0})
-			return name, received, nil
+			_, err = writeScpBlock(stdin, []byte{0})
+			return name, received, err
 		default:
 			return "", 0, fmt.Errorf("unexpected SCP protocol directive: %q", b)
 		}
@@ -628,7 +650,7 @@ func (c *ScpClient) DownloadFile(ctx context.Context, remotePath, localPath stri
 	_, _, recvErr := ScpReceiveStream(ctx, stdin, stdout, tmp, onProgress)
 	_ = stdin.Close()
 	waitErr := sess.Wait()
-	if err := errors.Join(recvErr, waitErr, tmp.Close()); err != nil {
+	if err := errors.Join(recvErr, waitErr, tmp.Close(), ctx.Err()); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, localPath); err != nil {

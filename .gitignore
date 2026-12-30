@@ -22,6 +22,7 @@ dist/
 
 # Frontend artifacts
 frontend/node_modules/
+tools/e2e/node_modules/
 frontend/dist/
 frontend/wailsjs/
 frontend/package.json.md5

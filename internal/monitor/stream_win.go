@@ -181,19 +181,20 @@ func ParseWindowsStreamLine(line []byte) (StreamSample, error) {
 	}
 
 	sample := StreamSample{
-		At:                 time.Now(),
-		CPUUnavailable:     raw.CPU == nil,
-		NetworkUnavailable: !raw.NetworkAvailable,
-		CPUPercent:         math.NaN(),
-		MemoryTotalBytes:   raw.Total,
-		MemoryUsedBytes:    raw.Total - raw.Free,
-		ReceiveBytesPerSec: math.NaN(),
-		SendBytesPerSec:    math.NaN(),
-		UptimeSeconds:      raw.Uptime,
-		Kernel:             raw.Meta.Kernel,
-		CPUCount:           raw.Meta.Count,
-		CPUPhysicalCount:   raw.Meta.Physical,
-		PrimaryDisk:        raw.Meta.PrimaryDisk,
+		At:                       time.Now(),
+		CPUUnavailable:           raw.CPU == nil,
+		NetworkUnavailable:       !raw.NetworkAvailable || len(raw.Net) == 0,
+		NetworkTotalsUnavailable: true,
+		CPUPercent:               math.NaN(),
+		MemoryTotalBytes:         raw.Total,
+		MemoryUsedBytes:          raw.Total - raw.Free,
+		ReceiveBytesPerSec:       math.NaN(),
+		SendBytesPerSec:          math.NaN(),
+		UptimeSeconds:            raw.Uptime,
+		Kernel:                   raw.Meta.Kernel,
+		CPUCount:                 raw.Meta.Count,
+		CPUPhysicalCount:         raw.Meta.Physical,
+		PrimaryDisk:              raw.Meta.PrimaryDisk,
 	}
 	if raw.CPU != nil {
 		if !validPercent(*raw.CPU) {
@@ -218,18 +219,19 @@ func ParseWindowsStreamLine(line []byte) (StreamSample, error) {
 		return b < y
 	})
 
-	if raw.NetworkAvailable {
+	if !sample.NetworkUnavailable {
 		var rxSum, txSum uint64
-		for i, n := range raw.Net {
-			if i == 0 {
-				sample.NetworkInterface = n.Name
-			}
+		names := make([]string, 0, len(raw.Net))
+		for _, n := range raw.Net {
+			names = append(names, n.Name)
 			if math.MaxUint64-rxSum < n.RX || math.MaxUint64-txSum < n.TX {
 				return StreamSample{}, ErrStreamMalformed
 			}
 			rxSum += n.RX
 			txSum += n.TX
 		}
+		sort.Strings(names)
+		sample.NetworkInterface = strings.Join(names, ", ")
 		sample.ReceiveBytesPerSec = float64(rxSum)
 		sample.SendBytesPerSec = float64(txSum)
 	}

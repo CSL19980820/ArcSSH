@@ -4,6 +4,7 @@ package main
 
 import (
 	"arcssh/internal/buildinfo"
+	"arcssh/internal/paths"
 	"arcssh/internal/platform"
 	"arcssh/internal/version"
 	"context"
@@ -33,7 +34,7 @@ func isSystemLightTheme() (bool, bool) {
 	return false, false
 }
 
-func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, icon []byte) {
+func applyPlatformOptions(appOpts *options.App, appearance bootAppearance, icon []byte, _ paths.Resolution) {
 	macAppearance := mac.NSAppearanceNameDarkAqua
 	if appearance.isLight {
 		macAppearance = mac.NSAppearanceNameAqua

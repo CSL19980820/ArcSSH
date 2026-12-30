@@ -2,6 +2,7 @@ package app
 
 import (
 	"arcssh/internal/model"
+	fileops "arcssh/internal/sftp"
 	"container/list"
 	"context"
 	"path"
@@ -28,11 +29,12 @@ func isWindowsDriveRootCache(norm string) bool {
 }
 
 func normalizeRemoteCachePath(raw string) string {
-	s := strings.TrimSpace(raw)
+	// 首尾空格属于文件名，缓存键不能把它和相邻的同名文件合并。
+	s := raw
 	if s == "" {
 		return "/"
 	}
-	s = strings.ReplaceAll(s, `\`, "/")
+	s = fileops.RemotePathSlashes(s)
 	var drive, rest string
 	switch {
 	case len(s) >= 3 && s[0] == '/' && isCacheDriveLetter(s[1]) && s[2] == ':' && (len(s) == 3 || s[3] == '/'):
@@ -451,25 +453,115 @@ func (c *sftpDirCache) lookupRawPath(sessionID, enc, remotePath string) (string,
 		return "", false
 	}
 	matchInEntries := func(entries []model.SftpEntry) (string, bool) {
+		var display, alias string
 		for i := range entries {
 			e := &entries[i]
-			if e.RawPath != "" && (e.RawPath == remotePath || e.Path == remotePath || normalizeRemoteCachePath(e.Path) == norm) {
+			if e.RawPath == "" {
+				continue
+			}
+			if e.RawPath == remotePath {
 				return e.RawPath, true
 			}
+			if e.Path == remotePath && display == "" {
+				display = e.RawPath
+			} else if display == "" && alias == "" && normalizeRemoteCachePath(e.Path) == norm {
+				alias = e.RawPath
+			}
 		}
-		return "", false
+		if display != "" {
+			return display, true
+		}
+		return alias, alias != ""
 	}
 	if rec, ok := b.entries[makeCacheKey(enc, parent)]; ok {
 		if raw, found := matchInEntries(rec.allEntries); found {
 			return raw, true
 		}
 	}
-	for _, rec := range b.entries {
+	for key, rec := range b.entries {
+		if rec.normDir == parent || !strings.HasPrefix(key, enc+"\x00") {
+			continue
+		}
 		if raw, found := matchInEntries(rec.allEntries); found {
 			return raw, true
 		}
 	}
 	return "", false
+}
+
+// storeEntry 用新切片替换目录内容。在锁内只复制当前编码的切片头，匹配文件名不占用全局锁。
+func (c *sftpDirCache) lookupRawPaths(sessionID, enc string, paths []string) []string {
+	out := make([]string, len(paths))
+	if c == nil || sessionID == "" {
+		return out
+	}
+	c.mu.Lock()
+	var dirs map[string][]model.SftpEntry
+	if b := c.sessions[sessionID]; b != nil {
+		dirs = make(map[string][]model.SftpEntry, len(b.entries))
+		for key, rec := range b.entries {
+			if strings.HasPrefix(key, enc+"\x00") {
+				dirs[rec.normDir] = rec.allEntries
+			}
+		}
+	}
+	c.mu.Unlock()
+	if len(dirs) == 0 {
+		return out
+	}
+
+	// 仅记录本次请求的路径。原始字节精确命中优先于显示名，最后再尝试规范化别名。
+	hits := make(map[string]string, len(paths))
+	aliases := make(map[string]string)
+	parents := make(map[string]struct{})
+	for _, p := range paths {
+		hits[p] = ""
+		hits[normalizeRemoteCachePath(p)] = ""
+		parents[parentRemoteCachePath(p)] = struct{}{}
+	}
+	scan := func(entries []model.SftpEntry) {
+		for i := range entries {
+			e := &entries[i]
+			if e.RawPath == "" {
+				continue
+			}
+			if _, ok := hits[e.RawPath]; ok {
+				hits[e.RawPath] = e.RawPath
+			}
+			if hit, ok := hits[e.Path]; ok && hit == "" {
+				hits[e.Path] = e.RawPath
+			}
+			if norm := normalizeRemoteCachePath(e.Path); norm != e.Path {
+				if _, wanted := hits[norm]; wanted && aliases[norm] == "" {
+					aliases[norm] = e.RawPath
+				}
+			}
+		}
+	}
+	for parent := range parents {
+		scan(dirs[parent])
+		delete(dirs, parent)
+	}
+	// 旧编码目录可能按原始字节建键，条目却以解码后的路径显示。仅缺项时再扫其余目录一次。
+	for _, p := range paths {
+		if hits[p] == "" {
+			for _, entries := range dirs {
+				scan(entries)
+			}
+			break
+		}
+	}
+	for i, p := range paths {
+		out[i] = hits[p]
+		if out[i] == "" {
+			norm := normalizeRemoteCachePath(p)
+			out[i] = hits[norm]
+			if out[i] == "" {
+				out[i] = aliases[norm]
+			}
+		}
+	}
+	return out
 }
 
 func (c *sftpDirCache) fetchSingleflight(
@@ -544,53 +636,70 @@ func (c *sftpDirCache) fetchSingleflight(
 }
 
 func (c *sftpDirCache) invalidateDir(sessionID, remotePath string) {
-	if c == nil || sessionID == "" {
-		return
-	}
-	normDir := normalizeRemoteCachePath(remotePath)
-	var b *sftpSessionDirBucket
-	c.mu.Lock()
-	b = c.sessions[sessionID]
-	if b != nil {
-		for k, v := range b.entries {
-			if v.normDir == normDir {
-				c.removeCachedRecordLocked(b, v)
-				delete(b.entries, k)
-			}
-		}
-	}
-	c.mu.Unlock()
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	for k, f := range b.inflight {
-		if f.normDir == normDir {
-			f.invalidated = true
-			delete(b.inflight, k)
-		}
-	}
-	if prev := b.asyncCancels[normDir]; prev != nil {
-		prev()
-		delete(b.asyncCancels, normDir)
-	}
-	b.mu.Unlock()
+	norm := normalizeRemoteCachePath(remotePath)
+	c.invalidateMatching(sessionID, func(dir string) bool { return dir == norm })
 }
 
 func (c *sftpDirCache) invalidateTree(sessionID, remotePath string) {
+	norm := normalizeRemoteCachePath(remotePath)
+	parent := parentRemoteCachePath(norm)
+	c.invalidateMatching(sessionID, func(dir string) bool {
+		return dir == parent || isSameOrSubCachePath(dir, norm)
+	})
+}
+
+func (c *sftpDirCache) invalidateTrees(sessionID string, display, raw []string) {
+	if c == nil || sessionID == "" || len(display) == 0 {
+		return
+	}
+	if len(display) == 1 && display[0] == raw[0] {
+		c.invalidateTree(sessionID, display[0])
+		return
+	}
+	roots := make(map[string]struct{}, len(display))
+	parents := make(map[string]struct{})
+	add := func(p string) {
+		roots[normalizeRemoteCachePath(p)] = struct{}{}
+		parents[parentRemoteCachePath(p)] = struct{}{}
+	}
+	for i, p := range display {
+		add(p)
+		if raw[i] != p {
+			add(raw[i])
+		}
+	}
+	// 父目录只失效自身；删除目标失效整棵子树。沿每个缓存目录向上查，避免逐项扫描目录表。
+	c.invalidateMatching(sessionID, func(dir string) bool {
+		if _, ok := parents[dir]; ok {
+			return true
+		}
+		for {
+			if _, ok := roots[dir]; ok {
+				return true
+			}
+			if dir == "/" || !strings.Contains(dir, "/") {
+				return false
+			}
+			if isWindowsDriveRootCache(dir) {
+				_, ok := roots["/"]
+				return ok
+			}
+			dir = parentRemoteCachePath(dir)
+		}
+	})
+}
+
+func (c *sftpDirCache) invalidateMatching(sessionID string, matches func(string) bool) {
 	if c == nil || sessionID == "" {
 		return
 	}
-	norm := normalizeRemoteCachePath(remotePath)
-	parent := parentRemoteCachePath(norm)
 	var b *sftpSessionDirBucket
 	c.mu.Lock()
 	b = c.sessions[sessionID]
 	if b != nil {
-		for k, v := range b.entries {
-			if v.normDir == parent || isSameOrSubCachePath(v.normDir, norm) {
+		for _, v := range b.entries {
+			if matches(v.normDir) {
 				c.removeCachedRecordLocked(b, v)
-				delete(b.entries, k)
 			}
 		}
 	}
@@ -600,13 +709,13 @@ func (c *sftpDirCache) invalidateTree(sessionID, remotePath string) {
 	}
 	b.mu.Lock()
 	for k, f := range b.inflight {
-		if f.normDir == parent || isSameOrSubCachePath(f.normDir, norm) {
+		if matches(f.normDir) {
 			f.invalidated = true
 			delete(b.inflight, k)
 		}
 	}
 	for dir, cancel := range b.asyncCancels {
-		if dir == parent || isSameOrSubCachePath(dir, norm) {
+		if matches(dir) {
 			if cancel != nil {
 				cancel()
 			}

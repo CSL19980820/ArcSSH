@@ -26,8 +26,7 @@ import {
   SelectValue
 } from '@/components/ui/select'
 import { useI18n } from '@/lib/i18n'
-import { probeTerminalIdleState } from '@/lib/inputCompat'
-import { sendInputToTerminal } from '@/lib/terminalRegistry'
+import { probeTerminalIdleState, sendInputToTerminal } from '@/lib/terminalRegistry'
 import { cn } from '@/lib/utils'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import type { MuxSessionItem } from '@/types/arcssh'
@@ -114,9 +113,9 @@ export const MuxSessionsModal: React.FC<MuxSessionsModalProps> = ({
   const runShellControlCommand = useCallback(
     async (cmd: string): Promise<boolean> => {
       const activeSid =
-        shellId ||
-        useSessionsStore.getState().activeShellBySession[sessionId] ||
-        useSessionsStore.getState().sessionById[sessionId]?.shells[0]?.shellId ||
+        shellId ??
+        useSessionsStore.getState().activeShellBySession[sessionId] ??
+        useSessionsStore.getState().sessionById[sessionId]?.shells[0]?.shellId ??
         ''
       if (!activeSid) return false
       const idle = probeTerminalIdleState(activeSid)

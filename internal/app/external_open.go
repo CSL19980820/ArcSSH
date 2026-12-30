@@ -98,7 +98,7 @@ func (a *App) SftpOpenExternal(sessionId, remotePath, appPath string) (ExternalW
 	}
 
 	// Download using overwrite semantics into the managed temp path.
-	if err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	if err := a.withTransferSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		return a.files.DownloadToPathWithPolicy(ctx, session.TransferFiles, sessionId, remotePath, localPath, "overwrite")
 	}); err != nil {
 		return ExternalWatchInfo{}, err
@@ -190,7 +190,7 @@ func (a *App) runExternalFilePollLoop(ctx context.Context, watchKey string, w *e
 
 func (a *App) syncExternalFileBack(ctx context.Context, watchKey string, w *externalFileWatch) {
 	remoteDir := path.Dir(w.info.RemotePath)
-	err := a.withSession(w.info.SessionID, func(sessCtx context.Context, session *sshclient.Session) error {
+	err := a.withTransferSession(w.info.SessionID, func(sessCtx context.Context, session *sshclient.Session) error {
 		upCtx, cancel := context.WithCancel(sessCtx)
 		defer cancel()
 		stop := context.AfterFunc(ctx, cancel)

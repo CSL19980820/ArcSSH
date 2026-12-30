@@ -163,37 +163,22 @@ export const TerminalPane = React.memo(function TerminalPane({
     useSessionsStore.getState().toggleMaximizePane(tabId, paneId)
   }, [paneId])
 
-  const handleClosePane = useCallback(async () => {
+  const handleClosePane = useCallback(() => {
     const tabId = findTabIdByPaneId(paneId)
     if (!tabId || !paneId) return
-    try {
-      await useSessionsStore.getState().closePane(tabId, paneId)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    }
+    window.dispatchEvent(
+      new CustomEvent('arcssh:request-close-pane', { detail: { tabId, paneId } })
+    )
   }, [paneId])
 
   const handleReopenShell = useCallback(async () => {
     try {
       const dims = getTerminalDimensions(shellId)
-      const state = useSessionsStore.getState()
-      const curSession = state.sessionById[sessionId]
-      if (!curSession || curSession.status === 'disconnected' || curSession.status === 'error') {
-        await state.reconnectSession(sessionId, dims?.cols, dims?.rows)
-        return
-      }
-      const newShell = await state.openExtraShell(sessionId, dims?.cols, dims?.rows)
-      const tabId = findTabIdByPaneId(paneId)
-      if (tabId && paneId) {
-        state.replacePaneSession(tabId, paneId, sessionId, newShell.shellId)
-      }
-      if (shellId && curSession.shells.some((sh) => sh.shellId === shellId)) {
-        await state.closeShell(sessionId, shellId).catch(() => {})
-      }
+      await useSessionsStore.getState().reopenPaneShell(paneId, dims?.cols, dims?.rows)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
-  }, [paneId, sessionId, shellId])
+  }, [paneId, shellId])
 
   const handleDetachPane = useCallback(() => {
     const tabId = findTabIdByPaneId(paneId)
@@ -436,7 +421,7 @@ export const TerminalPane = React.memo(function TerminalPane({
               className="size-[22px] hover:bg-[var(--status-danger-bg)] hover:text-danger"
               onClick={(e) => {
                 e.stopPropagation()
-                void handleClosePane()
+                handleClosePane()
               }}
             >
               <X className="size-3.5" />

@@ -1,8 +1,10 @@
 package store
 
 import (
+	"arcssh/internal/model"
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -149,15 +151,50 @@ func extractUnknownMap(rawObj map[string]json.RawMessage, known map[string]struc
 	return extra
 }
 
-func captureSliceItemUnknowns(rawSlice json.RawMessage, sampleElem any) map[string]map[string]json.RawMessage {
+// 逐个检查字段名并统计实际条数，忽略已知字段的值。
+// 只在确有扩展字段或非常规格式时才构建逐项原文映射。
+func countKnownItems(raw []byte, known map[string]struct{}) (int, bool) {
+	d := jsontext.NewDecoder(bytes.NewBuffer(raw), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if tok, err := d.ReadToken(); err != nil || tok.Kind() != '[' {
+		return 0, false
+	}
+	count := 0
+	for d.PeekKind() != ']' {
+		count++
+		if tok, err := d.ReadToken(); err != nil || tok.Kind() != '{' {
+			return 0, false
+		}
+		for d.PeekKind() != '}' {
+			key, err := d.ReadToken()
+			if err != nil {
+				return 0, false
+			}
+			if _, ok := known[key.String()]; !ok {
+				return 0, false
+			}
+			if _, err = d.ReadValue(); err != nil {
+				return 0, false
+			}
+		}
+		if _, err := d.ReadToken(); err != nil {
+			return 0, false
+		}
+	}
+	return count, true
+}
+
+func captureSliceItemUnknowns(rawSlice json.RawMessage, sampleElem any) (map[string]map[string]json.RawMessage, int) {
 	if len(bytes.TrimSpace(rawSlice)) == 0 {
-		return nil
+		return nil, 0
+	}
+	known := jsonFieldNames(sampleElem)
+	if count, ok := countKnownItems(rawSlice, known); ok {
+		return nil, count
 	}
 	var items []map[string]json.RawMessage
 	if err := json.Unmarshal(rawSlice, &items); err != nil {
-		return nil
+		return nil, 0
 	}
-	known := jsonFieldNames(sampleElem)
 	var out map[string]map[string]json.RawMessage
 	for _, item := range items {
 		var id string
@@ -175,7 +212,7 @@ func captureSliceItemUnknowns(rawSlice json.RawMessage, sampleElem any) map[stri
 			out[id] = extra
 		}
 	}
-	return out
+	return out, len(items)
 }
 
 func mergeSliceItemUnknowns(rawSlice json.RawMessage, saved map[string]map[string]json.RawMessage) json.RawMessage {
@@ -259,6 +296,22 @@ func (s *Store) readObjectFile(name string, dest any, arrayPreserve map[string]a
 		return nil
 	}
 
+	for fieldKey, sample := range arrayPreserve {
+		if rawArr, ok := rawMap[fieldKey]; ok {
+			itemExtras, count := captureSliceItemUnknowns(rawArr, sample)
+			// 大型主机记录逐次扩容会反复复制之前的配置。
+			if v, ok := dest.(*vault); ok && fieldKey == "hosts" && count > 0 {
+				v.Hosts = make([]model.HostConfig, 0, count)
+			}
+			if len(itemExtras) > 0 {
+				if s.unknownItems == nil {
+					s.unknownItems = make(map[string]map[string]map[string]json.RawMessage)
+				}
+				s.unknownItems[base+":"+fieldKey] = itemExtras
+			}
+		}
+	}
+
 	if err := json.Unmarshal(trimmed, dest); err != nil {
 		if kept, kErr := quarantineCorruptFile(name); kErr == nil && kept != "" {
 			s.keptCorrupt = append(s.keptCorrupt, kept)
@@ -273,17 +326,6 @@ func (s *Store) readObjectFile(name string, dest any, arrayPreserve map[string]a
 	if extra := extractUnknownMap(rawMap, known); len(extra) > 0 {
 		s.unknownTop[base] = extra
 	}
-
-	for fieldKey, sample := range arrayPreserve {
-		if rawArr, ok := rawMap[fieldKey]; ok {
-			if itemExtras := captureSliceItemUnknowns(rawArr, sample); len(itemExtras) > 0 {
-				if s.unknownItems == nil {
-					s.unknownItems = make(map[string]map[string]map[string]json.RawMessage)
-				}
-				s.unknownItems[base+":"+fieldKey] = itemExtras
-			}
-		}
-	}
 	return nil
 }
 
@@ -295,6 +337,15 @@ func (s *Store) writeObjectFileLocked(name string, value any, arrayFields []stri
 		return err
 	}
 	base := filepath.Base(name)
+	schemaVer := max(CurrentSchemaVersion, s.loadedSchema[base])
+	// 保持磁盘字段顺序与旧版一致。只有需要合并扩展字段时才把整库转成原文映射。
+	if v, ok := value.(vault); ok && len(s.unknownTop[base]) == 0 && len(s.unknownItems[base+":groups"]) == 0 && len(s.unknownItems[base+":hosts"]) == 0 {
+		return writeJSON(name, struct {
+			vault
+			MinFormat     int `json:"minFormat"`
+			SchemaVersion int `json:"schemaVersion"`
+		}{v, CurrentFormat, schemaVer})
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -314,10 +365,6 @@ func (s *Store) writeObjectFileLocked(name string, value any, arrayFields []stri
 				outMap[fieldKey] = mergeSliceItemUnknowns(rawArr, savedItems)
 			}
 		}
-	}
-	schemaVer := CurrentSchemaVersion
-	if prev := s.loadedSchema[base]; prev > schemaVer {
-		schemaVer = prev
 	}
 	svBytes, _ := json.Marshal(schemaVer)
 	mfBytes, _ := json.Marshal(CurrentFormat)
@@ -399,7 +446,7 @@ func readListManaged[T any](s *Store, file string) ([]T, bool, error) {
 		}
 		if s != nil {
 			var sample T
-			if itemExtras := captureSliceItemUnknowns(envelope.Items, sample); len(itemExtras) > 0 {
+			if itemExtras, _ := captureSliceItemUnknowns(envelope.Items, sample); len(itemExtras) > 0 {
 				if s.unknownItems == nil {
 					s.unknownItems = make(map[string]map[string]map[string]json.RawMessage)
 				}
@@ -428,7 +475,7 @@ func readListManaged[T any](s *Store, file string) ([]T, bool, error) {
 	}
 	if s != nil {
 		var sample T
-		if itemExtras := captureSliceItemUnknowns(trimmed, sample); len(itemExtras) > 0 {
+		if itemExtras, _ := captureSliceItemUnknowns(trimmed, sample); len(itemExtras) > 0 {
 			if s.unknownItems == nil {
 				s.unknownItems = make(map[string]map[string]map[string]json.RawMessage)
 			}

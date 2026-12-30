@@ -20,13 +20,15 @@ export interface QuickConnectTarget {
   identityFile?: string
 }
 
-const DEFAULT_SSH_PORT = 22
+type QuickConnectDraft = Omit<QuickConnectTarget, 'port'> & { port: string }
 
-function parseValidPort(raw: string): number | null {
+export const DEFAULT_SSH_PORT = 22
+const VALUE_FLAGS = new Set(['-p', '-l', '-i', '-J', '-F', '-o', '-b', '-c', '-D', '-L', '-R', '-W'])
+
+export function parseQuickConnectPort(raw: string): number | null {
   if (!/^\d{1,5}$/.test(raw)) return null
-  const num = Number.parseInt(raw, 10)
-  if (!Number.isInteger(num) || num < 1 || num > 65535) return null
-  return num
+  const num = Number(raw)
+  return num >= 1 && num <= 65535 ? num : null
 }
 
 function isValidHost(host: string): boolean {
@@ -34,7 +36,14 @@ function isValidHost(host: string): boolean {
   if (!h || h.length > 253) return false
   if (/[\s/@\\]/.test(h)) return false
   // 合法 IPv6 / IPv4 / 域名 / 主机别名
-  if (/^[0-9a-fA-F:]+$/.test(h) && h.includes(':')) return true
+  if (h.includes(':')) {
+    try {
+      new URL(`http://[${h}]/`)
+      return true
+    } catch {
+      return false
+    }
+  }
   return /^[a-zA-Z0-9._-]+$/.test(h) && !h.startsWith('-')
 }
 
@@ -66,11 +75,12 @@ function tokenizeCommandLine(input: string): string[] {
     }
     current += ch
   }
+  if (quote) return []
   if (current) tokens.push(current)
   return tokens
 }
 
-function parseEndpointToken(token: string): { host: string; port: number | null; username: string } | null {
+function parseEndpointToken(token: string): { host: string; port: string | null; username: string } | null {
   let body = token.trim()
   if (!body) return null
 
@@ -92,7 +102,7 @@ function parseEndpointToken(token: string): { host: string; port: number | null;
   if (!body) return null
 
   let host = body
-  let port: number | null = null
+  let port: string | null = null
 
   // 处理带方括号的 IPv6：[::1]:2222 或 [2001:db8::1]
   if (body.startsWith('[')) {
@@ -102,19 +112,15 @@ function parseEndpointToken(token: string): { host: string; port: number | null;
     const rest = body.slice(closeIdx + 1)
     if (rest) {
       if (!rest.startsWith(':')) return null
-      const parsedPort = parseValidPort(rest.slice(1))
-      if (parsedPort === null) return null
-      port = parsedPort
+      port = rest.slice(1)
     }
   } else {
     const firstColon = body.indexOf(':')
     const lastColon = body.lastIndexOf(':')
     // 只有一个冒号时视为 host:port；多个冒号视为裸 IPv6 地址
-    if (firstColon > 0 && firstColon === lastColon) {
+    if (firstColon >= 0 && firstColon === lastColon) {
       host = body.slice(0, firstColon)
-      const parsedPort = parseValidPort(body.slice(firstColon + 1))
-      if (parsedPort === null) return null
-      port = parsedPort
+      port = body.slice(firstColon + 1)
     }
   }
 
@@ -122,93 +128,75 @@ function parseEndpointToken(token: string): { host: string; port: number | null;
   return { host, port, username }
 }
 
-/**
- * 解析快速连接输入字符串；无法解析为合法 SSH 目标时返回 null。
- */
-export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
+/** 保留无效的端口原文，表单可直接修正，不能回退到上一台主机。 */
+export function parseQuickConnectDraft(rawInput: string): QuickConnectDraft | null {
   const trimmed = rawInput.trim()
   if (!trimmed) return null
 
   const tokens = tokenizeCommandLine(trimmed)
   if (tokens.length === 0) return null
 
-  let idx = 0
-  if (tokens[0].toLowerCase() === 'ssh') {
-    idx = 1
-  }
-
-  let flagPort: number | null = null
+  const isCommand = tokens[0].toLowerCase() === 'ssh'
+  let idx = isCommand ? 1 : 0
+  let flagPort: string | null = null
   let flagUser = ''
   let identityFile: string | undefined
-  const positional: string[] = []
-
-  // OpenSSH 常见带值短参数（用于识别并安全跳过或提取）
-  const valueFlags = new Set(['-p', '-l', '-i', '-J', '-F', '-o', '-b', '-c', '-D', '-L', '-R', '-W'])
+  let endpoint: ReturnType<typeof parseEndpointToken> = null
+  let options = true
 
   while (idx < tokens.length) {
-    const tok = tokens[idx]
-    if (tok === '--') {
-      positional.push(...tokens.slice(idx + 1))
-      break
-    }
-
-    if (tok.startsWith('-') && tok.length >= 2) {
-      const flag = tok.slice(0, 2)
-      const inlineVal = tok.length > 2 ? tok.slice(2) : ''
-
-      if (flag === '-p') {
-        const val = inlineVal || tokens[idx + 1] || ''
-        if (!inlineVal) idx += 1
-        const parsed = parseValidPort(val)
-        if (parsed === null) return null
-        flagPort = parsed
-      } else if (flag === '-l') {
-        const val = inlineVal || tokens[idx + 1] || ''
-        if (!inlineVal) idx += 1
-        if (!val) return null
-        flagUser = val
-      } else if (flag === '-i') {
-        const val = inlineVal || tokens[idx + 1] || ''
-        if (!inlineVal) idx += 1
-        if (val) identityFile = val
-      } else if (valueFlags.has(flag)) {
-        if (!inlineVal) idx += 1
-      }
-      // 其余无值开关（如 -A -t -v -4 -6 -C -N）直接忽略
-      idx += 1
+    const tok = tokens[idx++]
+    if (options && tok === '--') {
+      options = false
       continue
     }
 
-    positional.push(tok)
-    idx += 1
+    if (options && tok.startsWith('-') && tok.length >= 2) {
+      if (/^-\d/.test(tok) && tok !== '-4' && tok !== '-6') return null
+      const flag = tok.slice(0, 2)
+      if (!VALUE_FLAGS.has(flag)) continue
+      const value = tok.slice(2) || tokens[idx++]
+      if (!value) return null
+      if (flag === '-p') {
+        if (flagPort !== null && parseQuickConnectPort(flagPort) === null) return null
+        flagPort = value
+      }
+      if (flag === '-l') flagUser = value
+      if (flag === '-i') identityFile = value
+      continue
+    }
+
+    if (!endpoint) {
+      endpoint = parseEndpointToken(tok)
+      if (!endpoint) return null
+      continue
+    }
+    // 兼容“主机 端口”简写。遇到远程命令即停止，不把它的参数当成连接选项。
+    if (idx === tokens.length && flagPort === null && endpoint.port === null && /^\d+(\.\d+)?$/.test(tok)) {
+      endpoint.port = tok
+    } else if (!isCommand) {
+      return null
+    }
+    break
   }
 
-  if (positional.length === 0) return null
-
-  const endpoint = parseEndpointToken(positional[0])
   if (!endpoint) return null
-
-  let trailingPort: number | null = null
-  if (positional.length === 2 && flagPort === null && endpoint.port === null) {
-    trailingPort = parseValidPort(positional[1])
-    if (trailingPort === null) return null
-  } else if (positional.length > 1) {
-    // 忽略 ssh 命令尾部可能跟的远端命令之外的非预期多余位置参数仅在明确非 ssh 命令时拒绝
-    if (tokens[0].toLowerCase() !== 'ssh') return null
+  if (flagPort !== null && endpoint.port !== null && parseQuickConnectPort(endpoint.port) === null) {
+    return null
   }
-
-  const finalPort = flagPort ?? endpoint.port ?? trailingPort ?? DEFAULT_SSH_PORT
-  const finalUser = endpoint.username || flagUser
-
-  const result: QuickConnectTarget = {
+  return {
     host: endpoint.host,
-    port: finalPort,
-    username: finalUser
+    port: flagPort ?? endpoint.port ?? String(DEFAULT_SSH_PORT),
+    username: endpoint.username || flagUser,
+    ...(identityFile && { identityFile })
   }
-  if (identityFile) {
-    result.identityFile = identityFile
-  }
-  return result
+}
+
+export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
+  const draft = parseQuickConnectDraft(rawInput)
+  if (!draft) return null
+  const port = parseQuickConnectPort(draft.port)
+  return port === null ? null : { ...draft, port }
 }
 
 /**

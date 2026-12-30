@@ -18,7 +18,7 @@ import {
   type PanelImperativeHandle
 } from 'react-resizable-panels'
 import { toast } from 'sonner'
-import { backendApi } from '@/api/backend'
+import { monitorControl } from '@/lib/monitorControl'
 import { formatShortcutDisplay, matchShortcut, resolveKeybindings } from '@/lib/keybindings'
 import { isMacOS, useIsMobileViewport } from '@/lib/platform'
 import { fitTerminals, focusTerminal } from '@/lib/terminalRegistry'
@@ -38,6 +38,7 @@ import { SftpPane } from '@/components/sftp/SftpPane'
 import { onMuxAttached } from '@/components/terminal/terminalBackendBridge'
 import { PinnedSnippetBar } from '@/components/terminal/PinnedSnippetBar'
 import { SessionLogsModal } from '@/components/terminal/SessionLogsModal'
+import { EditorSlot } from '@/components/sftp/EditorPortalHost'
 import { TerminalPaneSlot } from '@/components/terminal/TerminalPortalHost'
 import { OPEN_MUX_MODAL_EVENT } from '@/components/terminal/TerminalShellInstance'
 import { TerminalStatusBar } from '@/components/terminal/TerminalStatusBar'
@@ -50,11 +51,6 @@ import { cn } from '@/lib/utils'
 
 const FOCUS_EDITOR_EVENT = 'arcssh:focus-editor'
 
-const LazyInlineFileEditorPane = lazy(() =>
-  import('@/components/sftp/InlineFileEditorPane').then((m) => ({
-    default: m.InlineFileEditorPane
-  }))
-)
 const LazyQuickOpenRemoteFileDialog = lazy(() =>
   import('@/components/sftp/QuickOpenRemoteFileDialog').then((m) => ({
     default: m.QuickOpenRemoteFileDialog
@@ -135,34 +131,6 @@ function isPlainTextInput(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
 }
 
-// 按会话维度管理后台 500ms 延迟停采定时器；后台自动停采不修改用户手动暂停标志
-const monitorBgStopTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-function cancelMonitorBgStop(sessionId: string): void {
-  const timer = monitorBgStopTimers.get(sessionId)
-  if (timer !== undefined) {
-    clearTimeout(timer)
-    monitorBgStopTimers.delete(sessionId)
-  }
-}
-
-function scheduleMonitorBgStop(sessionId: string): void {
-  if (!sessionId) return
-  cancelMonitorBgStop(sessionId)
-  const timer = setTimeout(() => {
-    monitorBgStopTimers.delete(sessionId)
-    const state = useSessionsStore.getState()
-    const sess = state.sessionById[sessionId]
-    // 会话已关闭销毁或未连接时跳过 StopMonitor，避免控制台出现 400 session not found
-    if (!sess || sess.status !== 'connected') return
-    const stillActiveVisible =
-      state.activeView === 'session' && state.activeSessionId === sessionId
-    if (stillActiveVisible) return
-    void backendApi.stopMonitor(sessionId).catch(() => {})
-  }, 500)
-  monitorBgStopTimers.set(sessionId, timer)
-}
-
 export interface SessionWorkspaceProps {
   tab: WorkspaceTab
   visible: boolean
@@ -192,6 +160,7 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   const [savingTemplate, setSavingTemplate] = useState(false)
   const paneState = useSessionsStore((s) => s.panesBySession[focusedSessionId])
   const broadcast = useSessionsStore((s) => s.broadcast)
+  const [broadcastSlot, setBroadcastSlot] = useState<HTMLDivElement | null>(null)
   const isActiveTab = useSessionsStore((s) => s.activeTabId === tab.tabId)
 
   const dockMode = useHostsStore((s) => s.prefs.sftpDockMode)
@@ -846,40 +815,21 @@ export const SessionWorkspace = memo(function SessionWorkspace({
     fitCurrentTabTerminals()
   }, [visible, showTopEditor, rightHasEditor, editorMaximized, fitCurrentTabTerminals])
 
-  // 单一监控采集调度
+  // 监控栏收起后，终端状态栏仍需要基础采样。本地会话由用户选择 WSL 流。
   useEffect(() => {
-    const sid = focusedSessionId
-    if (!sid) return
-    const isConnected = focusedSession?.status === 'connected'
-
-    if (userPausedMonitor) {
-      cancelMonitorBgStop(sid)
-      if (isConnected) {
-        void backendApi.stopMonitor(sid).catch(() => {})
-      }
+    if (!focusedSessionId || focusedSession?.isLocal) return
+    if (focusedSession?.status !== 'connected') {
+      monitorControl.forget(focusedSessionId)
       return
     }
-
-    if (visible && isConnected) {
-      cancelMonitorBgStop(sid)
-      void backendApi.setMonitorMode(sid, effectiveIntervalMs, effectiveShowMonitor).catch(() => {})
-    } else if (!visible && isConnected) {
-      scheduleMonitorBgStop(sid)
-    }
-
-    return () => {
-      const stillSess = useSessionsStore.getState().sessionById[sid]
-      if (stillSess && stillSess.status === 'connected') {
-        scheduleMonitorBgStop(sid)
-      }
-    }
+    if (!visible) return
+    return monitorControl.watch(focusedSessionId, userPausedMonitor ? undefined : {
+      interval: effectiveIntervalMs,
+      details: effectiveShowMonitor
+    })
   }, [
-    visible,
-    focusedSessionId,
-    focusedSession?.status,
-    effectiveShowMonitor,
-    effectiveIntervalMs,
-    userPausedMonitor
+    visible, focusedSessionId, focusedSession?.isLocal, focusedSession?.status,
+    effectiveShowMonitor, effectiveIntervalMs, userPausedMonitor
   ])
 
   const syncFilesCollapsed = useCallback(
@@ -1028,27 +978,6 @@ export const SessionWorkspace = memo(function SessionWorkspace({
     }
   }, [tab.tabId, templateName])
 
-  // Ctrl/Cmd+Shift+T 快捷键：像浏览器一样一键恢复刚关闭的标签或整个工作区
-  useEffect(() => {
-    if (!visible) return
-    const onReopenKey = (ev: KeyboardEvent) => {
-      const mod = isMacOS() ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey
-      if (!mod || !ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 't') return
-      if (hasAnyBlockingModal() || isPlainTextInput(ev.target)) return
-      ev.preventDefault()
-      ev.stopPropagation()
-      void useSessionsStore
-        .getState()
-        .reopenLastClosedTab()
-        .then((ok) => {
-          if (ok) toast.success('已恢复刚关闭的会话标签')
-          else toast.info('没有可恢复的已关闭标签')
-        })
-    }
-    window.addEventListener('keydown', onReopenKey, true)
-    return () => window.removeEventListener('keydown', onReopenKey, true)
-  }, [visible])
-
   const terminalStack = (
     <div className="flex h-full w-full flex-col overflow-hidden bg-terminal">
       <div className="min-h-0 flex-1 overflow-hidden">
@@ -1180,7 +1109,11 @@ export const SessionWorkspace = memo(function SessionWorkspace({
                             aria-label="关闭窗格"
                             onClick={(e) => {
                               e.stopPropagation()
-                              void useSessionsStore.getState().closePane(tab.tabId, leaf.paneId)
+                              window.dispatchEvent(
+                                new CustomEvent('arcssh:request-close-pane', {
+                                  detail: { tabId: tab.tabId, paneId: leaf.paneId }
+                                })
+                              )
                             }}
                             className="rounded p-0.5 hover:bg-surface-3 hover:text-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
                           >
@@ -1226,7 +1159,7 @@ export const SessionWorkspace = memo(function SessionWorkspace({
           visible={visible}
         />
       )}
-      <BroadcastBar tabId={tab.tabId} />
+      {broadcast.enabled && <div ref={setBroadcastSlot} className="contents" />}
     </div>
   )
 
@@ -1240,9 +1173,7 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         className="h-full w-full"
       >
         <Panel id="inline-editor-top" minSize={safeBounds.safeEditorTopMinH}>
-          <Suspense fallback={null}>
-            <LazyInlineFileEditorPane sessionId={focusedSessionId} shellId={focusedShellId} />
-          </Suspense>
+          <EditorSlot visible={visible} sessionId={focusedSessionId} shellId={focusedShellId} />
         </Panel>
         <Separator className="arc-split-handle-h" />
         <Panel
@@ -1285,13 +1216,12 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   const rightPanelContent = !showRightPanel ? null : activeRightView === 'editor' &&
     rightHasEditor ? (
     <div className="flex h-full w-full flex-col overflow-hidden border-l border-line-subtle bg-surface-2">
-      <Suspense fallback={null}>
-        <LazyInlineFileEditorPane
-          sessionId={focusedSessionId}
-          shellId={focusedShellId}
-          headerPrefix={rightPaneSegmentTabs}
-        />
-      </Suspense>
+      <EditorSlot
+        visible={visible && !editorMaximized}
+        sessionId={focusedSessionId}
+        shellId={focusedShellId}
+        headerPrefix={rightPaneSegmentTabs}
+      />
     </div>
   ) : (
     <div className="flex h-full w-full flex-col overflow-hidden border-l border-line-subtle bg-surface-1">
@@ -1358,12 +1288,7 @@ export const SessionWorkspace = memo(function SessionWorkspace({
                       visible={visible && mobilePanel === 'files' && !isPendingSession}
                     />
                   ) : mobilePanel === 'editor' ? (
-                    <Suspense fallback={null}>
-                      <LazyInlineFileEditorPane
-                        sessionId={focusedSessionId}
-                        shellId={focusedShellId}
-                      />
-                    </Suspense>
+                    <EditorSlot visible={visible} sessionId={focusedSessionId} shellId={focusedShellId} />
                   ) : (
                     !isPendingSession && (
                       <Suspense fallback={null}>
@@ -1575,17 +1500,13 @@ export const SessionWorkspace = memo(function SessionWorkspace({
         {/* 编辑器铺满放大覆盖层（保留下方终端与文件树不销毁，Esc 一键还原） */}
         {!isMobile && editorMaximized && (
           <div className="absolute inset-0 z-30 flex flex-col bg-surface-2">
-            <Suspense fallback={null}>
-              <LazyInlineFileEditorPane
-                sessionId={focusedSessionId}
-                shellId={focusedShellId}
-                maximized
-              />
-            </Suspense>
+            <EditorSlot visible={visible} sessionId={focusedSessionId} shellId={focusedShellId} maximized />
           </div>
         )}
       </div>
 
+      {/* 宽窄布局会重建终端栏位置。广播草稿和投递结果随当前标签与本次广播保留。 */}
+      {broadcast.enabled && <BroadcastBar key={broadcast.generation} tabId={tab.tabId} slot={broadcastSlot} />}
       <TerminalStatusBar
         sessionId={focusedSessionId}
         shellId={focusedShellId}

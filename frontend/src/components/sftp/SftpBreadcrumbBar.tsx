@@ -2,11 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom'
 import { ChevronRight, CornerLeftUp, Folder, History, Pencil, Search } from '@/components/icons'
 import { cn } from '@/lib/utils'
+import type { SftpEntry } from '@/types/arcssh'
 import { SftpBookmarksPopover } from '@/components/sftp/SftpBookmarksPopover'
 import {
   isUncRemotePath,
   isWindowsRemotePath,
-  joinRemote,
+  getPathSuggestions,
   normalizeRemotePath,
   parentDir,
   splitUncRemotePath
@@ -84,7 +85,9 @@ export interface SftpBreadcrumbBarProps {
   filterOpen: boolean
   hasFilterText: boolean
   recentPaths?: string[]
-  subDirNames?: string[]
+  entries?: SftpEntry[]
+  maxVisibleTail: number
+  compact: boolean
   onNavigate: (dirPath: string) => void
   onCdTerminal: (dirPath: string) => void
   onToggleFilter: () => void
@@ -101,14 +104,16 @@ export function SftpBreadcrumbBar({
   filterOpen,
   hasFilterText,
   recentPaths = [],
-  subDirNames = [],
+  entries,
+  maxVisibleTail,
+  compact,
   onNavigate,
   onCdTerminal,
   onToggleFilter
 }: SftpBreadcrumbBarProps) {
   const [editingPath, setEditingPath] = useState(false)
   const [pathInput, setPathInput] = useState('')
-  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(0)
+  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(-1)
   const [suggestPos, setSuggestPos] = useState<{
     left: number
     top?: number
@@ -116,7 +121,6 @@ export function SftpBreadcrumbBar({
     width: number
   } | null>(null)
   const barRef = useRef<HTMLDivElement | null>(null)
-  const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
 
   const normalizedDir = useMemo(() => normalizeRemotePath(currentDir), [currentDir])
   const isUncPath = isUncRemotePath(normalizedDir)
@@ -156,44 +160,17 @@ export function SftpBreadcrumbBar({
     }))
   }, [uncMeta, isWinPath, normalizedDir, rootPath])
 
-  const maxVisibleTail = isBottom ? 4 : 3
-  const collapsedSegments =
-    pathSegments.length > maxVisibleTail
-      ? pathSegments.slice(0, pathSegments.length - maxVisibleTail)
-      : []
-  const visibleTailSegments =
-    collapsedSegments.length > 0
-      ? pathSegments.slice(pathSegments.length - maxVisibleTail)
-      : pathSegments
+  const split = Math.max(0, pathSegments.length - maxVisibleTail)
+  const collapsedSegments = pathSegments.slice(0, split)
+  const visibleTailSegments = pathSegments.slice(split)
+  // 极窄时把根目录并入上级菜单，当前目录本身兼作地址输入入口。
+  const compactPath = compact && !isAtRoot
+  if (compactPath) collapsedSegments.unshift({ name: rootLabel, path: rootPath })
 
-  const suggestions = useMemo(() => {
-    if (!editingPath) return []
-    const q = pathInput.trim().toLowerCase()
-    const seen = new Set<string>()
-    const out: Array<{ path: string; kind: 'dir' | 'history' }> = []
-
-    for (const sub of subDirNames) {
-      const full = joinRemote(currentDir, sub)
-      if (!seen.has(full) && (!q || full.toLowerCase().includes(q) || sub.toLowerCase().startsWith(q))) {
-        seen.add(full)
-        out.push({ path: full, kind: 'dir' })
-      }
-    }
-    for (const hist of recentPaths) {
-      const norm = normalizeRemotePath(hist)
-      if (!seen.has(norm) && (!q || norm.toLowerCase().includes(q))) {
-        seen.add(norm)
-        out.push({ path: norm, kind: 'history' })
-      }
-    }
-    return out.slice(0, 8)
-  }, [editingPath, pathInput, subDirNames, currentDir, recentPaths])
-
-  useLayoutEffect(() => {
-    if (editingPath || !visible) return
-    const el = breadcrumbScrollRef.current
-    if (el) el.scrollLeft = el.scrollWidth
-  }, [currentDir, editingPath, visible, isBottom])
+  const suggestions = useMemo(
+    () => visible && editingPath ? getPathSuggestions(currentDir, pathInput, entries, recentPaths) : [],
+    [visible, editingPath, currentDir, pathInput, entries, recentPaths]
+  )
 
   const updateSuggestPos = useCallback(() => {
     const el = barRef.current
@@ -239,7 +216,7 @@ export function SftpBreadcrumbBar({
 
   const enterEditPath = () => {
     setPathInput(currentDir)
-    setSelectedSuggestIdx(0)
+    setSelectedSuggestIdx(-1)
     setEditingPath(true)
   }
 
@@ -271,8 +248,7 @@ export function SftpBreadcrumbBar({
       {!editingPath ? (
         <>
           <div
-            ref={breadcrumbScrollRef}
-            className="no-scrollbar flex min-w-0 flex-1 items-center justify-start gap-0.5 overflow-x-auto whitespace-nowrap"
+            className="flex min-w-0 flex-1 items-center gap-0.5 whitespace-nowrap"
             onClick={(e) => {
               if (e.target === e.currentTarget) enterEditPath()
             }}
@@ -295,11 +271,11 @@ export function SftpBreadcrumbBar({
                 <TooltipContent>上级 ({parentDir(normalizedDir)})</TooltipContent>
               </Tooltip>
             )}
-            <button
+            {!compactPath && <button
               type="button"
               title={rootPath}
               className={cn(
-                'shrink-0 rounded-sm px-1 py-0.5 font-mono text-xs transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground',
+                'max-w-[35%] shrink-0 truncate rounded-sm px-1 py-0.5 font-mono text-xs transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground',
                 pathSegments.length === 0 ? 'font-medium text-foreground' : 'text-subtle-foreground'
               )}
               onClick={(e) => {
@@ -308,15 +284,16 @@ export function SftpBreadcrumbBar({
               }}
             >
               {rootLabel}
-            </button>
+            </button>}
 
             {collapsedSegments.length > 0 && (
               <span className="inline-flex shrink-0 items-center gap-0.5">
-                <ChevronRight className="size-2.5 shrink-0 text-subtle-foreground/55" />
+                {!compactPath && <ChevronRight className="size-2.5 shrink-0 text-subtle-foreground/55" />}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
+                      aria-label="展开上级路径"
                       title={collapsedSegments.map((s) => s.name).join(' / ')}
                       onClick={(e) => e.stopPropagation()}
                       className="rounded-sm px-1 py-0.5 font-mono text-xs leading-none text-muted-foreground transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground"
@@ -339,13 +316,16 @@ export function SftpBreadcrumbBar({
             {visibleTailSegments.map((seg, idx) => {
               const isLast = idx === visibleTailSegments.length - 1
               return (
-                <span key={seg.path} className="inline-flex shrink-0 items-center gap-0.5">
-                  <ChevronRight className="size-2.5 shrink-0 text-subtle-foreground/55" />
+                <span key={seg.path} className={cn('inline-flex min-w-0 items-center gap-0.5', !isLast && 'max-w-[25%]')}>
+                  {!compactPath && <ChevronRight className="size-2.5 shrink-0 text-subtle-foreground/55" />}
                   <button
                     type="button"
-                    title={seg.path}
+                    title={compactPath ? '点击编辑路径 · ' + seg.path : seg.path}
+                    aria-label={compactPath ? '编辑路径' : undefined}
+                    aria-current={isLast ? 'location' : undefined}
                     className={cn(
-                      'shrink-0 truncate rounded-sm px-1 py-0.5 text-left font-mono text-xs transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground',
+                      'min-w-0 truncate rounded-sm px-1 py-0.5 text-left font-mono text-xs transition-[background-color,color] duration-150 hover:bg-hover hover:text-foreground',
+                      compactPath && 'px-0',
                       isLast
                         ? isBottom
                           ? 'max-w-[200px] font-medium text-foreground'
@@ -356,7 +336,8 @@ export function SftpBreadcrumbBar({
                     )}
                     onClick={(e) => {
                       e.stopPropagation()
-                      onNavigate(seg.path)
+                      if (compactPath) enterEditPath()
+                      else onNavigate(seg.path)
                     }}
                   >
                     {seg.name}
@@ -367,7 +348,7 @@ export function SftpBreadcrumbBar({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            <Tooltip>
+            {!compactPath && <Tooltip>
               <TooltipTrigger asChild>
                 <button
                   type="button"
@@ -376,13 +357,13 @@ export function SftpBreadcrumbBar({
                     e.stopPropagation()
                     enterEditPath()
                   }}
-                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-hover hover:text-foreground group-hover/path:opacity-100 group-focus-within/path:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
                 >
                   <Pencil className="size-3" />
                 </button>
               </TooltipTrigger>
               <TooltipContent>编辑路径</TooltipContent>
-            </Tooltip>
+            </Tooltip>}
             <SftpBookmarksPopover
               hostId={hostId}
               hostLegacyBookmarks={hostLegacyBookmarks}
@@ -420,26 +401,28 @@ export function SftpBreadcrumbBar({
             value={pathInput}
             onChange={(e) => {
               setPathInput(e.target.value)
-              setSelectedSuggestIdx(0)
+              setSelectedSuggestIdx(-1)
             }}
             autoFocus
             onFocus={(e) => e.currentTarget.select()}
             className="h-6 min-w-0 flex-1 bg-transparent px-1 font-mono text-sm text-foreground outline-none"
             onBlur={() => setEditingPath(false)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'ArrowDown' && suggestions.length > 0) {
                 e.preventDefault()
                 setSelectedSuggestIdx((i) => (i + 1) % suggestions.length)
               } else if (e.key === 'ArrowUp' && suggestions.length > 0) {
                 e.preventDefault()
-                setSelectedSuggestIdx((i) => (i - 1 + suggestions.length) % suggestions.length)
+                setSelectedSuggestIdx((i) => (i <= 0 ? suggestions.length - 1 : i - 1))
               } else if (e.key === 'Tab' && suggestions.length > 0) {
                 e.preventDefault()
                 const pick = suggestions[selectedSuggestIdx] ?? suggestions[0]
                 if (pick) setPathInput(pick.path)
+                setSelectedSuggestIdx(-1)
               } else if (e.key === 'Enter') {
                 e.preventDefault()
-                commitPath(pathInput)
+                commitPath(suggestions[selectedSuggestIdx]?.path ?? pathInput)
               } else if (e.key === 'Escape') {
                 e.preventDefault()
                 e.stopPropagation()
@@ -463,10 +446,8 @@ export function SftpBreadcrumbBar({
                   <button
                     key={sug.path}
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault()
-                      commitPath(sug.path)
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => commitPath(sug.path)}
                     className={cn(
                       'flex h-7 w-full items-center gap-2 rounded-md px-2 text-left font-mono text-xs',
                       idx === selectedSuggestIdx

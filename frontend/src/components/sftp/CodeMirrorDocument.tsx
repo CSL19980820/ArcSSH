@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -71,15 +72,17 @@ import {
 } from '@/components/sftp/EditorFindReplaceBar'
 import {
   applyEditorViewChanges,
+  groupEditorReplacements,
   clearEditorSearchHighlight,
   computeReplacementText,
   dispatchEditorSearchHighlight,
   editorSearchHighlightExtension,
-  findNextMatchIndex,
-  findSearchMatches,
+  createSearchNavigation,
+  getEditorSearchSelection,
+  indexEditorText,
   replaceAllMatches,
-  scrollEditorToMatch,
-  type EditorSearchMatch,
+  setEditorSearchSelection,
+  type EditorSearchNavigation,
   type EditorSearchOptions,
   type SearchTextRange
 } from '@/components/sftp/editorSearchEngine'
@@ -98,13 +101,21 @@ import {
   AlertDialogTitle
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { buildUnsavedLineDiff, type DiffLineItem } from './editorLineDiff'
+import {
+  captureEditorSnapshot,
+  hasEditorChanges,
+  readEditorSnapshot,
+  type FileEncoding,
+  type LineEnding
+} from './editorSnapshot'
 
 const SFTP_ENTRY_UPDATED_EVENT = 'arcssh:sftp-entry-updated'
 const LARGE_FILE_BRACKET_THRESHOLD = 1024 * 1024
-const UNDO_CLEAN_CHECK_MAX_CHARS = 256 * 1024
+const EMPTY_SNAPSHOT = readEditorSnapshot('', 'utf-8')
 
-export type FileEncoding = 'utf-8' | 'gbk'
-export type LineEnding = 'LF' | 'CRLF'
+export type { FileEncoding, LineEnding } from './editorSnapshot'
+export { buildUnsavedLineDiff, type DiffLineItem } from './editorLineDiff'
 
 export interface LanguageSpec {
   key: string
@@ -1342,15 +1353,6 @@ export function formatEditorFileSize(bytes: number): string {
   return `${bytes} B`
 }
 
-function detectLineEnding(text: string): LineEnding {
-  return text.includes('\r\n') ? 'CRLF' : 'LF'
-}
-
-function applyLineEnding(text: string, ending: LineEnding): string {
-  const normalized = text.replace(/\r\n/g, '\n')
-  return ending === 'CRLF' ? normalized.replace(/\n/g, '\r\n') : normalized
-}
-
 function formatModTimeFull(tsMs: number): string {
   if (!tsMs || tsMs <= 0) return '未知时间'
   const d = new Date(tsMs)
@@ -1380,102 +1382,22 @@ function detectReadOnlyReason(sessionId: string, remotePath: string, permOctal?:
 
 function isMissingSaveMethodError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase()
-  return msg.includes('not found') || msg.includes('unknown') || msg.includes('404') || msg.includes('is not a function')
-}
-
-export interface DiffLineItem {
-  type: 'same' | 'remove' | 'add' | 'gap'
-  lineNo?: string
-  oldLineNo?: number
-  newLineNo?: number
-  text?: string
-  hiddenCount?: number
-}
-
-function buildSimpleLineDiff(remoteText: string, localText: string): DiffLineItem[] {
-  const remoteLines = remoteText.replace(/\r\n/g, '\n').split('\n')
-  const localLines = localText.replace(/\r\n/g, '\n').split('\n')
-  const maxLines = Math.min(Math.max(remoteLines.length, localLines.length), 300)
-  const items: DiffLineItem[] = []
-  for (let i = 0; i < maxLines; i += 1) {
-    const r = remoteLines[i]
-    const l = localLines[i]
-    if (r === l) {
-      if (r !== undefined) items.push({ type: 'same', lineNo: String(i + 1), oldLineNo: i + 1, newLineNo: i + 1, text: r })
-    } else {
-      if (r !== undefined) items.push({ type: 'remove', lineNo: `远${i + 1}`, oldLineNo: i + 1, text: r })
-      if (l !== undefined) items.push({ type: 'add', lineNo: `本${i + 1}`, newLineNo: i + 1, text: l })
-    }
-  }
-  return items
-}
-
-export function buildUnsavedLineDiff(
-  savedText: string,
-  currentText: string
-): { lines: DiffLineItem[]; added: number; removed: number } {
-  const oldLines = savedText.replace(/\r\n/g, '\n').split('\n')
-  const newLines = currentText.replace(/\r\n/g, '\n').split('\n')
-  if (oldLines.length > 500 || newLines.length > 500) {
-    const fallback = buildSimpleLineDiff(savedText, currentText)
-    let added = 0
-    let removed = 0
-    for (const item of fallback) {
-      if (item.type === 'add') added += 1
-      else if (item.type === 'remove') removed += 1
-    }
-    return { lines: fallback, added, removed }
-  }
-  const m = oldLines.length
-  const n = newLines.length
-  const stride = n + 1
-  const dp = new Uint16Array((m + 1) * stride)
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const rowOff = i * stride
-    const nextRowOff = (i + 1) * stride
-    for (let j = n - 1; j >= 0; j -= 1) {
-      dp[rowOff + j] =
-        oldLines[i] === newLines[j]
-          ? dp[nextRowOff + j + 1] + 1
-          : Math.max(dp[nextRowOff + j], dp[rowOff + j + 1])
-    }
-  }
-  const lines: DiffLineItem[] = []
-  let i = 0
-  let j = 0
-  let added = 0
-  let removed = 0
-  while (i < m && j < n) {
-    if (oldLines[i] === newLines[j]) {
-      lines.push({ type: 'same', oldLineNo: i + 1, newLineNo: j + 1, text: newLines[j] })
-      i += 1
-      j += 1
-    } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
-      lines.push({ type: 'remove', oldLineNo: i + 1, text: oldLines[i] })
-      removed += 1
-      i += 1
-    } else {
-      lines.push({ type: 'add', newLineNo: j + 1, text: newLines[j] })
-      added += 1
-      j += 1
-    }
-  }
-  while (i < m) {
-    lines.push({ type: 'remove', oldLineNo: i + 1, text: oldLines[i] })
-    removed += 1
-    i += 1
-  }
-  while (j < n) {
-    lines.push({ type: 'add', newLineNo: j + 1, text: newLines[j] })
-    added += 1
-    j += 1
-  }
-  return { lines, added, removed }
+  // 仅在旧后端明确缺少接口时兼容旧写入方式，文件或会话缺失不能跳过版本检查。
+  return msg === 'unknown api method' ||
+    (msg.includes('sftpsaveeditablefile') && /not found|unknown method|is not a function|尚未绑定/.test(msg))
 }
 
 export function LineDiffViewer({ lines, dualLineCols = false }: { lines: DiffLineItem[]; dualLineCols?: boolean }) {
+  const lastLine = lines.reduce((n, row) => Math.max(n, row.oldLineNo ?? 0, row.newLineNo ?? 0), 0)
+  const column = { width: Math.max(6, String(lastLine).length + (dualLineCols ? 0 : 2)) + 'ch' }
   return (
     <>
+      {dualLineCols && (
+        <div className="sticky top-0 flex gap-2 border-b border-line-subtle bg-surface-1 px-2 py-1 text-right text-muted-foreground select-none">
+          <span style={column}>修改前</span>
+          <span style={column}>修改后</span>
+        </div>
+      )}
       {lines.map((row, idx) =>
         row.type === 'gap' ? (
           <div
@@ -1496,22 +1418,22 @@ export function LineDiffViewer({ lines, dualLineCols = false }: { lines: DiffLin
           >
             {dualLineCols ? (
               <>
-                <span className="w-8 shrink-0 select-none text-right text-subtle-foreground tabular-nums">
+                <span style={column} className="shrink-0 select-none text-right text-subtle-foreground tabular-nums">
                   {row.oldLineNo ?? ''}
                 </span>
-                <span className="w-8 shrink-0 select-none text-right text-subtle-foreground tabular-nums">
+                <span style={column} className="shrink-0 select-none text-right text-subtle-foreground tabular-nums">
                   {row.newLineNo ?? ''}
                 </span>
               </>
             ) : (
-              <span className="w-10 shrink-0 select-none text-right opacity-70 tabular-nums">
+              <span style={column} className="shrink-0 select-none text-right opacity-70 tabular-nums">
                 {row.lineNo}
               </span>
             )}
             <span className="w-3 shrink-0 select-none font-semibold">
               {row.type === 'remove' ? '-' : row.type === 'add' ? '+' : ' '}
             </span>
-            <span className="min-w-0 flex-1">{row.text || ' '}</span>
+            <span className="min-w-0 flex-1">{row.text || <span aria-label="空行" className="select-none">↵</span>}</span>
           </div>
         )
       )}
@@ -1524,6 +1446,8 @@ export interface DocumentDiffSnapshot {
   currentText: string
   savedLineEnding: LineEnding
   currentLineEnding: LineEnding
+  savedEncoding: FileEncoding
+  currentEncoding: FileEncoding
 }
 
 export interface CodeMirrorDocumentStatus {
@@ -1577,6 +1501,7 @@ export interface CodeMirrorDocumentProps {
   sessionId: string
   remotePath: string
   fileName: string
+  modal?: boolean
   active?: boolean
   viewerMode?: ViewerOpenMode
   onViewerModeChange?: (next: 'edit' | 'large') => void
@@ -1593,7 +1518,7 @@ interface ConflictState {
   showDiff: boolean
 }
 
-const SEARCH_DEBOUNCE_THRESHOLD_BYTES = 512 * 1024
+const SEARCH_DEBOUNCE_THRESHOLD_CHARS = 512 * 1024
 const SEARCH_DEBOUNCE_MS = 45
 
 const jumpFlashEffect = StateEffect.define<number | null>()
@@ -1648,6 +1573,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       sessionId,
       remotePath,
       fileName,
+      modal = false,
       active = true,
       viewerMode = 'auto',
       onViewerModeChange,
@@ -1709,9 +1635,16 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       inSelectionOnly: false
     })
     const [replaceText, setReplaceText] = useState('')
-    const [searchMatches, setSearchMatches] = useState<EditorSearchMatch[]>([])
-    const [searchTruncated, setSearchTruncated] = useState(false)
-    const [searchError, setSearchError] = useState<string | null>(null)
+    // “保留大小写”只影响替换结果，切换它不应重新计数或改变当前项。
+    const { query, isRegex, caseSensitive, wholeWord, inSelectionOnly } = searchOptions
+    const matchOptions = useMemo(() => ({ query, isRegex, caseSensitive, wholeWord, inSelectionOnly }),
+      [query, isRegex, caseSensitive, wholeWord, inSelectionOnly])
+    const [searchSummary, setSearchSummary] = useState<{
+      options: EditorSearchOptions
+      total: number
+      error: string | null
+    } | null>(null)
+    const currentSummary = searchSummary?.options === matchOptions ? searchSummary : null
     const [activeMatchIndex, setActiveMatchIndex] = useState(-1)
     const [canSearchInSelection, setCanSearchInSelection] = useState(false)
     const [gotoOpen, setGotoOpen] = useState(false)
@@ -1720,19 +1653,21 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
     const viewRef = useRef<EditorView | null>(null)
     const largeViewerRef = useRef<LargeFileViewerHandle | null>(null)
     const findBarRef = useRef<EditorFindReplaceBarHandle | null>(null)
-    const searchScopeSelectionRef = useRef<SearchTextRange[] | null>(null)
-    const searchInSelectionOnlyRef = useRef(false)
     const searchDebounceRef = useRef<number | null>(null)
     const prevDocRevisionRef = useRef(docRevision)
-    const searchMatchesRef = useRef<EditorSearchMatch[]>([])
+    const searchRunRef = useRef<{
+      doc: Text
+      options: EditorSearchOptions
+      scope: SearchTextRange[] | null
+      navigation: EditorSearchNavigation
+    } | null>(null)
     const activeMatchIndexRef = useRef(-1)
-    const searchErrorRef = useRef<string | null>(null)
     const jumpFlashTimerRef = useRef<number | null>(null)
     const cursorRafRef = useRef(0)
-    const loadedDocRef = useRef('')
-    const docTextCacheRef = useRef<{ doc: Text; text: string } | null>(null)
-    const savedTextRef = useRef('')
-    const savedLineEndingRef = useRef<LineEnding>('LF')
+    const docTextCacheRef = useRef<{ doc: Text; index: ReturnType<typeof indexEditorText> } | null>(null)
+    const savedRef = useRef(EMPTY_SNAPSHOT)
+    const savingViewRef = useRef<EditorView | null>(null)
+    const encodingRef = useRef<FileEncoding>('utf-8')
     const lineEndingRef = useRef<LineEnding>('LF')
     const dirtyRef = useRef(false)
     const forcedBinaryRef = useRef(false)
@@ -1749,7 +1684,6 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
     activeViewerModeRef.current = activeViewerMode
     inspectedMetaRef.current = inspectedMeta
     viewerModePropRef.current = viewerMode
-    searchInSelectionOnlyRef.current = Boolean(searchOptions.inSelectionOnly)
 
     const wrapCompartmentRef = useRef(new Compartment())
     const tabCompartmentRef = useRef(new Compartment())
@@ -1827,15 +1761,24 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       [onStatusChange, remotePath]
     )
 
-    const getCachedDocText = useCallback((view: EditorView): string => {
+    const getSearchIndex = useCallback((view: EditorView) => {
       const doc = view.state.doc
       const cached = docTextCacheRef.current
       if (cached && cached.doc === doc) {
-        return cached.text
+        return cached.index
       }
-      const text = doc.toString()
-      docTextCacheRef.current = { doc, text }
-      return text
+      const index = indexEditorText(doc.toString())
+      docTextCacheRef.current = { doc, index }
+      return index
+    }, [])
+
+    const syncDirty = useCallback((doc: Text) => {
+      const changed = hasEditorChanges(savedRef.current, doc, encodingRef.current, lineEndingRef.current)
+      if (changed !== dirtyRef.current) {
+        dirtyRef.current = changed
+        setDirty(changed)
+      }
+      return changed
     }, [])
 
     const applyEditableFilePayload = useCallback(
@@ -1844,7 +1787,8 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         forcedBinaryRef.current = force
         explicitEncodingRef.current = explicitEncoding
         setFileSize(file.size)
-        setEncoding(normalizeFileEncoding(file.encoding))
+        encodingRef.current = normalizeFileEncoding(file.encoding)
+        setEncoding(encodingRef.current)
 
         const modTime = typeof file.modTime === 'number' && file.modTime > 0 ? file.modTime : 0
         remoteBaselineRef.current = modTime > 0 ? { modTime, size: file.size } : null
@@ -1855,27 +1799,23 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
         if (file.isBinary && !force) {
           setBinaryGuard(true)
-          loadedDocRef.current = ''
-          savedTextRef.current = ''
+          savedRef.current = EMPTY_SNAPSHOT
           dirtyRef.current = false
           setDirty(false)
           return
         }
 
         const text = file.content ?? ''
-        const detectedEol = detectLineEnding(text)
-        const normalizedLf = text.replace(/\r\n/g, '\n')
-        loadedDocRef.current = normalizedLf
-        savedTextRef.current = text
-        savedLineEndingRef.current = detectedEol
-        lineEndingRef.current = detectedEol
+        const saved = readEditorSnapshot(text, encodingRef.current)
+        savedRef.current = saved
+        lineEndingRef.current = saved.lineEnding
         dirtyRef.current = false
         setDirty(false)
         setCanUndo(false)
         setCanRedo(false)
-        setLineEnding(detectedEol)
+        setLineEnding(saved.lineEnding)
         setCursorPos({ line: 1, col: 1 })
-        setDocLineCount(normalizedLf.split('\n').length)
+        setDocLineCount(saved.doc.lines)
         setContentHeader(text.slice(0, 1024))
         setDocVersion((v) => v + 1)
       },
@@ -1886,11 +1826,15 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       async (
         force: boolean,
         explicitEncoding: '' | FileEncoding = '',
-        options?: { keepCurrentOnError?: boolean }
+        options?: { preserveDraft?: boolean }
       ): Promise<boolean> => {
         const seq = ++loadSeqRef.current
-        const keepOnErr = Boolean(options?.keepCurrentOnError)
-        if (!keepOnErr) {
+        const preserveDraft = options?.preserveDraft
+        const originalDoc = viewRef.current?.state.doc
+        // 保留编辑区时允许继续输入，迟到的读取不能覆盖新内容。
+        const isCurrent = () => seq === loadSeqRef.current &&
+          (!preserveDraft || originalDoc === viewRef.current?.state.doc)
+        if (!preserveDraft) {
           setLoading(true)
           setBinaryGuard(false)
           setLoadError('')
@@ -1903,29 +1847,38 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
             force,
             explicitEncoding
           )
-          if (seq !== loadSeqRef.current) return false
+          if (!isCurrent()) return false
 
           applyEditableFilePayload(file, force, explicitEncoding)
           return true
         } catch (err) {
-          if (seq !== loadSeqRef.current) return false
+          if (!isCurrent()) return false
           const msg = err instanceof Error ? err.message : String(err)
-          if (keepOnErr) {
-            toast.error(`按 ${explicitEncoding.toUpperCase()} 解码失败：${msg}`)
+          if (preserveDraft) {
+            toast.error(`重新读取失败：${msg}`)
           } else {
             setLoadError(msg)
-            loadedDocRef.current = ''
-            savedTextRef.current = ''
+            savedRef.current = EMPTY_SNAPSHOT
             dirtyRef.current = false
             setDirty(false)
           }
           return false
         } finally {
-          if (!keepOnErr && seq === loadSeqRef.current) setLoading(false)
+          if (!preserveDraft && seq === loadSeqRef.current) setLoading(false)
         }
       },
       [sessionId, remotePath, applyEditableFilePayload]
     )
+
+    // 弹窗可以原地切换文档，旧请求不得改写新文档的状态。
+    useLayoutEffect(() => {
+      setSaving(false)
+      setConflict(null)
+      return () => {
+        savingViewRef.current = null
+        loadSeqRef.current += 1
+      }
+    }, [sessionId, remotePath])
 
     useEffect(() => {
       inspectAbortRef.current?.abort()
@@ -1933,7 +1886,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       loadSeqRef.current += 1
       docTextCacheRef.current = null
       explicitEncodingRef.current = ''
-      searchScopeSelectionRef.current = null
+      searchRunRef.current = null
       prevViewerModePropRef.current = viewerModePropRef.current
 
       setContentHeader('')
@@ -1947,9 +1900,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       dirtyRef.current = false
       setFindOpen(false)
       setGotoOpen(false)
-      setSearchMatches([])
-      setSearchTruncated(false)
-      setSearchError(null)
+      setSearchSummary(null)
       setActiveMatchIndex(-1)
       setDocLineCount(1)
 
@@ -2075,7 +2026,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
     const handleSave = useCallback(
       async (options?: { skipConflictCheck?: boolean }): Promise<boolean> => {
-        if (activeViewerModeRef.current !== 'edit' || saving || loading || binaryGuard || loadError) {
+        if (activeViewerModeRef.current !== 'edit' || savingViewRef.current || loading || binaryGuard || loadError) {
           return false
         }
         if (effectiveReadOnly) {
@@ -2085,25 +2036,28 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         const view = viewRef.current
         if (!view) return false
 
-        const finalText = applyLineEnding(view.state.doc.toString(), lineEndingRef.current)
+        const submitted = captureEditorSnapshot(view.state.doc, encodingRef.current, lineEndingRef.current)
+        const previous = savedRef.current
         const baseline = !options?.skipConflictCheck ? remoteBaselineRef.current : null
         const expectedModTime = baseline ? baseline.modTime : 0
         const expectedSize = baseline ? baseline.size : -1
 
+        loadSeqRef.current += 1
+        savingViewRef.current = view
         setSaving(true)
         try {
           const serverPath = resolveCachedServerPath(sessionId, remotePath)
           if (
             useHostsStore.getState().prefs.editorBackupBeforeSave &&
             !remotePath.endsWith('.bak') &&
-            savedTextRef.current.length > 0
+            previous.text.length > 0
           ) {
             try {
-              await backendApi.sftpSaveEditableFile(sessionId, `${serverPath}.bak`, savedTextRef.current, encoding, 0, -1)
+              await backendApi.sftpSaveEditableFile(sessionId, `${serverPath}.bak`, previous.text, previous.encoding, 0, -1)
             } catch (bakErr) {
               if (isMissingSaveMethodError(bakErr)) {
                 await backendApi
-                  .sftpWriteEditableFile(sessionId, `${serverPath}.bak`, savedTextRef.current, encoding)
+                  .sftpWriteEditableFile(sessionId, `${serverPath}.bak`, previous.text, previous.encoding)
                   .catch(() => {})
               } else {
                 toast.warning(`备份 ${fileName}.bak 失败，继续保存原文件`)
@@ -2116,25 +2070,27 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
             saveRes = await backendApi.sftpSaveEditableFile(
               sessionId,
               serverPath,
-              finalText,
-              encoding,
+              submitted.text,
+              submitted.encoding,
               expectedModTime,
               expectedSize
             )
           } catch (saveErr) {
             if (!isMissingSaveMethodError(saveErr)) throw saveErr
-            await backendApi.sftpWriteEditableFile(sessionId, serverPath, finalText, encoding)
+            await backendApi.sftpWriteEditableFile(sessionId, serverPath, submitted.text, submitted.encoding)
             saveRes = {
               saved: true,
               conflict: false,
               modTime: Date.now(),
-              size: new TextEncoder().encode(finalText).length,
+              size: new TextEncoder().encode(submitted.text).length,
               mode: '',
               permOctal: ''
             }
           }
 
-          if (saveRes.conflict && !saveRes.saved) {
+          if (savingViewRef.current !== view || viewRef.current !== view) return false
+          if (!saveRes.saved) {
+            if (!saveRes.conflict) throw new Error('未确认保存结果，请重试')
             setConflict({
               remoteModTime: saveRes.modTime,
               remoteSize: saveRes.size,
@@ -2145,14 +2101,9 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
             return false
           }
 
-          savedTextRef.current = finalText
-          loadedDocRef.current = view.state.doc.toString()
-          savedLineEndingRef.current = lineEndingRef.current
-          dirtyRef.current = false
-          setDirty(false)
-          const nextSize = saveRes.size >= 0 ? saveRes.size : new TextEncoder().encode(finalText).length
+          savedRef.current = submitted
+          const nextSize = saveRes.size >= 0 ? saveRes.size : new TextEncoder().encode(submitted.text).length
           setFileSize(nextSize)
-          setLineEnding(lineEndingRef.current)
           if (saveRes.modTime > 0) {
             remoteBaselineRef.current = { modTime: saveRes.modTime, size: nextSize }
           }
@@ -2169,22 +2120,32 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
               }
             })
           )
-          toast.success(`已保存 ${fileName} (${encoding.toUpperCase()})`)
+          if (syncDirty(view.state.doc)) {
+            toast.info('已保存上一版，新增修改尚未保存')
+            return false
+          }
+          toast.success(`已保存 ${fileName} (${submitted.encoding.toUpperCase()})`)
           return true
         } catch (err) {
-          toast.error(err instanceof Error ? err.message : String(err))
+          if (savingViewRef.current === view) toast.error(err instanceof Error ? err.message : String(err))
           return false
         } finally {
-          setSaving(false)
+          if (savingViewRef.current === view) {
+            savingViewRef.current = null
+            setSaving(false)
+            if (savedRef.current !== submitted && viewRef.current === view) syncDirty(view.state.doc)
+          }
         }
       },
-      [saving, loading, binaryGuard, loadError, effectiveReadOnly, sessionId, remotePath, encoding, fileName]
+      [loading, binaryGuard, loadError, effectiveReadOnly, sessionId, remotePath, fileName, syncDirty]
     )
 
     const savePromiseRef = useRef<() => Promise<boolean>>(async () => false)
     savePromiseRef.current = () => handleSave()
 
-    useEffect(() => registerEditorSaver(sessionId, remotePath, () => savePromiseRef.current()), [sessionId, remotePath])
+    useLayoutEffect(() => registerEditorSaver(
+      sessionId, remotePath, () => savePromiseRef.current(), () => dirtyRef.current, modal
+    ), [sessionId, remotePath, modal])
     saveActionRef.current = () => void handleSave()
     closeActionRef.current = () => onRequestClose?.()
 
@@ -2194,18 +2155,21 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           largeViewerRef.current?.changeEncoding(nextEnc)
           return
         }
-        if (nextEnc === encoding) return
+        if (savingViewRef.current || nextEnc === encodingRef.current) return
         if (dirtyRef.current) {
+          loadSeqRef.current += 1
+          encodingRef.current = nextEnc
           setEncoding(nextEnc)
           explicitEncodingRef.current = nextEnc
+          if (viewRef.current) syncDirty(viewRef.current.state.doc)
           toast.info(`已切换保存编码为 ${nextEnc.toUpperCase()}`)
           return
         }
-        void loadRemoteFile(forcedBinaryRef.current, nextEnc, { keepCurrentOnError: true }).then((ok) => {
+        void loadRemoteFile(forcedBinaryRef.current, nextEnc, { preserveDraft: true }).then((ok) => {
           if (ok) toast.success(`已按 ${nextEnc.toUpperCase()} 重新加载`)
         })
       },
-      [encoding, loadRemoteFile]
+      [loadRemoteFile, syncDirty]
     )
 
     const handleReload = useCallback(() => {
@@ -2236,95 +2200,72 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
     const handleRevert = useCallback(() => {
       const view = viewRef.current
-      if (!view || effectiveReadOnly) return
-      const restoredEol = savedLineEndingRef.current
-      lineEndingRef.current = restoredEol
-      setLineEnding(restoredEol)
+      if (!view || effectiveReadOnly || savingViewRef.current) return
+      const saved = savedRef.current
+      encodingRef.current = saved.encoding
+      explicitEncodingRef.current = saved.encoding
+      setEncoding(saved.encoding)
+      lineEndingRef.current = saved.lineEnding
+      setLineEnding(saved.lineEnding)
       view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: savedTextRef.current.replace(/\r\n/g, '\n') }
+        changes: { from: 0, to: view.state.doc.length, insert: saved.doc }
       })
-      dirtyRef.current = false
-      setDirty(false)
-      setFileSize(new TextEncoder().encode(savedTextRef.current).length)
+      syncDirty(view.state.doc)
+      setFileSize(new TextEncoder().encode(saved.text).length)
       view.focus()
       toast.success('已复原为上次保存内容')
-    }, [effectiveReadOnly])
+    }, [effectiveReadOnly, syncDirty])
 
     const handleToggleLineEnding = useCallback(() => {
       const view = viewRef.current
-      if (!view || loading || saving) return
+      if (!view || loading || savingViewRef.current) return
       if (effectiveReadOnly) {
         toast.warning('当前文件为只读，请先解锁后再切换')
         return
       }
       const nextEol: LineEnding = lineEndingRef.current === 'LF' ? 'CRLF' : 'LF'
+      loadSeqRef.current += 1
       lineEndingRef.current = nextEol
       setLineEnding(nextEol)
-      const currentNormalized = applyLineEnding(view.state.doc.toString(), nextEol)
-      const isNowDirty =
-        nextEol !== savedLineEndingRef.current || currentNormalized !== savedTextRef.current
-      dirtyRef.current = isNowDirty
-      setDirty(isNowDirty)
+      const currentNormalized = captureEditorSnapshot(view.state.doc, encodingRef.current, nextEol).text
+      syncDirty(view.state.doc)
       setFileSize(new TextEncoder().encode(currentNormalized).length)
       toast.info(`已切换换行符为 ${nextEol}`)
-    }, [effectiveReadOnly, loading, saving])
+    }, [effectiveReadOnly, loading, syncDirty])
 
     const handleGetDiffData = useCallback((): DocumentDiffSnapshot | null => {
       const view = viewRef.current
       if (!view) return null
       return {
-        savedText: savedTextRef.current,
-        currentText: applyLineEnding(view.state.doc.toString(), lineEndingRef.current),
-        savedLineEnding: savedLineEndingRef.current,
-        currentLineEnding: lineEndingRef.current
+        savedText: savedRef.current.text,
+        currentText: captureEditorSnapshot(view.state.doc, encodingRef.current, lineEndingRef.current).text,
+        savedLineEnding: savedRef.current.lineEnding,
+        currentLineEnding: lineEndingRef.current,
+        savedEncoding: savedRef.current.encoding,
+        currentEncoding: encodingRef.current
       }
     }, [])
 
     const runSearchCalculation = useCallback(
-      (
-        view: EditorView,
-        opts: EditorSearchOptions,
-        scopeSelection: SearchTextRange[] | null,
-        scrollToNearest: boolean
-      ) => {
-        if (!opts.query) {
-          clearEditorSearchHighlight(view)
-          searchMatchesRef.current = []
-          activeMatchIndexRef.current = -1
-          searchErrorRef.current = null
-          setSearchMatches([])
-          setSearchTruncated(false)
-          setSearchError(null)
-          setActiveMatchIndex(-1)
-          return
-        }
-        const res = findSearchMatches(getCachedDocText(view), opts, {
-          selection: scopeSelection
-        })
-        searchMatchesRef.current = res.matches
-        searchErrorRef.current = res.error
-        setSearchMatches(res.matches)
-        setSearchTruncated(res.truncated)
-        setSearchError(res.error)
-        if (res.error || res.matches.length === 0) {
-          clearEditorSearchHighlight(view)
-          activeMatchIndexRef.current = -1
-          setActiveMatchIndex(-1)
-          return
-        }
-        const main = view.state.selection.main
-        const nearest = findNextMatchIndex(res.matches, main.from, main.from, 'next')
-        const idx = nearest.index >= 0 ? nearest.index : 0
+      (view: EditorView, scrollToNearest = false) => {
+        const doc = view.state.doc
+        const scope = matchOptions.inSelectionOnly ? getEditorSearchSelection(view.state) : null
+        const last = searchRunRef.current
+        // 防抖期间按下替换或跳转时也必须使用当前查询和当前文档。
+        if (last?.doc === doc && last.options === matchOptions && last.scope === scope) return last.navigation
+        const text = matchOptions.query ? getSearchIndex(view) : ''
+        const navigation = createSearchNavigation(text, matchOptions, scope)
+        searchRunRef.current = { doc, options: matchOptions, scope, navigation }
+        setSearchSummary({ options: matchOptions, total: navigation.total, error: navigation.error })
+        const from = view.state.selection.main.from
+        const idx = navigation.locate(from, from, 'initial')
         activeMatchIndexRef.current = idx
         setActiveMatchIndex(idx)
-        dispatchEditorSearchHighlight(view, res.matches, idx)
-        if (scrollToNearest) {
-          const m = res.matches[idx]
-          const sel = EditorSelection.range(m.from, m.to)
-          view.dispatch({ effects: EditorView.scrollIntoView(sel, { y: 'center' }) })
-        }
+        if (idx < 0) clearEditorSearchHighlight(view)
+        else dispatchEditorSearchHighlight(view, navigation, idx, scrollToNearest ? 'scroll' : 'none')
+        return navigation
       },
-      [getCachedDocText]
+      [getSearchIndex, matchOptions]
     )
 
     useEffect(() => {
@@ -2340,24 +2281,31 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       if (!view) return
 
       if (!findOpen) {
-        clearEditorSearchHighlight(view)
-        searchMatchesRef.current = []
+        // 跳转到行也会收起查找栏，下一次查找不能沿用已经隐藏的范围。
+        if (getEditorSearchSelection(view.state)) setEditorSearchSelection(view, null)
+        if (matchOptions.inSelectionOnly) {
+          setSearchOptions((prev) => ({ ...prev, inSelectionOnly: false }))
+        }
+        if (!searchRunRef.current && !docTextCacheRef.current) return
+        if (searchRunRef.current) clearEditorSearchHighlight(view)
+        searchRunRef.current = null
+        docTextCacheRef.current = null
         activeMatchIndexRef.current = -1
-        searchErrorRef.current = null
-        setSearchMatches([])
-        setSearchTruncated(false)
-        setSearchError(null)
+        setSearchSummary(null)
         setActiveMatchIndex(-1)
         return
       }
 
-      const scopeSel = searchOptions.inSelectionOnly ? searchScopeSelectionRef.current : null
-      // 文档编辑/替换触发的重算立即同步刷新，避免防抖期内连按替换造成旧坐标错位；仅查询条件变更且超 512KB 时微防抖
-      if (!docChangedSinceLast && view.state.doc.length > SEARCH_DEBOUNCE_THRESHOLD_BYTES) {
+      // 只合并大文档的连续输入。清空查询和编辑正文立即生效，等待时也不显示旧目标。
+      if (matchOptions.query && !docChangedSinceLast && view.state.doc.length > SEARCH_DEBOUNCE_THRESHOLD_CHARS) {
+        if (searchRunRef.current && searchRunRef.current.options !== matchOptions) {
+          if (searchRunRef.current.navigation.total) clearEditorSearchHighlight(view)
+          searchRunRef.current = null
+        }
         searchDebounceRef.current = window.setTimeout(() => {
           searchDebounceRef.current = null
           const activeView = viewRef.current
-          if (activeView) runSearchCalculation(activeView, searchOptions, scopeSel, false)
+          if (activeView) runSearchCalculation(activeView)
         }, SEARCH_DEBOUNCE_MS)
         return () => {
           if (searchDebounceRef.current !== null) {
@@ -2367,9 +2315,9 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         }
       }
 
-      runSearchCalculation(view, searchOptions, scopeSel, false)
+      runSearchCalculation(view)
       return undefined
-    }, [activeViewerMode, editorReady, findOpen, searchOptions, docRevision, runSearchCalculation])
+    }, [activeViewerMode, editorReady, findOpen, matchOptions, docRevision, runSearchCalculation])
 
     const openFindPanel = useCallback(
       (preferReplace: boolean) => {
@@ -2379,26 +2327,18 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         }
         const view = viewRef.current
         let nextQuery = searchOptions.query
-        let nextInSelection = searchOptions.inSelectionOnly
+        const nextInSelection = Boolean(searchOptions.inSelectionOnly && view && getEditorSearchSelection(view.state))
 
         if (view) {
-          const nonEmptyRanges = view.state.selection.ranges
-            .filter((r) => !r.empty)
-            .map((r) => ({ from: r.from, to: r.to }))
           const main = view.state.selection.main
-          if (!main.empty) {
+          // 查找与替换之间切换时，当前命中项不能覆盖用户限定的范围。
+          if (!main.empty && !nextInSelection) {
             const selected = view.state.doc.sliceString(main.from, main.to)
             if (!selected.includes('\n') && selected.length <= 160) {
               nextQuery = selected
-              if (nextInSelection) {
-                nextInSelection = false
-                searchScopeSelectionRef.current = null
-              }
-            } else if (nextInSelection) {
-              searchScopeSelectionRef.current = nonEmptyRanges
             }
           }
-          setCanSearchInSelection(nonEmptyRanges.length > 0 || Boolean(nextInSelection))
+          setCanSearchInSelection(nextInSelection || view.state.selection.ranges.some((r) => !r.empty))
         }
 
         if (nextQuery !== searchOptions.query || nextInSelection !== searchOptions.inSelectionOnly) {
@@ -2434,19 +2374,29 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
     const handleSearchOptionsChange = useCallback(
       (next: EditorSearchOptions) => {
-        if (!searchOptions.inSelectionOnly && next.inSelectionOnly) {
-          const view = viewRef.current
-          const ranges = view
+        const view = viewRef.current
+        if (view && next.inSelectionOnly !== searchOptions.inSelectionOnly) {
+          const ranges = next.inSelectionOnly
             ? view.state.selection.ranges.filter((r) => !r.empty).map((r) => ({ from: r.from, to: r.to }))
-            : []
-          searchScopeSelectionRef.current = ranges
-        } else if (!next.inSelectionOnly) {
-          searchScopeSelectionRef.current = null
+            : null
+          setEditorSearchSelection(view, ranges)
         }
         setSearchOptions(next)
       },
       [searchOptions.inSelectionOnly]
     )
+
+    const jumpToMatch = useCallback((view: EditorView, nav: EditorSearchNavigation, index: number) => {
+      if (index < 0 || index >= nav.total) return
+      activeMatchIndexRef.current = index
+      setActiveMatchIndex(index)
+      dispatchEditorSearchHighlight(view, nav, index, 'select')
+    }, [])
+
+    const jumpToMatchNumber = useCallback((number: number) => {
+      const view = viewRef.current
+      if (view) jumpToMatch(view, runSearchCalculation(view), number - 1)
+    }, [jumpToMatch, runSearchCalculation])
 
     const stepMatch = useCallback(
       (direction: 'next' | 'prev') => {
@@ -2460,50 +2410,21 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           setGotoOpen(false)
           setFindOpen(true)
         }
-        const latestMatches = searchMatchesRef.current
-        const latestIdx = activeMatchIndexRef.current
-        if (searchErrorRef.current || latestMatches.length === 0) return
-
+        const nav = runSearchCalculation(view)
         const main = view.state.selection.main
-        const curMatch =
-          latestIdx >= 0 && latestIdx < latestMatches.length ? latestMatches[latestIdx] : null
-
-        let nextIdx: number
-        if (curMatch && main.from === curMatch.from && main.to === curMatch.to) {
-          const len = latestMatches.length
-          nextIdx =
-            direction === 'next' ? (latestIdx + 1) % len : (latestIdx - 1 + len) % len
-        } else {
-          nextIdx = findNextMatchIndex(latestMatches, main.from, main.to, direction).index
-        }
-        if (nextIdx < 0) return
-        activeMatchIndexRef.current = nextIdx
-        setActiveMatchIndex(nextIdx)
-        dispatchEditorSearchHighlight(view, latestMatches, nextIdx)
-        scrollEditorToMatch(view, latestMatches[nextIdx], { selectMatch: true })
+        jumpToMatch(view, nav, nav.locate(main.from, main.to, direction))
       },
-      [editorReady, findOpen, openFindPanel, searchOptions.query]
+      [editorReady, findOpen, jumpToMatch, openFindPanel, runSearchCalculation, searchOptions.query]
     )
 
     const handleReplaceCurrent = useCallback(() => {
       const view = viewRef.current
-      const latestMatches = searchMatchesRef.current
-      if (!view || effectiveReadOnly || searchErrorRef.current || latestMatches.length === 0) return
-
-      const curIdx = activeMatchIndexRef.current
-      const idx = curIdx >= 0 && curIdx < latestMatches.length ? curIdx : 0
-      const target = latestMatches[idx]
-      const docText = getCachedDocText(view)
+      if (!view || effectiveReadOnly) return
+      const nav = runSearchCalculation(view)
+      if (!nav.total) return
+      const target = nav.at(activeMatchIndexRef.current)
+      const docText = getSearchIndex(view).text
       const insert = computeReplacementText(docText, target, replaceText, searchOptions)
-      const delta = insert.length - (target.to - target.from)
-
-      if (searchOptions.inSelectionOnly && searchScopeSelectionRef.current) {
-        searchScopeSelectionRef.current = searchScopeSelectionRef.current.map((r) => {
-          if (r.to <= target.from) return r
-          if (r.from >= target.to) return { from: r.from + delta, to: r.to + delta }
-          return { from: r.from, to: Math.max(r.from, r.to + delta) }
-        })
-      }
 
       const insertEnd = target.from + insert.length
       applyEditorViewChanges(
@@ -2511,16 +2432,15 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         [{ from: target.from, to: target.to, insert }],
         { from: insertEnd, to: insertEnd }
       )
-      const nextScope = searchOptions.inSelectionOnly ? searchScopeSelectionRef.current : null
-      runSearchCalculation(view, searchOptions, nextScope, true)
-    }, [effectiveReadOnly, getCachedDocText, replaceText, runSearchCalculation, searchOptions])
+      runSearchCalculation(view, true)
+    }, [effectiveReadOnly, getSearchIndex, replaceText, runSearchCalculation, searchOptions])
 
     const handleReplaceAll = useCallback(() => {
       const view = viewRef.current
-      if (!view || effectiveReadOnly || !searchOptions.query || searchError) return
+      if (!view || effectiveReadOnly || !searchOptions.query) return
 
-      const scope = searchOptions.inSelectionOnly ? searchScopeSelectionRef.current : null
-      const res = replaceAllMatches(getCachedDocText(view), searchOptions, replaceText, scope)
+      const scope = searchOptions.inSelectionOnly ? getEditorSearchSelection(view.state) : null
+      const res = replaceAllMatches(getSearchIndex(view), searchOptions, replaceText, scope)
       if (res.error) {
         toast.error(res.error)
         return
@@ -2529,21 +2449,10 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
         toast.info('未找到可替换的匹配项')
         return
       }
-      if (searchOptions.inSelectionOnly && searchScopeSelectionRef.current) {
-        let totalDelta = 0
-        for (const c of res.changes) totalDelta += c.insert.length - (c.to - c.from)
-        if (searchScopeSelectionRef.current.length > 0) {
-          const lastIdx = searchScopeSelectionRef.current.length - 1
-          searchScopeSelectionRef.current = searchScopeSelectionRef.current.map((r, i) =>
-            i === lastIdx ? { from: r.from, to: Math.max(r.from, r.to + totalDelta) } : r
-          )
-        }
-      }
-      applyEditorViewChanges(view, res.changes)
-      const nextScope = searchOptions.inSelectionOnly ? searchScopeSelectionRef.current : null
-      runSearchCalculation(view, searchOptions, nextScope, false)
+      applyEditorViewChanges(view, groupEditorReplacements(res, view.state, view.viewportLineBlocks))
+      runSearchCalculation(view)
       toast.success(`已替换 ${res.replacedCount} 处`)
-    }, [effectiveReadOnly, getCachedDocText, replaceText, runSearchCalculation, searchError, searchOptions])
+    }, [effectiveReadOnly, getSearchIndex, replaceText, runSearchCalculation, searchOptions])
 
     const handleGotoSubmit = useCallback((target: GotoLineTarget) => {
       const view = viewRef.current
@@ -2576,7 +2485,6 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
 
     const handleCloseFind = useCallback(() => {
       setFindOpen(false)
-      searchScopeSelectionRef.current = null
       const view = viewRef.current
       if (view) {
         clearEditorSearchHighlight(view)
@@ -2720,7 +2628,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
       const disableBracket = fileSize > LARGE_FILE_BRACKET_THRESHOLD
       const view = new EditorView({
         state: EditorState.create({
-          doc: loadedDocRef.current,
+          doc: savedRef.current.doc,
           extensions: [
             lineNumbers(),
             highlightActiveLine(),
@@ -2761,33 +2669,13 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
                 setDocRevision((r) => r + 1)
                 setCanUndo(undoDepth(update.state) > 0)
                 setCanRedo(redoDepth(update.state) > 0)
-                const eolChanged = lineEndingRef.current !== savedLineEndingRef.current
-                if (eolChanged) {
-                  if (!dirtyRef.current) {
-                    dirtyRef.current = true
-                    setDirty(true)
-                  }
-                } else {
-                  const savedDocLf = savedTextRef.current.replace(/\r\n/g, '\n')
-                  if (
-                    update.state.doc.length === savedDocLf.length &&
-                    update.state.doc.length <= UNDO_CLEAN_CHECK_MAX_CHARS &&
-                    update.state.doc.toString() === savedDocLf
-                  ) {
-                    if (dirtyRef.current) {
-                      dirtyRef.current = false
-                      setDirty(false)
-                    }
-                  } else if (!dirtyRef.current) {
-                    dirtyRef.current = true
-                    setDirty(true)
-                  }
-                }
+                // 写入期间撤销到旧版本也不能提前标为已保存。
+                if (!savingViewRef.current || !dirtyRef.current) syncDirty(update.state.doc)
               }
               if (update.selectionSet || update.docChanged) {
-                const hasSelection = update.state.selection.ranges.some((r) => !r.empty)
-                setCanSearchInSelection((prev) =>
-                  searchInSelectionOnlyRef.current ? true : hasSelection !== prev ? hasSelection : prev
+                setCanSearchInSelection(
+                  Boolean(getEditorSearchSelection(update.state)) ||
+                  update.state.selection.ranges.some((r) => !r.empty)
                 )
               }
               if ((update.selectionSet || update.docChanged) && !cursorRafRef.current) {
@@ -2859,12 +2747,13 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
     }, [active])
 
     const handleShowConflictDiff = async () => {
-      if (!conflict) return
+      if (!conflict || conflict.loadingDiff) return
       if (conflict.remoteContent !== null) {
         setConflict((prev) => (prev ? { ...prev, showDiff: !prev.showDiff } : null))
         return
       }
-      setConflict((prev) => (prev ? { ...prev, loadingDiff: true, showDiff: true } : null))
+      const pending = { ...conflict, loadingDiff: true, showDiff: true }
+      setConflict(pending)
       try {
         const latest = await backendApi.sftpReadEditableFileWithEncoding(
           sessionId,
@@ -2872,19 +2761,20 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
           forcedBinaryRef.current,
           explicitEncodingRef.current || encoding
         )
+        if (latest.isBinary && !forcedBinaryRef.current) throw new Error('远端为二进制文件，无法对比正文')
         setConflict((prev) =>
-          prev ? { ...prev, remoteContent: latest.content ?? '', loadingDiff: false, showDiff: true } : null
+          prev === pending ? { ...prev, remoteContent: latest.content, loadingDiff: false } : prev
         )
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err))
-        setConflict((prev) => (prev ? { ...prev, loadingDiff: false } : null))
+        setConflict((prev) => (prev === pending ? { ...prev, loadingDiff: false } : prev))
       }
     }
 
-    const diffLines = useMemo(() => {
-      if (!conflict?.showDiff || conflict.remoteContent === null) return []
-      return buildSimpleLineDiff(conflict.remoteContent, viewRef.current?.state.doc.toString() ?? '')
-    }, [conflict?.showDiff, conflict?.remoteContent])
+    const conflictDiff = useMemo(() => {
+      if (!conflict?.showDiff || conflict.remoteContent === null) return null
+      return buildUnsavedLineDiff(conflict.remoteContent, viewRef.current?.state.doc.toString() ?? '')
+    }, [conflict?.showDiff, conflict?.remoteContent, docRevision])
 
     if (activeViewerMode === 'large') {
       return (
@@ -2979,9 +2869,10 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
                 options={searchOptions}
                 onOptionsChange={handleSearchOptionsChange}
                 activeIndex={activeMatchIndex}
-                totalMatches={searchMatches.length}
-                truncated={searchTruncated}
-                regexError={searchError}
+                totalMatches={currentSummary?.total ?? 0}
+                pending={Boolean(query) && !currentSummary}
+                onJumpToMatch={jumpToMatchNumber}
+                regexError={currentSummary?.error}
                 canSearchInSelection={canSearchInSelection}
                 onFindNext={() => stepMatch('next')}
                 onFindPrev={() => stepMatch('prev')}
@@ -3057,18 +2948,20 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
               <div className="max-h-64 overflow-auto border-b border-line-subtle bg-terminal p-2 font-mono text-xs">
                 {conflict.loadingDiff ? (
                   <div className="py-6 text-center text-muted-foreground">拉取远端对比中...</div>
-                ) : diffLines.length === 0 ? (
-                  <div className="py-6 text-center text-muted-foreground">内容无差异</div>
+                ) : !conflictDiff ? (
+                  <div className="py-6 text-center text-danger">无法读取远端正文</div>
+                ) : conflictDiff.lines.length === 0 ? (
+                  <div className="py-6 text-center text-muted-foreground">正文无差异</div>
                 ) : (
-                  <LineDiffViewer lines={diffLines} />
+                  <LineDiffViewer lines={conflictDiff.lines} />
                 )}
               </div>
             )}
 
             <AlertDialogFooter className="flex items-center justify-between gap-2 px-4 py-2.5 sm:justify-between">
-              <Button variant="ghost" size="lg" disabled={saving} onClick={() => void handleShowConflictDiff()}>
+              <Button variant="ghost" size="lg" disabled={saving || conflict?.loadingDiff} onClick={() => void handleShowConflictDiff()}>
                 <GitCompareArrows className="size-4" />
-                <span>{conflict?.showDiff ? '收起对比' : '对比差异'}</span>
+                <span>{!conflict?.showDiff ? '对比差异' : conflict.loadingDiff ? '对比中…' : conflictDiff ? '收起对比' : '重试对比'}</span>
               </Button>
               <div className="flex items-center gap-2">
                 <Button
@@ -3077,7 +2970,7 @@ export const CodeMirrorDocument = forwardRef<CodeMirrorDocumentHandle, CodeMirro
                   disabled={saving}
                   onClick={() => {
                     setConflict(null)
-                    void loadRemoteFile(forcedBinaryRef.current, explicitEncodingRef.current)
+                    void loadRemoteFile(forcedBinaryRef.current, explicitEncodingRef.current, { preserveDraft: true })
                   }}
                 >
                   重新载入

@@ -131,19 +131,14 @@ func (b *batchConflictState) resolve(ctx context.Context, item model.SftpConflic
 		return b.allAct, nil
 	}
 
-	if item.TransferID == "" {
-		item.TransferID = "conflict-" + uuid.NewString()
-	}
-	key := item.TransferID
+	// Delayed answers can outlive a cancelled batch or retry. The wire
+	// field transferId identifies this prompt only, never a reusable task.
+	key := "conflict-" + uuid.NewString()
+	item.TransferID = key
 	ch := make(chan ConflictDecision, 1)
 	b.service.mu.Lock()
 	if b.service.pendingConflicts == nil {
 		b.service.pendingConflicts = make(map[string]pendingConflict)
-	}
-	// Ensure key uniqueness if multiple files share one aggregated parent transferId.
-	if _, exists := b.service.pendingConflicts[key]; exists {
-		key = key + ":" + uuid.NewString()[:8]
-		item.TransferID = key
 	}
 	b.service.pendingConflicts[key] = pendingConflict{item: item, ch: ch}
 	b.service.mu.Unlock()

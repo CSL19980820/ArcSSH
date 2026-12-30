@@ -116,7 +116,7 @@ func copyRelay(parent context.Context, sourceClient *sftp.Client, src, dst *sftp
 		close(pipe.queue)
 		done <- err
 	}()
-	_, writeErr := dst.ReadFrom(progressReader{&r, meter, size})
+	n, writeErr := dst.ReadFrom(progressReader{&r, meter, size, ctx})
 	if writeErr != nil {
 		cancel()
 		// The source may be blocked waiting for a remote READ response.
@@ -129,5 +129,5 @@ func copyRelay(parent context.Context, sourceClient *sftp.Client, src, dst *sftp
 	for b := range pipe.queue {
 		pipe.release(b)
 	}
-	return errors.Join(readErr, writeErr, parent.Err())
+	return checkTransferSize(n, size, errors.Join(readErr, writeErr, parent.Err()))
 }

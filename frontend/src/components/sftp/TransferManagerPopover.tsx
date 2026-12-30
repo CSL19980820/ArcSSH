@@ -1,4 +1,6 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   AlertTriangle,
@@ -9,18 +11,25 @@ import {
   CheckCircle2,
   Eraser,
   FolderOpen,
+  Pause,
+  Play,
   RotateCcw,
   X,
   XCircle
 } from '@/components/icons'
-import { backendApi, isWailsRuntime } from '@/api/backend'
+import { backendApi } from '@/api/backend'
 import { cn } from '@/lib/utils'
+import {
+  canResumeTransfer, isTransferHistory, runTransferAction, sessionTransferCounts, transferActions,
+  transferDirectory, transferPath, transferRecovery, transferSelectionHint
+} from '@/lib/transferQueue'
+import { useI18n } from '@/lib/i18n'
 import { useTelemetryStore, type TransferRecord } from '@/stores/telemetryStore'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
-export type TransferFilterTab = 'all' | 'upload' | 'download' | 'error' | 'done'
+export type TransferFilterTab = 'all' | 'upload' | 'download' | 'relay' | 'paused' | 'error' | 'done'
 
 const EMPTY_TRANSFERS: TransferRecord[] = []
 
@@ -57,20 +66,6 @@ function fmtDuration(startMs: number, endMs?: number): string {
   return `${mins}m${secs}s`
 }
 
-function parentDirOf(remotePath: string): string {
-  if (!remotePath || remotePath === '/') return '/'
-  const trimmed = remotePath.replace(/\/+$/, '')
-  const idx = trimmed.lastIndexOf('/')
-  return idx <= 0 ? '/' : trimmed.slice(0, idx)
-}
-
-function parentLocalDirOf(localPath: string): string {
-  if (!localPath) return ''
-  const trimmed = localPath.replace(/[\\/]+$/, '')
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
-  return idx <= 0 ? '' : trimmed.slice(0, idx)
-}
-
 function DirectionBadgeIcon({ direction }: { direction: TransferRecord['direction'] }) {
   if (direction === 'relay') {
     return <ArrowLeftRight className="size-3.5 shrink-0 text-info" />
@@ -104,53 +99,38 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
   side = 'bottom',
   align = 'end'
 }: TransferManagerPopoverProps) {
-  const transfers = useTelemetryStore((s) => s.transfersBySession[sessionId] ?? EMPTY_TRANSFERS)
+  const { isZh } = useI18n()
   const [filter, setFilter] = useState<TransferFilterTab>('all')
-
-  const counts = useMemo(() => {
-    let running = 0
-    let upload = 0
-    let download = 0
-    let error = 0
-    let done = 0
-    let finished = 0
-    for (const tr of transfers) {
-      if (tr.status === 'running') running += 1
-      else finished += 1
-      if (tr.direction === 'upload' || tr.direction === 'relay') upload += 1
-      if (tr.direction === 'download') download += 1
-      if (tr.status === 'error') error += 1
-      if (tr.status === 'done') done += 1
-    }
-    return {
-      all: transfers.length,
-      running,
-      upload,
-      download,
-      error,
-      done,
-      finished
-    }
-  }, [transfers])
-
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
+  const { transfers, running, error, paused } = useTelemetryStore(useShallow(s => {
+    const records = s.transfersBySession[sessionId] ?? EMPTY_TRANSFERS
+    const { running, error, paused } = sessionTransferCounts(records)
+    return { transfers: open ? records : EMPTY_TRANSFERS, running, error, paused }
+  }))
+  useSyncExternalStore(transferActions.subscribe, open ? transferActions.snapshot : () => 0)
+  const counts = sessionTransferCounts(transfers)
   const filtered = useMemo(() => {
-    switch (filter) {
-      case 'upload':
-        return transfers.filter((t) => t.direction === 'upload' || t.direction === 'relay')
-      case 'download':
-        return transfers.filter((t) => t.direction === 'download')
-      case 'error':
-        return transfers.filter((t) => t.status === 'error')
-      case 'done':
-        return transfers.filter((t) => t.status === 'done')
-      default:
-        return transfers
+    if (filter === 'all') return transfers
+    if (filter === 'upload' || filter === 'download' || filter === 'relay') {
+      return transfers.filter(tr => tr.direction === filter)
     }
+    return transfers.filter(tr => tr.status === filter)
   }, [transfers, filter])
+  const virtualizer = useVirtualizer({
+    count: filtered.length,
+    enabled: open,
+    getScrollElement: () => scrollEl,
+    estimateSize: () => 64,
+    overscan: 4
+  })
+  useEffect(() => {
+    if (scrollEl) scrollEl.scrollTop = 0
+  }, [scrollEl, filter, sessionId])
 
-  const handleCancel = async (transferId: string) => {
+  const handleStop = async (transferId: string, action: 'pause' | 'cancel') => {
     try {
-      await backendApi.sftpCancelTransfer(transferId)
+      const result = await runTransferAction(action, transferId, action === 'pause' ? backendApi.sftpPauseTransfer : backendApi.sftpCancelTransfer)
+      if (result === 'busy') toast.info(isZh ? '上一项操作仍在处理中' : 'Previous action still in progress')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
@@ -164,57 +144,29 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
     useTelemetryStore.getState().removeTransfer(sessionId, transferId)
   }
 
-  const handleRetry = async (tr: TransferRecord) => {
+  const handleRetry = async (transferId: string) => {
     try {
-      if (tr.direction === 'relay') {
-        if (!tr.srcSessionId || !tr.dstSessionId || !tr.srcPath) {
-          toast.warning('缺少源路径信息，请重新发起跨机传输')
-          return
-        }
-        await backendApi.sftpRelayTransfer(
-          tr.srcSessionId,
-          tr.srcPath,
-          tr.dstSessionId,
-          tr.remotePath
-        )
-        toast.success(`已重新发起跨机传输：${tr.fileName}`)
-        return
-      }
-      if (tr.direction === 'upload') {
-        if (!isWailsRuntime() || !tr.localPath) {
-          toast.info('请重新选择或拖入本地文件上传')
-          return
-        }
-        await backendApi.sftpUploadPaths(sessionId, parentDirOf(tr.remotePath), [tr.localPath])
-        toast.success(`已重试上传：${tr.fileName}`)
-        return
-      }
-      if (!isWailsRuntime()) {
-        toast.info('浏览器模式请在文件列表重新点击下载')
-        return
-      }
-      const localDir = parentLocalDirOf(tr.localPath)
-      await backendApi.sftpDownloadPaths(sessionId, [tr.remotePath], localDir)
-      toast.success(`已重试下载：${tr.fileName}`)
+      await runTransferAction('resume', transferId, backendApi.sftpResumeTransfer)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
   const tabs: Array<{ key: TransferFilterTab; label: string; count: number }> = [
-    { key: 'all', label: '全部', count: counts.all },
-    { key: 'upload', label: '上传', count: counts.upload },
-    { key: 'download', label: '下载', count: counts.download },
-    { key: 'error', label: '失败', count: counts.error },
-    { key: 'done', label: '已完成', count: counts.done }
+    { key: 'all', label: isZh ? '全部' : 'All', count: counts.total },
+    { key: 'upload', label: isZh ? '上传' : 'Uploads', count: counts.upload },
+    { key: 'download', label: isZh ? '下载' : 'Downloads', count: counts.download },
+    { key: 'relay', label: isZh ? '跨机' : 'Relay', count: counts.relay },
+    { key: 'paused', label: isZh ? '已暂停' : 'Paused', count: counts.paused },
+    { key: 'error', label: isZh ? '失败' : 'Failed', count: counts.error },
+    { key: 'done', label: isZh ? '已完成' : 'Done', count: counts.done }
   ]
 
-  const tooltipLabel =
-    counts.running > 0
-      ? `传输管理（${counts.running} 项进行中）`
-      : counts.error > 0
-        ? `传输管理（${counts.error} 项失败）`
-        : '传输管理'
+  const title = isZh ? '传输管理' : 'Transfers'
+  const tooltipLabel = running > 0
+    ? (isZh ? `${running} 项传输中` : `${running} active transfers`)
+    : error > 0 ? (isZh ? `${error} 项传输失败` : `${error} failed transfers`)
+      : paused > 0 ? (isZh ? `${paused} 项已暂停` : `${paused} paused transfers`) : title
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -224,24 +176,24 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
             <Button
               variant="ghost"
               size="icon-xs"
-              aria-label="传输管理"
+              aria-label={title}
               aria-pressed={open}
               className={cn('relative', iconBtnCls)}
             >
               <ArrowUpDown
-                className={cn('size-3.5', counts.running > 0 && 'text-brand')}
+                className={cn('size-3.5', running > 0 && 'text-brand')}
               />
-              {counts.running > 0 ? (
+              {running > 0 ? (
                 <span
                   aria-hidden="true"
                   className="absolute -top-0.5 -right-0.5 flex min-w-3.5 items-center justify-center rounded-full bg-brand px-1 text-xs font-semibold leading-3.5 text-brand-foreground tabular-nums animate-pulse"
                 >
-                  {counts.running > 9 ? '9+' : counts.running}
+                  {running > 9 ? '9+' : running}
                 </span>
-              ) : counts.error > 0 ? (
+              ) : error > 0 || paused > 0 ? (
                 <span
                   aria-hidden="true"
-                  className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-danger"
+                  className={cn('absolute top-0.5 right-0.5 size-1.5 rounded-full', error ? 'bg-danger' : 'bg-warning')}
                 />
               ) : null}
             </Button>
@@ -257,20 +209,19 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
         collisionPadding={12}
         className="flex h-[min(460px,68vh)] w-[520px] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-line bg-popover p-0 shadow-[var(--shadow-popover)]"
       >
-        {/* 单行顶栏：标题 + 分段筛选 + 清空按钮 */}
+        {/* 窄窗下保留可滚动筛选栏。 */}
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-3">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="shrink-0 text-sm font-semibold text-foreground whitespace-nowrap">
-              传输管理
-            </span>
-            <span className="h-3.5 w-px shrink-0 bg-line-subtle" />
+            <span className="sr-only">{title}</span>
             <div className="no-scrollbar flex min-w-0 items-center gap-0.5 overflow-x-auto">
               {tabs.map((tab) => {
+                if (tab.key === 'relay' && !tab.count && filter !== 'relay') return null
                 const active = filter === tab.key
                 return (
                   <button
                     key={tab.key}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setFilter(tab.key)}
                     className={cn(
                       'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs whitespace-nowrap transition-[background-color,color] duration-150 tabular-nums',
@@ -300,27 +251,32 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
 
           <Button
             variant="ghost"
-            size="xs"
+            size="icon-xs"
             disabled={counts.finished === 0}
             onClick={handleClearFinished}
-            title="清空所有已完成与失败记录"
+            aria-label={isZh ? '清除本会话传输历史' : 'Clear session transfer history'}
+            title={isZh ? '清除本会话传输历史' : 'Clear session transfer history'}
             className="shrink-0 whitespace-nowrap"
           >
             <Eraser className="size-3.5" />
-            <span>清空</span>
           </Button>
         </div>
 
         {/* 任务时间线列表（固定框架内滚动，单条严格 2 行，进行中进度贴底 2px 不额外占行） */}
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div ref={setScrollEl} className="min-h-0 flex-1 overflow-y-auto">
           {filtered.length === 0 ? (
             <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
               <ArrowUpDown className="size-4 text-subtle-foreground" />
-              <span>{counts.all === 0 ? '暂无传输任务' : '当前分类下暂无记录'}</span>
+              <span>{counts.total === 0 ? (isZh ? '暂无传输任务' : 'No transfers') : (isZh ? '当前分类下暂无记录' : 'No matching transfers')}</span>
             </div>
           ) : (
-            <div className="divide-y divide-line-subtle">
-              {filtered.map((tr) => {
+            <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
+              {virtualizer.getVirtualItems().map(row => {
+                const tr = filtered[row.index]
+                const queued = transferActions.queued(tr.transferId)
+                const busy = transferActions.busy(tr.transferId)
+                const recovery = transferRecovery(tr)
+                const reselect = recovery === 'reselect' ? transferSelectionHint(tr.direction, isZh) : ''
                 const pct =
                   tr.bytesTotal > 0
                     ? Math.min(100, Math.max(0, Math.round((tr.bytesDone / tr.bytesTotal) * 100)))
@@ -328,7 +284,8 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                       ? 100
                       : 0
                 const rate = fmtRate(tr.bytesPerSec)
-                const dirPath = parentDirOf(tr.remotePath)
+                const path = transferPath(tr, sessionId)
+                const dirPath = transferDirectory(path)
                 const sizeText =
                   tr.status === 'done'
                     ? fmtBytesCompact(tr.bytesTotal > 0 ? tr.bytesTotal : tr.bytesDone)
@@ -339,14 +296,15 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                 return (
                   <div
                     key={tr.transferId}
-                    className="group relative px-3 py-2 transition-colors duration-150 hover:bg-hover"
+                    className="group absolute inset-x-0 top-0 border-b border-line-subtle px-3 py-2 transition-colors duration-150 hover:bg-hover"
+                    style={{ height: row.size, transform: `translateY(${row.start}px)` }}
                   >
                     {/* 第一行：方向 + 文件名 + 速率/状态 + 操作 */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <DirectionBadgeIcon direction={tr.direction} />
                         <span
-                          title={tr.remotePath}
+                          title={path}
                           className="min-w-0 truncate text-sm font-medium text-foreground"
                         >
                           {tr.fileName}
@@ -362,12 +320,20 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                             <span className="font-mono text-xs font-medium text-brand">
                               {tr.bytesTotal > 0 ? `${pct}%` : fmtBytesCompact(tr.bytesDone)}
                             </span>
+                            {canResumeTransfer(tr) && (
+                              <Button variant="ghost" size="icon-xs"
+                                title={isZh ? '暂停传输' : 'Pause transfer'}
+                                aria-label={isZh ? '暂停传输' : 'Pause transfer'}
+                                onClick={() => void handleStop(tr.transferId, 'pause')}>
+                                <Pause className="size-3.5" />
+                              </Button>
+                            )}
                             <Button
                               variant="destructive-ghost"
                               size="icon-xs"
-                              title="取消传输"
-                              aria-label="取消传输"
-                              onClick={() => void handleCancel(tr.transferId)}
+                              title={isZh ? '取消传输' : 'Cancel transfer'}
+                              aria-label={isZh ? '取消传输' : 'Cancel transfer'}
+                              onClick={() => void handleStop(tr.transferId, 'cancel')}
                             >
                               <X className="size-3" />
                             </Button>
@@ -388,25 +354,49 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                                 <CheckCircle2 className="size-3" />
                               ) : tr.status === 'error' ? (
                                 <XCircle className="size-3" />
+                              ) : tr.status === 'paused' ? (
+                                <Pause className="size-3" />
                               ) : (
                                 <AlertTriangle className="size-3" />
                               )}
                               <span>
                                 {tr.status === 'done'
-                                  ? '已完成'
+                                  ? (isZh ? '已完成' : 'Done')
                                   : tr.status === 'error'
-                                    ? '失败'
-                                    : '已取消'}
+                                    ? (isZh ? '失败' : 'Failed')
+                                    : queued ? (isZh ? '等待续传' : 'Queued')
+                                      : tr.status === 'paused' ? (isZh ? '已暂停' : 'Paused') : (isZh ? '已取消' : 'Cancelled')}
                               </span>
                             </span>
 
-                            {(tr.status === 'error' || tr.status === 'cancelled') && (
+                            {queued && (
+                              <Button variant="ghost" size="icon-xs"
+                                title={isZh ? '取消排队' : 'Cancel queued resume'}
+                                aria-label={isZh ? '取消排队' : 'Cancel queued resume'}
+                                onClick={() => transferActions.cancelQueued(tr.transferId)}>
+                                <X className="size-3.5" />
+                              </Button>
+                            )}
+                            {!queued && recovery === 'resume' && (
                               <Button
                                 variant="ghost"
                                 size="icon-xs"
-                                title="重试传输"
-                                aria-label="重试传输"
-                                onClick={() => void handleRetry(tr)}
+                                title={isZh ? '断点续传' : 'Resume transfer'}
+                                aria-label={isZh ? '断点续传' : 'Resume transfer'}
+                                disabled={busy}
+                                onClick={() => void handleRetry(tr.transferId)}
+                              >
+                                <Play className="size-3.5" />
+                              </Button>
+                            )}
+                            {recovery === 'retry' && (
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                title={isZh ? '重试传输' : 'Retry transfer'}
+                                aria-label={isZh ? '重试传输' : 'Retry transfer'}
+                                disabled={busy}
+                                onClick={() => void handleRetry(tr.transferId)}
                               >
                                 <RotateCcw className="size-3.5" />
                               </Button>
@@ -415,8 +405,9 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                             <Button
                               variant="ghost"
                               size="icon-xs"
-                              title={`定位目录：${dirPath}`}
-                              aria-label="定位所在目录"
+                              disabled={!dirPath}
+                              title={(isZh ? '定位目录 ' : 'Open folder ') + dirPath}
+                              aria-label={isZh ? '定位所在目录' : 'Open folder'}
                               onClick={() => {
                                 onLocateDir(dirPath)
                                 onOpenChange(false)
@@ -425,15 +416,18 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                               <FolderOpen className="size-3.5" />
                             </Button>
 
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              title="移除该记录"
-                              aria-label="移除该记录"
-                              onClick={() => handleRemove(tr.transferId)}
-                            >
-                              <X className="size-3" />
-                            </Button>
+                            {isTransferHistory(tr.status) && (
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                title={isZh ? '移除该记录' : 'Remove record'}
+                                aria-label={isZh ? '移除该记录' : 'Remove record'}
+                                disabled={busy}
+                                onClick={() => handleRemove(tr.transferId)}
+                              >
+                                <X className="size-3" />
+                              </Button>
+                            )}
                           </>
                         )}
                       </div>
@@ -441,9 +435,13 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
 
                     {/* 第二行：所在目录（或失败原因） + 体积与时间耗时 */}
                     <div className="mt-1 flex items-center justify-between gap-3 pl-5 text-xs text-subtle-foreground tabular-nums">
-                      {tr.status === 'error' && tr.error ? (
+                      {reselect ? (
+                        <span className="min-w-0 flex-1 truncate text-warning" title={tr.error ? reselect + ' · ' + tr.error : reselect}>
+                          {reselect}
+                        </span>
+                      ) : tr.status === 'error' && tr.error ? (
                         <span
-                          title={`${tr.remotePath} — ${tr.error}`}
+                          title={`${path} — ${tr.error}`}
                           className="min-w-0 flex-1 truncate text-danger"
                         >
                           {tr.error}
@@ -451,14 +449,15 @@ export const TransferManagerPopover = React.memo(function TransferManagerPopover
                       ) : (
                         <button
                           type="button"
-                          title={`定位到 ${dirPath}（${tr.remotePath}）`}
+                          disabled={!dirPath}
+                          title={(isZh ? '定位到 ' : 'Open ') + path}
                           onClick={() => {
                             onLocateDir(dirPath)
                             onOpenChange(false)
                           }}
                           className="min-w-0 flex-1 truncate text-left font-mono transition-colors hover:text-foreground"
                         >
-                          {dirPath}
+                          {dirPath || (isZh ? '缺少源路径' : 'Missing source path')}
                         </button>
                       )}
 

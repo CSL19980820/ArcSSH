@@ -9,7 +9,8 @@ import {
   windowSetThemeMode
 } from '@/api/backend'
 import { sftpExtApi } from '@/components/sftp/sftpApi'
-import { findMatchedShortcut, resolveKeybindings } from '@/lib/keybindings'
+import { findMatchedShortcut, matchShortcut, resolveKeybindings } from '@/lib/keybindings'
+import { REOPEN_CLOSED_TAB_SHORTCUT, reopenClosedTab } from '@/lib/workspaceActions'
 import { useI18n } from '@/lib/i18n'
 import { isMacOS, useIsMobileViewport } from '@/lib/platform'
 import {
@@ -27,12 +28,14 @@ import { usePiStore } from '@/stores/piStore'
 import { useServicesStore } from '@/stores/servicesStore'
 import {
   findLeafPane,
+  isPendingSessionId,
   useSessionsStore
 } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore, type GlobalActiveView } from '@/stores/uiStore'
 import type { QuickConnectRequest, SftpConflictItem, UpdateApplyStatus } from '@/types/arcssh'
 import { preloadPiAgentDrawer } from '@/components/pi/preloadDrawer'
+import { EditorPortalHost } from '@/components/sftp/EditorPortalHost'
 import { TitleBar } from '@/components/chrome/TitleBar'
 import { HostManagerView } from '@/components/host/HostManagerView'
 import { VaultNavSidebar } from '@/components/vault/VaultNavSidebar'
@@ -102,9 +105,6 @@ const LazyServiceMonitorView = lazy(() =>
   import('@/components/services/ServiceMonitorView').then((m) => ({
     default: m.ServiceMonitorView
   }))
-)
-const LazyPiAgentDrawer = lazy(() =>
-  preloadPiAgentDrawer().then((m) => ({ default: m.PiAgentDrawer }))
 )
 const LazyMcpApprovalDialog = lazy(() =>
   import('@/components/mcp/McpApprovalDialog').then((m) => ({ default: m.McpApprovalDialog }))
@@ -394,24 +394,17 @@ const GlobalShortcuts = memo(function GlobalShortcuts() {
         return
       }
 
-      // 全局兜底：Ctrl/Cmd+Shift+T 恢复最近关闭的会话标签页
       if (
         !inEditable &&
-        (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
-        e.shiftKey &&
-        !e.altKey &&
-        lowerKey === 't'
+        !uiState.commandPaletteOpen &&
+        (e.ctrlKey || e.metaKey) &&
+        matchShortcut(e, REOPEN_CLOSED_TAB_SHORTCUT) &&
+        useSessionsStore.getState().closedTabsStack.length > 0
       ) {
-        const sess = useSessionsStore.getState()
-        if (sess.closedTabsStack.length > 0) {
-          e.preventDefault()
-          e.stopPropagation()
-          uiState.setActiveView('session')
-          void sess
-            .reopenLastClosedTab()
-            .catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
-          return
-        }
+        e.preventDefault()
+        e.stopPropagation()
+        if (!e.repeat) void reopenClosedTab()
+        return
       }
 
       // 命令面板开启时，将其余按键交由面板自身处理
@@ -715,21 +708,24 @@ const LazyModalsLayer = memo(function LazyModalsLayer() {
   )
 
   return (
-    <Suspense fallback={null}>
-      {commandPaletteOpen && <LazyCommandPalette />}
-      {settingsOpen && <LazySettingsDialog />}
-      {editHostOpen && <LazyHostEditModal />}
-      {importExportOpen && <LazyImportExportModal />}
-      {quickConnectOpen && <LazyQuickConnectModal />}
-      {quitConfirmOpen && <LazyQuitConfirmDialog />}
-      {fileEditorOpen && <LazyFileEditModal />}
-      {historySearchOpen && <LazyCommandHistoryModal />}
-      {hasAuthPrompt && <LazyAuthPromptModal />}
-      {quickThemeOpen && <LazyQuickThemePopover />}
-      {hasSftpConflict && <LazySftpConflictDialog />}
-      {globalTransferOpen && <LazyGlobalTransferCenter />}
-      {appLocked && <LazyAppLockOverlay />}
-    </Suspense>
+    <>
+      {/* 弹窗编辑器保持挂载，首次加载退出确认时仍能读取当前草稿和保存函数。 */}
+      {fileEditorOpen && <Suspense fallback={null}><LazyFileEditModal /></Suspense>}
+      {quitConfirmOpen && <Suspense fallback={null}><LazyQuitConfirmDialog /></Suspense>}
+      <Suspense fallback={null}>
+        {commandPaletteOpen && <LazyCommandPalette />}
+        {settingsOpen && <LazySettingsDialog />}
+        {editHostOpen && <LazyHostEditModal />}
+        {importExportOpen && <LazyImportExportModal />}
+        {quickConnectOpen && <LazyQuickConnectModal />}
+        {historySearchOpen && <LazyCommandHistoryModal />}
+        {hasAuthPrompt && <LazyAuthPromptModal />}
+        {quickThemeOpen && <LazyQuickThemePopover />}
+        {hasSftpConflict && <LazySftpConflictDialog />}
+        {globalTransferOpen && <LazyGlobalTransferCenter />}
+        {appLocked && <LazyAppLockOverlay />}
+      </Suspense>
+    </>
   )
 })
 
@@ -738,7 +734,7 @@ function PiDrawerSkeleton() {
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="flex h-full shrink-0 flex-col border-l border-line-subtle bg-surface-1"
+      className="flex h-full max-w-full flex-col border-l border-line-subtle bg-surface-1 md:min-w-[360px]"
     >
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-line-subtle px-3">
         <div className="h-4 w-28 animate-pulse rounded bg-hover" />
@@ -754,54 +750,29 @@ function PiDrawerSkeleton() {
   )
 }
 
-/** AI 抽屉停泊保活槽：首屏稳定后静默预挂载隐藏态组件树，首次点击零挂载卡顿；打开后持续保活 */
+/** 首次打开时再初始化助手，收起后保留输入和会话。 */
 const LazyPiDrawerSlot = memo(function LazyPiDrawerSlot() {
   const open = useUiStore((s) => s.piDrawerOpen)
-  const [premounted, setPremounted] = useState(open)
+  const [Drawer, setDrawer] = useState<typeof import('@/components/pi/PiAgentDrawer').PiAgentDrawer | null>(null)
 
   useEffect(() => {
-    if (open && !premounted) {
-      setPremounted(true)
-    }
-  }, [open, premounted])
-
-  useEffect(() => {
-    if (premounted) return
-    const win = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    let cancelled = false
-    let idleId = 0
-    const mountSilently = () => {
-      void preloadPiAgentDrawer()
-        .then(() => {
-          if (!cancelled) setPremounted(true)
-        })
-        .catch(() => {})
-    }
-    const timerId = window.setTimeout(() => {
-      if (typeof win.requestIdleCallback === 'function') {
-        idleId = win.requestIdleCallback(mountSilently, { timeout: 1200 })
-      } else {
-        mountSilently()
+    if (!open || Drawer) return
+    let active = true
+    void preloadPiAgentDrawer().then(
+      (module) => {
+        if (active) setDrawer(() => module.PiAgentDrawer)
+      },
+      (error) => {
+        if (!active) return
+        useUiStore.getState().setPiDrawerOpen(false)
+        toast.error(error instanceof Error ? error.message : String(error))
       }
-    }, 450)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timerId)
-      if (idleId && typeof win.cancelIdleCallback === 'function') {
-        win.cancelIdleCallback(idleId)
-      }
-    }
-  }, [premounted])
+    )
+    return () => { active = false }
+  }, [open, Drawer])
 
-  if (!open && !premounted) return null
-  return (
-    <Suspense fallback={open ? <PiDrawerSkeleton /> : null}>
-      <LazyPiAgentDrawer />
-    </Suspense>
-  )
+  if (Drawer) return <Drawer />
+  return open ? <PiDrawerSkeleton /> : null
 })
 
 const ResponsiveToaster = memo(function ResponsiveToaster() {
@@ -886,17 +857,21 @@ const SessionTabShell = memo(function SessionTabShell({
 })
 
 export default function App() {
-  const { sessionActiveView, activeTabId, tabs, hasSessions } = useSessionsStore(
+  const { sessionActiveView, activeTabId, tabs, mountWorkspace } = useSessionsStore(
     useShallow((s) => ({
       sessionActiveView: s.activeView,
       activeTabId: s.activeTabId,
       tabs: s.tabs,
-      hasSessions: s.sessions.length > 0
+      // 只恢复了未连接的标签时，等切进工作区再挂载终端和文件面板。
+      mountWorkspace: s.sessions.length > 0 && (
+        s.activeView === 'session' || s.sessions.some(session => !isPendingSessionId(session.sessionId))
+      )
     }))
   )
-  const { uiActiveView, hasStartupNotice } = useUiStore(
+  const { uiActiveView, hasStartupNotice, piDrawerOpen } = useUiStore(
     useShallow((s) => ({
       uiActiveView: s.activeView,
+      piDrawerOpen: s.piDrawerOpen,
       hasStartupNotice: Boolean(
         s.crashSummary ||
           (s.devImportStatus?.isDevBuild &&
@@ -911,6 +886,8 @@ export default function App() {
   const verticalTabs = useHostsStore((s) => s.prefs.verticalTabs)
   const isMobile = useIsMobileViewport()
 
+  // 导航栏最宽 420，主操作区和助手各留出一列。收起助手自动恢复原导航宽度。
+  const narrowWithDrawer = useIsMobileViewport(1180) && piDrawerOpen
   const activeView: GlobalActiveView =
     uiActiveView === 'sftp-dual' ||
     uiActiveView === 'tunnels' ||
@@ -951,39 +928,6 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => {
-    const win = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    let idleId = 0
-    let timerId = 0
-    const prefetch = () => {
-      void Promise.allSettled([
-        import('@/components/services/ServiceMonitorView'),
-        import('@/components/sftp/SftpDualWorkspace'),
-        import('@/components/vault/TunnelPanel'),
-        import('@/components/vault/KeychainPanel'),
-        import('@/components/terminal/SessionLogsModal'),
-        import('@/components/workspace/SessionWorkspace'),
-        import('@/components/terminal/TerminalPortalHost')
-      ])
-    }
-    timerId = window.setTimeout(() => {
-      if (typeof win.requestIdleCallback === 'function') {
-        idleId = win.requestIdleCallback(prefetch, { timeout: 1500 })
-      } else {
-        prefetch()
-      }
-    }, 700)
-    return () => {
-      window.clearTimeout(timerId)
-      if (idleId && typeof win.cancelIdleCallback === 'function') {
-        win.cancelIdleCallback(idleId)
-      }
-    }
-  }, [])
-
   // 当新开连接或切换会话标签进入 session 态时，自动把 uiActiveView 同步切回 session
   const prevTabIdRef = useRef<string | null>(activeTabId)
   const prevTabCountRef = useRef<number>(tabs.length)
@@ -1007,63 +951,6 @@ export default function App() {
     useUiStore.getState().initAuthPromptEvents()
     useMcpStore.getState().initEvents()
     usePiStore.getState().initEvents()
-
-    // 分级空闲预热 AI 抽屉：
-    // 1) 首帧后 500ms 先完成纯本地轻量数据（代码分块、配置、磁盘模型缓存、历史会话与技能）；
-    // 2) 1800ms 空闲后再启动较重的后台 ACP 常驻进程，避免刚启动就点助手按钮时抢占 CPU。
-    const w = window as unknown as {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    let lightTimer: number | null = null
-    let lightIdleId: number | null = null
-    let procTimer: number | null = null
-    let procIdleId: number | null = null
-
-    const warmupAiLight = () => {
-      void preloadPiAgentDrawer()
-      const pi = usePiStore.getState()
-      void pi
-        .loadStatusAndConfig()
-        .then(() => {
-          if (!alive) return
-          const st = usePiStore.getState()
-          if (st.activeDriverId && st.status?.available && st.models.length === 0 && !st.modelsLoading) {
-            void st.loadModels(st.activeDriverId, false).catch(() => {})
-          }
-        })
-        .catch(() => {})
-      if (pi.sessions.length === 0 && !pi.sessionsLoading) {
-        void pi.loadSessions('').catch(() => {})
-      }
-      if (pi.skills.length === 0 && !pi.skillsLoading) {
-        void pi.loadSkills().catch(() => {})
-      }
-    }
-
-    const warmupAiProcess = () => {
-      if (!alive) return
-      const st = usePiStore.getState()
-      if (st.activeDriverId && st.status?.available) {
-        void st.warmupDriver(st.activeDriverId)
-      }
-    }
-
-    lightTimer = window.setTimeout(() => {
-      if (typeof w.requestIdleCallback === 'function') {
-        lightIdleId = w.requestIdleCallback(warmupAiLight, { timeout: 1200 })
-      } else {
-        warmupAiLight()
-      }
-    }, 500)
-
-    procTimer = window.setTimeout(() => {
-      if (typeof w.requestIdleCallback === 'function') {
-        procIdleId = w.requestIdleCallback(warmupAiProcess, { timeout: 3000 })
-      } else {
-        warmupAiProcess()
-      }
-    }, 1800)
 
     // 初始化应用锁状态与订阅后端推送
     void vaultOpsApi
@@ -1333,14 +1220,6 @@ export default function App() {
 
     return () => {
       alive = false
-      if (lightTimer !== null) window.clearTimeout(lightTimer)
-      if (lightIdleId !== null && typeof w.cancelIdleCallback === 'function') {
-        w.cancelIdleCallback(lightIdleId)
-      }
-      if (procTimer !== null) window.clearTimeout(procTimer)
-      if (procIdleId !== null && typeof w.cancelIdleCallback === 'function') {
-        w.cancelIdleCallback(procIdleId)
-      }
       offAppLockStatus()
       offSftpConflict()
       offOsOpenDir()
@@ -1418,7 +1297,7 @@ export default function App() {
         )}
 
         <main className="relative min-h-0 flex flex-1 overflow-hidden">
-          {!isMobile && activeView !== 'session' && (
+          {!isMobile && !narrowWithDrawer && activeView !== 'session' && (
             <VaultNavSidebar activeView={activeView} />
           )}
           {!isMobile && verticalTabs && activeView === 'session' && tabs.length > 0 && (
@@ -1426,7 +1305,7 @@ export default function App() {
               <LazyVerticalTabRail />
             </Suspense>
           )}
-          <div className="min-w-0 flex-1 overflow-hidden arc-pane-contain">
+          <div className="min-w-0 flex-1 overflow-hidden arc-pane-contain md:min-w-[384px]">
             <div
               className={
                 activeView === 'hosts'
@@ -1507,17 +1386,19 @@ export default function App() {
               </div>
             )}
 
-            {tabs.length > 0 && (
+            {mountWorkspace && tabs.length > 0 && (
               <div className={activeView === 'session' ? 'h-full w-full arc-pane-contain' : 'hidden arc-pane-contain'}>
-                <Suspense fallback={null}>
-                  {tabs.map((tab) => (
-                    <SessionTabShell
-                      key={tab.tabId}
-                      tab={tab}
-                      visible={activeView === 'session' && activeTabId === tab.tabId}
-                    />
-                  ))}
-                </Suspense>
+                <EditorPortalHost>
+                  <Suspense fallback={null}>
+                    {tabs.map((tab) => (
+                      <SessionTabShell
+                        key={tab.tabId}
+                        tab={tab}
+                        visible={activeView === 'session' && activeTabId === tab.tabId}
+                      />
+                    ))}
+                  </Suspense>
+                </EditorPortalHost>
               </div>
             )}
           </div>
@@ -1529,7 +1410,7 @@ export default function App() {
           <MobileVaultNavBar activeView={activeView} showExtensions={showExtensions} />
         )}
 
-        {hasSessions && (
+        {mountWorkspace && (
           <Suspense fallback={null}>
             <LazyPersistentTerminalHost />
           </Suspense>

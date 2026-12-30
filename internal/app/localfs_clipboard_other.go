@@ -9,9 +9,7 @@ import (
 	"strings"
 )
 
-func isLocalHidden(name, _ string) bool {
-	return strings.HasPrefix(name, ".")
-}
+func hasLocalHiddenAttribute(os.FileInfo) bool { return false }
 
 func readOSClipboardFiles() ([]string, error) {
 	var raw string

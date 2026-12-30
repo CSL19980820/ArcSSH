@@ -876,60 +876,72 @@ func (r *Runtime) runACPSession(
 		w = nil
 	}
 
-	if w == nil {
-		w, err = r.spawnWarmWorker(ctx, driver, env, fp, locale)
-		if err != nil {
-			return "", err
+	var stopAbort func() bool
+	var endRun func()
+	reusedNativeHistory := false
+	for {
+		fromPool := w != nil
+		if w == nil {
+			w, err = r.spawnWarmWorker(ctx, driver, env, fp, locale)
+			if err != nil {
+				return "", err
+			}
 		}
-	}
 
-	// Determine whether we can reuse the already-open native ACP session (zero cold start,
-	// zero MCP respawn, and preserved server-side prompt prefix cache).
-	sameAppSession := w.appSessionID != "" && w.appSessionID == appSessionID
-	canClaimPrewarmed := w.appSessionID == "" && priorCount == 0 && w.locale == locale
-	canReuseNative := w.hasSession &&
-		w.writes == writes &&
-		w.locale == locale &&
-		(r.bridge == nil || w.lease != nil) &&
-		(sameAppSession || canClaimPrewarmed)
+		// Determine whether we can reuse the already-open native ACP session (zero cold start,
+		// zero MCP respawn, and preserved server-side prompt prefix cache).
+		sameAppSession := w.appSessionID != "" && w.appSessionID == appSessionID
+		canClaimPrewarmed := w.appSessionID == "" && priorCount == 0 && w.locale == locale
+		canReuseNative := w.hasSession &&
+			w.writes == writes &&
+			w.locale == locale &&
+			(r.bridge == nil || w.lease != nil) &&
+			(sameAppSession || canClaimPrewarmed)
 
-	// Activate dynamic per-run MCP bridge scope BEFORE opening or reusing the session so that
-	// any initial MCP server handshake launched by session/new sees the live authorized run scope.
-	endRun := func() {}
-	if w.lease != nil {
-		endRun = w.lease.BeginRun(ctx, hostIDs, writes, sameAppSession && canReuseNative)
+		// Activate dynamic per-run MCP bridge scope BEFORE opening or reusing the session so that
+		// any initial MCP server handshake launched by session/new sees the live authorized run scope.
+		endRun = func() {}
+		if w.lease != nil {
+			endRun = w.lease.BeginRun(ctx, hostIDs, writes, sameAppSession && canReuseNative)
+		}
+		stopAbort = context.AfterFunc(ctx, w.procCancel)
+
+		if !canReuseNative {
+			if w.managedWorkDir != "" && w.locale != locale {
+				seedTempWorkspaceLocaleRules(w.managedWorkDir, locale)
+			}
+			var mcpServers []acpMcpServer
+			if w.lease != nil {
+				mcpServers = r.buildMcpServersForLease(w.lease.Endpoint(), writes)
+			}
+			meta, sessErr := w.client.openSession(ctx, w.workDir, mcpServers)
+			if sessErr != nil {
+				stopAbort()
+				endRun()
+				w.close()
+				slot.worker = nil
+				// 旧进程可能在存活检查后退出。仅在未发出本轮提示且未收到业务拒绝时重建一次。
+				var transport *sessionOpenTransportError
+				if fromPool && ctx.Err() == nil && errors.As(sessErr, &transport) {
+					w = nil
+					continue
+				}
+				return "", sessErr
+			}
+			w.meta = meta
+			w.hasSession = true
+			w.writes = writes
+			w.locale = locale
+			w.appSessionID = appSessionID
+			w.appliedModel = meta.CurrentModel
+			w.appliedThinking = meta.CurrentThinking
+		} else {
+			w.appSessionID = appSessionID
+			reusedNativeHistory = sameAppSession && priorCount > 0
+		}
+		break
 	}
 	defer endRun()
-
-	stopAbort := context.AfterFunc(ctx, w.procCancel)
-	reusedNativeHistory := false
-
-	if !canReuseNative {
-		if w.managedWorkDir != "" && w.locale != locale {
-			seedTempWorkspaceLocaleRules(w.managedWorkDir, locale)
-		}
-		var mcpServers []acpMcpServer
-		if w.lease != nil {
-			mcpServers = r.buildMcpServersForLease(w.lease.Endpoint(), writes)
-		}
-		meta, sessErr := w.client.openSession(ctx, w.workDir, mcpServers)
-		if sessErr != nil {
-			stopAbort()
-			w.close()
-			slot.worker = nil
-			return "", sessErr
-		}
-		w.meta = meta
-		w.hasSession = true
-		w.writes = writes
-		w.locale = locale
-		w.appSessionID = appSessionID
-		w.appliedModel = meta.CurrentModel
-		w.appliedThinking = meta.CurrentThinking
-	} else {
-		w.appSessionID = appSessionID
-		reusedNativeHistory = sameAppSession && priorCount > 0
-	}
 
 	meta := w.meta
 	externalSessionID = meta.SessionID

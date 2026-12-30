@@ -267,6 +267,13 @@ type replayRenameCmd struct {
 	mode string // "replay-enoent" | "timeout-success"
 }
 
+func (r *replayRenameCmd) Filecmd(req *sftp.Request) error {
+	if req.Method == "Rename" {
+		return r.PosixRename(req)
+	}
+	return r.FileCmder.Filecmd(req)
+}
+
 func (r *replayRenameCmd) PosixRename(req *sftp.Request) error {
 	if err := r.FileCmder.Filecmd(req); err != nil {
 		return err
@@ -281,39 +288,46 @@ func (r *replayRenameCmd) PosixRename(req *sftp.Request) error {
 }
 
 func TestCommitRemoteWithConfirmIdempotency(t *testing.T) {
-	t.Run("replay ErrNotExist confirmed via Stat and missing part", func(t *testing.T) {
-		c := sftpFixture(t, func(h *sftp.Handlers) {
-			h.FileCmd = &replayRenameCmd{FileCmder: h.FileCmd, mode: "replay-enoent"}
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay ErrNotExist confirmed via Stat and missing part existing=%t", existing), func(t *testing.T) {
+			c := sftpFixture(t, func(h *sftp.Handlers) {
+				h.FileCmd = &replayRenameCmd{FileCmder: h.FileCmd, mode: "replay-enoent"}
+			})
+			part := testCwd + "/upload.part"
+			final := testCwd + "/upload.bin"
+			f, err := c.Create(part)
+			require(t, err)
+			_, err = f.Write([]byte("1234567890"))
+			require(t, err)
+			require(t, f.Close())
+
+			if existing {
+				writeRemoteBytes(t, c, final, []byte("old"))
+			}
+			err = commitRemoteWithConfirm(t.Context(), c, part, final, 10, existing, time.Second, time.Second)
+			require(t, err)
 		})
-		part := testCwd + "/upload.part"
-		final := testCwd + "/upload.bin"
-		f, err := c.Create(part)
-		require(t, err)
-		_, err = f.Write([]byte("1234567890"))
-		require(t, err)
-		require(t, f.Close())
 
-		err = commitRemoteWithConfirm(t.Context(), c, part, final, 10, false, time.Second, time.Second)
-		require(t, err)
-	})
+		t.Run(fmt.Sprintf("commit timeout confirmed when server actually finished rename existing=%t", existing), func(t *testing.T) {
+			c := sftpFixture(t, func(h *sftp.Handlers) {
+				h.FileCmd = &replayRenameCmd{FileCmder: h.FileCmd, mode: "timeout-success"}
+			})
+			part := testCwd + "/slow.part"
+			final := testCwd + "/slow.bin"
+			f, err := c.Create(part)
+			require(t, err)
+			_, err = f.Write([]byte("abcdef"))
+			require(t, err)
+			require(t, f.Close())
 
-	t.Run("commit timeout confirmed when server actually finished rename", func(t *testing.T) {
-		c := sftpFixture(t, func(h *sftp.Handlers) {
-			h.FileCmd = &replayRenameCmd{FileCmder: h.FileCmd, mode: "timeout-success"}
+			// Confirm window 20ms finishes before 120ms rename returns, triggering confirmRemoteCommit.
+			if existing {
+				writeRemoteBytes(t, c, final, []byte("old"))
+			}
+			err = commitRemoteWithConfirm(t.Context(), c, part, final, 6, existing, 20*time.Millisecond, 300*time.Millisecond)
+			require(t, err)
 		})
-		part := testCwd + "/slow.part"
-		final := testCwd + "/slow.bin"
-		f, err := c.Create(part)
-		require(t, err)
-		_, err = f.Write([]byte("abcdef"))
-		require(t, err)
-		require(t, f.Close())
-
-		// Confirm window 20ms finishes before 120ms PosixRename returns, triggering confirmRemoteCommit.
-		err = commitRemoteWithConfirm(t.Context(), c, part, final, 6, false, 20*time.Millisecond, 300*time.Millisecond)
-		require(t, err)
-	})
-
+	}
 	t.Run("confirmRemoteCommit rejects wrong size or lingering part", func(t *testing.T) {
 		c := sftpFixture(t, func(*sftp.Handlers) {})
 		part := testCwd + "/remain.part"
@@ -518,6 +532,7 @@ type countingLister struct {
 	sftp.FileLister
 	readDirCalls atomic.Int32
 	lstatCalls   atomic.Int32
+	checked      sync.Map
 }
 
 func (c *countingLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
@@ -531,6 +546,7 @@ func (c *countingLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 }
 
 func (c *countingLister) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+	c.checked.Store(r.Filepath, true)
 	c.lstatCalls.Add(1)
 	if ll, ok := c.FileLister.(sftp.LstatFileLister); ok {
 		return ll.Lstat(r)
@@ -625,9 +641,12 @@ func TestUploadDirectoryConflictUsesBatchReadDir(t *testing.T) {
 	if got := counter.readDirCalls.Load(); got > 2 {
 		t.Fatalf("expected at most 1-2 ReadDir calls for existing directories, got %d", got)
 	}
-	// Only 1 top-level root Lstat is expected; all 20 child files use batch ReadDir / newDirs cache (0 per-file Lstats).
-	if got := counter.lstatCalls.Load(); got > 1 {
-		t.Fatalf("expected <=1 top-level root Lstat (0 per-file Lstats across 20 files), got %d", got)
+	// Exactly one root check and one final check of the authorized overwrite.
+	// The other 19 children still require no individual lookups.
+	_, root := counter.checked.Load(testCwd + "/proj")
+	_, overwritten := counter.checked.Load(testCwd + "/proj/root_0.txt")
+	if got := counter.lstatCalls.Load(); got != 2 || !root || !overwritten {
+		t.Fatalf("expected only root and approved target checks: got %d root=%t overwritten=%t", got, root, overwritten)
 	}
 }
 

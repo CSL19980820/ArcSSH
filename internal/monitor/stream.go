@@ -4,11 +4,13 @@ import (
 	"arcssh/internal/model"
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,50 +140,42 @@ type coreCounterPair struct {
 // Missing or unavailable scalar metrics are represented with math.NaN() in addition
 // to boolean unavailability flags so gaps do not render as false zeroes.
 type StreamSample struct {
-	At                 time.Time
-	CPUUnavailable     bool
-	NetworkUnavailable bool
-	CPUPercent         float64
-	Cores              []StreamCore
-	MemoryUsedBytes    uint64
-	MemoryTotalBytes   uint64
-	ReceiveBytesPerSec float64
-	SendBytesPerSec    float64
-	UptimeSeconds      float64
-	NetworkInterface   string
-	Kernel             string
-	CPUCount           int
-	CPUPhysicalCount   int
-	PrimaryDisk        string
-	DiskReadBps        float64
-	DiskWriteBps       float64
-	Disks              []model.DiskMount
-	GPUs               []model.GpuMetric
+	At                       time.Time
+	CPUUnavailable           bool
+	NetworkUnavailable       bool
+	NetworkTotalsUnavailable bool
+	CPUPercent               float64
+	Cores                    []StreamCore
+	MemoryUsedBytes          uint64
+	MemoryTotalBytes         uint64
+	ReceiveBytes             uint64
+	SendBytes                uint64
+	Load                     [3]float64
+	HasLoad                  bool
+	ReceiveBytesPerSec       float64
+	SendBytesPerSec          float64
+	UptimeSeconds            float64
+	NetworkInterface         string
+	Kernel                   string
+	CPUCount                 int
+	CPUPhysicalCount         int
+	PrimaryDisk              string
+	DiskReadBps              float64
+	DiskWriteBps             float64
+	Disks                    []model.DiskMount
+	GPUs                     []model.GpuMetric
 }
 
 // ToSnapshot converts a StreamSample into ArcSSH's standard model.MonitorSnapshot.
 // Note that NaN values are clamped to 0 only when JSON serialization requires finite numbers,
 // while StreamSample and MetricHistory retain NaN directly.
 func (s StreamSample) ToSnapshot(sessionID, ip string) model.MonitorSnapshot {
-	cpuPct := s.CPUPercent
-	if math.IsNaN(cpuPct) || math.IsInf(cpuPct, 0) {
-		cpuPct = 0
-	}
-	rxRate := 0.0
-	if !math.IsNaN(s.ReceiveBytesPerSec) && !math.IsInf(s.ReceiveBytesPerSec, 0) && s.ReceiveBytesPerSec >= 0 {
-		rxRate = s.ReceiveBytesPerSec
-	}
-	txRate := 0.0
-	if !math.IsNaN(s.SendBytesPerSec) && !math.IsInf(s.SendBytesPerSec, 0) && s.SendBytesPerSec >= 0 {
-		txRate = s.SendBytesPerSec
-	}
 	cores := make([]float64, 0, len(s.Cores))
 	for _, c := range s.Cores {
-		if math.IsNaN(c.Percent) {
-			cores = append(cores, 0)
-		} else {
-			cores = append(cores, math.Round(c.Percent*10)/10)
-		}
+		cores = append(cores, math.Round(c.Percent*10)/10)
+	}
+	if s.Disks == nil {
+		s.Disks = []model.DiskMount{}
 	}
 	var diskTotal, diskUsed uint64
 	for _, d := range s.Disks {
@@ -192,26 +186,41 @@ func (s StreamSample) ToSnapshot(sessionID, ip string) model.MonitorSnapshot {
 	if s.MemoryTotalBytes >= s.MemoryUsedBytes {
 		memFree = s.MemoryTotalBytes - s.MemoryUsedBytes
 	}
-	return model.MonitorSnapshot{
-		SessionID:        sessionID,
-		IP:               ip,
-		OSName:           s.Kernel,
-		Timestamp:        s.At.UnixMilli(),
-		UptimeSeconds:    s.UptimeSeconds,
-		CPUTotalPercent:  math.Round(cpuPct*10) / 10,
-		CPUCores:         cores,
-		MemTotalBytes:    s.MemoryTotalBytes,
-		MemUsedBytes:     s.MemoryUsedBytes,
-		MemFreeBytes:     memFree,
-		NetRxBytesPerSec: rxRate,
-		NetTxBytesPerSec: txRate,
-		DiskTotalBytes:   diskTotal,
-		DiskUsedBytes:    diskUsed,
-		DiskReadBps:      s.DiskReadBps,
-		DiskWriteBps:     s.DiskWriteBps,
-		Disks:            s.Disks,
-		Gpus:             s.GPUs,
+	snapshot := model.MonitorSnapshot{
+		SessionID:                sessionID,
+		IP:                       ip,
+		OSName:                   s.Kernel,
+		Timestamp:                s.At.UnixMilli(),
+		UptimeSeconds:            s.UptimeSeconds,
+		CPUTotalPercent:          math.Round(s.CPUPercent*10) / 10,
+		CPUCores:                 cores,
+		MemTotalBytes:            s.MemoryTotalBytes,
+		MemUsedBytes:             s.MemoryUsedBytes,
+		MemFreeBytes:             memFree,
+		LoadUnavailable:          !s.HasLoad,
+		Load1:                    s.Load[0],
+		Load5:                    s.Load[1],
+		Load15:                   s.Load[2],
+		NetRxTotalBytes:          s.ReceiveBytes,
+		NetTxTotalBytes:          s.SendBytes,
+		NetworkInterface:         s.NetworkInterface,
+		NetworkTotalsUnavailable: s.NetworkTotalsUnavailable,
+		DiskTotalBytes:           diskTotal,
+		DiskUsedBytes:            diskUsed,
+		DiskReadBps:              s.DiskReadBps,
+		DiskWriteBps:             s.DiskWriteBps,
+		Disks:                    s.Disks,
+		Gpus:                     s.GPUs,
 	}
+	if s.CPUUnavailable {
+		snapshot.CPUTotalPercent = math.NaN()
+	}
+	normalizeCPU(&snapshot)
+	if s.NetworkUnavailable {
+		s.ReceiveBytesPerSec, s.SendBytesPerSec = math.NaN(), math.NaN()
+	}
+	setNetworkRates(&snapshot, s.ReceiveBytesPerSec, s.SendBytesPerSec)
+	return snapshot
 }
 
 const linuxStreamBody = `# arcssh-stats-v2
@@ -237,6 +246,7 @@ sample() {
 	total=$((busy + i + ${w:-0}))
 	rx=0
 	tx=0
+	have_net=
 	primary=
 	if [ -r /proc/net/route ]; then
 		while read -r device destination _; do
@@ -247,9 +257,13 @@ sample() {
 		case $name in lo | '') continue ;; esac
 		if [ -n "$primary" ] && [ "$name" != "$primary" ]; then continue; fi
 		case $r in '' | *[!0-9]*) continue ;; esac
+		case $t in '' | *[!0-9]*) continue ;; esac
+		have_net=1
+		if [ -z "$primary" ]; then printf 'arcssh-net-device %s %s %s\n' "$name" "$r" "$t"; fi
 		rx=$((rx + r))
-		tx=$((tx + ${t:-0}))
+		tx=$((tx + t))
 	done </proc/net/dev
+	if [ -z "$have_net" ]; then printf 'arcssh-net-missing\n'; fi
 	mt=
 	ma=
 	mf=0; mb=0; mc=0; mr=0; ms=0
@@ -272,6 +286,9 @@ sample() {
 	fi
 	[ -n "$ma" ] && [ -n "$mt" ] || return 1
 	read -r up _ </proc/uptime
+	if [ -r /proc/loadavg ] && read -r one five fifteen _ </proc/loadavg; then
+		printf 'arcssh-load %s %s %s\n' "$one" "$five" "$fifteen"
+	fi
 	printf 'arcssh-net-primary %s\n' "${primary:--}"
 	printf 'arcssh-stats-v2 %s %s %s %s %s %s %s\n' "$busy" "$total" "$rx" "$tx" "$mt" "$ma" "$up" || exit 0
 }
@@ -366,79 +383,61 @@ func ParseLinuxCountersLine(line []byte) (StreamCounters, error) {
 // ComputeStreamSample calculates CPU and network rates between two consecutive counter snapshots.
 // Missing or out-of-order counters yield math.NaN() in the unavailable rate fields.
 func ComputeStreamSample(before, after StreamCounters, beforeCores, afterCores map[string]coreCounterPair, primaryNIC string) (StreamSample, bool) {
+	return computeStreamSample(before, after, beforeCores, afterCores,
+		[]nicCounters{{primaryNIC, before.Receive, before.Send}}, []nicCounters{{primaryNIC, after.Receive, after.Send}})
+}
+
+func computeStreamSample(before, after StreamCounters, beforeCores, afterCores map[string]coreCounterPair, beforeNet, afterNet []nicCounters) (StreamSample, bool) {
 	seconds := after.Uptime - before.Uptime
 	if seconds <= 0 {
 		return StreamSample{}, false
 	}
-	cpuDelta := float64(after.CPUTotal) - float64(before.CPUTotal)
-	cpuUnavailable := cpuDelta <= 0
-	cpuPct := math.NaN()
-	if !cpuUnavailable {
-		busyDelta := float64(after.CPUBusy) - float64(before.CPUBusy)
-		if busyDelta < 0 {
-			cpuUnavailable = true
-		} else {
-			cpuPct = min(max(busyDelta*100/cpuDelta, 0), 100)
-		}
-	}
+	cpuPct := busyPercent(before.CPUBusy, before.CPUTotal, after.CPUBusy, after.CPUTotal)
 
-	netUnavailable := after.Receive < before.Receive || after.Send < before.Send
-	rxRate := math.NaN()
-	txRate := math.NaN()
-	if !netUnavailable {
-		rxRate = float64(after.Receive-before.Receive) / seconds
-		txRate = float64(after.Send-before.Send) / seconds
-	}
+	network := networkName(afterNet)
+	rxRate, txRate := networkRates(beforeNet, afterNet, seconds)
 
-	var cores []StreamCore
-	if len(afterCores) > 0 {
-		ids := make([]string, 0, len(afterCores))
-		for id := range afterCores {
-			ids = append(ids, id)
+	cores := make([]StreamCore, 0, len(afterCores))
+	for id, cur := range afterCores {
+		pct := math.NaN()
+		if prev, ok := beforeCores[id]; ok {
+			pct = busyPercent(prev.busy, prev.total, cur.busy, cur.total)
 		}
-		sortCoreIDs(ids)
-		for _, id := range ids {
-			cur := afterCores[id]
-			prev, ok := beforeCores[id]
-			pct := math.NaN()
-			if ok && cur.total > prev.total && cur.busy >= prev.busy {
-				pct = min(max(float64(cur.busy-prev.busy)*100/float64(cur.total-prev.total), 0), 100)
-			}
-			cores = append(cores, StreamCore{ID: id, Percent: pct})
-		}
+		cores = append(cores, StreamCore{ID: id, Percent: pct})
 	}
+	slices.SortFunc(cores, func(a, b StreamCore) int {
+		i, errA := strconv.Atoi(a.ID)
+		j, errB := strconv.Atoi(b.ID)
+		if errA == nil && errB == nil {
+			return cmp.Compare(i, j)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 
 	return StreamSample{
-		At:                 time.Now(),
-		CPUUnavailable:     cpuUnavailable,
-		NetworkUnavailable: netUnavailable,
-		CPUPercent:         cpuPct,
-		Cores:              cores,
-		MemoryUsedBytes:    (after.MemTotalKiB - after.MemAvailKiB) << 10,
-		MemoryTotalBytes:   after.MemTotalKiB << 10,
-		ReceiveBytesPerSec: rxRate,
-		SendBytesPerSec:    txRate,
-		UptimeSeconds:      after.Uptime,
-		NetworkInterface:   primaryNIC,
-		CPUCount:           len(afterCores),
+		At:                       time.Now(),
+		CPUUnavailable:           math.IsNaN(cpuPct),
+		NetworkUnavailable:       math.IsNaN(rxRate) && math.IsNaN(txRate),
+		NetworkTotalsUnavailable: len(afterNet) == 0,
+		CPUPercent:               cpuPct,
+		Cores:                    cores,
+		MemoryUsedBytes:          (after.MemTotalKiB - after.MemAvailKiB) << 10,
+		MemoryTotalBytes:         after.MemTotalKiB << 10,
+		ReceiveBytes:             after.Receive,
+		SendBytes:                after.Send,
+		ReceiveBytesPerSec:       rxRate,
+		SendBytesPerSec:          txRate,
+		UptimeSeconds:            after.Uptime,
+		NetworkInterface:         network,
+		CPUCount:                 len(afterCores),
 	}, true
 }
 
-func sortCoreIDs(ids []string) {
-	for i := 1; i < len(ids); i++ {
-		for j := i; j > 0; j-- {
-			n1, err1 := strconv.Atoi(ids[j-1])
-			n2, err2 := strconv.Atoi(ids[j])
-			less := ids[j] < ids[j-1]
-			if err1 == nil && err2 == nil {
-				less = n2 < n1
-			}
-			if !less {
-				break
-			}
-			ids[j-1], ids[j] = ids[j], ids[j-1]
-		}
+func busyPercent(prevBusy, prevTotal, busy, total uint64) float64 {
+	if total <= prevTotal || busy < prevBusy || busy-prevBusy > total-prevTotal {
+		return math.NaN()
 	}
+	return float64(busy-prevBusy) * 100 / float64(total-prevTotal)
 }
 
 func cutAnyPrefix(s string, prefixes ...string) (string, bool) {
@@ -454,16 +453,47 @@ func cutAnyPrefix(s string, prefixes ...string) (string, bool) {
 // (first rate frame arrives after the 0.25s warmup sample, subsequent frames every 1s).
 func RunLinuxStream(ctx context.Context, runner StreamRunner, onSample func(StreamSample)) error {
 	var (
-		hasPrev    bool
-		prev       StreamCounters
-		prevCores  map[string]coreCounterPair
-		curCores   = make(map[string]coreCounterPair)
-		primaryNIC string
+		hasPrev         bool
+		prev            StreamCounters
+		prevCores       map[string]coreCounterPair
+		curCores        = make(map[string]coreCounterPair)
+		primaryNIC      string
+		prevNet, curNet []nicCounters
+		netMissing      bool
+		load            [3]float64
+		hasLoad         bool
 	)
 	var streamErr error
 	err := runner.StreamCommand(ctx, LinuxStreamCommand(), defaultMaxLinuxStreamLine, func(line []byte) bool {
+		if data, found := bytes.CutPrefix(line, []byte("arcssh-load ")); found {
+			load, hasLoad = parseLoad(string(data))
+			if !hasLoad || len(bytes.Fields(data)) != len(load) {
+				streamErr = ErrStreamMalformed
+				return false
+			}
+			return true
+		}
 		if nic, ok := ParseLinuxPrimaryNICLine(line); ok {
 			primaryNIC = nic
+			return true
+		}
+		if bytes.Equal(line, []byte("arcssh-net-missing")) {
+			netMissing = true
+			return true
+		}
+		if data, found := bytes.CutPrefix(line, []byte("arcssh-net-device ")); found {
+			fields := strings.Fields(string(data))
+			if len(fields) != 3 {
+				streamErr = ErrStreamMalformed
+				return false
+			}
+			rx, errRx := strconv.ParseUint(fields[1], 10, 64)
+			tx, errTx := strconv.ParseUint(fields[2], 10, 64)
+			if errRx != nil || errTx != nil {
+				streamErr = ErrStreamMalformed
+				return false
+			}
+			curNet = append(curNet, nicCounters{fields[0], rx, tx})
 			return true
 		}
 		if id, pair, ok := ParseLinuxCoreLine(line); ok {
@@ -483,19 +513,22 @@ func RunLinuxStream(ctx context.Context, runner StreamRunner, onSample func(Stre
 			streamErr = err
 			return false
 		}
+		frameLoad, frameHasLoad := load, hasLoad
+		load, hasLoad = [3]float64{}, false
 		frameCores := curCores
 		curCores = make(map[string]coreCounterPair, len(frameCores))
-		if !hasPrev {
-			prev = counters
-			prevCores = frameCores
-			hasPrev = true
-			return true
+		if !netMissing && len(curNet) == 0 {
+			curNet = []nicCounters{{primaryNIC, counters.Receive, counters.Send}}
 		}
-		if sample, ok := ComputeStreamSample(prev, counters, prevCores, frameCores, primaryNIC); ok {
-			if onSample != nil {
+		sortNetwork(curNet)
+		if hasPrev {
+			if sample, ok := computeStreamSample(prev, counters, prevCores, frameCores, prevNet, curNet); ok && onSample != nil {
+				sample.Load, sample.HasLoad = frameLoad, frameHasLoad
 				onSample(sample)
 			}
 		}
+		hasPrev = true
+		prevNet, curNet, netMissing = curNet, nil, false
 		prev = counters
 		prevCores = frameCores
 		return true

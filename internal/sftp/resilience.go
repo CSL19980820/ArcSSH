@@ -226,6 +226,12 @@ func commitRemoteWithConfirm(ctx context.Context, c *sftp.Client, partPath, fina
 	}
 	done := make(chan error, 1)
 	go func() {
+		if !targetExists {
+			// SFTP v3 RENAME rejects an existing destination. POSIX rename would
+			// overwrite a file created after the original conflict check.
+			done <- c.Rename(partPath, finalPath)
+			return
+		}
 		done <- replaceWithExistHint(c, partPath, finalPath, targetExists)
 	}()
 
@@ -626,6 +632,13 @@ func (rc *remoteDirCache) preload(ctx context.Context, c *sftp.Client, dirs []st
 			continue
 		}
 		seen[norm] = struct{}{}
+		// Duplicate upload roots can load their parent before the file pass.
+		if _, loaded := rc.entries[norm]; loaded {
+			continue
+		}
+		if _, failed := rc.failed[norm]; failed {
+			continue
+		}
 		unique = append(unique, norm)
 	}
 	if len(unique) == 0 {
@@ -648,7 +661,7 @@ func (rc *remoteDirCache) preload(ctx context.Context, c *sftp.Client, dirs []st
 	})
 }
 
-func (rc *remoteDirCache) lookup(c *sftp.Client, remotePath string) (os.FileInfo, bool) {
+func (rc *remoteDirCache) lookup(c *sftp.Client, remotePath string) (os.FileInfo, error) {
 	norm := normalizeRemoteSftpPath(remotePath)
 	dir := normalizeRemoteSftpPath(path.Dir(norm))
 	base := path.Base(norm)
@@ -656,12 +669,12 @@ func (rc *remoteDirCache) lookup(c *sftp.Client, remotePath string) (os.FileInfo
 		rc.mu.Lock()
 		if _, isNew := rc.newDirs[dir]; isNew {
 			rc.mu.Unlock()
-			return nil, false
+			return nil, nil
 		}
 		if m, ok := rc.entries[dir]; ok {
-			info, exists := m[base]
+			info := m[base]
 			rc.mu.Unlock()
-			return info, exists
+			return info, nil
 		}
 		_, readDirFailed := rc.failed[dir]
 		rc.mu.Unlock()
@@ -674,9 +687,9 @@ func (rc *remoteDirCache) lookup(c *sftp.Client, remotePath string) (os.FileInfo
 				}
 				rc.mu.Lock()
 				rc.entries[dir] = m
-				info, exists := m[base]
+				info := m[base]
 				rc.mu.Unlock()
-				return info, exists
+				return info, nil
 			}
 			rc.mu.Lock()
 			rc.failed[dir] = struct{}{}
@@ -684,27 +697,10 @@ func (rc *remoteDirCache) lookup(c *sftp.Client, remotePath string) (os.FileInfo
 		}
 	}
 	info, err := c.Lstat(norm)
-	if err != nil {
-		return nil, false
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
-	return info, true
-}
-
-func (rc *remoteDirCache) markReserved(remotePath string) {
-	if rc == nil {
-		return
-	}
-	norm := normalizeRemoteSftpPath(remotePath)
-	dir := normalizeRemoteSftpPath(path.Dir(norm))
-	base := path.Base(norm)
-	rc.mu.Lock()
-	if rc.entries[dir] == nil {
-		rc.entries[dir] = make(map[string]os.FileInfo)
-	}
-	if _, exists := rc.entries[dir][base]; !exists {
-		rc.entries[dir][base] = nil
-	}
-	rc.mu.Unlock()
+	return info, err
 }
 
 func ensureRemoteDirsTracked(ctx context.Context, c *sftp.Client, dirs []string) (map[string]struct{}, error) {

@@ -512,6 +512,11 @@ func (r *Runtime) spawnWarmWorker(
 	return w, nil
 }
 
+// Only transport failures during session setup can be retried on a fresh worker.
+type sessionOpenTransportError struct{ error }
+
+func (e *sessionOpenTransportError) Unwrap() error { return e.error }
+
 func (c *acpSessionClient) openSession(
 	ctx context.Context,
 	workDir string,
@@ -530,13 +535,13 @@ func (c *acpSessionClient) openSession(
 			"mcpServers": mcpServers,
 		},
 	}); err != nil {
-		return acpSessionMeta{}, fmt.Errorf("ACP session/new 发送失败: %w", err)
+		return acpSessionMeta{}, &sessionOpenTransportError{fmt.Errorf("ACP session/new 发送失败: %w", err)}
 	}
 
 	for {
 		msg, rErr := c.readNext(ctx)
 		if rErr != nil {
-			return acpSessionMeta{}, rErr
+			return acpSessionMeta{}, &sessionOpenTransportError{rErr}
 		}
 		if jsonIDEquals(msg.ID, newSessID) {
 			if msg.Error != nil {

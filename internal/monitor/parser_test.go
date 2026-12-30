@@ -81,6 +81,18 @@ func TestParseMissingAndMalformedCounters(t *testing.T) {
 	}
 }
 
+func TestLoadAvailability(t *testing.T) {
+	for _, raw := range []string{"", "0 0", "1 NaN 2", "1 +Inf 2", "1 2 -3", "0.00 0.00 0.00 1/9 77"} {
+		snap, _, err := parse(procSample+"@@load\n"+raw+"\n", time.Unix(200, 0), sample{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.LoadUnavailable != (raw != "0.00 0.00 0.00 1/9 77") {
+			t.Errorf("load %q unavailable=%v", raw, snap.LoadUnavailable)
+		}
+	}
+}
+
 func TestParseLoadProcsAndVirtualInterfaceFilter(t *testing.T) {
 	extra := procSample + `@@load
 1.25 0.90 0.45 2/412 19823

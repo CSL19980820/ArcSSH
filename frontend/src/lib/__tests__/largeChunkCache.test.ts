@@ -4,6 +4,10 @@ import {
   buildLargeChunkCacheKey,
   buildLargeFileCachePrefix,
   createSingleChunkWindow,
+  filterLinesByLevel,
+  findExactWindowLine,
+  findLineInWindow,
+  flattenWindowLines,
   LARGE_WINDOW_MAX_CHUNKS,
   LargeChunkCache,
   LruCache,
@@ -37,6 +41,69 @@ function makeChunkResp(overrides: Partial<FileChunkResponse> = {}): FileChunkRes
     targetLineNumber: overrides.targetLineNumber ?? (overrides.startLine ?? 1)
   }
 }
+
+describe('大文件窗口定位', () => {
+  it('跨分片按精确行号定位，切换日志级别沿用原行对象', () => {
+    let id = 0
+    const alloc = () => ++id
+    const first = createSingleChunkWindow(makeChunkResp({ content: 'INFO one\nERROR two\n' }), alloc)
+    const next = mergeChunkIntoWindow(first, makeChunkResp({
+      content: 'INFO three\nERROR four\n', startOffset: first.chunks[0].endOffset
+    }), 'append', alloc).next
+    const all = flattenWindowLines(next)
+    const errors = filterLinesByLevel(all, 'error')
+    expect(filterLinesByLevel(all, 'all')).toBe(all)
+    expect(findExactWindowLine(next, all, 3)).toBe(all[2])
+    expect(findLineInWindow(next, all, { targetByteOffset: first.chunks[0].endOffset })).toBe(all[2])
+    expect(errors).toHaveLength(2)
+    expect(findExactWindowLine(next, all, 4)).toBe(errors[1])
+    expect(errors[1].globalIndex).toBe(3)
+    expect(errors).not.toContain(all[2])
+    expect(findExactWindowLine(next, all, 5)).toBeUndefined()
+    const fresh = createSingleChunkWindow(makeChunkResp({ content: 'new\n' }), alloc)
+    const reset = flattenWindowLines(fresh)
+    expect(findExactWindowLine(fresh, reset, 1)?.text).toBe('new')
+    expect(findExactWindowLine(fresh, reset, 4)).toBeUndefined()
+  })
+
+  it('按精确行号访问窗口时只取目标行', () => {
+    const ws = createSingleChunkWindow(makeChunkResp({ content: 'row\n'.repeat(10000) }), () => 1)
+    let reads = 0
+    const all = new Proxy(flattenWindowLines(ws), {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+        return Reflect.get(target, key, receiver)
+      }
+    })
+    expect(findLineInWindow(ws, all, { targetLineNumber: 9999 })?.globalIndex).toBe(9998)
+    expect(reads).toBe(1)
+  })
+
+  it('近似行号不冒充精确结果，按 UTF-8 字节和实际换行宽度定位', () => {
+    const content = '甲\r\nxyz\n乙\r\n'
+    const ws = createSingleChunkWindow(makeChunkResp({
+      startOffset: 100, content, bytesRead: new TextEncoder().encode(content).length,
+      lineNumberExact: false, startLine: 200
+    }), () => 1)
+    const all = flattenWindowLines(ws)
+    expect(findExactWindowLine(ws, all, 201)).toBeUndefined()
+    expect(findLineInWindow(ws, all, { targetLineNumber: 201, targetByteOffset: 104 })).toBe(all[0])
+    expect(findLineInWindow(ws, all, { targetByteOffset: 105 })).toBe(all[1])
+    expect(findLineInWindow(ws, all, { targetByteOffset: 109 })).toBe(all[2])
+    expect(findLineInWindow(ws, all, { targetByteOffset: 105, hintText: '乙' })).toBe(all[2])
+    expect(findLineInWindow(ws, all, { targetLineNumber: 900 })).toBe(all[2])
+  })
+
+  it('非 UTF-8 按偏移估算，提示文本同距时优先前一行', () => {
+    const ws = createSingleChunkWindow(makeChunkResp({
+      content: 'hit1\nmiss\nhit2\n', encoding: 'gbk'
+    }), () => 1)
+    const all = flattenWindowLines(ws)
+    expect(findLineInWindow(ws, all, { targetByteOffset: 6 })).toBe(all[1])
+    expect(findLineInWindow(ws, all, { targetByteOffset: 6, hintText: 'hit' })).toBe(all[0])
+    expect(findLineInWindow(ws, all, { targetByteOffset: 6, hintText: 'missing' })).toBe(all[1])
+  })
+})
 
 describe('LruCache and LargeChunkCache', () => {
   it('evicts least-recently-used entries when capacity is exceeded', () => {

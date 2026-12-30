@@ -9,7 +9,6 @@ import (
 	"arcssh/internal/paths"
 	"arcssh/internal/store"
 	"bytes"
-	"cmp"
 	"context"
 	"embed"
 	"encoding/json"
@@ -21,7 +20,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -526,39 +524,54 @@ func reportFatalStartupError(err error, logDir string) {
 	showNativeErrorDialog(title, body)
 }
 
-func buildQuickTrayHosts(hosts []model.HostSummary) []trayHostItem {
-	if len(hosts) == 0 {
-		return nil
-	}
-	sorted := slices.Clone(hosts)
-	slices.SortStableFunc(sorted, func(a, b model.HostSummary) int {
-		if a.Favorite != b.Favorite {
-			if a.Favorite {
-				return -1
+type trayHostItem struct {
+	ID    string
+	Label string
+}
+
+type traySnapshot struct {
+	WindowHidden     bool
+	ActiveCount      int
+	CloseToTray      bool
+	QuickHosts       []trayHostItem
+	HostsUnavailable bool
+	Tooltip          string
+}
+
+type trayCallbacks struct {
+	Snapshot        func() traySnapshot
+	ShowWindow      func()
+	HideWindow      func()
+	QuickConnect    func()
+	CommandPalette  func()
+	NewHost         func()
+	ConnectHost     func(hostID string)
+	DisconnectAll   func()
+	OpenSettings    func()
+	OpenDataDir     func()
+	ToggleCloseTray func()
+	OnGlobalHotkey  func()
+	Quit            func()
+}
+
+func buildQuickTrayHosts(hosts []model.HostSummary, mask bool) []trayHostItem {
+	items := make([]trayHostItem, 0, len(hosts))
+	for _, h := range hosts {
+		label := strings.TrimSpace(h.Name)
+		if mask {
+			if label == "" || label == h.Host || label == fmt.Sprintf("%s:%d", h.Host, h.Port) {
+				label = fmt.Sprintf("主机 %d", len(items)+1)
 			}
-			return 1
+		} else {
+			if label == "" {
+				label = h.Host
+			}
+			label = fmt.Sprintf("%s  (%s:%d)", label, h.Host, h.Port)
 		}
-		if a.LastConnectedAt != b.LastConnectedAt {
-			return cmp.Compare(b.LastConnectedAt, a.LastConnectedAt)
-		}
-		return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-	})
-	limit := min(len(sorted), 8)
-	items := make([]trayHostItem, 0, limit)
-	for _, h := range sorted[:limit] {
-		name := strings.ReplaceAll(strings.TrimSpace(h.Name), "&", "&&")
-		if name == "" {
-			name = h.Host
-		}
-		addr := fmt.Sprintf("%s:%d", h.Host, h.Port)
-		prefix := ""
 		if h.Favorite {
-			prefix = "★ "
+			label = "★ " + label
 		}
-		items = append(items, trayHostItem{
-			ID:    h.ID,
-			Label: fmt.Sprintf("%s%s  (%s)", prefix, name, addr),
-		})
+		items = append(items, trayHostItem{ID: h.ID, Label: strings.ReplaceAll(label, "&", "&&")})
 	}
 	return items
 }
@@ -1216,7 +1229,7 @@ func run() (string, error) {
 			return tryForwardToExistingInstance(instanceID, os.Args[1:], workDir)
 		},
 		openBackend: func() (*app.App, error) {
-			return app.New(resolved.Dir, emitter, dialogs)
+			return app.NewResolved(resolved, emitter, dialogs)
 		},
 		isOppositeAlive: func() bool {
 			return hasExistingSingleInstance(oppositeInstanceID)
@@ -1321,13 +1334,15 @@ func run() (string, error) {
 				}
 				tray := startSystemTray(trayIconICO, trayCallbacks{
 					Snapshot: func() traySnapshot {
-						payload, _ := backend.ListHosts()
+						hosts, available := app.DesktopTrayHosts(backend)
+						prefs := backend.GetAppPrefs()
 						sessions, _ := backend.ListSessions()
 						return traySnapshot{
-							WindowHidden: windowHidden.Load(),
-							ActiveCount:  countActiveSessions(sessions),
-							CloseToTray:  payload.Prefs.CloseToTray,
-							QuickHosts:   buildQuickTrayHosts(payload.Hosts),
+							WindowHidden:     windowHidden.Load(),
+							ActiveCount:      countActiveSessions(sessions),
+							CloseToTray:      prefs.CloseToTray,
+							QuickHosts:       buildQuickTrayHosts(hosts, prefs.PrivacyMask),
+							HostsUnavailable: !available,
 						}
 					},
 					ShowWindow:     showMainWindow,
@@ -1429,7 +1444,7 @@ func run() (string, error) {
 			flushPendingLocalShell()
 		}}},
 	}
-	applyPlatformOptions(appOpts, appearance, appIcon)
+	applyPlatformOptions(appOpts, appearance, appIcon, resolved)
 
 	err = wails.Run(appOpts)
 	if err != nil {

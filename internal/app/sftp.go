@@ -311,6 +311,12 @@ func (a *App) withSession(id string, action func(context.Context, *sshclient.Ses
 	return action(ctx, session)
 }
 
+func (a *App) withTransferSession(id string, action func(context.Context, *sshclient.Session) error) error {
+	return a.withSession(id, func(ctx context.Context, session *sshclient.Session) error {
+		return action(fileops.WithTransferSession(ctx, session.Info(), session.TransferPeer()), session)
+	})
+}
+
 func validRemote(target string) error {
 	if target == "" || strings.ContainsRune(target, 0) {
 		return errors.New("remote path is required")
@@ -344,6 +350,28 @@ func (a *App) resolveRemoteRawPath(sessionID, remotePath string) string {
 		}
 	}
 	return fileops.EncodeRemoteFilename(remotePath, enc)
+}
+
+func (a *App) resolveRemoteRawPaths(sessionID string, paths []string) ([]string, error) {
+	for _, p := range paths {
+		if err := validRemote(p); err != nil {
+			return nil, err
+		}
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if len(paths) == 1 {
+		return []string{a.resolveRemoteRawPath(sessionID, paths[0])}, nil
+	}
+	enc := a.effectiveFilenameEncoding(sessionID)
+	raw := a.dirCache.lookupRawPaths(sessionID, enc, paths)
+	for i, p := range paths {
+		if raw[i] == "" {
+			raw[i] = fileops.EncodeRemoteFilename(p, enc)
+		}
+	}
+	return raw, nil
 }
 
 func (a *App) startAsyncSymlinkFollowUp(sessionID string, session *sshclient.Session, normDir, displayPath, enc string, showHidden bool) {
@@ -778,17 +806,13 @@ func (a *App) SftpDelete(sessionId, target string) error {
 }
 
 func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
-	if len(remotePaths) == 0 {
-		return nil
+	encoded, err := a.resolveRemoteRawPaths(sessionId, remotePaths)
+	if err != nil || len(encoded) == 0 {
+		return err
 	}
-	encoded := make([]string, len(remotePaths))
-	for i, p := range remotePaths {
-		if err := validRemote(p); err != nil {
-			return err
-		}
-		encoded[i] = a.resolveRemoteRawPath(sessionId, p)
-	}
-	err := a.withFiles(sessionId, func(c *sftp.Client) error {
+	attempted := false
+	err = a.withFiles(sessionId, func(c *sftp.Client) error {
+		attempted = true
 		for _, p := range encoded {
 			fileops.InvalidateLargeFileHandle(c, p)
 		}
@@ -796,6 +820,7 @@ func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
 	})
 	if err != nil && fileops.IsSftpSubsystemDenied(err) {
 		err = a.withScpFallback(sessionId, func(ctx context.Context, scp *fileops.ScpClient) error {
+			attempted = true
 			for _, p := range encoded {
 				if rErr := scp.Remove(ctx, p); rErr != nil {
 					return rErr
@@ -804,10 +829,9 @@ func (a *App) SftpDeletePaths(sessionId string, remotePaths []string) error {
 			return nil
 		})
 	}
-	if err == nil {
-		for _, p := range remotePaths {
-			a.dirCache.invalidateTree(sessionId, p)
-		}
+	// 远端逐项删除，中途报错时此前的文件也可能已经删除。
+	if attempted {
+		a.dirCache.invalidateTrees(sessionId, remotePaths, encoded)
 	}
 	return err
 }
@@ -1011,7 +1035,7 @@ func (a *App) SftpUploadPaths(sessionId, remoteDir string, localPaths []string) 
 	}
 	a.syncFileServicePrefs()
 	var result []string
-	err := a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	err := a.withTransferSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		var err error
 		result, err = a.files.UploadPathsWithPolicy(ctx, session.TransferFiles, session.RemoveUploadTemp, sessionId, remoteDir, localPaths, a.store.AppPrefs().SftpDefaultConflict)
 		if err != nil && fileops.IsSftpSubsystemDenied(err) {
@@ -1071,7 +1095,7 @@ func (a *App) SftpDownloadDialog(sessionId, remotePath string) (string, error) {
 	}
 	rawRemote := a.resolveRemoteRawPath(sessionId, remotePath)
 	a.syncFileServicePrefs()
-	err = a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	err = a.withTransferSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		dErr := a.files.DownloadToPathWithPolicy(ctx, session.TransferFiles, sessionId, rawRemote, target, a.store.AppPrefs().SftpDefaultConflict)
 		if dErr != nil && fileops.IsSftpSubsystemDenied(dErr) {
 			client, release, ok := a.sessions.HostClient(session.Info().HostID)
@@ -1119,22 +1143,16 @@ func (a *App) resolveDownloadDestDir(localDir string, firstRemote string) (strin
 // SftpDownloadPaths downloads one or more remote files/directories into localDir.
 // Target directory precedence: explicit localDir -> AppPrefs.DefaultDownloadDir -> native directory dialog.
 func (a *App) SftpDownloadPaths(sessionId string, remotePaths []string, localDir string) error {
-	if len(remotePaths) == 0 {
-		return nil
-	}
-	rawPaths := make([]string, len(remotePaths))
-	for i, p := range remotePaths {
-		if err := validRemote(p); err != nil {
-			return err
-		}
-		rawPaths[i] = a.resolveRemoteRawPath(sessionId, p)
+	rawPaths, err := a.resolveRemoteRawPaths(sessionId, remotePaths)
+	if err != nil || len(rawPaths) == 0 {
+		return err
 	}
 	destDir, err := a.resolveDownloadDestDir(localDir, remotePaths[0])
 	if err != nil || destDir == "" {
 		return err
 	}
 	a.syncFileServicePrefs()
-	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	return a.withTransferSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		return a.files.DownloadPathsWithPolicy(ctx, session.TransferFiles, sessionId, rawPaths, destDir, a.store.AppPrefs().SftpDefaultConflict)
 	})
 }
@@ -1155,7 +1173,7 @@ func (a *App) SftpPackedDownloadPaths(sessionId string, remotePaths []string, lo
 		return err
 	}
 	a.syncFileServicePrefs()
-	return a.withSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
+	return a.withTransferSession(sessionId, func(ctx context.Context, session *sshclient.Session) error {
 		if client, release, ok := a.sessions.HostClient(session.Info().HostID); ok {
 			defer release()
 			return a.files.PackedDownloadPaths(ctx, client, session.TransferFiles, a.dataDir, sessionId, remotePaths, destDir)
@@ -1183,12 +1201,22 @@ func (a *App) SftpPauseTransfer(transferId string) error {
 
 func (a *App) SftpResumeTransfer(transferId string) error {
 	a.syncFileServicePrefs()
-	rec, err := a.files.GetTransferRecord(transferId)
+	previousID, peer, err := a.files.ResumeTarget(transferId)
 	if err != nil {
 		return err
 	}
-	return a.withSession(rec.SessionID, func(ctx context.Context, session *sshclient.Session) error {
-		return a.files.ResumeTransfer(ctx, session.TransferFiles, session.RemoveUploadTemp, transferId)
+	sessionID, err := a.sessions.TransferSessionID(previousID, peer)
+	if err != nil {
+		return err
+	}
+	return a.withTransferSession(sessionID, func(ctx context.Context, session *sshclient.Session) error {
+		if err := a.files.ResumeTransfer(ctx, session.TransferFiles, session.RemoveUploadTemp, transferId); err != nil {
+			return err
+		}
+		if rec, err := a.files.GetTransferRecord(transferId); err == nil && rec.Direction == "upload" {
+			a.dirCache.invalidateTree(sessionID, rec.RemotePath)
+		}
+		return nil
 	})
 }
 

@@ -21,6 +21,7 @@ import {
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { shortcutHint } from '@/components/terminal/terminalUtils'
 
@@ -111,37 +112,43 @@ export function TerminalDisconnectBanner({
   onReopen: () => void
   onReconnect: () => void
 }) {
+  const { isZh } = useI18n()
+  const disconnected = exitCode === 0
+    ? (isZh ? '终端已退出' : 'Terminal exited')
+    : (isZh ? '会话连接已断开' : 'Disconnected')
+  let status = exitReason || disconnected
+  if (reconnecting) {
+    status = isZh ? '正在重新连接…' : 'Reconnecting…'
+  } else if (autoReconnectCountdown !== null) {
+    status = isZh ? `${autoReconnectCountdown} 秒后自动重连` : `Reconnecting in ${autoReconnectCountdown}s`
+  }
   return (
     <div
       className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-[var(--status-warning-bg)] px-2.5 text-sm select-none"
       onMouseDown={(e) => e.stopPropagation()}
     >
       {isSessionDisconnected && !isPrimaryReconnectPane ? (
-        <span className="truncate text-warning">连接已断开，等待主窗格重连</span>
+        <span className="truncate text-warning">{isZh ? '连接已断开，等待主窗格重连' : 'Waiting for the main pane to reconnect'}</span>
       ) : (
         <>
           <span className="min-w-0 truncate font-medium text-warning">
-            {reconnecting
-              ? '正在重新连接...'
-              : autoReconnectCountdown !== null
-                ? `${autoReconnectCountdown}s 后自动重连`
-                : exitReason || (exitCode === 0 ? '终端已退出' : '会话连接已断开')}
+            {status}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             {autoReconnectCountdown !== null && (
               <Button size="xs" variant="ghost" onClick={onCancelAutoReconnect}>
-                取消
+                {isZh ? '取消' : 'Cancel'}
               </Button>
             )}
             {isShellMissingOrExited && hasReopen ? (
               <Button size="xs" variant="secondary" onClick={onReopen}>
                 <RotateCcw className="size-3.5" />
-                <span>重新打开终端</span>
+                <span>{isZh ? '重新打开终端' : 'Reopen terminal'}</span>
               </Button>
             ) : (
               <Button size="xs" disabled={reconnecting} onClick={onReconnect}>
                 <PlugZap className="size-3.5" />
-                <span>{reconnecting ? '重连中' : '立即重连 (Enter)'}</span>
+                <span>{reconnecting ? (isZh ? '重连中' : 'Reconnecting') : (isZh ? '立即重连 (Enter)' : 'Reconnect now (Enter)')}</span>
               </Button>
             )}
           </div>

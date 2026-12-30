@@ -71,6 +71,8 @@ type App struct {
 	cancel              context.CancelFunc
 	collector           service.Collector
 	serviceCancel       context.CancelFunc
+	streamMonMu         sync.Mutex
+	streamMonitors      map[string]*streamMonitorTask
 	probeMu             sync.Mutex
 	probeCancel         context.CancelFunc
 	probeWork           sync.WaitGroup
@@ -88,17 +90,19 @@ type App struct {
 }
 
 func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
-	dataDirMode := paths.ModeEnv
-	if strings.TrimSpace(dataDir) == "" {
-		res, err := paths.ResolveDataDir()
-		if err != nil {
-			return nil, err
-		}
-		dataDir = res.Dir
-		dataDirMode = res.Mode
-	} else {
-		dataDir = filepath.Clean(dataDir)
+	if strings.TrimSpace(dataDir) != "" {
+		return NewResolved(paths.Resolution{Dir: filepath.Clean(dataDir), Mode: paths.ModeEnv}, emitter, dialogs)
 	}
+	resolved, err := paths.ResolveDataDir()
+	if err != nil {
+		return nil, err
+	}
+	return NewResolved(resolved, emitter, dialogs)
+}
+
+// NewResolved reuses the desktop's directory choice for settings and the bridge.
+func NewResolved(resolved paths.Resolution, emitter Emitter, dialogs Dialogs) (*App, error) {
+	dataDir := resolved.Dir
 	vault, err := store.Open(dataDir)
 	if err != nil {
 		return nil, err
@@ -116,7 +120,7 @@ func New(dataDir string, emitter Emitter, dialogs Dialogs) (*App, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
 		dataDir:        dataDir,
-		dataDirMode:    dataDirMode,
+		dataDirMode:    resolved.Mode,
 		store:          vault,
 		keys:           keys,
 		sessions:       sessions,
@@ -282,6 +286,16 @@ func Shutdown(ctx context.Context, a *App) error {
 }
 
 func ServePTY(a *App, w http.ResponseWriter, r *http.Request) { a.ws.ServePTY(w, r) }
+
+// DesktopTrayHosts keeps the quick-connect menu outside the web bindings.
+// Never populate the native menu until the vault is available.
+func DesktopTrayHosts(a *App) ([]model.HostSummary, bool) {
+	st, err := a.GetAppLockStatus()
+	if err != nil || st.Locked {
+		return nil, false
+	}
+	return a.store.QuickConnectHosts(), true
+}
 
 func (a *App) ListHosts() (model.HostListPayload, error) { return a.store.ListHosts(), nil }
 
@@ -459,11 +473,14 @@ func (a *App) GetHostForEdit(hostId string) (model.HostConfig, error) {
 	return a.store.GetHostForEdit(hostId)
 }
 func (a *App) DeleteHost(hostId string) error {
+	return a.DeleteHosts([]string{hostId})
+}
+func (a *App) DeleteHosts(hostIDs []string) error {
 	if err := a.AppLockGuard(); err != nil {
 		return err
 	}
-	err := a.store.DeleteHost(hostId)
-	if err == nil {
+	err := a.store.DeleteHosts(hostIDs)
+	if err == nil && len(hostIDs) > 0 {
 		a.invalidateMcpApprovals("host_changed")
 	}
 	return err
@@ -904,13 +921,6 @@ func sessionEncoding(enc string) string {
 
 func (a *App) ListSessions() ([]model.SessionInfo, error) {
 	list := a.sessions.List()
-	if len(list) == 0 {
-		return list, nil
-	}
-	encByHost := make(map[string]string)
-	for _, h := range a.store.ListHosts().Hosts {
-		encByHost[h.ID] = sessionEncoding(h.Encoding)
-	}
 	a.ephemeralMu.Lock()
 	for i := range list {
 		if list[i].Encoding != "" {
@@ -918,13 +928,14 @@ func (a *App) ListSessions() ([]model.SessionInfo, error) {
 		}
 		if eph, ok := a.ephemeralHosts[list[i].SessionID]; ok {
 			list[i].Encoding = sessionEncoding(eph.Prefs.Encoding)
-		} else if enc, ok := encByHost[list[i].HostID]; ok {
-			list[i].Encoding = enc
-		} else {
-			list[i].Encoding = "utf-8"
 		}
 	}
 	a.ephemeralMu.Unlock()
+	for i := range list {
+		if list[i].Encoding == "" {
+			list[i].Encoding = sessionEncoding(a.store.HostEncoding(list[i].HostID))
+		}
+	}
 	return list, nil
 }
 

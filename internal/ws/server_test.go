@@ -623,20 +623,141 @@ func TestPTYInputLatencyP99(t *testing.T) {
 	}
 
 	const samples = 500
+	now := newInputClock()
 	latencies := make([]time.Duration, samples)
+	var reference [samples]time.Duration
 	for i := range samples {
-		t0 := time.Now()
+		start := now()
+		var t0 time.Time
+		if runtime.GOOS == "windows" {
+			t0 = time.Now()
+		}
 		if err := conn.WriteMessage(websocket.BinaryMessage, key); err != nil {
 			t.Fatal(err)
 		}
 		<-ackCh
-		latencies[i] = time.Since(t0)
+		if runtime.GOOS == "windows" {
+			reference[i] = time.Since(t0)
+		}
+		latencies[i] = now() - start
+	}
+	if runtime.GOOS == "windows" {
+		slices.Sort(reference[:])
+		zeros, _ := slices.BinarySearch(reference[:], time.Nanosecond)
+		t.Logf("Windows time.Since reference P50=%v P95=%v P99=%v zeros=%d/%d",
+			reference[samples/2], reference[samples*95/100], reference[samples*99/100], zeros, samples)
 	}
 	slices.Sort(latencies)
 	p99 := latencies[samples*99/100]
 	t.Logf("PTY input latency P50=%v P95=%v P99=%v", latencies[samples/2], latencies[samples*95/100], p99)
 	if p99 > time.Millisecond {
 		t.Fatalf("PTY input P99 latency %v exceeded 1ms target", p99)
+	}
+}
+
+func TestPTYInputFrames(t *testing.T) {
+	input := make(chan []byte, 1)
+	ep, cancel := newPipeEndpoint(writerFunc(func(p []byte) (int, error) {
+		input <- bytes.Clone(p)
+		return len(p), nil
+	}), nil)
+	defer cancel()
+	_, _, url := startTestEndpointServer(t, ep)
+	dialer := websocket.Dialer{WriteBufferSize: 128}
+	conn, _, err := dialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// A paste may span several WebSocket fragments. Deliver it once, with
+	// no bytes left over when the next small message arrives.
+	for _, data := range [][]byte{[]byte("x"), bytes.Repeat([]byte("中文"), 9000), {0x03}, {}, []byte("done\r")} {
+		if err := conn.WriteMessage(websocket.BinaryMessage, append([]byte{0}, data...)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-input:
+			if !bytes.Equal(got, data) {
+				t.Fatalf("input mismatch, got %d bytes, want %d", len(got), len(data))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("input not received")
+		}
+	}
+}
+
+func TestPTYInputRejectsIncompleteFrame(t *testing.T) {
+	written := make(chan struct{}, 1)
+	ep, cancel := newPipeEndpoint(writerFunc(func(p []byte) (int, error) {
+		written <- struct{}{}
+		return len(p), nil
+	}), nil)
+	defer cancel()
+	_, _, url := startTestEndpointServer(t, ep)
+	dialer := websocket.Dialer{WriteBufferSize: 128}
+	conn, _, err := dialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	writer, err := conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Disconnect after several fragments but before the end of the message.
+	if _, err := writer.Write(make([]byte, 16<<10)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	select {
+	case <-ep.ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("input stream not closed")
+	}
+	select {
+	case <-written:
+		t.Fatal("incomplete command delivered")
+	default:
+	}
+}
+
+func BenchmarkPTYInputFrames(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"Key", 1}, {"Paste4K", 4 << 10}, {"Paste64K", 64 << 10}} {
+		b.Run(tc.name, func(b *testing.B) {
+			ack := make(chan int, 1)
+			ep, cancel := newPipeEndpoint(writerFunc(func(p []byte) (int, error) {
+				ack <- len(p)
+				return len(p), nil
+			}), nil)
+			defer cancel()
+			_, _, url := startTestEndpointServer(b, ep)
+			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer conn.Close()
+			payload := bytes.Repeat([]byte{'x'}, tc.size+1)
+			payload[0] = 0
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.size))
+			for b.Loop() {
+				if err := conn.WriteMessage(websocket.BinaryMessage, payload); err != nil {
+					b.Fatal(err)
+				}
+				select {
+				case size := <-ack:
+					if size != tc.size {
+						b.Fatalf("received %d bytes, want %d", size, tc.size)
+					}
+				case <-ep.ctx.Done():
+					b.Fatal("input stream closed")
+				}
+			}
+		})
 	}
 }
 
@@ -721,15 +842,16 @@ func BenchmarkPTYInputLatency(b *testing.B) {
 
 	key := []byte{0x00, 'x'}
 	latencies := make([]time.Duration, 0, b.N)
+	now := newInputClock()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		t0 := time.Now()
+		t0 := now()
 		if err := conn.WriteMessage(websocket.BinaryMessage, key); err != nil {
 			b.Fatal(err)
 		}
 		<-ackCh
-		latencies = append(latencies, time.Since(t0))
+		latencies = append(latencies, now()-t0)
 	}
 	b.StopTimer()
 	if len(latencies) > 0 {

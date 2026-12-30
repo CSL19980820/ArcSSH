@@ -315,6 +315,14 @@ export function isSubprogramOrPagerPrompt(lineText: string): boolean {
   return false
 }
 
+export interface IdleProbeResult {
+  ok: boolean
+  // 没有识别出提示符并不代表终端正忙，只有明确检测到输入或前台程序才置位。
+  busy?: true
+  reasonZh: string
+  reasonEn: string
+}
+
 /**
  * 严格判定当前终端是否处于普通（非备用）屏幕、空闲主 Shell 提示符且行尾无未提交输入。
  * 用于保护目录同步（cdInTerminal）和一键启用 UTF-8 等自动化注入操作。
@@ -323,13 +331,14 @@ export function inspectIdleShellPrompt(
   term: Terminal | null | undefined,
   trackedInputLine: string,
   isPasswordPrompt: boolean
-): { ok: boolean; reasonZh: string; reasonEn: string } {
+): IdleProbeResult {
   if (!term) {
     return { ok: false, reasonZh: '终端实例尚未就绪', reasonEn: 'Terminal is not ready' }
   }
   if (term.buffer.active.type !== 'normal') {
     return {
       ok: false,
+      busy: true,
       reasonZh: '当前正处于全屏/备用屏应用（如 vim、less、top），已跳过发送',
       reasonEn: 'Terminal is in alternate screen mode'
     }
@@ -337,6 +346,7 @@ export function inspectIdleShellPrompt(
   if (isPasswordPrompt) {
     return {
       ok: false,
+      busy: true,
       reasonZh: '当前正处于密码或鉴权输入提示，已跳过发送',
       reasonEn: 'Terminal is waiting for password input'
     }
@@ -344,6 +354,7 @@ export function inspectIdleShellPrompt(
   if (trackedInputLine.trim().length > 0) {
     return {
       ok: false,
+      busy: true,
       reasonZh: '当前命令行尚有未提交输入，已跳过以免打断',
       reasonEn: 'Uncommitted input exists on the command line'
     }
@@ -361,6 +372,7 @@ export function inspectIdleShellPrompt(
   if (isSubprogramOrPagerPrompt(trimmed)) {
     return {
       ok: false,
+      busy: true,
       reasonZh: '当前处于交互式子程序或分页器中，已跳过发送',
       reasonEn: 'Active subprogram or pager prompt detected'
     }
@@ -376,6 +388,7 @@ export function inspectIdleShellPrompt(
   if (cursorOffset < trimmed.length) {
     return {
       ok: false,
+      busy: true,
       reasonZh: '当前命令行光标后仍有未提交字符，已跳过发送',
       reasonEn: 'Uncommitted trailing characters after cursor'
     }
@@ -472,31 +485,3 @@ export function isLegacyNonUtf8Encoding(encoding?: string | null): boolean {
   if (!norm) return false
   return norm !== 'utf-8' && norm !== 'utf8'
 }
-
-type IdleProbeFn = () => { ok: boolean; reasonZh: string; reasonEn: string }
-const terminalIdleProbeRegistry = new Map<string, IdleProbeFn>()
-
-export function registerTerminalIdleProbe(shellId: string, fn: IdleProbeFn): () => void {
-  if (!shellId) return () => {}
-  terminalIdleProbeRegistry.set(shellId, fn)
-  return () => {
-    if (terminalIdleProbeRegistry.get(shellId) === fn) {
-      terminalIdleProbeRegistry.delete(shellId)
-    }
-  }
-}
-
-export function probeTerminalIdleState(
-  shellId: string
-): { ok: boolean; reasonZh: string; reasonEn: string } {
-  const fn = shellId ? terminalIdleProbeRegistry.get(shellId) : undefined
-  if (!fn) {
-    return {
-      ok: false,
-      reasonZh: '当前终端实例尚未就绪',
-      reasonEn: 'Terminal instance is not ready'
-    }
-  }
-  return fn()
-}
-

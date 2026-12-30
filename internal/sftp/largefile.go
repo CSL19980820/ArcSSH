@@ -57,6 +57,10 @@ type pooledReadHandle struct {
 	lastUsed time.Time
 	inUse    int
 	evicted  bool
+	// Last observed size and timestamp. Protected by largeReadPool.mu.
+	size    int64
+	modTime int64
+	hasInfo bool
 }
 
 type readHandlePool struct {
@@ -185,12 +189,30 @@ func acquireLargeReadHandle(c *sftp.Client, target string) (entry *pooledReadHan
 		_ = staleFile.Close()
 	}
 
+	entry, f, err = openLargeReadHandle(c, target)
+	return entry, f, false, err
+}
+
+func cachedLargeReadHandle(c *sftp.Client, target string) *pooledReadHandle {
+	largeReadPool.mu.Lock()
+	defer largeReadPool.mu.Unlock()
+	return largeReadPool.entries[handleKey{client: c, target: target}]
+}
+
+// Explicit opens and jumps must resolve the name again, even if the old file
+// was replaced in the same second with one of exactly the same size.
+func openLargeReadHandle(c *sftp.Client, target string) (*pooledReadHandle, *sftp.File, error) {
+	previous := cachedLargeReadHandle(c, target)
 	opened, err := c.Open(target)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
+	return cacheLargeReadHandle(c, target, opened, previous), opened, nil
+}
 
-	now = time.Now()
+func cacheLargeReadHandle(c *sftp.Client, target string, opened *sftp.File, previous *pooledReadHandle) *pooledReadHandle {
+	now := time.Now()
+	key := handleKey{client: c, target: target}
 	newEntry := &pooledReadHandle{
 		key:      key,
 		file:     opened,
@@ -200,19 +222,19 @@ func acquireLargeReadHandle(c *sftp.Client, target string) (entry *pooledReadHan
 
 	var replacedFile *sftp.File
 	largeReadPool.mu.Lock()
-	if existing, ok := largeReadPool.entries[key]; ok {
-		// Another goroutine cached a handle while we opened; keep the existing active one or replace if idle.
+	// A concurrent refresh or invalidation wins over an older, slower scan.
+	if existing := largeReadPool.entries[key]; existing != previous {
+		newEntry.evicted = true
+		largeReadPool.mu.Unlock()
+		return newEntry
+	} else if existing != nil {
+		// Readers already using the old descriptor close it on last release.
+		existing.evicted = true
 		if existing.inUse == 0 {
-			delete(largeReadPool.entries, key)
-			existing.evicted = true
 			replacedFile = existing.file
-			largeReadPool.entries[key] = newEntry
-		} else {
-			newEntry.evicted = true
 		}
-	} else {
-		largeReadPool.entries[key] = newEntry
 	}
+	largeReadPool.entries[key] = newEntry
 	evictedFiles := largeReadPool.evictOverflowLocked(c)
 	largeReadPool.scheduleReapLocked()
 	largeReadPool.mu.Unlock()
@@ -223,7 +245,20 @@ func acquireLargeReadHandle(c *sftp.Client, target string) (entry *pooledReadHan
 	for _, ef := range evictedFiles {
 		_ = ef.Close()
 	}
-	return newEntry, opened, false, nil
+	return newEntry
+}
+
+func (entry *pooledReadHandle) rememberInfo(size, modTime int64) {
+	largeReadPool.mu.Lock()
+	entry.size, entry.modTime, entry.hasInfo = size, modTime, true
+	largeReadPool.mu.Unlock()
+}
+
+func (entry *pooledReadHandle) replaced(info os.FileInfo) bool {
+	largeReadPool.mu.Lock()
+	defer largeReadPool.mu.Unlock()
+	return entry.hasInfo && (info.Size() < entry.size ||
+		(info.Size() == entry.size && info.ModTime().UnixMilli() != entry.modTime))
 }
 
 func releaseLargeReadHandle(entry *pooledReadHandle, broken bool) {
@@ -794,20 +829,11 @@ func OpenFileSmart(c *sftp.Client, target string, editableLimitBytes int64, req 
 		return openEditableSmart(c, target, editableLimitBytes, explicitEnc, req.ForceBinary, likelyLog, started)
 	}
 
-	// Open pooled handle first; if mode resolves to "edit" in auto mode, we fetch full content and close/release cleanly.
-	entry, f, pooled, err := acquireLargeReadHandle(c, target)
+	entry, f, err := openLargeReadHandle(c, target)
 	if err != nil {
 		return SmartOpenFileResponse{}, err
 	}
 	info, statErr := statLargeHandle(c, f, target)
-	if statErr != nil && pooled {
-		releaseLargeReadHandle(entry, true)
-		entry, f, _, err = acquireLargeReadHandle(c, target)
-		if err != nil {
-			return SmartOpenFileResponse{}, err
-		}
-		info, statErr = statLargeHandle(c, f, target)
-	}
 	if statErr != nil {
 		releaseLargeReadHandle(entry, true)
 		return SmartOpenFileResponse{}, statErr
@@ -830,6 +856,7 @@ func OpenFileSmart(c *sftp.Client, target string, editableLimitBytes int64, req 
 		return res, editErr
 	}
 
+	entry.rememberInfo(fileSize, modTime)
 	if fileSize == 0 {
 		releaseLargeReadHandle(entry, false)
 		encOut := explicitEnc
@@ -1113,21 +1140,41 @@ func readLargeFileChunkAttempt(
 	skipStat bool,
 	started time.Time,
 ) (resp FileChunkResponse, retryWithStat bool, err error) {
-	entry, f, pooled, err := acquireLargeReadHandle(c, target)
+	var entry *pooledReadHandle
+	var f *sftp.File
+	var pooled bool
+	if (mode == "head" || mode == "tail") && !req.SkipStat {
+		entry, f, err = openLargeReadHandle(c, target)
+	} else {
+		entry, f, pooled, err = acquireLargeReadHandle(c, target)
+	}
 	if err != nil {
 		return FileChunkResponse{}, false, err
 	}
 
 	var fileSize int64
 	var modTime int64
+	var rotated bool
 
+	// Live tail follows the name, not the old descriptor after a rename.
+	// Known-size paging still skips metadata, and idle polls need just one stat.
+	followPath := pooled && !skipStat && mode == "offset" && (dir == "" || dir == "forward")
 	if skipStat {
 		fileSize = req.KnownFileSize
 	} else {
-		info, statErr := statLargeHandle(c, f, target)
-		if statErr != nil && pooled {
+		var info os.FileInfo
+		var statErr error
+		if followPath {
+			info, statErr = c.Stat(target)
+			if statErr == nil {
+				rotated = req.Offset > info.Size() || entry.replaced(info)
+			}
+		} else {
+			info, statErr = statLargeHandle(c, f, target)
+		}
+		if pooled && (statErr != nil || rotated) {
 			releaseLargeReadHandle(entry, true)
-			entry, f, _, err = acquireLargeReadHandle(c, target)
+			entry, f, err = openLargeReadHandle(c, target)
 			if err != nil {
 				return FileChunkResponse{}, false, err
 			}
@@ -1143,9 +1190,10 @@ func readLargeFileChunkAttempt(
 		}
 		fileSize = info.Size()
 		modTime = info.ModTime().UnixMilli()
+		entry.rememberInfo(fileSize, modTime)
 	}
 
-	rotated := mode == "offset" && req.Offset > fileSize
+	rotated = rotated || mode == "offset" && req.Offset > fileSize
 
 	if fileSize == 0 {
 		releaseLargeReadHandle(entry, false)
@@ -1327,14 +1375,14 @@ func readLargeFileChunkAttempt(
 	chunk, readErr := readAlignedChunk(f, target, fileSize, modTime, rawStart, rawEnd, alignHead, alignTail, rotated, explicitEnc, targetOffset, 0, -1, started)
 	if readErr != nil {
 		releaseLargeReadHandle(entry, true)
-		if pooled || skipStat {
-			return FileChunkResponse{}, true, readErr
+		if followPath && !rotated && errors.Is(readErr, io.ErrUnexpectedEOF) {
+			// The old descriptor can have a final suffix before EOF. Never
+			// append a partial range from it to the replacement file.
+			tail, _, err := readLargeFileChunkAttempt(c, target, req, "tail", dir, explicitEnc, win, false, started)
+			tail.Rotated = true
+			return tail, false, err
 		}
-		return FileChunkResponse{}, false, readErr
-	}
-	if skipStat && rawEnd > rawStart && chunk.BytesRead == 0 {
-		releaseLargeReadHandle(entry, true)
-		return FileChunkResponse{}, true, nil
+		return FileChunkResponse{}, skipStat, readErr
 	}
 	releaseLargeReadHandle(entry, false)
 	return chunk, false, nil
@@ -1366,6 +1414,14 @@ func readAlignedChunk(
 	rawBuf, err := readFileRangeAt(f, readFrom, readLen)
 	if err != nil {
 		return FileChunkResponse{}, err
+	}
+	// Check before trimming partial lines or multibyte characters. Only a
+	// short raw read indicates the advertised range no longer exists.
+	if len(rawBuf) < readLen {
+		return FileChunkResponse{}, io.ErrUnexpectedEOF
+	}
+	if exactAnchorOffset > 0 && rawBuf[exactAnchorOffset-readFrom-1] != '\n' {
+		return FileChunkResponse{}, ErrLineOffsetMismatch
 	}
 
 	var prevByte byte
@@ -1578,45 +1634,36 @@ func indexASCIIFold(haystack, needle []byte) int {
 	}
 	firstLo := lowerASCIIByte(needle[0])
 	firstHi := upperASCIIByte(needle[0])
-	limit := len(haystack) - nLen
-	pos := 0
-	if firstLo == firstHi {
-		for pos <= limit {
-			rel := bytes.IndexByte(haystack[pos:limit+1], firstLo)
-			if rel < 0 {
-				return -1
-			}
-			idx := pos + rel
-			if nLen == 1 || matchASCIIFoldBytes(haystack[idx+1:idx+nLen], needle[1:]) {
-				return idx
-			}
-			pos = idx + 1
+	last := lowerASCIIByte(needle[nLen-1])
+	starts := haystack[:len(haystack)-nLen+1]
+	// Each case advances independently. In particular, never rescan the suffix
+	// for a missing uppercase letter after every lowercase candidate.
+	next := func(start int, ch byte) int {
+		if i := bytes.IndexByte(starts[start:], ch); i >= 0 {
+			return start + i
 		}
-		return -1
+		return len(starts)
 	}
-
-	for pos <= limit {
-		window := haystack[pos : limit+1]
-		idxLo := bytes.IndexByte(window, firstLo)
-		idxHi := bytes.IndexByte(window, firstHi)
-		var rel int
-		switch {
-		case idxLo < 0 && idxHi < 0:
-			return -1
-		case idxLo < 0:
-			rel = idxHi
-		case idxHi < 0:
-			rel = idxLo
-		case idxLo < idxHi:
-			rel = idxLo
-		default:
-			rel = idxHi
+	lo, hi := next(0, firstLo), len(starts)
+	if firstHi != firstLo {
+		hi = next(0, firstHi)
+	}
+	for i := min(lo, hi); i < len(starts); {
+		if nLen == 1 || lowerASCIIByte(haystack[i+nLen-1]) == last &&
+			matchASCIIFoldBytes(haystack[i+1:i+nLen-1], needle[1:nLen-1]) {
+			return i
 		}
-		idx := pos + rel
-		if nLen == 1 || matchASCIIFoldBytes(haystack[idx+1:idx+nLen], needle[1:]) {
-			return idx
+		i++
+		if i < len(starts) && lowerASCIIByte(starts[i]) == firstLo {
+			continue
 		}
-		pos = idx + 1
+		if lo < i {
+			lo = next(i, firstLo)
+		}
+		if hi < i {
+			hi = next(i, firstHi)
+		}
+		i = min(lo, hi)
 	}
 	return -1
 }
@@ -2100,18 +2147,21 @@ func (l *streamLineLocator) Write(p []byte) (int, error) {
 // LocateLineOffsetStream scans the file over pkg/sftp's 64-request concurrent WriteTo pipeline
 // using vectorized newline counting to locate lineNumber with minimal allocations.
 func LocateLineOffsetStream(ctx context.Context, c *sftp.Client, target string, lineNumber int64) (resolvedLine int64, byteOffset int64, fileSize int64, modTime int64, err error) {
+	f, err := c.Open(target)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer f.Close()
+	return locateLineOffsetOnFile(ctx, c, f, target, lineNumber)
+}
+
+func locateLineOffsetOnFile(ctx context.Context, c *sftp.Client, f *sftp.File, target string, lineNumber int64) (resolvedLine int64, byteOffset int64, fileSize int64, modTime int64, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if lineNumber < 1 {
 		lineNumber = 1
 	}
-	f, err := c.Open(target)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	defer f.Close()
-
 	info, err := statLargeHandle(c, f, target)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -2154,19 +2204,11 @@ func ReadLargeFileChunkAtLineOffset(c *sftp.Client, target string, targetLineNum
 		targetByteOffset = 0
 	}
 
-	entry, f, pooled, err := acquireLargeReadHandle(c, target)
+	entry, f, err := openLargeReadHandle(c, target)
 	if err != nil {
 		return FileChunkResponse{}, err
 	}
 	info, statErr := statLargeHandle(c, f, target)
-	if statErr != nil && pooled {
-		releaseLargeReadHandle(entry, true)
-		entry, f, _, err = acquireLargeReadHandle(c, target)
-		if err != nil {
-			return FileChunkResponse{}, err
-		}
-		info, statErr = statLargeHandle(c, f, target)
-	}
 	if statErr != nil {
 		releaseLargeReadHandle(entry, true)
 		return FileChunkResponse{}, statErr
@@ -2177,6 +2219,7 @@ func ReadLargeFileChunkAtLineOffset(c *sftp.Client, target string, targetLineNum
 	}
 	fileSize := info.Size()
 	modTime := info.ModTime().UnixMilli()
+	entry.rememberInfo(fileSize, modTime)
 
 	if fileSize == 0 {
 		releaseLargeReadHandle(entry, false)
@@ -2211,18 +2254,8 @@ func ReadLargeFileChunkAtLineOffset(c *sftp.Client, target string, targetLineNum
 		return FileChunkResponse{}, ErrLineOffsetMismatch
 	}
 
-	if targetByteOffset > 0 {
-		peek, err := readFileRangeAt(f, targetByteOffset-1, 1)
-		if err != nil {
-			releaseLargeReadHandle(entry, true)
-			return FileChunkResponse{}, err
-		}
-		if len(peek) != 1 || peek[0] != '\n' {
-			releaseLargeReadHandle(entry, false)
-			return FileChunkResponse{}, ErrLineOffsetMismatch
-		}
-	}
-
+	// The window includes the previous byte. Validate the boundary in that
+	// same read instead of issuing a separate one-byte request.
 	rawStart, rawEnd := computeAroundWindow(targetByteOffset, win, fileSize)
 	chunk, readErr := readAlignedChunk(
 		f,
@@ -2256,11 +2289,22 @@ func JumpToLineStream(ctx context.Context, c *sftp.Client, target string, lineNu
 	}
 	win := int64(ClampWindowBytes(windowBytes))
 
-	resolvedLine, targetOffset, fileSize, modTime, err := LocateLineOffsetStream(ctx, c, target, lineNumber)
+	// WriteTo locks its file for the whole scan. Keep paging on its current
+	// descriptor until the scan has finished, then publish the new one.
+	previous := cachedLargeReadHandle(c, target)
+	f, err := c.Open(target)
 	if err != nil {
 		return FileChunkResponse{}, err
 	}
+	resolvedLine, targetOffset, fileSize, modTime, err := locateLineOffsetOnFile(ctx, c, f, target, lineNumber)
+	if err != nil {
+		_ = f.Close()
+		return FileChunkResponse{}, err
+	}
+	entry := cacheLargeReadHandle(c, target, f, previous)
+	entry.rememberInfo(fileSize, modTime)
 	if fileSize == 0 {
+		releaseLargeReadHandle(entry, false)
 		encOut := explicitEnc
 		if encOut == "" {
 			encOut = "utf-8"
@@ -2285,11 +2329,6 @@ func JumpToLineStream(ctx context.Context, c *sftp.Client, target string, lineNu
 			TargetByteOffset: 0,
 			TargetLineNumber: 1,
 		}, nil
-	}
-
-	entry, f, _, err := acquireLargeReadHandle(c, target)
-	if err != nil {
-		return FileChunkResponse{}, err
 	}
 
 	rawStart, rawEnd := computeAroundWindow(targetOffset, win, fileSize)

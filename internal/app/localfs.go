@@ -2,6 +2,7 @@ package app
 
 import (
 	"arcssh/internal/model"
+	fileops "arcssh/internal/sftp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -28,8 +29,8 @@ func (a *App) LocalFsRoots() ([]model.LocalFsEntry, error) {
 
 // LocalFsList lists entries in a local directory for the dual-pane SFTP workspace.
 func (a *App) LocalFsList(dir string, showHidden bool) ([]model.LocalFsEntry, error) {
-	target := strings.TrimSpace(dir)
-	if target == "" {
+	target := dir
+	if strings.TrimSpace(dir) == "" {
 		var err error
 		target, err = a.LocalFsHomeDir()
 		if err != nil {
@@ -37,58 +38,83 @@ func (a *App) LocalFsList(dir string, showHidden bool) ([]model.LocalFsEntry, er
 		}
 	}
 	target = filepath.Clean(target)
-	dirEntries, err := os.ReadDir(target)
+	folder, err := os.Open(target)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]model.LocalFsEntry, 0, len(dirEntries))
-	for _, item := range dirEntries {
+	// ReadDir on a handle avoids sorting everything before the directories-first sort.
+	items, err := folder.ReadDir(-1)
+	folder.Close()
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		info                      os.FileInfo
+		nameKey, path, linkTarget string
+		size                      int64
+		isDir, hidden             bool
+	}
+	rows := make([]row, 0, len(items))
+	for _, item := range items {
 		name := item.Name()
-		full := filepath.Join(target, name)
-		hidden := isLocalHidden(name, full)
-		if !showHidden && hidden {
+		hidden := strings.HasPrefix(name, ".")
+		if hidden && !showHidden {
 			continue
 		}
-		info, infoErr := item.Info()
-		if infoErr != nil {
+		info, err := item.Info()
+		if err != nil {
 			continue
 		}
-		isLink := item.Type()&os.ModeSymlink != 0
-		isDir := item.IsDir()
-		linkTarget := ""
-		size := info.Size()
-		if isLink {
-			if lt, lErr := os.Readlink(full); lErr == nil {
-				linkTarget = lt
-			}
-			if resolved, sErr := os.Stat(full); sErr == nil {
-				isDir = resolved.IsDir()
-				if !isDir {
-					size = resolved.Size()
+		hidden = hidden || hasLocalHiddenAttribute(info)
+		if hidden && !showHidden {
+			continue
+		}
+		r := row{
+			info:    info,
+			nameKey: strings.ToLower(name),
+			path:    filepath.Join(target, name),
+			size:    info.Size(),
+			isDir:   item.IsDir(),
+			hidden:  hidden,
+		}
+		if item.Type()&os.ModeSymlink != 0 {
+			r.linkTarget, _ = os.Readlink(r.path)
+			if resolved, err := os.Stat(r.path); err == nil {
+				r.isDir = resolved.IsDir()
+				if !r.isDir {
+					r.size = resolved.Size()
 				}
 			}
 		}
-		result = append(result, model.LocalFsEntry{
-			Name:       name,
-			Path:       full,
-			IsDir:      isDir,
-			IsSymlink:  isLink,
-			LinkTarget: linkTarget,
-			Size:       size,
-			Mode:       info.Mode().String(),
-			ModTime:    info.ModTime().UnixMilli(),
-			IsHidden:   hidden,
-		})
+		rows = append(rows, r)
 	}
-	slices.SortFunc(result, func(a, b model.LocalFsEntry) int {
-		if a.IsDir != b.IsDir {
-			if a.IsDir {
+	slices.SortFunc(rows, func(a, b row) int {
+		if a.isDir != b.isDir {
+			if a.isDir {
 				return -1
 			}
 			return 1
 		}
-		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		if order := strings.Compare(a.nameKey, b.nameKey); order != 0 {
+			return order
+		}
+		return strings.Compare(a.info.Name(), b.info.Name())
 	})
+	result := make([]model.LocalFsEntry, len(rows))
+	for i, r := range rows {
+		info := r.info
+		result[i] = model.LocalFsEntry{
+			Name:       info.Name(),
+			Path:       r.path,
+			IsDir:      r.isDir,
+			IsSymlink:  info.Mode()&os.ModeSymlink != 0,
+			LinkTarget: r.linkTarget,
+			Size:       r.size,
+			Mode:       info.Mode().String(),
+			ModTime:    info.ModTime().UnixMilli(),
+			IsHidden:   r.hidden,
+		}
+	}
 	return result, nil
 }
 
@@ -101,17 +127,26 @@ func (a *App) LocalFsMkdir(target string) error {
 }
 
 func (a *App) LocalFsRename(oldPath, newPath string) error {
-	oldClean := filepath.Clean(strings.TrimSpace(oldPath))
-	newClean := filepath.Clean(strings.TrimSpace(newPath))
-	if oldClean == "" || newClean == "" {
+	oldClean := filepath.Clean(oldPath)
+	newClean := filepath.Clean(newPath)
+	if strings.TrimSpace(oldPath) == "" || strings.TrimSpace(newPath) == "" || oldClean == "." || newClean == "." {
 		return errors.New("old and new local paths are required")
 	}
-	return os.Rename(oldClean, newClean)
+	if oldClean == newClean {
+		_, err := os.Lstat(oldClean)
+		return err
+	}
+	err := fileops.RenameLocalNoReplace(oldClean, newClean)
+	if errors.Is(err, os.ErrExist) {
+		return errors.New("同名文件或文件夹已存在，请换个名称")
+	}
+	return err
 }
 
 func (a *App) LocalFsDelete(target string) error {
-	clean := filepath.Clean(strings.TrimSpace(target))
-	if clean == "" || clean == "." || clean == "/" || (len(clean) <= 3 && strings.HasSuffix(clean, `:\`)) {
+	// Keep the exact directory entry name, including any trailing spaces on Unix.
+	clean := filepath.Clean(target)
+	if strings.TrimSpace(target) == "" || filepath.Dir(clean) == clean || clean == ".." {
 		return errors.New("cannot delete root or empty local path")
 	}
 	return os.RemoveAll(clean)

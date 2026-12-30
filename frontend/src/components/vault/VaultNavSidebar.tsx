@@ -7,7 +7,6 @@ import {
 } from 'react'
 import { toast } from 'sonner'
 import { useShallow } from 'zustand/react/shallow'
-import { backendApi } from '@/api/backend'
 import {
   ArrowUpDown,
   ChevronDown,
@@ -54,7 +53,7 @@ import { useServicesStore } from '@/stores/servicesStore'
 import { useSessionsStore } from '@/stores/sessionsStore'
 import { useTelemetryStore } from '@/stores/telemetryStore'
 import { useUiStore, type GlobalActiveView } from '@/stores/uiStore'
-import type { Group, HostSummary } from '@/types/arcssh'
+import type { Group } from '@/types/arcssh'
 
 export const VAULT_HOST_DRAG_MIME = 'application/x-arcssh-host-ids'
 const SIDEBAR_DEFAULT_PX = 212
@@ -89,40 +88,22 @@ function MoonGlyph({ className }: { className?: string }) {
   )
 }
 
-/** 共享主机移动分组辅助：被左侧统一导航栏与主机清单页面共同调用 */
 export async function moveHostsToGroupShared(
   hostIds: string[],
-  targetGroupId: string
-): Promise<void> {
+  targetGroupId: string,
+  isZh: boolean
+): Promise<boolean> {
   const state = useHostsStore.getState()
-  const targets = hostIds
-    .map((id) => state.hosts.find((h) => h.id === id))
-    .filter((h): h is HostSummary => Boolean(h && h.groupId !== targetGroupId))
-  if (targets.length === 0) return
-
-  const targetGroupName =
-    targetGroupId === ''
-      ? '未分组'
-      : state.groups.find((g) => g.id === targetGroupId)?.name ?? '目标分组'
-
-  let moved = 0
-  for (const item of targets) {
-    try {
-      const fullCfg = await backendApi.getHostForEdit(item.id)
-      await state.saveHost({ ...fullCfg, groupId: targetGroupId })
-      moved += 1
-    } catch (err) {
-      toast.error(
-        `移动「${item.name}」失败：${err instanceof Error ? err.message : String(err)}`
-      )
+  try {
+    const moved = await state.moveHostsToGroup(hostIds, targetGroupId)
+    if (moved.length > 0) {
+      const name = state.groups.find((g) => g.id === targetGroupId)?.name ?? (isZh ? '未分组' : 'Ungrouped')
+      toast.success(isZh ? `已将 ${moved.length} 台主机移至「${name}」` : `Moved ${moved.length} to “${name}”`)
     }
-  }
-  if (moved > 0) {
-    toast.success(
-      moved === 1
-        ? `已将「${targets[0].name}」归入「${targetGroupName}」`
-        : `已将 ${moved} 台主机归入「${targetGroupName}」`
-    )
+    return true
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err))
+    return false
   }
 }
 
@@ -363,13 +344,14 @@ export const VaultNavSidebar = memo(function VaultNavSidebar({
       if (Array.isArray(ids) && ids.length > 0) {
         void moveHostsToGroupShared(
           ids.filter((x): x is string => typeof x === 'string'),
-          targetGroupId
+          targetGroupId,
+          isZh
         )
       }
     } catch {
       // 忽略非法拖拽数据
     }
-  }, [])
+  }, [isZh])
 
   const openCreateGroupDialog = useCallback((parent: Group | null = null) => {
     setEditingGroup(null)

@@ -482,23 +482,14 @@ func parseWindowsFromParts(parts map[string]string, now time.Time, previous samp
 		parseWindowsTopProcs(procsText, &result)
 	}
 
-	if !valid && !next.hasTotal && len(next.cpuCores) == 0 && len(next.cpuExtras) == 0 && len(result.CPUCores) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && !next.network {
+	if !valid && !next.hasTotal && len(next.cpuCores) == 0 && len(next.cpuExtras) == 0 && len(result.CPUCores) == 0 && result.MemTotalBytes == 0 && len(result.Disks) == 0 && len(next.network) == 0 {
 		return result, next, hasStatic, hasDisk, fmt.Errorf("no usable windows monitor counters")
 	}
 	return result, next, hasStatic, hasDisk, nil
 }
 
-func clampPercent(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-		return 0
-	}
-	if v > 100 {
-		return 100
-	}
-	return v
-}
-
 func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.MonitorSnapshot, next *sample, previous sample) {
+	result.CPUTotalPercent = math.NaN()
 	var extraKeys []string
 	extraVals := make(map[string]float64)
 
@@ -521,7 +512,7 @@ func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.
 		if strings.EqualFold(name, "_Total") {
 			next.hasTotal = true
 			next.cpuTotal = cur
-			result.CPUTotalPercent = clampPercent(cpuDeltaPercent(cur, previous.cpuTotal, previous.hasTotal))
+			result.CPUTotalPercent = cpuDeltaPercent(cur, previous.cpuTotal, previous.hasTotal)
 			continue
 		}
 		if idx, validIdx := parseUintASCII(name); validIdx && idx < 4096 {
@@ -530,7 +521,7 @@ func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.
 				next.cpuCores = append(next.cpuCores, counters{})
 			}
 			for len(result.CPUCores) <= coreIdx {
-				result.CPUCores = append(result.CPUCores, 0)
+				result.CPUCores = append(result.CPUCores, math.NaN())
 			}
 			next.cpuCores[coreIdx] = cur
 			var prev counters
@@ -538,7 +529,7 @@ func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.
 			if hasPrev {
 				prev = previous.cpuCores[coreIdx]
 			}
-			result.CPUCores[coreIdx] = clampPercent(cpuDeltaPercent(cur, prev, hasPrev))
+			result.CPUCores[coreIdx] = cpuDeltaPercent(cur, prev, hasPrev)
 			continue
 		}
 
@@ -548,7 +539,7 @@ func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.
 		next.cpuExtras[name] = cur
 		prev, hasPrev := previous.cpuExtras[name]
 		extraKeys = append(extraKeys, name)
-		extraVals[name] = clampPercent(cpuDeltaPercent(cur, prev, hasPrev))
+		extraVals[name] = cpuDeltaPercent(cur, prev, hasPrev)
 	}
 
 	if len(extraKeys) > 0 {
@@ -558,27 +549,21 @@ func parseWindowsCPU(input string, ncpu int, fallbackLoad string, result *model.
 		}
 	}
 
-	if len(result.CPUCores) == 0 && strings.TrimSpace(fallbackLoad) != "" {
+	if math.IsNaN(result.CPUTotalPercent) && strings.TrimSpace(fallbackLoad) != "" {
 		if v, ok := parseFloatLoose(fallbackLoad); ok {
-			pct := clampPercent(v)
-			result.CPUTotalPercent = pct
-			if ncpu > 0 {
-				result.CPUCores = make([]float64, ncpu)
-				for i := range result.CPUCores {
-					result.CPUCores[i] = pct
-				}
-			}
+			result.CPUTotalPercent = v
 		}
 	}
 
 	if ncpu > 0 {
-		if len(result.CPUCores) < ncpu {
-			pad := make([]float64, ncpu-len(result.CPUCores))
-			result.CPUCores = append(result.CPUCores, pad...)
-		} else if len(result.CPUCores) > ncpu {
+		for len(result.CPUCores) < ncpu {
+			result.CPUCores = append(result.CPUCores, math.NaN())
+		}
+		if len(result.CPUCores) > ncpu {
 			result.CPUCores = result.CPUCores[:ncpu]
 		}
 	}
+	normalizeCPU(result)
 }
 
 func parseWindowsMemory(input string, result *model.MonitorSnapshot) {
@@ -647,19 +632,9 @@ func parseWindowsNetwork(input string, result *model.MonitorSnapshot, next *samp
 		if !ok1 || !ok2 {
 			continue
 		}
-		next.network = true
-		next.rx += rx
-		next.tx += tx
+		next.network = append(next.network, nicCounters{strings.Clone(name), rx, tx})
 	}
-	result.NetRxTotalBytes, result.NetTxTotalBytes = next.rx, next.tx
-	if seconds := next.at.Sub(previous.at).Seconds(); previous.network && next.network && seconds > 0 {
-		if next.rx >= previous.rx {
-			result.NetRxBytesPerSec = float64(next.rx-previous.rx) / seconds
-		}
-		if next.tx >= previous.tx {
-			result.NetTxBytesPerSec = float64(next.tx-previous.tx) / seconds
-		}
-	}
+	updateNetwork(result, next, previous)
 }
 
 func parseWindowsDisks(input string, result *model.MonitorSnapshot) {

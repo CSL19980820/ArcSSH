@@ -4,6 +4,7 @@ package main
 
 import (
 	"arcssh/internal/buildinfo"
+	"arcssh/internal/paths"
 	"arcssh/internal/platform"
 	"context"
 	"encoding/json"
@@ -73,7 +74,7 @@ func isSystemLightTheme() (bool, bool) {
 	return false, false
 }
 
-func applyPlatformOptions(appOpts *options.App, _ bootAppearance, icon []byte) {
+func applyPlatformOptions(appOpts *options.App, _ bootAppearance, icon []byte, _ paths.Resolution) {
 	appOpts.Frameless = false
 	appOpts.Linux = &linux.Options{
 		Icon:             icon,

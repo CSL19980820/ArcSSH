@@ -1,7 +1,7 @@
 import React, { type CSSProperties, useEffect, useRef, useState } from 'react'
 import {
+  Check,
   ChevronRight,
-  Copy,
   Download,
   File,
   FileArchive,
@@ -81,8 +81,6 @@ const ICON_LOADING_SPINNER = <Loader2 className="size-3 animate-spin text-info" 
 const ICON_MORE_SM = <MoreHorizontal className="size-3.5" />
 const ICON_MORE_LG = <MoreHorizontal className="size-4" />
 const ICON_QUICK_TERM = <Terminal className="size-3.5" />
-const ICON_QUICK_COPY = <Copy className="size-3.5" />
-const ICON_QUICK_CODE = <FileCode2 className="size-3.5" />
 const ICON_QUICK_DL = <Download className="size-3.5" />
 
 const TREE_GUIDE_BG =
@@ -106,7 +104,10 @@ function hasExecutableBit(permOctal?: string, mode?: string): boolean {
   return /^[0-7]{3,4}$/.test(cleaned) && (Number.parseInt(cleaned, 8) & 0o111) !== 0
 }
 
-function renderEntryIcon(entry: SftpEntry, expanded: boolean): React.ReactNode {
+export function renderEntryIcon(
+  entry: Pick<SftpEntry, 'name' | 'isDir'> & Partial<Pick<SftpEntry, 'permOctal' | 'mode' | 'isSymlink'>>,
+  expanded = false
+): React.ReactNode {
   let baseIcon: React.ReactNode
   if (entry.isDir) {
     baseIcon = expanded ? ICON_FOLDER_OPEN : ICON_FOLDER
@@ -219,6 +220,7 @@ export const SftpTreePlaceholderRow = React.memo(function SftpTreePlaceholderRow
 })
 
 export interface SftpEntryRowProps {
+  index: number
   sessionId: string
   entry: SftpEntry
   depth: number
@@ -227,6 +229,7 @@ export interface SftpEntryRowProps {
   startY: number
   isBottom: boolean
   isMobile: boolean
+  touchActions: boolean
   effectiveViewMode: 'tree' | 'list'
   isSelected: boolean
   isEditingActive: boolean
@@ -236,19 +239,14 @@ export interface SftpEntryRowProps {
   onDragOverFlag: (over: boolean) => void
   onDropHoverDir: (dir: string | null) => void
   onPaneDrop: (e: React.DragEvent, targetDir: string) => void
-  onClick: (e: React.MouseEvent, entry: SftpEntry) => void
+  onClick: (e: React.MouseEvent, entry: SftpEntry, index: number) => void
   onDoubleClick: (entry: SftpEntry) => void
   onContextMenu: (e: React.MouseEvent, entry: SftpEntry) => void
   onToggleExpand: (entry: SftpEntry) => void
   onCdTerminal: (path: string) => void
-  onCopyPath: (path: string) => void
-  onOpenEditor: (entry: SftpEntry) => void
   onDownload: (entry: SftpEntry) => void
   onOpenContextMenuAtButton: (rect: DOMRect, entry: SftpEntry) => void
   isMenuOpen?: boolean
-  onHoverContextMenuEnter?: (el: HTMLElement, entry: SftpEntry) => void
-  onHoverContextMenuLeave?: () => void
-  onClickContextMenuAtButton?: (el: HTMLElement, entry: SftpEntry) => void
   onHoverPrefetchDir: (dirPath: string) => void
 }
 
@@ -262,6 +260,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
     startY,
     isBottom,
     isMobile,
+    touchActions,
     effectiveViewMode,
     isSelected,
     isEditingActive,
@@ -304,6 +303,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
 
   const dragHandlers = {
     draggable: true,
+    'data-sftp-selected': isSelected || undefined,
     'data-sftp-drop-session': entry.isDir ? sessionId : undefined,
     'data-sftp-drop-dir': entry.isDir ? entry.path : undefined,
     onDragStart: (e: React.DragEvent) => {
@@ -351,67 +351,75 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
   const nameTitle =
     entry.isSymlink && entry.linkTarget ? `${entry.name} → ${entry.linkTarget}` : entry.name
 
-  const renderQuickActions = (compactBtnCls: string) =>
-    entry.isDir ? (
-      <>
-        <button
-          type="button"
-          title="在终端打开此目录"
-          aria-label={`在终端打开目录 ${entry.name}`}
-          className={compactBtnCls}
-          onClick={() => props.onCdTerminal(entry.rawPath ?? entry.path)}
-        >
-          {ICON_QUICK_TERM}
-        </button>
-        <button
-          type="button"
-          title="复制完整路径"
-          aria-label={`复制 ${entry.name} 的完整路径`}
-          className={compactBtnCls}
-          onClick={() => props.onCopyPath(entry.path)}
-        >
-          {ICON_QUICK_COPY}
-        </button>
-      </>
-    ) : (
-      <>
-        <button
-          type="button"
-          title="编辑文件"
-          aria-label={`编辑文件 ${entry.name}`}
-          className={compactBtnCls}
-          onClick={() => props.onOpenEditor(entry)}
-        >
-          {ICON_QUICK_CODE}
-        </button>
-        <button
-          type="button"
-          title="下载文件"
-          aria-label={`下载文件 ${entry.name}`}
-          className={compactBtnCls}
-          onClick={() => props.onDownload(entry)}
-        >
-          {ICON_QUICK_DL}
-        </button>
-      </>
-    )
+  // 同名前缀的日志和备份常靠最后的序号与扩展名区分。
+  const suffix = !entry.isDir && entry.name.match(/(?:[-_.]?[0-9]{1,6})?\.[a-zA-Z0-9]{1,8}$/)?.[0]
+  const displayName = suffix && suffix.length < entry.name.length ? (
+    <span className="flex min-w-0">
+      <span className="truncate">{entry.name.slice(0, -suffix.length)}</span>
+      <span className="max-w-full shrink-0 truncate">{suffix}</span>
+    </span>
+  ) : entry.name
+
+  const renderQuickAction = () => (
+    <button
+      type="button"
+      title={entry.isDir ? '在终端打开此目录' : '下载文件'}
+      aria-label={`${entry.isDir ? '在终端打开目录' : '下载文件'} ${entry.name}`}
+      className={cn(
+        'items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40',
+        isBottom
+          ? 'pointer-events-none inline-flex size-6 opacity-0 group-hover/row:pointer-events-auto group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100'
+          : 'hidden size-5 group-hover/row:inline-flex group-focus-within/row:inline-flex'
+      )}
+      onClick={() => {
+        if (entry.isDir) props.onCdTerminal(entry.rawPath ?? entry.path)
+        else props.onDownload(entry)
+      }}
+    >
+      {entry.isDir ? ICON_QUICK_TERM : ICON_QUICK_DL}
+    </button>
+  )
+  const menuButton = (
+    <Button
+      variant="ghost"
+      size={isMobile ? 'icon-lg' : touchActions ? 'icon-md' : 'icon-xs'}
+      data-sftp-menu-trigger={entry.path}
+      aria-label={`更多操作 ${entry.name}`}
+      aria-haspopup="menu"
+      aria-expanded={props.isMenuOpen}
+      className={cn(
+        !isBottom && !touchActions && 'size-5',
+        props.isMenuOpen && 'bg-hover text-foreground'
+      )}
+      onClick={(e) => props.onOpenContextMenuAtButton(e.currentTarget.getBoundingClientRect(), entry)}
+    >
+      {touchActions ? ICON_MORE_LG : ICON_MORE_SM}
+    </Button>
+  )
+
+  const entryIcon = isSelected ? (
+    <span className="relative inline-flex shrink-0">
+      {renderEntryIcon(entry, expanded)}
+      <Check aria-hidden="true" className="absolute -right-1 -bottom-0.5 size-2.5 rounded-full bg-brand p-px text-white" />
+    </span>
+  ) : renderEntryIcon(entry, expanded)
 
   const bottomStateBg = isDropHovered
     ? 'bg-[color-mix(in_srgb,var(--foreground)_12%,var(--surface-1))]'
     : isHighlighted
       ? 'bg-[color-mix(in_srgb,var(--status-info-fg)_12%,var(--surface-1))]'
-      : isSelected || isEditingActive
-        ? 'bg-[color-mix(in_srgb,var(--foreground)_8.5%,var(--surface-1))]'
+      : isSelected
+        ? 'bg-[color-mix(in_srgb,var(--brand)_12%,var(--surface-1))]'
         : 'bg-surface-1'
 
   const bottomHoverBg =
-    !isDropHovered && !isHighlighted && !isSelected && !isEditingActive
+    !isDropHovered && !isHighlighted && !isSelected
       ? 'hover:bg-[var(--row-hover-solid)]'
       : ''
 
   const bottomStickyHoverBg =
-    !isDropHovered && !isHighlighted && !isSelected && !isEditingActive
-      ? 'group-hover:bg-[var(--row-hover-solid)]'
+    !isDropHovered && !isHighlighted && !isSelected
+      ? 'group-hover/row:bg-[var(--row-hover-solid)]'
       : ''
 
   if (isBottom) {
@@ -421,7 +429,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
         {...dragHandlers}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={clearHoverTimer}
-        onClick={(e) => props.onClick(e, entry)}
+        onClick={(e) => props.onClick(e, entry, props.index)}
         onDoubleClick={() => props.onDoubleClick(entry)}
         onContextMenu={(e) => props.onContextMenu(e, entry)}
         className="arc-row-contain px-1.5"
@@ -429,26 +437,26 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
         <div
           style={{
             gridTemplateColumns:
-              'var(--sftp-bottom-cols, minmax(160px, 1fr) 76px 124px 64px 88px)'
+              'var(--sftp-bottom-cols, minmax(160px, 1fr) 76px 124px 64px 56px)'
           }}
           className={cn(
-            'group grid h-full w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 text-base whitespace-nowrap text-foreground transition-[background-color,color] duration-150',
+            'group/row grid h-full w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 text-base whitespace-nowrap text-foreground transition-[background-color,color] duration-150',
             bottomStateBg,
             bottomHoverBg,
             isHiddenItem && !isSelected && !isHighlighted && 'opacity-70 hover:opacity-100'
           )}
         >
           <div className="flex min-w-0 items-center justify-start gap-1.5 text-left">
-            {renderEntryIcon(entry, expanded)}
+            {entryIcon}
             <span
               className={cn(
                 'min-w-0 truncate',
-                isEditingActive && 'font-medium',
+                isEditingActive && 'font-semibold text-info',
                 entry.isSymlink && entry.linkTarget ? 'max-w-[68%] shrink' : 'flex-1'
               )}
               title={nameTitle}
             >
-              {entry.name}
+              {displayName}
             </span>
             {entry.isSymlink && entry.linkTarget && (
               <span className="min-w-0 flex-1 truncate font-mono text-xs text-subtle-foreground">
@@ -469,42 +477,15 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
 
           <div
             className={cn(
-              'sticky right-0 flex h-full items-center justify-center rounded-r-md transition-[background-color] duration-150',
+              'sticky right-0 flex h-full items-center justify-end gap-0.5 rounded-r-md pr-0.5 transition-[background-color] duration-150',
               bottomStateBg,
               bottomStickyHoverBg
             )}
             onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-center gap-0.5">
-              {renderQuickActions(
-                'inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40'
-              )}
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                data-sftp-menu-trigger={entry.path}
-                aria-label={`更多操作 ${entry.name}`}
-                aria-expanded={props.isMenuOpen}
-                className={cn(props.isMenuOpen && 'bg-hover text-foreground')}
-                onPointerEnter={(e) => {
-                  if (e.pointerType !== 'mouse') return
-                  props.onHoverContextMenuEnter?.(e.currentTarget, entry)
-                }}
-                onPointerLeave={(e) => {
-                  if (e.pointerType !== 'mouse') return
-                  props.onHoverContextMenuLeave?.()
-                }}
-                onClick={(e) => {
-                  if (props.onClickContextMenuAtButton) {
-                    props.onClickContextMenuAtButton(e.currentTarget, entry)
-                    return
-                  }
-                  props.onOpenContextMenuAtButton(e.currentTarget.getBoundingClientRect(), entry)
-                }}
-              >
-                {ICON_MORE_SM}
-              </Button>
-            </div>
+            {renderQuickAction()}
+            {menuButton}
           </div>
         </div>
       </div>
@@ -524,7 +505,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
       onFocus={() => {
         if (!isMobile && !actionsMounted) setActionsMounted(true)
       }}
-      onClick={(e) => props.onClick(e, entry)}
+      onClick={(e) => props.onClick(e, entry, props.index)}
       onDoubleClick={() => props.onDoubleClick(entry)}
       onContextMenu={(e) => props.onContextMenu(e, entry)}
       className="arc-row-contain px-1.5"
@@ -537,46 +518,49 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
             ? 'bg-brand/15 text-foreground ring-1 ring-brand/45'
             : isHighlighted
               ? 'bg-[var(--status-info-bg)] text-foreground'
-              : isSelected || isEditingActive
-                ? 'bg-selected font-medium text-foreground'
+              : isSelected
+                ? 'bg-brand/10 font-medium text-foreground'
                 : 'text-foreground/92 hover:bg-hover hover:text-foreground',
           isHiddenItem && !isSelected && !isHighlighted && 'opacity-65 hover:opacity-100'
         )}
       >
         {effectiveViewMode === 'tree' && (
-          <span
-            role={entry.isDir ? 'button' : undefined}
-            className={cn(
-              'flex w-3.5 shrink-0 items-center justify-center text-subtle-foreground transition-colors',
-              entry.isDir && 'cursor-pointer hover:text-foreground'
-            )}
-            onClick={(e) => {
-              if (!entry.isDir && !entry.isSymlink) return
-              e.stopPropagation()
-              props.onToggleExpand(entry)
-            }}
-          >
-            {entry.isDir
-              ? isLoadingChildren
-                ? ICON_LOADING_SPINNER
-                : expanded
-                  ? ICON_CHEVRON_EXPANDED
-                  : ICON_CHEVRON
-              : null}
-          </span>
+          entry.isDir ? (
+            <button
+              type="button"
+              aria-label={`${expanded ? '收起' : '展开'}目录 ${entry.name}`}
+              aria-expanded={expanded}
+              className="flex h-full w-3.5 shrink-0 items-center justify-center rounded-sm text-subtle-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand"
+              onClick={(e) => {
+                e.stopPropagation()
+                props.onToggleExpand(entry)
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              {isLoadingChildren ? ICON_LOADING_SPINNER : expanded ? ICON_CHEVRON_EXPANDED : ICON_CHEVRON}
+            </button>
+          ) : (
+            <span
+              className="w-3.5 shrink-0"
+              onClick={entry.isSymlink && !entry.linkTarget ? (e) => {
+                e.stopPropagation()
+                props.onToggleExpand(entry)
+              } : undefined}
+            />
+          )
         )}
 
-        {renderEntryIcon(entry, expanded)}
+        {entryIcon}
 
         <span
           className={cn(
             'min-w-0 truncate',
-            isEditingActive && 'font-medium',
+            isEditingActive && 'font-semibold text-info',
             entry.isSymlink && entry.linkTarget ? 'max-w-[65%] shrink' : 'flex-1'
           )}
           title={nameTitle}
         >
-          {entry.name}
+          {displayName}
         </span>
 
         {isDropHovered ? (
@@ -595,7 +579,7 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
         ) : !entry.isDir ? (
           <span
             className={cn(
-              'ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle-foreground tabular-nums',
+              'ml-auto hidden shrink-0 items-center gap-2 font-mono text-[11px] text-subtle-foreground tabular-nums @min-[230px]/files:flex',
               !isMobile && 'group-hover/row:hidden group-focus-within/row:hidden'
             )}
           >
@@ -605,37 +589,24 @@ export const SftpEntryRow = React.memo(function SftpEntryRow(props: SftpEntryRow
             <span className="min-w-[44px] text-right">{formatFileSize(entry.size)}</span>
           </span>
         ) : effectiveViewMode === 'list' && !isMobile && entry.permOctal ? (
-          <span className="ml-auto w-8 shrink-0 text-right font-mono text-[11px] text-subtle-foreground tabular-nums group-hover/row:hidden group-focus-within/row:hidden">
+          <span className="ml-auto hidden w-8 shrink-0 text-right font-mono text-[11px] @min-[230px]/files:block text-subtle-foreground tabular-nums group-hover/row:hidden group-focus-within/row:hidden">
             {entry.permOctal}
           </span>
         ) : null}
 
-        {!isMobile && !isDropHovered && actionsMounted && (
+        {(!isDropHovered || touchActions) && (
           <div
-            className="ml-auto hidden shrink-0 items-center gap-0.5 group-hover/row:inline-flex group-focus-within/row:inline-flex"
+            className={cn(
+              'ml-auto inline-flex shrink-0 items-center gap-0.5',
+              !touchActions &&
+                'pointer-events-none absolute right-2 opacity-0 group-hover/row:pointer-events-auto group-hover/row:static group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:static group-focus-within/row:opacity-100'
+            )}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
           >
-            {renderQuickActions(
-              'inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-[background-color,color] duration-150 hover:bg-selected hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40'
-            )}
+            {!isMobile && !isDropHovered && actionsMounted && renderQuickAction()}
+            {menuButton}
           </div>
-        )}
-
-        {isMobile && (
-          <Button
-            variant="ghost"
-            size="icon-lg"
-            title="更多操作"
-            aria-label={`更多操作 ${entry.name}`}
-            className={!isDropHovered && entry.isDir ? 'ml-auto' : undefined}
-            onClick={(e) => {
-              e.stopPropagation()
-              props.onOpenContextMenuAtButton(e.currentTarget.getBoundingClientRect(), entry)
-            }}
-          >
-            {ICON_MORE_LG}
-          </Button>
         )}
       </div>
     </div>

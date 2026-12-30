@@ -30,23 +30,6 @@ type persistedKeychain struct {
 }
 
 func (s *Store) initVaultExtensions() error {
-	s.tombstones = make(map[string]int64)
-	tombPath := filepath.Join(s.dir, tombstonesFileName)
-	if tombData, err := os.ReadFile(tombPath); err == nil {
-		if jsonErr := json.Unmarshal(tombData, &s.tombstones); jsonErr != nil {
-			if kept, kErr := quarantineCorruptFile(tombPath); kErr == nil && kept != "" {
-				s.keptCorrupt = append(s.keptCorrupt, kept)
-			}
-			s.tombstones = make(map[string]int64)
-		}
-	}
-	if s.tombstones == nil {
-		s.tombstones = make(map[string]int64)
-	}
-	if pruned := syncpkg.PruneTombstoneMap(s.tombstones, time.Now().UnixMilli(), syncpkg.DefaultTombstoneRetention); pruned > 0 && !s.formatReadOnly {
-		_ = writeJSON(tombPath, s.tombstones)
-	}
-
 	var kc persistedKeychain
 	if err := s.readObjectFile(filepath.Join(s.dir, keychainFileName), &kc, map[string]any{
 		"keys":          model.CredentialKey{},
@@ -87,6 +70,23 @@ func (s *Store) initVaultExtensions() error {
 	if s.syncConfig.Provider == "" {
 		s.syncConfig.Provider = "none"
 	}
+
+	// 先查完各文件的格式，避免给需要新版程序打开的只读库补写标记。
+	s.tombstones = make(map[string]int64)
+	s.tombUnread = !s.readTombstonesLocked()
+	now := time.Now().UnixMilli()
+	pruned := syncpkg.PruneTombstoneMap(s.tombstones, now, syncpkg.DefaultTombstoneRetention)
+	syncpkg.PruneTombstoneMap(s.vault.PendingDeletes, now, syncpkg.DefaultTombstoneRetention)
+	for key, deletedAt := range s.vault.PendingDeletes {
+		if s.tombstones[key] >= deletedAt {
+			delete(s.vault.PendingDeletes, key)
+			continue
+		}
+		s.tombstones[key] = deletedAt
+	}
+	if !s.tombUnread && (pruned > 0 || len(s.vault.PendingDeletes) > 0) {
+		s.saveTombstonesLocked()
+	}
 	return nil
 }
 
@@ -98,15 +98,62 @@ func (s *Store) saveKeychainLocked(keys []model.CredentialKey, ids []model.Ident
 	}, []string{"keys", "identities", "proxyProfiles"})
 }
 
+func (s *Store) readTombstonesLocked() bool {
+	path := filepath.Join(s.dir, tombstonesFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	var disk map[string]int64
+	if err := json.Unmarshal(data, &disk); err != nil {
+		if s.checkWritableLocked() != nil {
+			return false
+		}
+		kept, err := quarantineCorruptFile(path)
+		if err != nil {
+			return false
+		}
+		if kept != "" {
+			s.keptCorrupt = append(s.keptCorrupt, kept)
+		}
+		return true
+	}
+	if len(s.tombstones) == 0 && disk != nil {
+		s.tombstones = disk
+		return true
+	}
+	for key, ts := range disk {
+		if existing, ok := s.tombstones[key]; !ok || ts > existing {
+			s.tombstones[key] = ts
+		}
+	}
+	return true
+}
+
+func (s *Store) saveTombstonesLocked() {
+	if s.checkWritableLocked() != nil {
+		return
+	}
+	// 打开时副文件不可读，恢复后须先合入原记录，不能以本次删除覆盖此前各类标记。
+	if s.tombUnread {
+		if !s.readTombstonesLocked() {
+			return
+		}
+		s.tombUnread = false
+		syncpkg.PruneTombstoneMap(s.tombstones, time.Now().UnixMilli(), syncpkg.DefaultTombstoneRetention)
+	}
+	if err := writeJSON(filepath.Join(s.dir, tombstonesFileName), s.tombstones); err == nil {
+		// 下次正常保存主库时清除恢复字段，无需为确认回执再写一次整库。
+		s.vault.PendingDeletes = nil
+	}
+}
+
 func (s *Store) recordTombstoneLocked(kind, id string) {
 	if id == "" || s.formatReadOnly {
 		return
 	}
-	if s.tombstones == nil {
-		s.tombstones = make(map[string]int64)
-	}
 	s.tombstones[kind+":"+id] = time.Now().UnixMilli()
-	_ = writeJSON(filepath.Join(s.dir, tombstonesFileName), s.tombstones)
+	s.saveTombstonesLocked()
 }
 
 // ----------------------------------------------------------------------------
@@ -467,6 +514,61 @@ func (s *Store) ResolveHostForConnect(id string) (model.HostConfig, error) {
 	return s.ResolveHostConfig(h)
 }
 
+// 按离主机最近的分组优先。批量移动时整批只需计算一次目标组的祖先。
+func hostGroupChain(groups []model.Group, id string) []*model.Group {
+	if id == "" {
+		return nil
+	}
+	byID := make(map[string]*model.Group, len(groups))
+	for i := range groups {
+		byID[groups[i].ID] = &groups[i]
+	}
+	var chain []*model.Group
+	for id != "" {
+		g := byID[id]
+		if g == nil {
+			break
+		}
+		chain = append(chain, g)
+		delete(byID, id) // 旧库即使含环也只访问每组一次。
+		id = g.ParentID
+	}
+	return chain
+}
+
+func applyHostGroupDefaults(h *model.HostConfig, chain []*model.Group) {
+	for _, g := range chain {
+		d := g.Defaults
+		if d == nil {
+			continue
+		}
+		if h.Auth.Username == "" && d.Username != "" {
+			h.Auth.Username = d.Username
+		}
+		if h.Port == 0 && d.Port > 0 {
+			h.Port = d.Port
+		}
+		if h.IdentityID == "" && d.IdentityID != "" {
+			h.IdentityID = d.IdentityID
+		}
+		if h.ProxyProfileID == "" && d.ProxyProfileID != "" && (h.Proxy.Type == "" || h.Proxy.Type == "none") && h.ProxyCommand == "" {
+			h.ProxyProfileID = d.ProxyProfileID
+		}
+		if !h.Jump.Enabled && d.JumpHostID != "" && d.JumpHostID != h.ID {
+			h.Jump = model.JumpConfig{Enabled: true, HostID: d.JumpHostID}
+		}
+	}
+}
+
+func applyIdentityLogin(h *model.HostConfig, ident *model.Identity) {
+	if ident.Username != "" {
+		h.Auth.Username = ident.Username
+	}
+	if ident.AuthType != "" {
+		h.Auth.Method = ident.AuthType
+	}
+}
+
 // ResolveHostConfig applies Group.Defaults inheritance and resolves IdentityID,
 // CredentialKeyID, and ProxyProfileID on an already-decrypted HostConfig.
 func (s *Store) ResolveHostConfig(h model.HostConfig) (model.HostConfig, error) {
@@ -477,40 +579,7 @@ func (s *Store) ResolveHostConfig(h model.HostConfig) (model.HostConfig, error) 
 	proxies := slices.Clone(s.proxyProfiles)
 	s.mu.RUnlock()
 
-	// 1. Walk group ancestry (nearest group first) to compute inherited defaults.
-	if h.GroupID != "" {
-		groupByID := make(map[string]model.Group, len(groups))
-		for _, g := range groups {
-			groupByID[g.ID] = g
-		}
-		visited := make(map[string]bool)
-		cur := h.GroupID
-		for cur != "" && !visited[cur] {
-			visited[cur] = true
-			g, ok := groupByID[cur]
-			if !ok {
-				break
-			}
-			if g.Defaults != nil {
-				if h.Auth.Username == "" && g.Defaults.Username != "" {
-					h.Auth.Username = g.Defaults.Username
-				}
-				if h.Port == 0 && g.Defaults.Port > 0 {
-					h.Port = g.Defaults.Port
-				}
-				if h.IdentityID == "" && g.Defaults.IdentityID != "" {
-					h.IdentityID = g.Defaults.IdentityID
-				}
-				if h.ProxyProfileID == "" && g.Defaults.ProxyProfileID != "" && (h.Proxy.Type == "" || h.Proxy.Type == "none") && h.ProxyCommand == "" {
-					h.ProxyProfileID = g.Defaults.ProxyProfileID
-				}
-				if !h.Jump.Enabled && g.Defaults.JumpHostID != "" && g.Defaults.JumpHostID != h.ID {
-					h.Jump = model.JumpConfig{Enabled: true, HostID: g.Defaults.JumpHostID}
-				}
-			}
-			cur = g.ParentID
-		}
-	}
+	applyHostGroupDefaults(&h, hostGroupChain(groups, h.GroupID))
 
 	// 2. Resolve Identity (username + password or linked key).
 	if h.IdentityID != "" {
@@ -518,12 +587,7 @@ func (s *Store) ResolveHostConfig(h model.HostConfig) (model.HostConfig, error) 
 			if ident.ID != h.IdentityID {
 				continue
 			}
-			if ident.Username != "" {
-				h.Auth.Username = ident.Username
-			}
-			if ident.AuthType != "" {
-				h.Auth.Method = ident.AuthType
-			}
+			applyIdentityLogin(&h, &ident)
 			if ident.PasswordRef != "" && h.Auth.Password == "" {
 				plain, err := crypto.UnprotectString(ident.PasswordRef)
 				if err != nil {
@@ -928,6 +992,17 @@ func (s *Store) ApplySyncSnapshot(snap syncpkg.VaultSnapshot) error {
 	}
 
 	nextVault := vault{Groups: groups, Hosts: sealedHosts}
+	for key, ts := range deleted {
+		if s.tombstones[key] == ts && s.vault.PendingDeletes[key] == 0 {
+			continue
+		}
+		if strings.HasPrefix(key, "host:") || strings.HasPrefix(key, "group:") {
+			if nextVault.PendingDeletes == nil {
+				nextVault.PendingDeletes = make(map[string]int64)
+			}
+			nextVault.PendingDeletes[key] = ts
+		}
+	}
 	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), nextVault, []string{"groups", "hosts"}); err != nil {
 		return err
 	}
@@ -943,8 +1018,6 @@ func (s *Store) ApplySyncSnapshot(snap syncpkg.VaultSnapshot) error {
 	if err := s.writeListFileLocked(filepath.Join(s.dir, tunnelsFileName), tunnels); err != nil {
 		return err
 	}
-	_ = writeJSON(filepath.Join(s.dir, tombstonesFileName), deleted)
-
 	s.vault = nextVault
 	s.keys = sealedKeys
 	s.identities = sealedIDs
@@ -953,6 +1026,7 @@ func (s *Store) ApplySyncSnapshot(snap syncpkg.VaultSnapshot) error {
 	s.services = services
 	s.tunnels = tunnels
 	s.tombstones = deleted
+	s.saveTombstonesLocked()
 	s.dirtyVault = false
 	s.cancelFlushTimerLocked()
 	s.rebuildHostIndexLocked()
@@ -999,7 +1073,7 @@ func (s *Store) ResetLostMasterKeyAndSecrets() error {
 		}
 		nextHosts[i].AutoFillRules = rules
 	}
-	nextVault := vault{Groups: slices.Clone(s.vault.Groups), Hosts: nextHosts}
+	nextVault := vault{Groups: slices.Clone(s.vault.Groups), Hosts: nextHosts, PendingDeletes: s.vault.PendingDeletes}
 	if err := s.writeObjectFileLocked(filepath.Join(s.dir, "vault.json"), nextVault, []string{"groups", "hosts"}); err != nil {
 		return err
 	}

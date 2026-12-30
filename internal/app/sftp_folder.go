@@ -38,7 +38,7 @@ func (a *App) SftpUploadDirectoryPath(sessionID, remoteDir, localDir string, pac
 	}
 	a.syncFileServicePrefs()
 	var uploaded []string
-	err := a.withSession(sessionID, func(ctx context.Context, session *sshclient.Session) error {
+	err := a.withTransferSession(sessionID, func(ctx context.Context, session *sshclient.Session) error {
 		if packed {
 			if client, release, ok := a.sessions.HostClient(session.Info().HostID); ok {
 				defer release()
